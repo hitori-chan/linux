@@ -33,7 +33,7 @@ kernel::module_platform_driver! {
     type: driver::AsahiPlatformDriver,
     name: "asahi",
     description: "AGX GPU driver for Apple silicon SoCs",
-    license: "Dual MIT/GPL",
+    license: "GPL",
     params: {
         debug_flags: u64 {
             default: 0,
@@ -54,6 +54,31 @@ kernel::module_platform_driver! {
             default: 0,
             // permissions: 0o644,
             description: "Fully isolate GPU contexts (limits performance)",
+        },
+        g15_uma_pools: u32 {
+            default: 2,
+            // permissions: 0,
+            description: "G15: a render UMA pool per queue (1) or per VM (2), with a compute pool per VM, or the device's pools (0)",
+        },
+        g15_fw_nc: u32 {
+            default: 0,
+            // permissions: 0,
+            description: "G15: the firmware maps the gpu and rt heaps write-back (0), Attr2 as macOS does (1), and the shared heap too (2)",
+        },
+        g15_quarantine: u32 {
+            default: 7,
+            // permissions: 0,
+            description: "G15: hold the freed buffers of the shared (1), gpu (2), rt (4), fw_nc (8) and gpu_fw_nc (16) heaps back from reuse, or reuse them at once as macOS does",
+        },
+        g15_chan_release: u32 {
+            default: 0,
+            // permissions: 0,
+            description: "G15: release a destroyed queue's channels to the firmware and free them (1), or keep them for reuse (0)",
+        },
+        g15_poll_ms: u32 {
+            default: 1,
+            // permissions: 0,
+            description: "G15: the completion poller's tick in ms while every pending job still runs on the GPU (a finished job's host word is polled every jiffy)",
         },
     },
 }

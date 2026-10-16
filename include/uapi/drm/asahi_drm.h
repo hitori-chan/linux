@@ -790,6 +790,25 @@ enum drm_asahi_render_flags {
 	DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING = (1U << 2),
 
 	/**
+	 * @DRM_ASAHI_RENDER_WAIT_STORES: The render reads what the queue's
+	 * previous render stored: its vertex stage starts only once that
+	 * render's stores are visible, not once its fragment stage has retired.
+	 * This costs a GPU-bound client some throughput, so set it only for a
+	 * render that reads the previous one's attachments (a resolve). Kernels
+	 * that do not know it ignore it on G15.
+	 */
+	DRM_ASAHI_RENDER_WAIT_STORES = (1U << 3),
+
+	/**
+	 * @DRM_ASAHI_RENDER_BARRIER_RETIRE: A barrier on the queue's compute
+	 * work is met once that work has retired, not once its stores are
+	 * visible. A wait across kinds otherwise lasts until the firmware has
+	 * flushed them, about 150 us on G15. Kernels that do not know it ignore
+	 * it on G15.
+	 */
+	DRM_ASAHI_RENDER_BARRIER_RETIRE = (1U << 4),
+
+	/**
 	 * @DRM_ASAHI_RENDER_DBIAS_IS_INT: Use integer depth bias formula.
 	 *
 	 * Graphics specifications contain two alternate formulas for depth
@@ -1110,6 +1129,59 @@ struct drm_asahi_cmd_render {
 };
 
 /**
+ * struct drm_asahi_cmd_render_g15 - G15 additions to a render command
+ *
+ * On G15 (M3) a DRM_ASAHI_CMD_RENDER command is a struct
+ * drm_asahi_cmd_render followed by this struct; the command header's size
+ * covers both. The bg/eot fields of struct drm_asahi_cmd_render are
+ * ignored there: G15 takes each program as two 64-bit words.
+ *
+ * VAs in the job's VM: the VDM control stream must be in [64 GiB, 576 GiB)
+ * and the pointers inside it (PPP updates) are written as VA - 64 GiB, the
+ * render targets a PBE writes are relative to 1 TiB, and the VM's kernel
+ * range must reach into [64 GiB, 576 GiB) (the parameter buffer's blocks).
+ */
+struct drm_asahi_cmd_render_g15 {
+	/** @bg: Background program: the binding word, the entry program's VA */
+	__u64 bg[2];
+
+	/** @eot: End-of-tile program: the binding word, the entry program's VA */
+	__u64 eot[2];
+
+	/** @partial_bg: Background program for partial renders (unused yet) */
+	__u64 partial_bg[2];
+
+	/** @partial_eot: End-of-tile program for partial renders (unused yet) */
+	__u64 partial_eot[2];
+};
+
+/**
+ * enum drm_asahi_compute_flags - Flags for compute commands
+ */
+enum drm_asahi_compute_flags {
+	/**
+	 * @DRM_ASAHI_COMPUTE_BARRIER_RETIRE: A barrier on the queue's render
+	 * work is met once that work has retired, not once its stores and end
+	 * timestamps are visible. A wait across kinds otherwise lasts until the
+	 * firmware has flushed them, about 100 us on G15. Leave it clear for a
+	 * command that reads a render's timestamps or its vertex stage's stores.
+	 * Kernels that do not know it ignore it on G15.
+	 */
+	DRM_ASAHI_COMPUTE_BARRIER_RETIRE = (1U << 0),
+
+	/**
+	 * @DRM_ASAHI_COMPUTE_WAIT_STORES: The command reads what the queue's
+	 * previous compute command stored or its end timestamps: it starts
+	 * only once those are visible, not once it has retired. On G15 a
+	 * queue's next compute command starts at the previous one's retire,
+	 * before the firmware has flushed its stores. Set it only for such a
+	 * command (a query copy): it costs the flush. Kernels that do not know
+	 * it ignore it on G15.
+	 */
+	DRM_ASAHI_COMPUTE_WAIT_STORES = (1U << 1),
+};
+
+/**
  * struct drm_asahi_cmd_compute - Command to submit compute
  *
  * This command submits a control stream consisting of compute dispatches. There
@@ -1117,7 +1189,7 @@ struct drm_asahi_cmd_render {
  * single compute command, although timestamps are at command granularity.
  */
 struct drm_asahi_cmd_compute {
-	/** @flags: MBZ */
+	/** @flags: Combination of drm_asahi_compute_flags; G13's MBZ */
 	__u32 flags;
 
 	/** @sampler_count: Number of samplers in the sampler heap. */
