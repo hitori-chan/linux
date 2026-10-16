@@ -36,6 +36,8 @@ use kernel::try_init;
 use ::pin_init;
 use ::pin_init::Init;
 
+mod g15;
+
 /// Builder helper for the global GPU InitData.
 #[versions(AGX)]
 pub(crate) struct InitDataBuilder<'a> {
@@ -999,6 +1001,14 @@ impl<'a> InitDataBuilder::ver<'a> {
     /// Build the top-level InitData object.
     #[inline(never)]
     pub(crate) fn build(&mut self) -> Result<KBox<GpuObject<InitData::ver>>> {
+        self.build_impl()
+    }
+
+    // Builds the M1/M2 monolithic init block; G15's is in `g15`. Not a doc
+    // comment: on G15 the versions macro drops the function but would keep
+    // its doc comment, with no item left to attach it to.
+    #[ver(G != G15)]
+    fn build_impl(&mut self) -> Result<KBox<GpuObject<InitData::ver>>> {
         let runtime_pointers = self.runtime_pointers()?;
         let globals = self.globals()?;
         let fw_status = self.fw_status()?;
