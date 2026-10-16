@@ -230,8 +230,18 @@ pub(crate) trait Allocator {
     fn garbage(&self) -> (usize, usize) {
         (0, 0)
     }
+    /// Returns the bytes backing this allocator and the bytes its objects take, garbage
+    /// included. Optional.
+    fn usage(&self) -> (usize, usize) {
+        (0, 0)
+    }
     /// Collect garbage for this allocator, up to the given object count. Optional.
     fn collect_garbage(&mut self, _count: usize) {}
+    /// Returns how many of the oldest garbage objects must be collected to leave at most `bytes`
+    /// of garbage. Optional.
+    fn garbage_over(&self, _bytes: usize) -> usize {
+        0
+    }
 
     /// Allocate a new GpuStruct object. See [`GpuObject::new`].
     #[inline(never)]
@@ -884,6 +894,29 @@ impl HeapAllocator {
         Ok(())
     }
 
+    /// Where `addr` lies in the heap: the backing block that holds it, or
+    /// the one whose guard page does, with the offset past that block's end.
+    pub(crate) fn locate(&self, addr: u64) -> Option<(u64, usize, Option<u64>)> {
+        let guard = if self.cpu_maps {
+            self.min_align.max(mmu::UAT_PGSZ) as u64
+        } else {
+            0
+        };
+        self.mm.with_inner(|inner| {
+            let objs = &inner.backing_objects;
+            let i = objs.partition_point(|obj| obj.2 <= addr).checked_sub(1)?;
+            let (start, size) = (objs[i].2, objs[i].0.size());
+            let end = start + size as u64;
+            if addr < end {
+                Some((start, size, None))
+            } else if addr < end + guard {
+                Some((start, size, Some(addr - end)))
+            } else {
+                None
+            }
+        })
+    }
+
     /// Find the backing object index that backs a given GPU address.
     fn find_obj(&mut self, addr: u64) -> Result<usize> {
         self.mm.with_inner(|inner| {
@@ -1051,6 +1084,31 @@ impl Allocator for HeapAllocator {
             } else {
                 (0, 0)
             }
+        })
+    }
+
+    fn usage(&self) -> (usize, usize) {
+        (
+            (self.top - self.range.start) as usize,
+            self.mm.with_inner(|inner| inner.allocated),
+        )
+    }
+
+    fn garbage_over(&self, bytes: usize) -> usize {
+        self.mm.with_inner(|inner| {
+            let Some(g) = inner.garbage.as_ref() else {
+                return 0;
+            };
+            let mut left = inner.total_garbage;
+            let mut count = 0;
+            for node in g.iter() {
+                if left <= bytes {
+                    break;
+                }
+                left -= node.size() as usize;
+                count += 1;
+            }
+            count
         })
     }
 

@@ -3,6 +3,7 @@
 //! Top-level GPU driver implementation.
 
 use kernel::{
+    debugfs,
     device::{
         Core,
         DeviceContext, //
@@ -42,8 +43,15 @@ pub(crate) struct AsahiPlatformDriver;
 
 // #[pin_data(PinnedDrop)]
 pub(crate) struct AsahiPlatformDriverData<'bound> {
+    /// debugfs `asahi/perf`: the performance counters.
+    _perf: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
+    /// debugfs `asahi/jobs`: the last retired jobs' times.
+    _jobs: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
+    _debugfs: debugfs::Dir,
     _device: ARef<AsahiDrmDevice>,
     _reg: drm::Registration<'bound, AsahiDrmDriver>,
+    /// G15's interrupts 0 and 4, freed after the DRM device goes.
+    _irqs: Pin<KBox<G15Irqs<'bound>>>,
 }
 
 /// Holds a reference to the top-level `GpuManager` object.
@@ -67,6 +75,112 @@ const INFO: drm::driver::DriverInfo = drm::driver::DriverInfo {
     name: c"asahi",
     desc: c"Apple AGX Graphics",
 };
+
+/// A G15 GPU interrupt, by index, whose thread drains the firmware rings.
+/// macOS acks nothing for indices 0 and 4, so the firmware pulses them; a
+/// line that stays asserted with nothing to drain is masked after `STORM`
+/// empty drains in a row.
+struct G15Irq {
+    gpu: Arc<dyn gpu::GpuManager>,
+    dev: ARef<kernel::device::Device>,
+    index: u32,
+    irq: u32,
+    empty: core::sync::atomic::AtomicU32,
+}
+
+impl G15Irq {
+    const STORM: u32 = 10000;
+}
+
+/// The registrations of G15 interrupts 0 and 4, in one allocation.
+#[pin_data]
+struct G15Irqs<'a> {
+    #[pin]
+    irq0: kernel::irq::ThreadedRegistration<'a, G15Irq>,
+    #[pin]
+    irq4: kernel::irq::ThreadedRegistration<'a, G15Irq>,
+}
+
+impl kernel::irq::ThreadedHandler for G15Irq {
+    fn handle_threaded(&self) -> kernel::irq::IrqReturn {
+        use core::sync::atomic::Ordering;
+        if self.gpu.g15_irq(self.index) > 0 {
+            self.empty.store(0, Ordering::Relaxed);
+        } else if self.empty.fetch_add(1, Ordering::Relaxed) + 1 == Self::STORM {
+            dev_err!(
+                self.dev,
+                "G15: GPU IRQ index {} stays asserted; masking it\n",
+                self.index
+            );
+            // SAFETY: masks this handler's own line; nosync from its thread.
+            unsafe { kernel::bindings::disable_irq_nosync(self.irq) };
+        }
+        kernel::irq::IrqReturn::Handled
+    }
+}
+
+/// The G15 completion poller: while work is pending, it retires the
+/// completed jobs, as the firmware's completion events can come before the
+/// stamps or not at all: every jiffy once a job has finished on the GPU,
+/// every `asahi.g15_poll_ms` while all still run.
+#[pin_data]
+struct G15Poller {
+    gpu: Arc<dyn gpu::GpuManager>,
+    /// Whether the queued pass waits more than a jiffy, which `soon` brings
+    /// forward.
+    late: core::sync::atomic::AtomicBool,
+    #[pin]
+    work: kernel::workqueue::DelayedWork<G15Poller>,
+}
+
+kernel::impl_has_delayed_work! {
+    impl HasDelayedWork<Self> for G15Poller { self.work }
+}
+
+impl G15Poller {
+    /// Queues the next pass a jiffy from now, bringing a later one forward.
+    /// A pass already due within a jiffy stays queued: `mod_delayed_work_on`
+    /// takes the work off the worklist and arms its timer again, and the
+    /// completion interrupt, which kicks at each completion, then held the
+    /// pass back while completions came (twice in 9 s at 15,000 a second).
+    fn soon(this: Arc<G15Poller>) {
+        use core::sync::atomic::Ordering;
+        use kernel::workqueue::RawWorkItem;
+        if !this.late.swap(false, Ordering::Relaxed) {
+            let _ = kernel::workqueue::system_dfl().enqueue_delayed(this, 1);
+            return;
+        }
+        // SAFETY: as in `Queue::enqueue_delayed`. `mod_delayed_work_on`
+        // returns false when it queued the idle work (the `Arc` goes to the
+        // queue) and true when it moved a queued one's timer (the `Arc` comes
+        // back and is dropped).
+        let _ = unsafe {
+            this.__enqueue(|work_ptr| {
+                !kernel::bindings::mod_delayed_work_on(
+                    kernel::bindings::wq_misc_consts_WORK_CPU_UNBOUND as kernel::ffi::c_int,
+                    kernel::bindings::system_dfl_wq,
+                    kernel::container_of!(work_ptr, kernel::bindings::delayed_work, work),
+                    1,
+                )
+            })
+        };
+    }
+}
+
+impl kernel::workqueue::WorkItem for G15Poller {
+    type Pointer = Arc<G15Poller>;
+
+    fn run(this: Arc<G15Poller>) {
+        use core::sync::atomic::Ordering;
+        if let Some(next) = this.gpu.g15_poll() {
+            this.late.store(next > 1, Ordering::Relaxed);
+            if let Err(this) = kernel::workqueue::system_dfl().enqueue_delayed(this, next) {
+                // A kick during the pass queued the next one, a jiffy away.
+                this.late.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+}
 
 /// DRM Driver implementation for `AsahiDriver`.
 #[vtable]
@@ -115,32 +229,20 @@ kernel::of_device_table!(
     OF_TABLE,
     <AsahiPlatformDriver as platform::Driver>::IdInfo,
     [
-        (of::DeviceId::new(c"apple,agx-t8103"), &hw::t8103::HWCONFIG),
-        (of::DeviceId::new(c"apple,agx-t8112"), &hw::t8112::HWCONFIG),
-        (
-            of::DeviceId::new(c"apple,agx-t6000"),
-            &hw::t600x::HWCONFIG_T6000
-        ),
-        (
-            of::DeviceId::new(c"apple,agx-t6001"),
-            &hw::t600x::HWCONFIG_T6001
-        ),
-        (
-            of::DeviceId::new(c"apple,agx-t6002"),
-            &hw::t600x::HWCONFIG_T6002
-        ),
-        (
-            of::DeviceId::new(c"apple,agx-t6020"),
-            &hw::t602x::HWCONFIG_T6020
-        ),
-        (
-            of::DeviceId::new(c"apple,agx-t6021"),
-            &hw::t602x::HWCONFIG_T6021
-        ),
-        (
-            of::DeviceId::new(c"apple,agx-t6022"),
-            &hw::t602x::HWCONFIG_T6022
-        ),
+        // Apple's static ADT names the node compatible "gpu,t6034"
+        // (j514map, the 14-core M3 Max); "apple,agx-t6034" is the dts
+        // convention for nodes we write ourselves.
+        (of::DeviceId::new(c"gpu,t6034"), &hw::t6034::HWCONFIG),
+        (of::DeviceId::new(c"apple,agx-t6034"), &hw::t6034::HWCONFIG),
+        // j514c and j516c, the 16-core M3 Max: not run
+        (of::DeviceId::new(c"gpu,t6031"), &hw::t6031::HWCONFIG),
+        (of::DeviceId::new(c"apple,agx-t6031"), &hw::t6031::HWCONFIG),
+        // j514s and j516s, the M3 Pro: not run
+        (of::DeviceId::new(c"gpu,t6030"), &hw::t6030::HWCONFIG),
+        (of::DeviceId::new(c"apple,agx-t6030"), &hw::t6030::HWCONFIG),
+        // j433, j434, j504, j613 and j615, the M3: not run
+        (of::DeviceId::new(c"gpu,t8122"), &hw::t8122::HWCONFIG),
+        (of::DeviceId::new(c"apple,agx-t8122"), &hw::t8122::HWCONFIG),
     ]
 );
 
@@ -170,6 +272,10 @@ impl platform::Driver for AsahiPlatformDriver {
         // Initialize misc MMIO
         resources.init_mmio()?;
 
+        // The UAT regions get a clean slate before the firmware builds its boot
+        // tables in them.
+        crate::mmu::Uat::prepare_regions(pdev.as_ref())?;
+
         // Start the coprocessor CPU, so UAT can initialize the handoff
         regs::Resources::start_cpu(pdev)?;
 
@@ -178,25 +284,31 @@ impl platform::Driver for AsahiPlatformDriver {
             .property_read_array_vec(c"apple,firmware-compat", 3)?
             .required_by(pdev.as_ref())?;
 
+        // genpd powers off the domains of every device left suspended at system
+        // sleep, but those on the wakeup path; the firmware runs on through it
+        // and does not survive losing power (an abort at PC 0). It idles the
+        // GPU's power itself.
+        // SAFETY: `pdev` is a valid, bound device for the whole call.
+        unsafe {
+            kernel::bindings::device_set_wakeup_capable(pdev.as_ref().as_raw(), true);
+            kernel::error::to_result(kernel::bindings::device_wakeup_enable(
+                pdev.as_ref().as_raw(),
+            ))?;
+        }
+
         dev_info!(pdev.as_ref(), "Firmware compat {:?}\n", &compat[..]);
 
         let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
 
         let gpu = match (cfg.gpu_gen, cfg.gpu_variant, compat.as_slice()) {
-            (hw::GpuGen::G13, _, &[12, 3, 0]) => {
-                gpu::GpuManagerG13V12_3::new(&drm, &resources, cfg)? as Arc<dyn gpu::GpuManager>
-            }
-            (hw::GpuGen::G14, hw::GpuVariant::G, &[12, 4, 0]) => {
-                gpu::GpuManagerG14V12_4::new(&drm, &resources, cfg)? as Arc<dyn gpu::GpuManager>
-            }
-            (hw::GpuGen::G13, _, &[13, 5, 0]) => {
-                gpu::GpuManagerG13V13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::GpuManager>
-            }
-            (hw::GpuGen::G14, hw::GpuVariant::G, &[13, 5, 0]) => {
-                gpu::GpuManagerG14V13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::GpuManager>
-            }
-            (hw::GpuGen::G14, _, &[13, 5, 0]) => {
-                gpu::GpuManagerG14XV13_5::new(&drm, &resources, cfg)? as Arc<dyn gpu::GpuManager>
+            // macOS 27.3's firmware: 27.2's ABI with a new FMC magic, the PB
+            // table's five words at +0x66 and HwDataB's forced-idle timeout
+            // at +0x2720 (`fw/g15_272.rs`); G15C only, as the G15S and G15G
+            // magics and layouts are not known
+            // (spec/agx-g15c/boot.md#the-boot-handshake). m1n1
+            // reports the stub's version.
+            (hw::GpuGen::G15, hw::GpuVariant::C, &[27, 3, 0]) => {
+                gpu::GpuManagerG15V27_3::new(&drm, &resources, cfg)? as Arc<dyn gpu::GpuManager>
             }
             _ => {
                 dev_info!(
@@ -209,7 +321,77 @@ impl platform::Driver for AsahiPlatformDriver {
                 return Err(ENODEV);
             }
         };
+
+        // G15: the completion poller, which submissions kick.
+        let pg = gpu.clone();
+        let poller = Arc::pin_init(
+            pin_init!(G15Poller {
+                gpu: pg,
+                late: core::sync::atomic::AtomicBool::new(false),
+                work <- kernel::new_delayed_work!("G15Poller::work"),
+            }),
+            GFP_KERNEL,
+        )?;
+        gpu.g15_set_kick(KBox::new(
+            move |soon: bool| {
+                if soon {
+                    G15Poller::soon(poller.clone());
+                } else {
+                    let _ = kernel::workqueue::system_dfl().enqueue_delayed(poller.clone(), 1);
+                }
+            },
+            GFP_KERNEL,
+        )?);
+
+        // G15: the GPU's interrupts 0 and 4 drain the firmware rings: the
+        // firmware does not send a mailbox message for every event. Each
+        // handler is a plain value and both registrations share one box:
+        // boxing a registration whose handler has its own initializer gave a
+        // symbol too long for kallsyms.
+        let irq = |index: u32| -> Result<_> {
+            let handler = G15Irq {
+                gpu: gpu.clone(),
+                dev: pdev.as_ref().as_ref().into(),
+                index,
+                irq: pdev.irq_by_index(index)?.irq(),
+                empty: core::sync::atomic::AtomicU32::new(0),
+            };
+            // SAFETY: the registrations are kept in `AsahiPlatformDriverData`
+            // and dropped when the driver is unbound; never forgotten.
+            Ok(unsafe {
+                pdev.request_threaded_irq_by_index(
+                    kernel::irq::Flags::ONESHOT,
+                    index,
+                    c"asahi-g15",
+                    Ok::<_, Error>(handler),
+                )
+            })
+        };
+        let irqs = try_pin_init!(G15Irqs {
+            irq0 <- irq(0)?,
+            irq4 <- irq(4)?,
+        });
+        let irqs = KBox::pin_init(irqs, GFP_KERNEL)?;
+
         gpu.init()?;
+
+        let debugfs = debugfs::Dir::new(c"asahi");
+        let perf = KBox::pin_init(
+            debugfs.read_callback_file(
+                c"perf",
+                Ok::<_, Error>(gpu.clone()),
+                &|gpu: &Arc<dyn gpu::GpuManager>, f| gpu.perf_show(f),
+            ),
+            GFP_KERNEL,
+        )?;
+        let jobs = KBox::pin_init(
+            debugfs.read_callback_file(
+                c"jobs",
+                Ok::<_, Error>(gpu.clone()),
+                &|gpu: &Arc<dyn gpu::GpuManager>, f| gpu.jobs_show(f),
+            ),
+            GFP_KERNEL,
+        )?;
 
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
 
@@ -218,8 +400,12 @@ impl platform::Driver for AsahiPlatformDriver {
         let reg = unsafe { drm::Registration::new(pdev.as_ref(), drm, data, 0)? };
 
         let driver = AsahiPlatformDriverData {
+            _perf: perf,
+            _jobs: jobs,
+            _debugfs: debugfs,
             _device: reg.device().into(),
             _reg: reg,
+            _irqs: irqs,
         };
 
         Ok(driver)
