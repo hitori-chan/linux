@@ -1,0 +1,1029 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! G15 channels and the command rings.
+//!
+//! A channel is the firmware's per-queue state (macOS's `AGXChannel`): a
+//! state object, the record slots that hold its jobs, the stamp table and
+//! words, and the notifier list. Compute queues own one channel, render
+//! queues a TA and a 3D channel. Jobs reach the firmware through entries in
+//! the command rings, which all queues share.
+//!
+//! Spec: channel.md, cl-job.md, submission.md, device-control.md, completion.md.
+
+use super::*;
+
+/// A channel's last job, as a stamp barrier waits for it: its channel's
+/// firmware stamp word, stamp index and stamp. A barrier between compute and
+/// render work tests the channel's host stamp word instead (`host_word`): the
+/// kext does the same for an index that last ran another context, as a compute
+/// job's is. The firmware polls such a barrier and takes it as met once the
+/// host word has the stamp, or once the firmware word has it and it has
+/// flushed the GPU context of that job (`sub_FFFFFC000001F010`, 27.3): the
+/// job's stores are visible either way, at the cost of a flush.
+#[derive(Clone, Copy)]
+pub(crate) struct G15After {
+    pub(super) word: u64,
+    pub(super) host_word: u64,
+    pub(super) index: u32,
+    pub(super) stamp: u32,
+    pub(super) host: bool,
+}
+
+impl G15After {
+    /// The barrier met at the job's retire, on its firmware stamp word, when
+    /// `retire`; else once its stores are flushed, on its host stamp word.
+    pub(crate) fn at_retire(self, retire: bool) -> Self {
+        Self {
+            host: !retire,
+            ..self
+        }
+    }
+}
+
+/// A firmware channel: the state object and the buffers every job of the
+/// channel shares.
+pub(crate) struct G15ClChannel {
+    /// The 0x24C0-byte state object (`_AGFIChannelState`, set up as
+    /// `AGXChannel::resetChannelState` does), which a ring entry points to.
+    /// The firmware keeps its cursors, the priority stage, the record
+    /// slots, the stamp table and the job-slot object here.
+    pub(crate) state: fw::types::GpuArray<u8>,
+    /// Uncached channel memory: the last command ID (written by the
+    /// firmware) and the slot capacity, mapped firmware non-cacheable as
+    /// macOS maps its `UncachedFWChannelMemory` (range 7).
+    pub(crate) chan_uncached: fw::types::GpuArray<u8>,
+    /// The 256 record slots of 8 bytes, each the GPU VA of a job state.
+    pub(crate) chan_cached: fw::types::GpuArray<u8>,
+    /// The table of 128 stamp entries of 0x48 bytes, zeroed once; each job's
+    /// registration rewrites its entry.
+    pub(crate) stamp_table: fw::types::GpuArray<u8>,
+    /// The 0x38-byte job-slot object, created empty (the firmware allocates
+    /// a slot on use).
+    pub(crate) job_slot: fw::types::GpuArray<u8>,
+    /// A compute channel's context store, which its jobs' context records
+    /// point into, sized as `AGXCLChannel::init` does
+    /// (`g15_ctx_store_layout`; t6034: S = 0x3C400, T = 0x2000, 0x7AC00
+    /// bytes), and 0x400 more for its 1 KiB alignment. The GPU writes it: macOS maps it
+    /// GPU-writable and firmware Attr2 (`newKernelResource(.., 3, 5)`), and
+    /// in the firmware-only `shared` heap a write to it faulted (`UL1C`,
+    /// NoAccess). The render channels have none.
+    pub(crate) ctx_store: Option<fw::types::GpuArray<u8>>,
+    /// The notifier list's header {0, P + 0x10, 1, P + 0x20, 0}: a BSD tail
+    /// queue of the channel's jobs in flight, which the firmware walks after
+    /// each job.
+    pub(crate) chan_list: fw::types::GpuArray<u8>,
+    /// The notifier list the firmware walks for the channel's jobs (state
+    /// `+0x10`): its own `chan_list`, or the TA channel's for a render
+    /// pair's 3D channel. A reset keeps it.
+    pub(super) list_va: u64,
+    /// The CDM preemption buffer, zeroed: the save area (register 0x1A510,
+    /// Metal's `0x700 * MGPUs + 0xD80` = 0x2980 bytes) and, from
+    /// `G15_CL_PREEMPT_SLOTS`, the four 8-byte slots of registers
+    /// 0x1A4D0-0x1A4E8 (Metal's `beginComputePass` takes one each from its
+    /// data buffers).
+    pub(crate) preempt: fw::types::GpuArray<u8>,
+    /// The channel's host stamp word at +0x00, which the notifier walk
+    /// writes at the end of a job's post-processing, in the firmware's
+    /// non-cacheable `stamp` heap, as macOS's host stamp array: the host
+    /// polls it. +0x04 is the firmware stamp word of a channel without a
+    /// `fw_word`.
+    pub(crate) words: fw::types::GpuArray<u8>,
+    /// The firmware stamp word, which the firmware's in-order retire writes
+    /// and its barrier tests read: a line of `G15State::fw_words`, mapped
+    /// firmware-cached as macOS's firmware stamp page, which nothing on its
+    /// host polls (`AGXAccelerator::start`, `makeFWMapping` caching 1). The
+    /// retire's plain store stays in the firmware's cache, so the host's
+    /// reads of this word lag without bound; the host decides on the host
+    /// word, which the post-process writes after the retire. None: `words`
+    /// +0x04, once `fw_words` is used up.
+    pub(crate) fw_word: Option<(Arc<fw::types::GpuArray<u8>>, usize)>,
+    /// Jobs submitted so far. A job's stamp, IDs and record slot are
+    /// assigned at submission, so a job built but never run leaves no gap
+    /// in the stamp sequence.
+    pub(crate) submitted: u32,
+    /// The stamp of the last job whose fence completed (`g15_cl_retire`).
+    pub(crate) completed: u32,
+    /// Records published so far. A render job can carry a pre-record, so
+    /// this runs ahead of the job count.
+    pub(crate) submitted_records: u32,
+    /// The channel's stamp index (its slot in the firmware's job graph),
+    /// one of 1..127 as `requestStampIndexForChannel` assigns them.
+    pub(crate) stamp_index: u32,
+    /// The allocator the stamp index returns to when the channel goes.
+    pub(super) stamp_ids: Option<Arc<Mutex<u128>>>,
+    /// The host stop the channel was last set up after (`G15State::reset_gen`).
+    pub(super) epoch: u32,
+}
+
+impl G15ClChannel {
+    /// The jobs submitted on the channel that hold a stamp-table entry: those
+    /// the firmware has not post-processed (its host stamp word). The
+    /// in-order retire (the firmware word) frees no entry, and post-processing
+    /// can trail it by more than the table: a job registered over a retired
+    /// entry that still waits for its post-process never runs
+    /// (completion.md).
+    pub(super) fn in_table(&self) -> u32 {
+        let (done, _) = self.words();
+        (((self.submitted << 8).wrapping_sub(done) as i32) >> 8).max(0) as u32
+    }
+
+    /// The host stamp word and the firmware's, as the firmware wrote them
+    /// to memory. A firmware word in `fw_words` reads behind the firmware's
+    /// (`fw_word`), never ahead of it.
+    pub(super) fn words(&self) -> (u32, u32) {
+        let f = self.fw_word_ptr();
+        crate::mem::dc_civac(self.words.raw_ptr().cast_const(), 8);
+        crate::mem::dc_civac(f.cast::<u8>().cast_const(), 4);
+        // SAFETY: in-bounds u32 reads of the channel's own stamp words.
+        unsafe {
+            let w = self.words.raw_ptr() as *const u32;
+            (w.read_volatile(), f.read_volatile())
+        }
+    }
+
+    /// The firmware stamp word's VA, which the job states, the finish
+    /// records and the barriers on the channel's jobs point to.
+    pub(crate) fn fw_word_va(&self) -> u64 {
+        match &self.fw_word {
+            Some((a, off)) => a.gpu_va().get() + *off as u64,
+            None => self.words.gpu_va().get() + 4,
+        }
+    }
+
+    /// The firmware stamp word's CPU address.
+    pub(super) fn fw_word_ptr(&self) -> *mut u32 {
+        match &self.fw_word {
+            Some((a, off)) => a.raw_ptr().wrapping_add(*off).cast::<u32>(),
+            None => self.words.raw_ptr().wrapping_add(4).cast::<u32>(),
+        }
+    }
+}
+
+/// Whether a stamp word has reached `stamp` (a signed comparison, as
+/// `IOGPUEventMachine::testEvent`).
+pub(super) fn reached(word: u32, stamp: u32) -> bool {
+    word.wrapping_sub(stamp) as i32 >= 0
+}
+
+impl Drop for G15ClChannel {
+    fn drop(&mut self) {
+        if let Some(ids) = self.stamp_ids.take() {
+            *ids.lock() &= !(1u128 << self.stamp_index);
+        }
+    }
+}
+
+/// What a destroyed queue left with a job unfinished: a compute channel or
+/// a render pair.
+pub(crate) enum G15Dead {
+    Cl(Arc<Mutex<G15ClChannel>>),
+    Rd(G15RdChans),
+}
+
+impl G15Dead {
+    /// Its channels.
+    pub(super) fn chans(&self) -> impl Iterator<Item = &Arc<Mutex<G15ClChannel>>> {
+        let (a, b) = match self {
+            G15Dead::Cl(c) => (c, None),
+            G15Dead::Rd((ta, d3)) => (ta, Some(d3)),
+        };
+        Iterator::chain(core::iter::once(a), b)
+    }
+}
+
+/// The capacity of a channel's record slots.
+const G15_CHAN_SLOTS: u32 = 256;
+
+/// The offset of the four CDM preemption slots in a channel's preemption
+/// buffer, past the 0x2980-byte save area.
+pub(super) const G15_CL_PREEMPT_SLOTS: u64 = 0x3000;
+
+/// A notifier, as a macOS command buffer holds them (`AGXCommandBuffer::init`):
+/// the 0xC0-byte node the firmware lists, firmware-cached (it invalidates the
+/// node at the kick and writes it back when it unlinks it), and the count of
+/// kicks under it, uncached. Node: +0x00 points to the count, +0x08 the sort
+/// key, +0x0C the firmware's completed count, +0x10 the flush threshold (80, as
+/// macOS), +0x94 listed, +0xA8 the stale cutoff.
+#[derive(Debug)]
+pub(crate) struct G15Notifier {
+    pub(super) node: fw::types::GpuArray<u8>,
+    pub(super) count: fw::types::GpuArray<u8>,
+    /// The sort key; a compute job's is taken under the ring lock when the
+    /// first job under the notifier goes.
+    pub(super) key: core::sync::atomic::AtomicU32,
+}
+
+impl G15Notifier {
+    /// Adds `n` kicks, wrapping, under the rings lock once the job will be
+    /// rung. The firmware sees the node done, flushes the GPU's stores and
+    /// writes the host words when its completed count meets this, so a pass
+    /// joins before it is rung. It may find the node done and unlinked: its
+    /// kick lists it again.
+    pub(super) fn add_kicks(&self, n: u32) -> u32 {
+        let c = self.count.raw_ptr().cast::<u32>();
+        // SAFETY: the count's own u32, which only its queue's submit path
+        // writes, one pass at a time.
+        let v = unsafe {
+            let v = c.read_volatile().wrapping_add(n);
+            c.write_volatile(v);
+            v
+        };
+        crate::mem::dc_civac(c.cast_const().cast::<u8>(), 4);
+        v
+    }
+
+    /// The kicks under the notifier so far.
+    pub(super) fn kicks(&self) -> u32 {
+        // SAFETY: the count's own u32.
+        unsafe { self.count.raw_ptr().cast::<u32>().read_volatile() }
+    }
+}
+
+#[versions(AGX)]
+impl GpuManager::ver {
+    /// Creates a channel (`AGXChannel::resetChannelState`), with a context
+    /// store for compute.
+    pub(super) fn g15_cl_channel_new(&self, compute: bool) -> Result<G15ClChannel> {
+        let stamp_index = self.g15_stamp_index_take()?;
+        // Until the channel holds it (its `Drop` gives it back), the index
+        // goes back if an allocation below fails: one lost per `ENOMEM`
+        // would be lost until the reboot.
+        let index = kernel::types::ScopeGuard::new(|| {
+            *self.g15.stamp_ids.lock() &= !(1u128 << stamp_index);
+        });
+        let mut guard = self.alloc.lock();
+        let preempt = guard.gpu.array_empty_tagged::<u8>(0x4000, b"PRMT")?;
+        let words = guard.stamp.array_empty_tagged::<u8>(0x40, b"STWD")?;
+        let fw_word = self.g15_fw_word_take();
+        let chan_list = guard.fw_nc.array_empty_tagged::<u8>(0x40, b"NLST")?;
+        let list_va = chan_list.gpu_va().get();
+        let ctx_store = if compute {
+            Some(
+                guard
+                    .gpu_fw_nc
+                    .array_empty_tagged::<u8>(self.g15_ctx_store_size(), b"CTXS")?,
+            )
+        } else {
+            None
+        };
+        let chan_uncached = guard.fw_nc.array_empty_tagged::<u8>(0x100, b"UCMN")?;
+        let shared = &mut guard.shared;
+        let ch = G15ClChannel {
+            state: shared.array_empty_tagged::<u8>(0x24C0, b"STTE")?,
+            chan_uncached,
+            chan_cached: shared.array_empty_tagged::<u8>(G15_CHAN_SLOTS as usize * 8, b"CCMN")?,
+            stamp_table: shared.array_empty_tagged::<u8>(128 * 0x48, b"STMP")?,
+            job_slot: shared.array_empty_tagged::<u8>(0x40, b"JSLO")?,
+            ctx_store,
+            chan_list,
+            list_va,
+            words,
+            fw_word,
+            preempt,
+            submitted: 0,
+            completed: 0,
+            submitted_records: 0,
+            stamp_index,
+            stamp_ids: Some(self.g15.stamp_ids.clone()),
+            epoch: self.g15.reset_gen.load(Ordering::Relaxed),
+        };
+        index.dismiss();
+        core::mem::drop(guard);
+        Self::g15_chan_init(&ch);
+        Self::g15_chan_own(&ch);
+        Ok(ch)
+    }
+
+    /// The CDM context store's layout, as `AGXCLChannel::init` sizes it
+    /// from the core slots (chip `+0x47C`, 40 on t6034) and the clusters
+    /// (`+0x4A0`, 4): (S, T). A is the store's start, B = A + S, C = A + 2S,
+    /// D = C + T. The firmware points the GPU at A, B and their ends A +
+    /// 0x1800 * core slots (registers 0xA5C8 and 0x10090,
+    /// `AGFA_Executor+0x620`); S leaves 0x40 per cluster past that end, in
+    /// whole KiB. t6034: S = 0x3C400, T = 0x2000.
+    pub(super) fn g15_ctx_store_layout(&self) -> (u64, u64) {
+        let id = &self.dyncfg.id;
+        let cores = u64::from(id.num_cores * id.num_clusters);
+        let clusters = u64::from(id.num_clusters);
+        (
+            (0x1800 * cores + (clusters << 6) + 0x3FF) & !0x3FF,
+            clusters << 11,
+        )
+    }
+
+    /// The context store's bytes: `(2S + T) | 0x400`, as `AGXCLChannel::init`
+    /// allocates it (D's 0x400 bytes at its end), and 0x400 more for the
+    /// 1 KiB alignment of A.
+    fn g15_ctx_store_size(&self) -> usize {
+        let (s, t) = self.g15_ctx_store_layout();
+        ((2 * s + t) | 0x400) as usize + 0x400
+    }
+
+    /// Fills a channel's buffers, new or zeroed by `g15_chan_reset`, as
+    /// `AGXChannel::resetChannelState` does.
+    fn g15_chan_init(ch: &G15ClChannel) {
+        Self::g15_chan_stage(ch);
+        let unc_va = ch.chan_uncached.gpu_va().get();
+        let cached_va = ch.chan_cached.gpu_va().get();
+        let stamp_va = ch.stamp_table.gpu_va().get();
+        let job_slot_va = ch.job_slot.gpu_va().get();
+        let chan_list_va = ch.chan_list.gpu_va().get();
+        // SAFETY: each write is one in-bounds field of the channel's own
+        // zeroed buffers.
+        unsafe {
+            let c = W(ch.state.raw_ptr());
+            c.u64(0x00, unc_va); // -> uncached chan mem (capacity at +0x50)
+            c.u64(0x08, cached_va); // -> record slots
+            c.u64(0x10, ch.list_va); // -> notifier-list header
+            c.u64(0x18, stamp_va); // -> stamp table
+            c.u32(0x2C, 0xFFFFFFFF); // fresh sentinel
+
+            c.u32(CHAN::ver.sub_level, 0); // pending row 0xD + this
+            c.u32(CHAN::ver.neg1, 0xFFFFFFFF);
+            c.u64(CHAN::ver.job_slot, job_slot_va); // -> job-slot object
+            W(ch.chan_uncached.raw_ptr()).u32(0x50, G15_CHAN_SLOTS);
+
+            // The job-slot object, empty: the firmware allocates on use. Set
+            // as the kext's `AGXCommandQueue::init` (0xfffffe0008e5154c; 27.2:
+            // `AGXCommandQueueReclaimableState::init` 0xfffffe0008b709e8, the
+            // same values at `CHAN`'s places) and the firmware's own reset
+            // (`sub_263C0`) leave it. +0x22 0xFF is
+            // "no TGMEM slot": `AGFA_TGMEMAllocSlot` takes a slot only for
+            // 0xFF and counts any other value as one already held, so at 0 a
+            // new channel's first job joined slot 0 without its mask bit and
+            // overwrote the slot's job index; the tick then reclaimed that
+            // index under the held slot and faulted on its NULL job-table
+            // entry (`AGFA_BackgroundTick+0x6c8`, EGL at 8 jobs, 2026-11-10).
+            // The role weight is `AGXShared::init`'s byte at +0x100 (27.2:
+            // +0x120, 0xfffffe0008be6394), 2 in both.
+            let p = W(ch.job_slot.raw_ptr());
+            p.u8(0, 0xFF); // +0x00 no job-table slot
+            p.u8(1, 0xFF); // +0x01 no job index
+            p.u8(5, 1); // +0x05
+            p.u8(CHAN::ver.tgmem, 0xFF); // +0x22 (27.2: +0x33) no TGMEM slot
+            p.u32(CHAN::ver.slot_zero, 0); // +0x23 (27.2: +0x22)
+            p.u8(CHAN::ver.slot_byte, 2); // +0x27 (27.2: +0x26) the role weight
+
+            // The notifier list's header, empty. The insert reads
+            // *(*(P[1] + 8)), so P[1] = Q with *(Q + 8) = R and *R = 0.
+            let n = W(ch.chan_list.raw_ptr());
+            n.u64(0, 0); // +0x00 P[0] head = fresh
+            n.u64(8, chan_list_va + 0x10); // +0x08 P[1] = Q
+
+            // +0x10: non-zero makes every walk take every listed notifier: a
+            // flush, the host words and an event for each job as it ends
+            // (`sub_2749C`). macOS sets it on OpenGL queues alone
+            // (`AGXTimeStampQueue::setUpdateMode`); a Metal queue's walk stops
+            // at the first notifier neither done nor due. +0x14 non-zero
+            // would skip the walk.
+            n.u64(16, 0);
+            n.u64(24, chan_list_va + 0x20); // +0x18 P[3] = R
+            n.u64(32, 0); // +0x20 *R = 0 (the walk stops)
+        }
+
+        // The firmware reads the header and the uncached channel memory
+        // (`fw_nc`, its capacity at +0x50, where it later writes its last
+        // command ID) from memory, not this CPU's cache; the stamp words'
+        // zero fill goes back before the first job can complete over it.
+        crate::mem::dc_civac(ch.chan_list.raw_ptr().cast_const(), 0x40);
+        crate::mem::dc_civac(ch.chan_uncached.raw_ptr().cast_const(), 0x100);
+        crate::mem::dc_civac(ch.words.raw_ptr().cast_const(), 8);
+        crate::mem::dc_civac(ch.fw_word_ptr().cast::<u8>().cast_const(), 4);
+        crate::mem::dc_civac(ch.job_slot.raw_ptr().cast_const(), 0x38);
+    }
+
+    /// Sets a channel up again after a host stop, whose rebuild made the
+    /// firmware forget every channel (`AGXChannel::resetChannelState`): the
+    /// state object, the record slots, the stamp table, the job-slot object
+    /// and the notifier list as at creation, the cursors at 0. Its jobs are
+    /// complete: both stamp words go to the last job's stamp, as IOGPU's
+    /// `forceCompleteAllStamps` does. The owner stays.
+    pub(super) fn g15_chan_reset(&self, ch: &mut G15ClChannel) {
+        let pid_at = ch.state.raw_ptr().wrapping_add(CHAN::ver.pid).cast::<u32>();
+        // SAFETY: an in-bounds u32 read of the channel's state block.
+        let pid = unsafe { pid_at.read_volatile() };
+        let bufs = [
+            &ch.state,
+            &ch.chan_uncached,
+            &ch.chan_cached,
+            &ch.stamp_table,
+            &ch.job_slot,
+            &ch.chan_list,
+        ];
+        for a in bufs {
+            // SAFETY: each buffer is the channel's own, `len()` bytes long.
+            unsafe { core::ptr::write_bytes(a.raw_ptr(), 0, a.len()) };
+        }
+        Self::g15_chan_init(ch);
+        let stamp = ch.submitted << 8;
+        // The firmware cleans and invalidates its whole data cache before it
+        // stops (`sub_FFFFFC0000007754` 0x86b4 or 0x8978, the two ways to
+        // the stop's flag) and again at the host's resume (0x8a60, 0x8bfc),
+        // so it reads a firmware-cached word as written here; a channel set
+        // up again lazily was idle at the stop, its word already at the
+        // stamp in memory. A barrier can wait for the stamp forced here: a
+        // TA's run-ahead target on its 3D channel, from the second pass on
+        // until the next 3D job retires (`g15_chan_done` tests the last job,
+        // not the target).
+        // SAFETY: in-bounds u32 stores into the channel's state block and
+        // its two stamp words.
+        unsafe {
+            pid_at.write_volatile(pid);
+            ch.words.raw_ptr().cast::<u32>().write_volatile(stamp);
+            ch.fw_word_ptr().write_volatile(stamp);
+        }
+        for a in bufs {
+            crate::mem::dc_civac(a.raw_ptr().cast_const(), a.len());
+        }
+        crate::mem::dc_civac(ch.words.raw_ptr().cast_const(), 8);
+        crate::mem::dc_civac(ch.fw_word_ptr().cast::<u8>().cast_const(), 4);
+        ch.completed = stamp;
+        ch.submitted_records = 0;
+        ch.epoch = self.g15.reset_gen.load(Ordering::Relaxed);
+    }
+
+    /// Takes a firmware stamp word line no channel had (`G15State::fw_words`),
+    /// or None once they are used up. A line is never handed out again: a
+    /// freed channel's line can stay in the firmware's cache with its last
+    /// stamp, which a new channel's first barriers would take as met.
+    fn g15_fw_word_take(&self) -> Option<(Arc<fw::types::GpuArray<u8>>, usize)> {
+        let i = self.g15.fw_words_next.fetch_add(1, Ordering::Relaxed) as usize;
+        let off = i * G15_FW_WORD_STRIDE;
+        if off + 4 <= self.g15.fw_words.len() {
+            return Some((self.g15.fw_words.clone(), off));
+        }
+        // Back to where it stood, so the count cannot wrap.
+        self.g15.fw_words_next.fetch_sub(1, Ordering::Relaxed);
+        if self.g15.fw_words_attr2.fetch_add(1, Ordering::Relaxed) == 0 {
+            dev_warn!(
+                self.dev.as_ref(),
+                "G15: the {} firmware stamp words are used up: new channels' words are uncached\n",
+                G15_FW_WORDS
+            );
+        }
+        None
+    }
+
+    /// Takes a free stamp index (1..127). A channel keeps its index for
+    /// good, as it is never freed.
+    fn g15_stamp_index_take(&self) -> Result<u32> {
+        let mut ids = self.g15.stamp_ids.lock();
+        let free = !*ids & !1u128;
+        if free == 0 {
+            return Err(EBUSY);
+        }
+        let i = free.trailing_zeros();
+        *ids |= 1u128 << i;
+        Ok(i)
+    }
+
+    /// Sets `ch` up again if a host stop came since it last was.
+    pub(super) fn g15_chan_fresh(&self, ch: &mut G15ClChannel) {
+        // Acquired, as in `g15_track`: a new generation brings its restart's
+        // flag, which the staging checks next.
+        if ch.epoch != self.g15.reset_gen.load(Ordering::Acquire) {
+            self.g15_chan_reset(ch);
+        }
+    }
+
+    /// A channel for a queue: a destroyed queue's, else a new one, else
+    /// one of an idle render pair (`g15_cl_from_pair`). With none of them,
+    /// the submission waits up to `G15_CL_WAIT_MS` for a pair to go idle.
+    pub(crate) fn g15_cl_channel_get(&self) -> Result<Arc<Mutex<G15ClChannel>>> {
+        let start = Instant::<Monotonic>::now();
+        loop {
+            if let Some(ch) = self.g15.free_chans.lock().pop() {
+                Self::g15_chan_own(&ch.lock());
+                return Ok(ch);
+            }
+            match self.g15_cl_channel_new(true) {
+                Ok(ch) => return Arc::pin_init(new_mutex!(ch, "g15_chan"), GFP_KERNEL),
+                Err(e) if e == EBUSY => {}
+                Err(e) => return Err(e),
+            }
+            match self.g15_cl_from_pair() {
+                Err(e) if e == EBUSY && start.elapsed() < Delta::from_millis(G15_CL_WAIT_MS) => {
+                    kernel::time::delay::fsleep(Delta::from_millis(10));
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// With no stamp index left for a new compute channel, an idle render
+    /// pair (a destroyed queue's or an idle queue's, `g15_rd_steal`) becomes
+    /// two compute channels for good: the TA channel for the caller, the 3D
+    /// one for the pool. A compute channel differs only by its context
+    /// store, which the host alone uses, and its notifier list: the 3D
+    /// channel goes back to its own (`g15_chan_init` set it up), as a host
+    /// stop's reset of either channel (`g15_chan_reset`, lazily, at its
+    /// queue's next job) would wipe a shared list under the other's job.
+    /// The pair is idle, so neither list holds a notifier. Without this, the
+    /// render pairs a burst of render queues left took every index, and
+    /// compute queues failed with `EBUSY`.
+    fn g15_cl_from_pair(&self) -> Result<Arc<Mutex<G15ClChannel>>> {
+        // A pair is pooled once its firmware stamps are done; its 3D channel
+        // leaves the shared list only once the last pass is post-processed.
+        let pooled = {
+            let mut pool = self.g15.free_rd_chans.lock();
+            pool.iter()
+                .position(|(ta, d3)| self.g15_chans_drained([ta, d3]))
+                .map(|i| pool.swap_remove(i))
+        };
+        let (ta, d3) = pooled.or_else(|| self.g15_rd_steal()).ok_or(EBUSY)?;
+        let stores = || -> Result {
+            for c in [&ta, &d3] {
+                let mut ch = c.lock();
+                if ch.ctx_store.is_none() {
+                    ch.ctx_store = Some(
+                        self.alloc
+                            .lock()
+                            .gpu_fw_nc
+                            .array_empty_tagged::<u8>(self.g15_ctx_store_size(), b"CTXS")?,
+                    );
+                }
+            }
+            Ok(())
+        };
+        // On an error the pair goes back whole: a channel is never freed.
+        if let Err(e) = stores() {
+            self.g15_rd_chans_keep((ta, d3));
+            return Err(e);
+        }
+        {
+            let mut ch = d3.lock();
+            ch.list_va = ch.chan_list.gpu_va().get();
+            let at = ch.state.raw_ptr().wrapping_add(0x10);
+            // SAFETY: +0x10, the notifier-list header's VA, is an in-bounds
+            // u64 of the channel's own state block.
+            unsafe { at.cast::<u64>().write_volatile(ch.list_va) };
+            crate::mem::dc_civac(at.cast_const(), 8);
+        }
+        {
+            let mut pool = self.g15.free_chans.lock();
+            if pool.reserve(1, GFP_KERNEL).is_err() {
+                core::mem::drop(pool);
+                self.g15_rd_chans_keep((ta, d3));
+                return Err(ENOMEM);
+            }
+            let _ = pool.push(d3, GFP_KERNEL);
+        }
+        Self::g15_chan_own(&ta.lock());
+        Ok(ta)
+    }
+
+    /// Sets the channel's priority stage (`AGXArmFirmware::setChannelPriority`)
+    /// to a default foreground queue's, as macOS does: stage 2, mask
+    /// 0xFFFFFFFF00000000 (the TA path's), +0x40 0. `resetChannelState`
+    /// leaves +0x30 = 4, which no executor stage runs. The firmware's 1 ms
+    /// tick stores the CL slots of the queues over their share and kicks
+    /// them again, except at stage 0, where a compute kick runs to its end
+    /// and every other client's work waits behind it, past the scheduler's
+    /// timeout under load. Its stores stop the GPU unless each client's
+    /// compute pool is marked shared (`G15Uma::new`). 27.2's tick bills only
+    /// with PB +0x62 (QoS billing) set, as the driver and macOS set it.
+    fn g15_chan_stage(ch: &G15ClChannel) {
+        // 27.2 copies the stage to +0x34 and widens the priority flag (+0x40)
+        // to a u64 (`setChannelPriority`).
+        // SAFETY: in-bounds stores into the channel's state block.
+        unsafe {
+            let c = W(ch.state.raw_ptr());
+            c.u32(0x30, 2); // stage
+            c.u32(0x34, 2);
+            c.u64(0x38, 0xFFFF_FFFF_0000_0000); // mask
+            c.u64(0x40, 0);
+        }
+    }
+
+    /// Makes the current process the channel's owner.
+    pub(super) fn g15_chan_own(ch: &G15ClChannel) {
+        Self::g15_chan_owner(ch, kernel::current!().group_leader().pid() as u32);
+    }
+
+    /// Makes `pid` the channel's owner (state +0x50, 27.2: +0x4C): the
+    /// firmware copies it into its job table and reports it with a
+    /// recovery's guilty job.
+    pub(super) fn g15_chan_owner(ch: &G15ClChannel, pid: u32) {
+        // SAFETY: an in-bounds u32 store into the channel's state block.
+        unsafe {
+            ch.state
+                .raw_ptr()
+                .add(CHAN::ver.pid)
+                .cast::<u32>()
+                .write_volatile(pid);
+        }
+    }
+
+    /// The channel's owner, as `g15_chan_owner` set it.
+    pub(super) fn g15_chan_pid(ch: &G15ClChannel) -> u32 {
+        // SAFETY: an in-bounds u32 read of the channel's state block.
+        unsafe {
+            ch.state
+                .raw_ptr()
+                .add(CHAN::ver.pid)
+                .cast::<u32>()
+                .read_volatile()
+        }
+    }
+
+    /// Whether the firmware has retired every job submitted on `c`: either
+    /// stamp word has reached the last job's stamp. The firmware stamps a
+    /// job at its in-order retire, before it post-processes the job and
+    /// writes the host stamp; a firmware-cached firmware word reaches memory
+    /// late, so the host word decides. The analog of macOS's
+    /// `AGXChannel::complete`, which waits for the post-process's completed
+    /// command ID; that the host word comes with it for TA and 3D jobs is
+    /// inferred. Only an idle channel may serve another queue.
+    pub(super) fn g15_chan_idle(c: &G15ClChannel) -> bool {
+        let (h, f) = c.words();
+        let last = c.submitted << 8;
+        reached(h, last) || reached(f, last)
+    }
+
+    /// Retires the set-aside channels whose last job has finished since
+    /// (`g15_chans_retire`).
+    pub(super) fn g15_reclaim_dead(&self) {
+        let mut idle = KVec::new();
+        {
+            let mut dead = self.g15.dead_chans.lock();
+            let mut i = 0;
+            while i < dead.len() {
+                if !dead[i].0.chans().all(|c| Self::g15_chan_idle(&c.lock())) {
+                    i += 1;
+                } else if idle.reserve(1, GFP_KERNEL).is_err() {
+                    break;
+                } else {
+                    let _ = idle.push(dead.swap_remove(i).0, GFP_KERNEL);
+                }
+            }
+        }
+        for d in idle {
+            self.g15_chans_retire(d);
+        }
+        // A channel is released once its last job is post-processed, and
+        // goes once the firmware has consumed the release.
+        let mut rel = self.g15.releasing.lock();
+        let mut i = 0;
+        while i < rel.len() {
+            let (d, end) = &mut rel[i];
+            match end {
+                None if d.chans().all(|c| self.g15_chan_drained(&c.lock())) => {
+                    // A stopped or restarting firmware drops new entries
+                    // (`g15_fw_flush`): the release waits until it runs
+                    // again, or until the host stop that makes it needless.
+                    if self.g15_fw_stopped() {
+                        i += 1;
+                        continue;
+                    }
+                    match self.g15_chans_release(d) {
+                        Ok(e) => {
+                            *end = Some(e);
+                            self.g15.perf.chans_released.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            dev_err!(self.dev.as_ref(), "G15: a channel release failed ({e:?})\n");
+                            // The firmware may still map the channel: never
+                            // free it.
+                            core::mem::forget(rel.swap_remove(i).0);
+                            continue;
+                        }
+                    }
+                    i += 1;
+                }
+                Some(e) if self.g15_ctl_consumed(*e) => {
+                    drop(rel.swap_remove(i));
+                    self.g15.perf.chans_freed.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => i += 1,
+            }
+        }
+    }
+
+    /// Ends a destroyed queue's idle channels. With `asahi.g15_chan_release=1`
+    /// each is released to the firmware once its last job is post-processed,
+    /// as the kext's `AGXCommandQueue::free` does, and freed once the
+    /// firmware has consumed the release (the kext waits for it); otherwise
+    /// they go back to their pools for reuse.
+    pub(super) fn g15_chans_retire(&self, d: G15Dead) {
+        if crate::module_parameters::g15_chan_release.value() == 0 {
+            match d {
+                G15Dead::Cl(ch) => self.g15_cl_chan_keep(ch),
+                G15Dead::Rd(pair) => self.g15_rd_chans_keep(pair),
+            }
+            return;
+        }
+        let mut rel = self.g15.releasing.lock();
+        if rel.reserve(1, GFP_KERNEL).is_err() {
+            dev_err!(self.dev.as_ref(), "G15: cannot keep a released channel\n");
+            core::mem::forget(d);
+            return;
+        }
+        let _ = rel.push((d, None), GFP_KERNEL);
+    }
+
+    /// Whether the firmware has post-processed every job submitted on `c`
+    /// (its host word at the last job's stamp): until then its notifier walk
+    /// reads the channel's tables. A channel set up before the last host
+    /// stop counts as drained, as the restart forgot its jobs.
+    fn g15_chan_drained(&self, c: &G15ClChannel) -> bool {
+        c.epoch != self.g15.reset_gen.load(Ordering::Relaxed)
+            || self.g15_cl_host_done(c, c.submitted << 8)
+    }
+
+    /// Whether every one of `chans` is drained (`g15_chan_drained`).
+    pub(super) fn g15_chans_drained(&self, chans: [&Arc<Mutex<G15ClChannel>>; 2]) -> bool {
+        chans.iter().all(|c| self.g15_chan_drained(&c.lock()))
+    }
+
+    /// Releases each of `d`'s channels; returns the control ring's write
+    /// index past the last release, for `g15_ctl_consumed`.
+    fn g15_chans_release(&self, d: &G15Dead) -> Result<Option<u32>> {
+        let mut end = None;
+        for c in d.chans() {
+            end = self.g15_chan_release(&c.lock())?.or(end);
+        }
+        Ok(end)
+    }
+
+    /// Releases the firmware's hold on `ch` (device control 0x13, 14.8.3:
+    /// 0x11; the kext's `submitReleaseResource`): it frees the job index and the job-table
+    /// slot its job-slot object names, as the firmware still maps them to
+    /// it. Returns the control ring's write index past the command, or None
+    /// for a channel set up before the last host stop, which needs none:
+    /// the firmware's restart forgot its tables.
+    fn g15_chan_release(&self, ch: &G15ClChannel) -> Result<Option<u32>> {
+        if ch.epoch != self.g15.reset_gen.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let p = ch.job_slot.raw_ptr();
+        crate::mem::dc_civac(p.cast_const(), 0x38);
+        // SAFETY: in-bounds byte reads of the 0x38-byte job-slot object.
+        let b = |off: usize| u32::from(unsafe { p.add(off).read_volatile() });
+        let va = ch.job_slot.gpu_va().get();
+        let mut w = [0u32; CTL::ver.words];
+        w[0] = CTL::ver.release;
+        // +0x08 its slot byte (+0x27, 27.2: +0x26), +0x09 the job-table
+        // slot, +0x0A the job index, +0x0B its +0x04; +0x0C its VA.
+        w[2] = b(CHAN::ver.slot_byte) | b(0x00) << 8 | b(0x01) << 16 | b(0x04) << 24;
+        w[3] = va as u32;
+        w[4] = (va >> 32) as u32;
+        Ok(Some(self.g15_ctl_send(&w)?))
+    }
+
+    /// Keeps an idle compute channel for reuse; it is never freed.
+    fn g15_cl_chan_keep(&self, ch: Arc<Mutex<G15ClChannel>>) {
+        let mut pool = self.g15.free_chans.lock();
+        if pool.reserve(1, GFP_KERNEL).is_err() {
+            dev_err!(self.dev.as_ref(), "G15: cannot keep a CL channel\n");
+            core::mem::forget(ch);
+            return;
+        }
+        let _ = pool.push(ch, GFP_KERNEL);
+    }
+
+    /// Takes back a destroyed queue's channel for reuse, unless a job on it
+    /// never finished: such a channel is set aside until it has, or until
+    /// the host stop `G15_DEAD_MS` later fails the job.
+    pub(crate) fn g15_cl_channel_put(&self, ch: Arc<Mutex<G15ClChannel>>) {
+        if Self::g15_chan_idle(&ch.lock()) {
+            self.g15_chans_retire(G15Dead::Cl(ch));
+            return;
+        }
+        dev_warn!(
+            self.dev.as_ref(),
+            "G15: a CL channel with an unfinished job is retired\n"
+        );
+        self.g15_dead_keep(G15Dead::Cl(ch));
+    }
+
+    /// Sets a destroyed queue's channels aside until their jobs finish.
+    pub(super) fn g15_dead_keep(&self, d: G15Dead) {
+        let mut dead = self.g15.dead_chans.lock();
+        if dead.reserve(1, GFP_KERNEL).is_err() {
+            dev_err!(self.dev.as_ref(), "G15: cannot keep a retired channel\n");
+            core::mem::forget(d);
+            return;
+        }
+        let _ = dead.push((d, Instant::<Monotonic>::now()), GFP_KERNEL);
+    }
+
+    /// Waits, holding no lock, until none of `chans` has `G15_STAMP_JOBS_WAIT`
+    /// jobs in its stamp table, for `G15_RING_WAIT_MS` at most or until a
+    /// firmware stop, which the caller waits out. The retire of a stalled
+    /// queue needs the channel and ring locks a waiting submission would hold.
+    pub(super) fn g15_wait_stamp_room(&self, chans: &[&Arc<Mutex<G15ClChannel>>]) -> Result {
+        let start = Instant::<Monotonic>::now();
+        let mut waited = false;
+        loop {
+            if self.crashed.load(Ordering::Relaxed) {
+                return Err(ECANCELED);
+            }
+            if chans
+                .iter()
+                .all(|c| c.lock().in_table() < G15_STAMP_JOBS_WAIT)
+                || self.g15_fw_stopped()
+                || start.elapsed() >= Delta::from_millis(G15_RING_WAIT_MS)
+            {
+                if waited {
+                    let us = start.elapsed().as_micros_ceil() as u64;
+                    self.g15.perf.stamp_wait_us.fetch_add(us, Ordering::Relaxed);
+                }
+                return Ok(());
+            }
+            if !waited {
+                waited = true;
+                self.g15.perf.stamp_waits.fetch_add(1, Ordering::Relaxed);
+            }
+            kernel::time::delay::fsleep(Delta::from_micros(100));
+        }
+    }
+
+    /// Waits until ring `k` has room for the entry at `next` (its cursor,
+    /// under the rings lock) and `ch`'s record slots, `queued` used so far,
+    /// have room for `records` more. It fails at once, before anything is
+    /// staged, if the job would be the `G15_STAMP_JOBS_MAX`th in its stamp
+    /// table.
+    ///
+    /// All queues share a ring's 256 entries, and a channel has 256 record
+    /// slots. The firmware frees an entry when its consumer takes it (the
+    /// ring's read index) and a slot when its record dispatcher passes it
+    /// (the channel's slot cursor). An entry or a slot written before that
+    /// is lost, or shows the dispatcher a command ID behind its cursor, and
+    /// the firmware then crashes on an empty slot.
+    pub(super) fn g15_ring_room(
+        &self,
+        k: usize,
+        next: u32,
+        ch: &G15ClChannel,
+        queued: u32,
+        records: u32,
+    ) -> Result {
+        let base = self.initdata.ring_area.raw_ptr();
+        let rp = base
+            .wrapping_add(fw::g15::RING_REGION2_OFF + 16 * k)
+            .cast_const();
+        let cur = ch.state.raw_ptr().wrapping_add(0x20).cast_const();
+        let start = Instant::<Monotonic>::now();
+        loop {
+            // A stopped firmware takes nothing until it is resumed, and the
+            // recovery needs the channel locks this submission holds: the
+            // caller drops them, waits for the resume and submits again.
+            if self.crashed.load(Ordering::Relaxed) {
+                return Err(ECANCELED);
+            }
+            if self.g15_fw_stopped() {
+                return Err(EAGAIN);
+            }
+            if ch.in_table() >= G15_STAMP_JOBS_MAX {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "G15: stamp index {} has {} jobs in its stamp table\n",
+                    ch.stamp_index,
+                    ch.in_table()
+                );
+                return Err(EBUSY);
+            }
+            crate::mem::dc_civac(rp, 4);
+            crate::mem::dc_civac(cur, 4);
+            // SAFETY: in-bounds u32 reads of the ring region and the channel state.
+            let (read, passed) = unsafe {
+                (
+                    rp.cast::<u32>().read_volatile(),
+                    cur.cast::<u32>().read_volatile(),
+                )
+            };
+            let free = (read % 256 + 255 - next) % 256;
+            let used = queued.wrapping_sub(passed) % 256;
+            if free > 0 && used + records < 256 {
+                return Ok(());
+            }
+            if start.elapsed() >= Delta::from_millis(G15_RING_WAIT_MS) {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "G15: ring {k} full (read {read:#x}, next {next:#x}) or stamp index {} slots full ({used} in use)\n",
+                    ch.stamp_index
+                );
+                // The firmware's state at the first stall.
+                static DUMPED: core::sync::atomic::AtomicBool =
+                    core::sync::atomic::AtomicBool::new(false);
+                if !DUMPED.swap(true, Ordering::Relaxed) {
+                    self.g15_trace_dump(160);
+                    self.g15_dump_ring_stall(k);
+                    Self::g15_dump_chan_state(self.dev.as_ref(), "submitting", ch);
+                }
+                return Err(EBUSY);
+            }
+            kernel::time::delay::fsleep(Delta::from_micros(50));
+        }
+    }
+
+    /// Whether every job submitted on `ch` has completed as its fence did,
+    /// on the host stamp word (`g15_cl_retire`).
+    pub(crate) fn g15_chan_done(&self, ch: &G15ClChannel) -> bool {
+        let last = ch.submitted << 8;
+        ch.submitted == 0 || self.g15_cl_host_done(ch, last) || reached(ch.completed, last)
+    }
+
+    /// The last job submitted on `ch`, for a stamp barrier on another
+    /// channel, or None once it has completed.
+    pub(crate) fn g15_chan_after(&self, ch: &G15ClChannel) -> Option<G15After> {
+        (!self.g15_chan_done(ch)).then(|| G15After {
+            word: ch.fw_word_va(),
+            host_word: va(&ch.words),
+            index: ch.stamp_index,
+            stamp: ch.submitted << 8,
+            host: true,
+        })
+    }
+
+    /// Sends a device-control command: its 0x38 bytes (27.2: 0x40) into the
+    /// control ring's next entry, the ring's write index and the
+    /// device-control doorbell, as the kext's `submitDeviceControl`. Under
+    /// 27.2 a command that asserts power first bumps the power-assertion
+    /// counter (channel table +0x18), as
+    /// `incrementSchedulerGPUCorePwrAssertCounter`. The firmware consumes it
+    /// at its own pace; returns the write index past it, for
+    /// `g15_ctl_consumed`.
+    pub(super) fn g15_ctl_send(&self, words: &[u32; CTL::ver.words]) -> Result<u32> {
+        let storage = self.initdata.special_ring.raw_ptr();
+        let ring = self.initdata.ring_area.raw_ptr();
+        let rp = ring
+            .wrapping_add(fw::g15::RING_REGION2_OFF + 0xC0)
+            .cast_const();
+        let mut next = self.g15.ctl_next.lock();
+        crate::mem::dc_civac(rp, 4);
+        // SAFETY: an in-bounds u32 read of the ring region.
+        let read = unsafe { rp.cast::<u32>().read_volatile() };
+        if (read % 256 + 255 - *next) % 256 == 0 {
+            return Err(EBUSY);
+        }
+        if ctl_asserts_272(words[0]) {
+            let c = ring
+                .wrapping_add(fw::g15_272::PWR_ASSERT_CTR_OFF)
+                .cast::<u32>();
+            // SAFETY: the counter is an in-bounds u32 of the ring area, which
+            // only this path writes, under `ctl_next`.
+            unsafe { c.write_volatile(c.read_volatile().wrapping_add(1)) };
+            crate::mem::dc_civac(c.cast::<u8>().cast_const(), 4);
+        }
+        let e = storage.wrapping_add(CTL::ver.entry * *next as usize);
+        // SAFETY: entry `next` (< 256) is in bounds of the storage (0x3800
+        // bytes, 27.2: 0x4000), and the firmware reads it only once the
+        // write index passes it.
+        unsafe {
+            for (i, w) in words.iter().enumerate() {
+                e.add(4 * i).cast::<u32>().write_volatile(*w);
+            }
+        }
+        crate::mem::dc_civac(e.cast_const(), CTL::ver.entry);
+        core::sync::atomic::fence(Ordering::Release);
+        *next = (*next + 1) % 256;
+        let end = *next;
+        let w = ring.wrapping_add(fw::g15::RING_SPECIAL_DOORBELL_OFF);
+        // SAFETY: the write index is in bounds of the 128 KiB ring area.
+        unsafe { w.cast::<u32>().write_volatile(end) };
+        crate::mem::dc_civac(w.cast_const(), 4);
+        drop(next);
+        self.g15_send(EP_DOORBELL, CTL::ver.bell)?;
+        Ok(end)
+    }
+
+    /// Whether the firmware has consumed the device-control entry before
+    /// write index `end`: the ring's read index has left the entries still
+    /// pending. None is no entry.
+    fn g15_ctl_consumed(&self, end: Option<u32>) -> bool {
+        let Some(end) = end else {
+            return true;
+        };
+        let rp = self
+            .initdata
+            .ring_area
+            .raw_ptr()
+            .wrapping_add(fw::g15::RING_REGION2_OFF + 0xC0)
+            .cast_const();
+        crate::mem::dc_civac(rp, 4);
+        // SAFETY: an in-bounds u32 read of the ring region.
+        let read = unsafe { rp.cast::<u32>().read_volatile() } % 256;
+        let write = *self.g15.ctl_next.lock();
+        let e = (end + 255) % 256;
+        (e + 256 - read) % 256 >= (write + 256 - read) % 256
+    }
+
+    /// The read index of ring `k` if it holds entries the firmware has not
+    /// consumed: its write index (the doorbell word) differs from it.
+    pub(super) fn g15_ring_unconsumed(&self, k: usize) -> Option<u32> {
+        let base = self.initdata.ring_area.raw_ptr();
+        let wp = base.wrapping_add(k * fw::g15::RING_STRIDE);
+        let rp = base.wrapping_add(fw::g15::RING_REGION2_OFF + 16 * k);
+        crate::mem::dc_civac(wp.cast_const(), 4);
+        crate::mem::dc_civac(rp.cast_const(), 4);
+        // SAFETY: in-bounds u32 reads of the 128 KiB ring region.
+        let (w, r) = unsafe {
+            (
+                (wp as *const u32).read_volatile(),
+                (rp as *const u32).read_volatile(),
+            )
+        };
+        (w != r).then_some(r)
+    }
+}
