@@ -6,6 +6,8 @@
 
 #include "rtkit-internal.h"
 
+#include <linux/of.h>
+
 enum {
 	APPLE_RTKIT_PWR_STATE_OFF = 0x00, /* power off, cannot be restarted */
 	APPLE_RTKIT_PWR_STATE_SLEEP = 0x01, /* sleeping, can be restarted */
@@ -154,7 +156,7 @@ abort_boot:
 
 static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 {
-	int i, ep;
+	int i, ep, ret;
 	u64 reply;
 	unsigned long bitmap = FIELD_GET(APPLE_RTKIT_MGMT_EPMAP_BITMAP, msg);
 	u32 base = FIELD_GET(APPLE_RTKIT_MGMT_EPMAP_BASE, msg);
@@ -205,7 +207,23 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 		}
 	}
 
+	/*
+	 * A co-processor whose RTKit hibernates at its first idle (no
+	 * keep-awake reference held) loses the doorbells that follow; take
+	 * the reference while the boot still keeps it busy.
+	 */
+	if (rtk->keep_awake) {
+		ret = apple_rtkit_hold_awake(rtk);
+		if (ret)
+			goto error;
+	}
+
 	rtk->boot_result = 0;
+	complete_all(&rtk->epmap_completion);
+	return;
+
+error:
+	rtk->boot_result = ret;
 	complete_all(&rtk->epmap_completion);
 }
 
@@ -680,6 +698,8 @@ struct apple_rtkit *apple_rtkit_init(struct device *dev, void *cookie,
 	rtk->dev = dev;
 	rtk->cookie = cookie;
 	rtk->ops = ops;
+	rtk->keep_awake =
+		of_property_read_bool(dev->of_node, "apple,rtkit-keep-awake");
 
 	init_completion(&rtk->epmap_completion);
 	init_completion(&rtk->iop_pwr_ack_completion);
@@ -940,6 +960,30 @@ int apple_rtkit_wake(struct apple_rtkit *rtk)
 	return apple_rtkit_boot(rtk);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_wake);
+
+/*
+ * Take one RTKit keep-awake reference on the co-processor: management type
+ * 0xA with payload 0 (a nonzero payload drops one). While a reference is
+ * held, RTKit's power thread does not hibernate the co-processor at idle.
+ * Traced on the G15 GPU firmware (its handler adds 1 for payload 0).
+ */
+int apple_rtkit_hold_awake(struct apple_rtkit *rtk)
+{
+	return apple_rtkit_management_send(rtk, 0xa, 0);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_hold_awake);
+
+/*
+ * Drop one keep-awake reference (type 0xA with a nonzero payload), so the
+ * co-processor's power thread may nap again once none is left. Traced on
+ * the DCP firmware (t603x's 14.8.3 image: its handler subtracts one, down
+ * to 0).
+ */
+int apple_rtkit_release_awake(struct apple_rtkit *rtk)
+{
+	return apple_rtkit_management_send(rtk, 0xa, 1);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_release_awake);
 
 void apple_rtkit_free(struct apple_rtkit *rtk)
 {
