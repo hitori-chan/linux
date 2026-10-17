@@ -128,6 +128,18 @@ int apple_rtkit_quiesce(struct apple_rtkit *rtk);
 int apple_rtkit_wake(struct apple_rtkit *rtk);
 
 /*
+ * Take one RTKit keep-awake reference: the co-processor does not hibernate
+ * at idle while one is held.
+ */
+int apple_rtkit_hold_awake(struct apple_rtkit *rtk);
+
+/*
+ * Drop one RTKit keep-awake reference: with none left, the co-processor may
+ * nap at idle.
+ */
+int apple_rtkit_release_awake(struct apple_rtkit *rtk);
+
+/*
  * Shutdown the co-processor
  */
 int apple_rtkit_shutdown(struct apple_rtkit *rtk);
