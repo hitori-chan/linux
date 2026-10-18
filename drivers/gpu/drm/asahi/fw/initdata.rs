@@ -1058,7 +1058,6 @@ pub(crate) mod raw {
         pub(crate) unk_66: U32,
         pub(crate) unk_6a: Array<0x16, u8>,
         // end GlobalsSub::ver
-
         pub(crate) unk_80: Array<0xf80, u8>,
         pub(crate) unk_1000: Array<0x7000, u8>,
         pub(crate) unk_8000: Array<0x900, u8>,
@@ -1246,6 +1245,7 @@ pub(crate) mod raw {
     #[versions(AGX)]
     #[derive(Debug)]
     #[repr(C)]
+    #[allow(dead_code)] // the M1/M2 init block; G15's is fw/g15.rs
     pub(crate) struct InitData<'a> {
         #[ver(V >= V13_0B4)]
         pub(crate) ver_info: Array<0x4, u16>,
