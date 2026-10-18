@@ -29,8 +29,8 @@ use kernel::{
     },
     c_str,
     device::{
-        self,
-        Bound, //
+        self, //
+        Bound,
     },
     dma::DmaAddress,
     drm::{
@@ -72,6 +72,13 @@ use kernel::{
         Delta,
         Instant,
         Monotonic, //
+    },
+    workqueue::{
+        self,
+        impl_has_work,
+        new_work,
+        Work,
+        WorkItem, //
     }, //
 };
 
@@ -141,10 +148,9 @@ const IOVA_KERN_TOP: u64 = 0xffff_fc30_0000_0000;
 /// Driver-managed kernel VA range
 const IOVA_KERN_RANGE: Range<u64> = IOVA_KERN_BASE..IOVA_KERN_TOP;
 
-/// G15 GPTBAT word: base \[41:14\] | ASID \[55:48\] | VALID (bit 0) — the
-/// kext's `setClientContextID` ORs `taskId << 48` (`ORR X8, X8, X20,
-/// LSL#48`). The ASID is 8 bits (asserted < 0x100), and the base must be
-/// below 4 TiB — every guest page table page is (41-bit PAs).
+/// G15 GPTBAT word: base \[41:14\] | ASID \[55:48\] | VALID (bit 0), as
+/// macOS's `setClientContextID` builds it. The ASID is 8 bits, and the base
+/// must be below 4 TiB, as every page-table page is.
 const TTBR_VALID: u64 = 0x1; // BIT(0)
 const TTBR_ASID_SHIFT: usize = 48;
 
@@ -223,6 +229,90 @@ struct VmBinding {
     binding: Option<slotalloc::Guard<SlotInner>>,
     bind_token: Option<slotalloc::SlotToken>,
     ttb: u64,
+    /// The unmaps held back while jobs run in this Vm (`Vm::drop_mappings_when_idle`,
+    /// `Vm::unmap_range_when_idle`), oldest first, each with the bind generation it
+    /// was held back in: it runs once no binding of that generation or an older one
+    /// is left, so after the jobs that could use the closed object, not when the Vm
+    /// goes idle, which a client that keeps jobs queued never lets it do.
+    deferred: KVec<(u64, KVec<DeferredUnmap>)>,
+    /// The live job bindings by generation, oldest first: (generation, count).
+    gens: KVec<(u64, usize)>,
+    /// The newest bind generation, and whether an unmap was held back in it, so
+    /// that the next binding opens a new one.
+    epoch: u64,
+    gen_closed: bool,
+    /// The work that runs the held-back unmaps, allocated with the Vm: here
+    /// while it is not queued, so the binding's drop, which runs where fences
+    /// are signalled, queues it without allocating. The work puts itself back
+    /// when it finds the list empty or waiting.
+    unmap_work: Option<Pin<KBox<DeferredUnmapWork>>>,
+    /// Counts the maps of objects in this Vm (`VmBoData::last_bind`).
+    bind_seq: u64,
+    /// Its client's address space has gone (`Vm::close`): an object's bind
+    /// fails, so none outlives the close's unmaps.
+    closed: bool,
+}
+
+impl VmBinding {
+    /// Count a new job binding in the newest generation, opening one if an unmap
+    /// was held back since; returns the generation.
+    fn join_gen(&mut self) -> Result<u64> {
+        if self.gen_closed {
+            self.epoch += 1;
+            self.gen_closed = false;
+        }
+        let epoch = self.epoch;
+        match self.gens.last_mut() {
+            Some(last) if last.0 == epoch => last.1 += 1,
+            _ => self.gens.push((epoch, 1), GFP_KERNEL)?,
+        }
+        Ok(epoch)
+    }
+
+    /// Count a job binding of generation `epoch` gone, and drop the generations
+    /// left with none from the front.
+    fn leave_gen(&mut self, epoch: u64) {
+        if let Some(g) = self.gens.iter_mut().find(|g| g.0 == epoch) {
+            g.1 -= 1;
+        }
+        while self.gens.first().is_some_and(|g| g.1 == 0) {
+            let _ = self.gens.remove(0);
+        }
+    }
+
+    /// Whether the oldest held-back unmaps may run: no binding of their
+    /// generation or an older one is left.
+    fn deferred_ready(&self) -> bool {
+        match (self.deferred.first(), self.gens.first()) {
+            (None, _) => false,
+            (Some(_), None) => true,
+            (Some((closed, _)), Some((oldest, _))) => closed < oldest,
+        }
+    }
+}
+
+/// A user unmap held back until no job runs in the `Vm`.
+///
+/// DRM releases a closing file's GEM handles before the driver's `postclose`,
+/// so an unmap at each handle's close would empty the VM while the file's jobs
+/// are still queued in the firmware, which then faults on every one. As macOS
+/// keeps a resource mapped while a command buffer that uses it is in flight,
+/// the unmap waits for the Vm's jobs, without blocking the close.
+///
+/// A closed object can be mapped again before the unmap runs: userspace frees
+/// the address with the handle, and a new import of a DMA-BUF this device
+/// exported is the same object. Its new mappings are not the closed handle's,
+/// so the unmap is skipped for an object mapped again after the close (its
+/// earlier mappings stay until a later close, or a map over their range,
+/// removes them). A foreign DMA-BUF's new import is a new object on the same
+/// reservation, mapped beside the closed one until the unmap runs: the Vm's
+/// exec lock takes a shared reservation once (`GpuVm::exec_lock`).
+enum DeferredUnmap {
+    /// Every mapping of a GEM object whose handle was closed, and the Vm's
+    /// `bind_seq` at the close.
+    Bo(ARef<gem::Object>, u64),
+    /// An address range of a destroyed user Vm.
+    Range(u64, u64),
 }
 
 /// Data associated with a VM <=> BO pairing
@@ -230,6 +320,8 @@ struct VmBinding {
 struct VmBoData {
     #[pin]
     segments: Mutex<Option<KVVec<(DmaAddress, ResourceSize)>>>,
+    /// The Vm's `bind_seq` at the object's last map in it.
+    last_bind: AtomicU64,
 }
 
 /// Preallocated resources needed to execute a VM operation.
@@ -371,6 +463,14 @@ impl gpuvm::DriverGpuVm for VmInner {
             left -= len;
             iova += len as u64;
         }
+
+        // Under the exec lock, as an unmap's TLB flush takes the binding lock
+        let seq = {
+            let mut binding = self.binding.lock();
+            binding.bind_seq += 1;
+            binding.bind_seq
+        };
+        op.vm_bo().data().last_bind.store(seq, Ordering::Relaxed);
 
         let gpuva = ctx.preallocated_gpuva()?;
         let op = op.insert(gpuva, pin_init::init_zeroed());
@@ -583,7 +683,7 @@ impl slotalloc::SlotItem for SlotInner {
 ///
 /// The number of users is counted, and the slot will be freed when it drops to 0.
 #[derive(Debug)]
-pub(crate) struct VmBind(Vm, u32);
+pub(crate) struct VmBind(Vm, u32, u64);
 
 impl VmBind {
     /// Returns the slot that this `Vm` is bound to.
@@ -594,17 +694,58 @@ impl VmBind {
 
 impl Drop for VmBind {
     fn drop(&mut self) {
-        let mut binding = self.0.binding.lock();
+        let queue = {
+            let mut binding = self.0.binding.lock();
 
-        assert_ne!(binding.active_users, 0);
-        binding.active_users -= 1;
-        mod_pr_debug!(
-            "MMU: slot {} active users {}\n",
-            self.1,
-            binding.active_users
-        );
-        if binding.active_users == 0 {
-            binding.binding = None;
+            assert_ne!(binding.active_users, 0);
+            binding.active_users -= 1;
+            mod_pr_debug!(
+                "MMU: slot {} active users {}\n",
+                self.1,
+                binding.active_users
+            );
+            binding.leave_gen(self.2);
+            if binding.active_users == 0 {
+                binding.binding = None;
+            }
+            if binding.deferred_ready() {
+                binding.unmap_work.take()
+            } else {
+                None
+            }
+        };
+        let Some(mut work) = queue else {
+            return;
+        };
+        // From a work item: the binding drops in the retire path, which
+        // signals fences and must not take the reservation locks an unmap
+        // takes (nor the binding lock, which an unmap takes for its TLB
+        // flush).
+        *work.as_mut().project().vm = Some(self.0.clone());
+        workqueue::system_dfl().enqueue(work);
+    }
+}
+
+/// Runs the unmaps a `Vm` held back whose jobs have all retired.
+#[pin_data]
+struct DeferredUnmapWork {
+    #[pin]
+    work: Work<Self>,
+    /// Set while queued; None while it waits in its `VmBinding`, which the Vm
+    /// owns.
+    vm: Option<Vm>,
+}
+
+impl_has_work! {
+    impl HasWork<Self> for DeferredUnmapWork { self.work }
+}
+
+impl WorkItem for DeferredUnmapWork {
+    type Pointer = Pin<KBox<DeferredUnmapWork>>;
+
+    fn run(mut this: Pin<KBox<DeferredUnmapWork>>) {
+        if let Some(vm) = this.as_mut().project().vm.take() {
+            vm.run_deferred(this);
         }
     }
 }
@@ -614,12 +755,16 @@ impl Clone for VmBind {
         let mut binding = self.0.binding.lock();
 
         binding.active_users += 1;
+        // The clone serves the same job: its generation, which is still live
+        if let Some(g) = binding.gens.iter_mut().find(|g| g.0 == self.2) {
+            g.1 += 1;
+        }
         mod_pr_debug!(
             "MMU: slot {} active users {}\n",
             self.1,
             binding.active_users
         );
-        VmBind(self.0.clone(), self.1)
+        VmBind(self.0.clone(), self.1, self.2)
     }
 }
 
@@ -894,11 +1039,11 @@ impl UatShared {
         .unwrap()
     }
 
-    /// G15: clear slot `idx`'s TTBA pair and drop the GPU's cached copy, before
-    /// the slot gets a new address space or none (as the kext's
-    /// `registerContextID`; spec: uat.md § TTBA). A TLBI does not reach that
-    /// cache. Before the device registers no user slot has run a job, and
-    /// there is no register access yet.
+    /// G15: clears slot `idx`'s TTBA pair and drops the GPU's cached copy,
+    /// before the slot gets a new address space or none, as macOS's
+    /// `registerContextID` does. A TLBI does not reach that cache. Before
+    /// the device registers no user slot has run a job, and there is no
+    /// register access yet.
     fn ttba_clear(&self, dev: &driver::AsahiDevRef, idx: usize) {
         let ttbs = self.ttbs();
         ttbs[idx].ttb0.store(0, Ordering::SeqCst);
@@ -1102,6 +1247,14 @@ impl Vm {
 
         let mm = mm::Allocator::new(va_range.start, va_range.range(), ())?;
 
+        let unmap_work = KBox::pin_init(
+            pin_init!(DeferredUnmapWork {
+                work <- new_work!("Vm::deferred_unmap"),
+                vm: None,
+            }),
+            GFP_KERNEL,
+        )?;
+
         let binding = Arc::pin_init(
             new_mutex!(
                 VmBinding {
@@ -1109,6 +1262,13 @@ impl Vm {
                     bind_token: None,
                     active_users: 0,
                     ttb: page_table.ttb(),
+                    deferred: KVec::new(),
+                    gens: KVec::new(),
+                    epoch: 0,
+                    gen_closed: false,
+                    unmap_work: Some(unmap_work),
+                    bind_seq: 0,
+                    closed: false,
                 },
                 "VmBinding",
             ),
@@ -1167,9 +1327,10 @@ impl Vm {
             let dev = unsafe { self.dev.as_bound() };
             let _sgt = gem.sg_table(dev)?;
         }
-        let vm_bo = self
-            .gpuvm
-            .obtain(gem, pin_init!(VmBoData { segments <- new_mutex!(None) }))?;
+        let vm_bo = self.gpuvm.obtain(
+            gem,
+            pin_init!(VmBoData { segments <- new_mutex!(None), last_bind: AtomicU64::new(0) }),
+        )?;
 
         let size = object_range.range();
         // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
@@ -1231,9 +1392,10 @@ impl Vm {
             let dev = unsafe { self.dev.as_bound() };
             let _sgt = gem.sg_table(dev)?;
         }
-        let vm_bo = self
-            .gpuvm
-            .obtain(gem, pin_init!(VmBoData { segments <-new_mutex!(None) }))?;
+        let vm_bo = self.gpuvm.obtain(
+            gem,
+            pin_init!(VmBoData { segments <- new_mutex!(None), last_bind: AtomicU64::new(0) }),
+        )?;
 
         // SAFETY: no other UniqRefGpuVm exists so `GpuVm::exec_lock()` is safe
         let mut vm_exec = unsafe {
@@ -1297,9 +1459,10 @@ impl Vm {
             let dev = unsafe { self.dev.as_bound() };
             let _sgt = gem.sg_table(dev)?;
         }
-        let vm_bo = self
-            .gpuvm
-            .obtain(gem, pin_init!(VmBoData { segments <- new_mutex!(None) }))?;
+        let vm_bo = self.gpuvm.obtain(
+            gem,
+            pin_init!(VmBoData { segments <- new_mutex!(None), last_bind: AtomicU64::new(0) }),
+        )?;
 
         let mut resources = VmOpResources {
             preallocated_gpuvas: [
@@ -1317,6 +1480,12 @@ impl Vm {
         let mut vm_exec = unsafe {
             self.gpuvm.exec_lock(/*Some(&gem)*/ None, false)?
         };
+        // Under the exec lock: a close before it fails the bind, one after
+        // it unmaps the range only once the bind has mapped (the immediate
+        // unmap takes this lock; a held-back one runs later).
+        if self.binding.lock().closed {
+            return Err(ENOENT);
+        }
         let inner = vm_exec.unique_gpuvm.data();
 
         let mut vm_bo_guard = vm_bo.data().segments.lock();
@@ -1451,8 +1620,9 @@ impl Vm {
         vm_exec.unique_gpuvm.sm_unmap(iova, size, &mut ctx)
     }
 
-    /// Drop mappings for a given bo.
-    pub(crate) fn drop_mappings(&self, gem: &gem::Object) -> Result {
+    /// Drop a bo's mappings, unless it was mapped again after `closed`, the Vm's
+    /// `bind_seq` at its handle's close.
+    fn drop_mappings_since(&self, gem: &gem::Object, closed: u64) -> Result {
         // Removing whole mappings only does unmaps, so no preallocated VAs
         let mut resources = VmOpResources {
             preallocated_gpuvas: [None, None, None],
@@ -1464,6 +1634,12 @@ impl Vm {
         let mut vm_exec = unsafe { self.gpuvm.exec_lock(None, false)? };
 
         if let Some(bo) = vm_exec.unique_gpuvm.find_bo(gem) {
+            if bo.data().last_bind.load(Ordering::Relaxed) > closed {
+                mod_dev_dbg!(self.dev, "MMU: a closed bo mapped again, kept\n");
+                core::mem::drop(vm_exec);
+                core::mem::drop(bo);
+                return Ok(());
+            }
             mod_dev_dbg!(self.dev, "MMU: bo_unmap\n");
             vm_exec.unique_gpuvm.bo_unmap(&mut ctx, &bo)?;
             mod_dev_dbg!(self.dev, "MMU: bo_unmap done\n");
@@ -1472,6 +1648,115 @@ impl Vm {
             core::mem::drop(bo);
         }
         Ok(())
+    }
+
+    /// Drop the mappings of a GEM object whose handle was closed: now if no
+    /// job runs in this Vm, else when the last one's binding drops.
+    pub(crate) fn drop_mappings_when_idle(&self, gem: &gem::Object) -> Result {
+        // A bo with no mapping in this Vm has nothing to hold back: a client
+        // whose VA ran out creates and closes unmapped objects in a loop, and
+        // each held back filled one generation's list until its krealloc
+        // failed (GravityMark, #713, 2026-11-24: 1.3M closes, no job bound
+        // in between)
+        // The close's count first: a map between it and the unmap (the
+        // object imported again) is newer, so kept, now or when deferred
+        let closed = self.binding.lock().bind_seq;
+        if !self.maps(gem)? {
+            return Ok(());
+        }
+        if self.defer(|| DeferredUnmap::Bo(ARef::from(gem), closed))? {
+            return Ok(());
+        }
+        self.drop_mappings_since(gem, closed)
+    }
+
+    /// Whether `gem` has a mapping in this Vm, under the exec lock an unmap
+    /// takes.
+    fn maps(&self, gem: &gem::Object) -> Result<bool> {
+        // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
+        // returns.
+        let mut vm_exec = unsafe { self.gpuvm.exec_lock(None, false)? };
+        let bo = vm_exec.unique_gpuvm.find_bo(gem);
+        // The exec lock first: the GpuVmBo's drop takes it itself
+        core::mem::drop(vm_exec);
+        Ok(bo.is_some())
+    }
+
+    /// Closes the Vm to binds, before its client's unmaps: a bind that cloned
+    /// it from the file's list before its removal would otherwise map after
+    /// them, a mapping no one unmaps, holding its object.
+    pub(crate) fn close(&self) {
+        self.binding.lock().closed = true;
+    }
+
+    /// Unmap an address range of a destroyed user Vm: now if no job runs in
+    /// it, else when the last one's binding drops.
+    pub(crate) fn unmap_range_when_idle(&self, iova: u64, size: u64) -> Result {
+        if self.defer(|| DeferredUnmap::Range(iova, size))? {
+            return Ok(());
+        }
+        self.unmap_range(None, iova, size)
+    }
+
+    /// Queue an unmap if a job runs in this Vm; true if queued. It waits for the
+    /// jobs bound so far (the newest generation and older), not for later ones.
+    fn defer(&self, op: impl FnOnce() -> DeferredUnmap) -> Result<bool> {
+        let mut binding = self.binding.lock();
+        if binding.active_users == 0 {
+            return Ok(false);
+        }
+        let epoch = binding.epoch;
+        // One list a generation: a ready generation leaves the front whole, so
+        // draining costs nothing per unmap however many a burst of closes
+        // holds back (one flat list drained from its front shifted the rest
+        // at each unmap: GravityMark's closes outran it until its 64 MiB
+        // krealloc failed, #711, 2026-11-24)
+        match binding.deferred.last_mut() {
+            Some((g, ops)) if *g == epoch => ops.push(op(), GFP_KERNEL)?,
+            _ => {
+                let mut ops = KVec::new();
+                ops.push(op(), GFP_KERNEL)?;
+                binding.deferred.push((epoch, ops), GFP_KERNEL)?;
+            }
+        }
+        binding.gen_closed = true;
+        Ok(true)
+    }
+
+    /// Do the held-back unmaps whose jobs have retired, oldest generation
+    /// first, each generation's taken from the list under the binding lock and
+    /// run without it.
+    fn run_deferred(&self, work: Pin<KBox<DeferredUnmapWork>>) {
+        let mut work = Some(work);
+        loop {
+            let ops = {
+                let mut binding = self.binding.lock();
+                let ops = if binding.deferred_ready() {
+                    binding.deferred.remove(0).ok().map(|(_, ops)| ops)
+                } else {
+                    None
+                };
+                match ops {
+                    Some(ops) => ops,
+                    None => {
+                        // Back in place under the lock that found nothing to
+                        // run, so a drop that finds an unmap ready takes it
+                        binding.unmap_work = work.take();
+                        break;
+                    }
+                }
+            };
+            for op in ops.iter() {
+                let ret = match op {
+                    DeferredUnmap::Bo(gem, closed) => self.drop_mappings_since(gem, *closed),
+                    DeferredUnmap::Range(iova, size) => self.unmap_range(None, *iova, *size),
+                };
+                if ret.is_err() {
+                    pr_err!("Vm: a deferred unmap failed\n");
+                }
+            }
+        }
+        self.bo_deferred_cleanup();
     }
 
     /// Returns the dummy GEM object used to hold the shared DMA reservation locks
@@ -1620,6 +1905,22 @@ impl Uat {
     /// Binds a `Vm` to a slot, preferring the last used one.
     pub(crate) fn bind(&self, vm: &Vm) -> Result<VmBind> {
         let mut binding = vm.binding.lock();
+        let epoch = binding.join_gen()?;
+        let bound = self.bind_slot(vm, &mut binding);
+        if bound.is_err() {
+            binding.leave_gen(epoch);
+        }
+        bound?;
+
+        binding.active_users += 1;
+
+        let slot = binding.binding.as_ref().unwrap().slot() + UAT_USER_CTX_START as u32;
+        mod_pr_debug!("MMU: slot {} active users {}\n", slot, binding.active_users);
+        Ok(VmBind(vm.clone(), slot, epoch))
+    }
+
+    /// Give `vm` a slot unless it has one.
+    fn bind_slot(&self, vm: &Vm, binding: &mut VmBinding) -> Result {
         if binding.binding.is_none() {
             assert_eq!(binding.active_users, 0);
 
@@ -1667,12 +1968,7 @@ impl Uat {
             binding.bind_token = Some(slot.token());
             binding.binding = Some(slot);
         }
-
-        binding.active_users += 1;
-
-        let slot = binding.binding.as_ref().unwrap().slot() + UAT_USER_CTX_START as u32;
-        mod_pr_debug!("MMU: slot {} active users {}\n", slot, binding.active_users);
-        Ok(VmBind(vm.clone(), slot))
+        Ok(())
     }
 
     /// Creates a new `Vm` linked to this UAT.
