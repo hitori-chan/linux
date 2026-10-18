@@ -16,7 +16,9 @@ use core::ops::Range;
 use core::slice;
 use core::sync::atomic::{
     AtomicBool,
+    AtomicU32,
     AtomicU64,
+    AtomicUsize,
     Ordering, //
 };
 
@@ -43,6 +45,7 @@ use kernel::{
             Guard, //
         },
         Arc,
+        CondVar,
         Mutex,
         UniqueArc, //
     },
@@ -51,7 +54,9 @@ use kernel::{
         Instant,
         Monotonic, //
     },
-    types::ForeignOwnable, //
+    types::{
+        ForeignOwnable, //
+    },
 };
 
 use crate::alloc::Allocator;
@@ -79,7 +84,6 @@ use crate::{
     gem,
     hw,
     initdata,
-    mem,
     mmu,
     queue,
     regs,
@@ -109,6 +113,7 @@ const MSG_FWCTL: u64 = 0x84 << 48;
 const MSG_RX_DOORBELL: u64 = 0x42 << 48;
 
 /// Doorbell number for firmware kicks/wakeups.
+#[allow(dead_code)] // M1/M2 only: G15 does not kick (start_op)
 const DOORBELL_KICKFW: u64 = 0x10;
 /// Doorbell number for device control channel kicks.
 const DOORBELL_DEVCTRL: u64 = 0x11;
@@ -137,6 +142,7 @@ pub(crate) const IOVA_KERN_GPU_BUFMGR_LOW: u64 = 0x20_0000_0000;
 pub(crate) const IOVA_KERN_GPU_BUFMGR_HIGH: u64 = 0xffffffaeffff0000;
 
 /// Timeout for entering the halt state after a fault or request.
+#[allow(dead_code)] // the M1/M2 halt handshake (recover)
 const HALT_ENTER_TIMEOUT: Delta = Delta::from_millis(100);
 
 /// Maximum amount of firmware-private memory garbage allowed before collection.
@@ -152,6 +158,7 @@ const MAX_FW_ALLOC_GARBAGE_OBJECTS: usize = 2048;
 pub(crate) struct KernelAllocators {
     pub(crate) private: alloc::DefaultAllocator,
     pub(crate) shared: alloc::DefaultAllocator,
+    #[allow(dead_code)] // the M1/M2 init block only (build_impl)
     pub(crate) shared_ro: alloc::DefaultAllocator,
     #[allow(dead_code)]
     pub(crate) gpu: alloc::DefaultAllocator,
@@ -267,7 +274,7 @@ pub(crate) struct GpuManager {
 pub(crate) trait GpuManager: Send + Sync {
     /// Cast as an Any type.
     fn _as_any(&self) -> &dyn Any;
-    /// Cast Arc<Self> as an Any type.
+    /// Cast `Arc<Self>` as an Any type.
     fn arc_as_any(self: Arc<Self>) -> Arc<dyn Any + Sync + Send>;
     /// Initialize the GPU.
     fn init(&self) -> Result;
@@ -297,6 +304,7 @@ pub(crate) trait GpuManager: Send + Sync {
     ///
     /// This should be useful to reduce latency on work submission, so we can ask the firmware to
     /// wake up while we do some preparatory work for the work submission.
+    #[allow(dead_code)] // M1/M2 only: G15 does not kick (start_op)
     fn kick_firmware(&self) -> Result;
     /// Flush the entire firmware cache.
     ///
@@ -482,6 +490,7 @@ impl GpuManager::ver {
         };
 
         let event_manager = Self::make_event_manager(&mut alloc)?;
+        #[allow(unused_mut)] // only the M1/M2 path maps into it
         let mut initdata = Self::make_initdata(dev, cfg, &dyncfg, &mut alloc)?;
 
         initdata.runtime_pointers.buffer_mgr_ctl_low_mapping =
@@ -1010,57 +1019,51 @@ impl GpuManager::ver {
         dev_err!(self.dev.as_ref(), "  Pending events:\n");
 
         self.initdata.globals.with(|raw, _inner| {
-            for (index, i) in raw.pending_stamps.iter().enumerate() {
-                let info = i.info.load(Ordering::Relaxed);
-                let wait_value = i.wait_value.load(Ordering::Relaxed);
+                for (index, i) in raw.pending_stamps.iter().enumerate() {
+                    let info = i.info.load(Ordering::Relaxed);
+                    let wait_value = i.wait_value.load(Ordering::Relaxed);
 
-                if info & 1 != 0 {
-                    #[ver(V >= V13_5)]
-                    let slot = (info >> 4) & 0x7f;
-                    #[ver(V < V13_5)]
-                    let slot = (info >> 3) & 0x7f;
-                    #[ver(V >= V13_5)]
-                    let flags = info & 0xf;
-                    #[ver(V < V13_5)]
-                    let flags = info & 0x7;
-                    dev_err!(
-                        self.dev.as_ref(),
-                        "    [{}:{}] flags={} value={:#x}\n",
-                        index,
-                        slot,
-                        flags,
-                        wait_value
-                    );
-                    let error = if culprit_slot.is_some() && culprit_slot != Some(slot) {
-                        workqueue::WorkError::Killed
-                    } else {
-                        error
-                    };
-                    self.event_manager.mark_error(slot, wait_value, error);
-                    i.info.store(0, Ordering::Relaxed);
-                    i.wait_value.store(0, Ordering::Relaxed);
+                    if info & 1 != 0 {
+                        #[ver(V >= V13_5)]
+                        let slot = (info >> 4) & 0x7f;
+                        #[ver(V < V13_5)]
+                        let slot = (info >> 3) & 0x7f;
+                        #[ver(V >= V13_5)]
+                        let flags = info & 0xf;
+                        #[ver(V < V13_5)]
+                        let flags = info & 0x7;
+                        dev_err!(
+                            self.dev.as_ref(),
+                            "    [{}:{}] flags={} value={:#x}\n",
+                            index,
+                            slot,
+                            flags,
+                            wait_value
+                        );
+                        let error = if culprit_slot.is_some() && culprit_slot != Some(slot) {
+                            workqueue::WorkError::Killed
+                        } else {
+                            error
+                        };
+                        self.event_manager.mark_error(slot, wait_value, error);
+                        i.info.store(0, Ordering::Relaxed);
+                        i.wait_value.store(0, Ordering::Relaxed);
+                    }
                 }
-            }
         });
     }
 
     /// Fetch the GPU MMU fault information from the hardware registers.
     fn get_fault_info(&self) -> Option<regs::FaultInfo> {
         // TODO: handle differently
-        let Some(guard) = self.dev.registration_guard() else {
-            return None;
-        };
+        let guard = self.dev.registration_guard()?;
 
         guard.registration_data_with(|reg_data| {
             let res = &reg_data.resources;
 
             let info = res.get_fault_info(self.cfg);
-            if info.is_some() {
-                dev_err!(
-                    self.dev.as_ref(),
-                    "  Fault info: {:#x?}\n",
-                    info.as_ref().unwrap()
-                );
+            if let Some(info) = &info {
+                dev_err!(self.dev.as_ref(), "  Fault info: {:#x?}\n", info);
             }
             info
         })
@@ -1069,35 +1072,35 @@ impl GpuManager::ver {
     /// Resume the GPU firmware after it halts (due to a timeout, fault, or request).
     fn recover(&self) {
         self.initdata.fw_status.with(|raw, _inner| {
-            let halt_count = raw.flags.halt_count.load(Ordering::Relaxed);
-            let mut halted = raw.flags.halted.load(Ordering::Relaxed);
-            dev_err!(self.dev.as_ref(), "  Halt count: {}\n", halt_count);
-            dev_err!(self.dev.as_ref(), "  Halted: {}\n", halted);
+                let halt_count = raw.flags.halt_count.load(Ordering::Relaxed);
+                let mut halted = raw.flags.halted.load(Ordering::Relaxed);
+                dev_err!(self.dev.as_ref(), "  Halt count: {}\n", halt_count);
+                dev_err!(self.dev.as_ref(), "  Halted: {}\n", halted);
 
-            if halted == 0 {
-                let start = Instant::<Monotonic>::now();
-                while start.elapsed() < HALT_ENTER_TIMEOUT {
-                    halted = raw.flags.halted.load(Ordering::Relaxed);
-                    if halted != 0 {
-                        break;
+                if halted == 0 {
+                    let start = Instant::<Monotonic>::now();
+                    while start.elapsed() < HALT_ENTER_TIMEOUT {
+                        halted = raw.flags.halted.load(Ordering::Relaxed);
+                        if halted != 0 {
+                            break;
+                        }
+                        crate::mem::sync();
                     }
-                    mem::sync();
+                    halted = raw.flags.halted.load(Ordering::Relaxed);
                 }
-                halted = raw.flags.halted.load(Ordering::Relaxed);
-            }
 
-            if debug_enabled(DebugFlags::NoGpuRecovery) {
-                dev_crit!(
-                    self.dev.as_ref(),
-                    "  GPU recovery is disabled, wedging forever!\n"
-                );
-            } else if halted != 0 {
-                dev_err!(self.dev.as_ref(), "  Attempting recovery...\n");
-                raw.flags.halted.store(0, Ordering::SeqCst);
-                raw.flags.resume.store(1, Ordering::SeqCst);
-            } else {
-                dev_err!(self.dev.as_ref(), "  Cannot recover.\n");
-            }
+                if debug_enabled(DebugFlags::NoGpuRecovery) {
+                    dev_crit!(
+                        self.dev.as_ref(),
+                        "  GPU recovery is disabled, wedging forever!\n"
+                    );
+                } else if halted != 0 {
+                    dev_err!(self.dev.as_ref(), "  Attempting recovery...\n");
+                    raw.flags.halted.store(0, Ordering::SeqCst);
+                    raw.flags.resume.store(1, Ordering::SeqCst);
+                } else {
+                    dev_err!(self.dev.as_ref(), "  Cannot recover.\n");
+                }
         });
     }
 
