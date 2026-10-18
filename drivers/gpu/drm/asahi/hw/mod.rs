@@ -20,7 +20,9 @@ pub(crate) mod t8112;
 #[derive(Debug, PartialEq, Copy, Clone)]
 #[repr(u32)]
 pub(crate) enum GpuGen {
+    #[allow(dead_code)] // UABI value; this fork builds G15 only
     G13 = 13,
+    #[allow(dead_code)] // UABI value; this fork builds G15 only
     G14 = 14,
 }
 
@@ -32,6 +34,7 @@ pub(crate) enum GpuVariant {
     G = 'G' as u32,
     S = 'S' as u32,
     C = 'C' as u32,
+    #[allow(dead_code)] // UABI value; this fork builds G15 only
     D = 'D' as u32,
 }
 
@@ -50,6 +53,7 @@ pub(crate) enum GpuRevision {
 /// GPU core type enumeration. Note: Part of the firmware ABI.
 #[derive(Debug, Copy, Clone)]
 #[repr(u32)]
+#[allow(dead_code)] // the firmware's table; this fork builds G15C only
 pub(crate) enum GpuCore {
     // Unknown = 0,
     // G5P = 1,
@@ -130,6 +134,7 @@ pub(crate) struct IOMapping {
 
 impl IOMapping {
     /// Convenience constructor for a new IOMapping.
+    #[allow(dead_code)] // for M1/M2 io_mappings tables; t6034 has none
     pub(crate) const fn new(
         base: usize,
         per_die: bool,
@@ -165,7 +170,9 @@ pub(crate) struct HwConfigB {
     pub(crate) unk_454: u32,
     pub(crate) unk_4e0: u64,
     pub(crate) unk_534: u32,
+    #[allow(dead_code)] // read for V < V13_0B4 only
     pub(crate) unk_ab8: u32,
+    #[allow(dead_code)] // read for V < V13_0B4 only
     pub(crate) unk_abc: u32,
     pub(crate) unk_b30: u32,
 }
@@ -282,12 +289,15 @@ pub(crate) struct HwConfig {
     /// Temperature sensor list (alternate).
     pub(crate) fast_sensor_mask_alt: [u64; 2],
     /// Temperature sensor present bitmask.
+    #[allow(dead_code)] // read for V < V13_0B4 only
     pub(crate) fast_die0_sensor_present: u32,
     /// Required MMIO mappings for this GPU/firmware.
     pub(crate) io_mappings: &'static [Option<IOMapping>],
     /// SRAM base
+    #[allow(dead_code)] // the M1/M2 sram mapping; G15 has none
     pub(crate) sram_base: Option<usize>,
     /// SRAM size
+    #[allow(dead_code)] // the M1/M2 sram mapping; G15 has none
     pub(crate) sram_size: Option<usize>,
 }
 

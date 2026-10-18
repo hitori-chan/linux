@@ -105,7 +105,6 @@ pub(crate) use pgtable::{
 
 use pgtable::UAT_IAS;
 
-
 const DEBUG_CLASS: DebugFlags = DebugFlags::Mmu;
 
 /// PPL magic number for the handoff region
@@ -630,7 +629,7 @@ pub(crate) struct KernelMappingInner {
 }
 
 impl Drop for KernelMappingInner {
-    fn drop(self: &mut Self) {
+    fn drop(&mut self) {
         self.bo = None;
         self.owner.deferred_cleanup();
     }
@@ -694,7 +693,7 @@ impl KernelMapping {
         } else {
             // Otherwise, check if this slot is the active one, otherwise return
             // Also check that we actually own this slot
-            let ttb = owner.ttb() | TTBR_VALID | (slot as u64) << TTBR_ASID_SHIFT;
+            let ttb = owner.ttb() | TTBR_VALID | u64::from(slot) << TTBR_ASID_SHIFT;
 
             let uat_inner = self.0.uat_inner.lock();
             uat_inner.handoff().lock();
@@ -806,6 +805,8 @@ impl Drop for KernelMapping {
         // 4. Unmap
         // 5. Flush the TLB range again
 
+        // SAFETY: the owner is a Vm's GPUVM, and Vm::new() drops the UniqueRefGpuVm
+        // GpuVm::new() returns, so none exists.
         let mut vm_exec = unsafe {
             self.0
                 .owner
@@ -866,13 +867,20 @@ impl UatShared {
     /// Returns the handoff region area
     fn handoff(&self) -> &Handoff {
         // SAFETY: pointer is non-null per the type invariant
-        unsafe { (self.handoff_rgn.map.ptr() as *mut Handoff).as_ref() }.unwrap()
+        unsafe { self.handoff_rgn.map.ptr().cast::<Handoff>().as_ref() }.unwrap()
     }
 
     /// Returns the TTBAT area
     fn ttbs(&self) -> &[SlotTTBS; UAT_NUM_CTX] {
         // SAFETY: pointer is non-null per the type invariant
-        unsafe { (self.ttbs_rgn.map.ptr() as *mut [SlotTTBS; UAT_NUM_CTX]).as_ref() }.unwrap()
+        unsafe {
+            self.ttbs_rgn
+                .map
+                .ptr()
+                .cast::<[SlotTTBS; UAT_NUM_CTX]>()
+                .as_ref()
+        }
+        .unwrap()
     }
 }
 
@@ -921,7 +929,9 @@ impl Handoff {
         while self.lock_fw.load(Ordering::Relaxed) != 0 {
             if self.turn.load(Ordering::Relaxed) != 0 {
                 self.lock_ap.store(0, Ordering::Relaxed);
-                while self.turn.load(Ordering::Relaxed) != 0 {}
+                while self.turn.load(Ordering::Relaxed) != 0 {
+                    core::hint::spin_loop();
+                }
                 self.lock_ap.store(1, Ordering::Relaxed);
                 fence(Ordering::SeqCst);
             }
@@ -1120,6 +1130,10 @@ impl Vm {
     ) -> Result<KernelMapping> {
         // TODO: hack, populate the GEM object sg table first
         {
+            // SAFETY: `dev` does not outlive this block. The Vm is mapped from the
+            // probe, and from ioctls and jobs under the DRM device's registration
+            // guard, while the GPU is bound. FIXME: not proven for every growth of
+            // a kernel heap.
             let dev = unsafe { self.dev.as_bound() };
             let _sgt = gem.sg_table(dev)?;
         }
@@ -1128,6 +1142,8 @@ impl Vm {
             .obtain(gem, pin_init!(VmBoData { segments <- new_mutex!(None) }))?;
 
         let size = object_range.range();
+        // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
+        // returns.
         let mut vm_exec = unsafe {
             self.gpuvm.exec_lock(/*Some(gem)*/ None, false)?
         };
@@ -1135,6 +1151,7 @@ impl Vm {
 
         let mut vm_bo_guard = vm_bo.data().segments.lock();
         if vm_bo_guard.is_none() {
+            // SAFETY: as for the sg table above.
             let dev = unsafe { self.dev.as_bound() };
             let segments = prefetch_sgt_segments(dev, gem)?;
             vm_bo_guard.replace(segments);
@@ -1180,12 +1197,13 @@ impl Vm {
     ) -> Result<KernelMapping> {
         // TODO: hack, populate the GEM object sg table first
         {
+            // SAFETY: as in map_in_range().
             let dev = unsafe { self.dev.as_bound() };
             let _sgt = gem.sg_table(dev)?;
         }
         let vm_bo = self
             .gpuvm
-            .obtain(&gem, pin_init!(VmBoData { segments <-new_mutex!(None) }))?;
+            .obtain(gem, pin_init!(VmBoData { segments <-new_mutex!(None) }))?;
 
         // SAFETY: no other UniqRefGpuVm exists so `GpuVm::exec_lock()` is safe
         let mut vm_exec = unsafe {
@@ -1199,6 +1217,7 @@ impl Vm {
 
         let mut vm_bo_guard = vm_bo.data().segments.lock();
         if vm_bo_guard.is_none() {
+            // SAFETY: as for the sg table above.
             let dev = unsafe { self.dev.as_bound() };
             let segments = prefetch_sgt_segments(dev, gem)?;
             vm_bo_guard.replace(segments);
@@ -1243,6 +1262,8 @@ impl Vm {
     ) -> Result {
         // TODO: hack, populate the GEM object sg table first
         {
+            // SAFETY: `device` is this ioctl's registered DRM device, so its parent,
+            // the GPU, is bound for this call; `dev` does not outlive this block.
             let dev = unsafe { self.dev.as_bound() };
             let _sgt = gem.sg_table(dev)?;
         }
@@ -1261,6 +1282,8 @@ impl Vm {
         // Mapping needs a complete context
         let mut ctx = StepContext::new(Some(device.as_ref().as_ref()), prot, &mut resources)?;
 
+        // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
+        // returns.
         let mut vm_exec = unsafe {
             self.gpuvm.exec_lock(/*Some(&gem)*/ None, false)?
         };
@@ -1268,6 +1291,7 @@ impl Vm {
 
         let mut vm_bo_guard = vm_bo.data().segments.lock();
         if vm_bo_guard.is_none() {
+            // SAFETY: as for the sg table above.
             let dev = unsafe { self.dev.as_bound() };
             let segments = prefetch_sgt_segments(dev, gem)?;
             vm_bo_guard.replace(segments);
@@ -1324,6 +1348,8 @@ impl Vm {
         size: usize,
         prot: Prot,
     ) -> Result<KernelMapping> {
+        // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
+        // returns.
         let mut vm_exec = unsafe { self.gpuvm.exec_lock(None, false)? };
 
         if (iova as usize | phys | size) & UAT_PGMSK != 0 {
@@ -1387,6 +1413,8 @@ impl Vm {
         };
         let mut ctx = StepContext::new(dev, Prot::default(), &mut resources)?;
 
+        // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
+        // returns.
         let mut vm_exec = unsafe { self.gpuvm.exec_lock(None, false)? };
 
         mod_dev_dbg!(self.dev, "MMU: sm_unmap: {:#x}:{:#x}\n", iova, size);
@@ -1401,6 +1429,8 @@ impl Vm {
         };
         let mut ctx = StepContext::new(None, Prot::default(), &mut resources)?;
 
+        // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
+        // returns.
         let mut vm_exec = unsafe { self.gpuvm.exec_lock(None, false)? };
 
         if let Some(bo) = vm_exec.unique_gpuvm.find_bo(gem) {
@@ -1526,6 +1556,7 @@ impl Uat {
     }
 
     /// Returns a reference to the local kernel (lower half) `Vm`
+    #[allow(dead_code)] // the M1/M2 buffer manager mapping only
     pub(crate) fn kernel_lower_vm(&self) -> &Vm {
         &self.kernel_lower_vm
     }
@@ -1614,7 +1645,7 @@ impl Uat {
 
         // SAFETY: The Handoff struct layout matches the firmware's view of memory at this address,
         // and the region is at least large enough per the size specified above.
-        let handoff = unsafe { &(handoff_rgn.map.ptr() as *mut Handoff).as_ref().unwrap() };
+        let handoff = unsafe { &handoff_rgn.map.ptr().cast::<Handoff>().as_ref().unwrap() };
 
         dev_info!(dev.as_ref(), "MMU: Initializing kernel page table\n");
 
