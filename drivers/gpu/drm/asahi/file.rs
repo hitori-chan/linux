@@ -74,11 +74,14 @@ impl Drop for Vm {
         // When the user Vm is dropped, unmap everything in the user range
         let left_range = VM_USER_RANGE.start..self.kernel_range.start;
         let right_range = self.kernel_range.end..VM_USER_RANGE.end;
+        self.vm.close();
 
+        // Jobs may still run in it (a queue torn down after its timeout): the
+        // unmaps then wait for them (`mmu::Vm::unmap_range_when_idle`).
         if !left_range.is_empty()
             && self
                 .vm
-                .unmap_range(None, left_range.start, left_range.range())
+                .unmap_range_when_idle(left_range.start, left_range.range())
                 .is_err()
         {
             pr_err!("Vm::Drop: vm.unmap_range() failed\n");
@@ -86,7 +89,7 @@ impl Drop for Vm {
         if !right_range.is_empty()
             && self
                 .vm
-                .unmap_range(None, right_range.start, right_range.range())
+                .unmap_range_when_idle(right_range.start, right_range.range())
                 .is_err()
         {
             pr_err!("Vm::Drop: vm.unmap_range() failed\n");
@@ -785,10 +788,10 @@ impl File {
             match item {
                 Some((idx, file_vm)) => {
                     // Clone since we can't hold the xarray spinlock while
-                    // calling drop_mappings()
+                    // calling drop_mappings_when_idle()
                     let vm = file_vm.borrow().vm.clone();
                     core::mem::drop(file_vm);
-                    vm.drop_mappings(bo)?;
+                    vm.drop_mappings_when_idle(bo)?;
                     if idx == usize::MAX {
                         break;
                     }
