@@ -59,6 +59,10 @@ static bool unstable_edid = true;
 module_param(unstable_edid, bool, 0644);
 MODULE_PARM_DESC(unstable_edid, "Enable unstable EDID retrival support");
 
+bool panel_srgb;
+module_param(panel_srgb, bool, 0644);
+MODULE_PARM_DESC(panel_srgb, "Show RGB surfaces on the internal panel as sRGB, which DCP converts to the panel's gamut (default: the panel's native gamut)");
+
 static unsigned int nap_after_s = 60;
 module_param(nap_after_s, uint, 0444);
 MODULE_PARM_DESC(nap_after_s, "Drop the DCP's RTKit keep-awake reference (apple,rtkit-keep-awake) this many seconds after its start, so its firmware naps at idle, as macOS's does once its 60 s hold after boot ends (default 60; 0: keep it)");
