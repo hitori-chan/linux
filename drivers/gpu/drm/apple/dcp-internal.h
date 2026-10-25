@@ -289,6 +289,8 @@ int dcp_backlight_update(struct apple_dcp *dcp);
 bool dcp_has_panel(struct apple_dcp *dcp);
 int dcp_keep_awake(struct apple_dcp *dcp, bool hold);
 
+extern bool panel_srgb;
+
 struct dcp_set_block_dcp_req;
 bool dcp_prc_pending(struct apple_dcp *dcp);
 struct dcp_set_block_dcp_req *dcp_prc_next(struct apple_dcp *dcp);
