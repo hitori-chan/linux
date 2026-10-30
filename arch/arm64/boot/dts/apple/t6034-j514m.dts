@@ -254,3 +254,78 @@
 &dcpext1 {
 	compatible = "apple,t6031-dcpext";
 };
+
+/*
+ * The HDMI port (ADT port-hdmi0, atc3-dpphy, dp2hdmi-gpio0): dcpext0 into
+ * atcphy3's crossbar (dispext0,0 -> atc3's dpphy, mux select 0), the
+ * PHY in DisplayPort mode on both lanes, then a DP-to-HDMI converter
+ * (i2c8 pcon0 at 0x08; the DCP firmware drives it over the AUX channel,
+ * its AppleDCPMCDP29XX). Wired but off: m1n1 enables dcpext0 through its
+ * alias, which comes with the port's enable.
+ */
+/ {
+	aliases {
+		atcphy3 = &atcphy3;
+	};
+};
+
+/*
+ * macOS's AP takes groups 4-6 of the AOP's GPIO block (the ADT's
+ * supported-int-groups); the hot-plug pin's specifier names group 5.
+ */
+&pinctrl_aop {
+	apple,irq-group = <5>;
+};
+
+&dcpext0 {
+	apple,rtkit-keep-awake;
+	apple,sync-syslog-ack;
+	apple,connector-type = "HDMI-A";
+	apple,dptx-phy = <3>;
+	phys = <&atcphy3 PHY_TYPE_DP>;
+	phy-names = "dp-phy";
+	mux-controls = <&atcphy3_xbar 0>;
+	mux-control-names = "dp-xbar";
+	mux-index = <0>;
+
+	/* function-hdmi_hpd: AOP GPIO 42, an input */
+	hdmi-hpd-gpios = <&pinctrl_aop 42 GPIO_ACTIVE_HIGH>;
+	/*
+	 * function-hdmi_pwr_en, the port's +5 V: SMC gP0f, which macOS sets
+	 * at start and leaves on. function-dp2hdmi_pwr_en, the converter's
+	 * power: SMC gP1a, which macOS sets while a DCP is routed to the
+	 * port (AppleHDMIPortController). The converter's reset (gP10) is
+	 * for boards without the latter; force-dpfu (AOP GPIO 48) and the CEC
+	 * switch (gp0c) stay alone.
+	 */
+	hdmi-pwren-gpios = <&smc_gpio 15 GPIO_ACTIVE_HIGH>;
+	dp2hdmi-pwren-gpios = <&smc_gpio 26 GPIO_ACTIVE_HIGH>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+
+			dcpext0_dpout: endpoint {
+				remote-endpoint = <&atcphy3_dp>;
+			};
+		};
+	};
+};
+
+&atcphy3 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@2 {
+			reg = <2>;
+
+			atcphy3_dp: endpoint {
+				remote-endpoint = <&dcpext0_dpout>;
+			};
+		};
+	};
+};
