@@ -39,6 +39,7 @@ struct apple_gpio_pinctrl {
 
 	struct pinctrl_desc pinctrl_desc;
 	struct gpio_chip gpio_chip;
+	u32 irq_group;
 	u8 irqgrps[];
 };
 
@@ -328,7 +329,7 @@ static unsigned int apple_gpio_irq_startup(struct irq_data *data)
 	struct apple_gpio_pinctrl *pctl = gpiochip_get_data(chip);
 
 	apple_gpio_set_reg(pctl, data->hwirq, REG_GPIOx_GRP,
-			   FIELD_PREP(REG_GPIOx_GRP, 0));
+			   FIELD_PREP(REG_GPIOx_GRP, pctl->irq_group));
 
 	apple_gpio_direction_input(chip, data->hwirq);
 	apple_gpio_irq_unmask(data);
@@ -472,6 +473,17 @@ static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
 	pctl->dev = &pdev->dev;
 	pctl->gpio_chip.irq.num_parents = nirqs;
 	dev_set_drvdata(&pdev->dev, pctl);
+
+	/*
+	 * The interrupt group the AP's pins use. A controller shared with a
+	 * coprocessor gives the AP only some groups (the ADT's
+	 * supported-int-groups); group 0 by default.
+	 */
+	of_property_read_u32(pdev->dev.of_node, "apple,irq-group", &pctl->irq_group);
+	if (nirqs && pctl->irq_group >= nirqs)
+		return dev_err_probe(&pdev->dev, -EINVAL,
+				     "apple,irq-group %u without its interrupt\n",
+				     pctl->irq_group);
 
 	if (of_property_read_u32(pdev->dev.of_node, "apple,npins", &npins))
 		return dev_err_probe(&pdev->dev, -EINVAL,

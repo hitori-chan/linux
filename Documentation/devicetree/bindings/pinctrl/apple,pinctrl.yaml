@@ -75,6 +75,13 @@ properties:
 
   interrupt-controller: true
 
+  apple,irq-group:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 6
+    default: 0
+    description: The interrupt group the OS's pins use, for a controller
+      that shares its groups with a coprocessor.
+
   '#interrupt-cells':
     const: 2
 
