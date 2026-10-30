@@ -762,7 +762,7 @@ struct atcphy_hw {
  * @regs.core: Core registers
  * @regs.axi2af: AXI to Apple Fabric interface registers
  * @regs.usb2phy: USB2 PHY registers
- * @regs.pipehandler: USB3 PIPE interface ("pipehandler") registers
+ * @regs.pipehandler: USB3 PIPE interface ("pipehandler") registers, NULL on a DisplayPort-only port
  * @regs.lpdptx: DisplayPort registers
  * @res: Resources for memory-mapped registers, used to verify that tunables aren't out of bounds
  * @res.core: Core register resource
@@ -2857,7 +2857,7 @@ static struct phy *atcphy_xlate(struct device *dev, const struct of_phandle_args
 	case PHY_TYPE_USB2:
 		return atcphy->phys.usb2;
 	case PHY_TYPE_USB3:
-		return atcphy->phys.usb3;
+		return atcphy->phys.usb3 ?: ERR_PTR(-ENODEV);
 	case PHY_TYPE_DP:
 		return atcphy->phys.dp;
 	}
@@ -2876,6 +2876,9 @@ static int atcphy_probe_phy(struct apple_atcphy *atcphy)
 	};
 
 	for (int i = 0; i < ARRAY_SIZE(phys); i++) {
+		/* Without a pipehandler there is no USB3 */
+		if (phys[i].phy == &atcphy->phys.usb3 && !atcphy->regs.pipehandler)
+			continue;
 		*phys[i].phy = devm_phy_create(atcphy->dev, NULL, phys[i].ops);
 		if (IS_ERR(*phys[i].phy))
 			return PTR_ERR(*phys[i].phy);
@@ -3182,18 +3185,22 @@ static int atcphy_map_resources(struct platform_device *pdev, struct apple_atcph
 		const char *name;
 		void __iomem **addr;
 		struct resource **res;
+		bool optional;
 	} resources[] = {
 		{ "core", &atcphy->regs.core, &atcphy->res.core },
 		{ "lpdptx", &atcphy->regs.lpdptx, NULL },
 		{ "axi2af", &atcphy->regs.axi2af, &atcphy->res.axi2af },
 		{ "usb2phy", &atcphy->regs.usb2phy, NULL },
-		{ "pipehandler", &atcphy->regs.pipehandler, NULL },
+		/* A port with no USB controller (HDMI's on t6031) has none */
+		{ "pipehandler", &atcphy->regs.pipehandler, NULL, true },
 	};
 	struct resource *res;
 	void __iomem *addr;
 
 	for (int i = 0; i < ARRAY_SIZE(resources); i++) {
 		res = platform_get_resource_byname(pdev, IORESOURCE_MEM, resources[i].name);
+		if (!res && resources[i].optional)
+			continue;
 		addr = devm_ioremap_resource(&pdev->dev, res);
 		if (IS_ERR(addr))
 			return dev_err_probe(atcphy->dev, PTR_ERR(addr),
@@ -3213,12 +3220,14 @@ static void atcphy_reset_state(struct apple_atcphy *atcphy)
 	lockdep_assert_held(&atcphy->lock);
 
 	/* Reset dwc3, let dwc3 (consumer) deassert it */
-	_atcphy_dwc3_reset_assert(atcphy);
+	if (atcphy->regs.pipehandler)
+		_atcphy_dwc3_reset_assert(atcphy);
 
 	/* Reset atcphy to clear any state potentially left by the bootloader */
 	atcphy_usb2_power_off(atcphy);
 	atcphy_power_off(atcphy);
-	atcphy_setup_pipehandler(atcphy);
+	if (atcphy->regs.pipehandler)
+		atcphy_setup_pipehandler(atcphy);
 	atcphy->dp_link_rate = -1;
 }
 
@@ -3230,9 +3239,11 @@ static int atcphy_probe_finalize(struct apple_atcphy *atcphy)
 
 	atcphy_reset_state(atcphy);
 
-	ret = atcphy_probe_rcdev(atcphy);
-	if (ret)
-		return dev_err_probe(atcphy->dev, ret, "Probing rcdev failed");
+	if (atcphy->regs.pipehandler) {
+		ret = atcphy_probe_rcdev(atcphy);
+		if (ret)
+			return dev_err_probe(atcphy->dev, ret, "Probing rcdev failed");
+	}
 	ret = atcphy_probe_mux(atcphy);
 	if (ret)
 		return dev_err_probe(atcphy->dev, ret, "Probing mux failed");

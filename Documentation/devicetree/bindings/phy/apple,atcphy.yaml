@@ -63,14 +63,17 @@ properties:
               - apple,t8132-atcphy
           - const: apple,t8122-atcphy
   reg:
+    minItems: 4
     items:
       - description: Common controls for all PHYs (USB2/3/4, DisplayPort, TBT)
       - description: DisplayPort Alternate Mode PHY specific controls
       - description: Type-C PHY AXI to Apple Fabric interconnect controls
       - description: USB2 PHY specific controls
-      - description: USB3 PIPE interface controls
+      - description: USB3 PIPE interface controls, absent on a DisplayPort-only
+          port with no USB controller
 
   reg-names:
+    minItems: 4
     items:
       - const: core
       - const: lpdptx
