@@ -2,4 +2,5 @@
 obj-y += avd/
 obj-y += isp/
 obj-y += jpeg/
+obj-y += prores/
 obj-y += msr/
