@@ -57,7 +57,7 @@ pub(crate) use self::{
     channel::{G15After, G15ClChannel, G15Dead},
     compute::G15ClJob,
     perf::G15Hold,
-    render::{G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls},
+    render::{G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
     rt::G15Rt,
     uma::{G15Uma, G15UmaMem, G15_UMA_DEVICE_BLOCKS, G15_UMA_POOLS, G15_UMA_V27_2},
 };
