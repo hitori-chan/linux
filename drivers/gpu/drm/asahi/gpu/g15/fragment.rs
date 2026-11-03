@@ -267,7 +267,14 @@ impl GpuManager::ver {
             s.u64(p(st.ctx_a58), js + 0xA58);
             s.u64(p(st.ctx_frag_barrier), js + o.frag_barrier as u64);
             s.id(p(st.ctx_job_id), id);
-            s.u32(p(0x198), 0);
+            for (i, r) in cmd.slc[..cmd.slc_count as usize].iter().enumerate() {
+                let o = p(st.ctx_slc + 16 * i);
+                s.u64(o, r.va);
+                s.u32(o + 8, r.lines);
+                s.u16(o + 0xC, u16::from(r.dsid));
+                s.u16(o + 0xE, r.shift);
+            }
+            s.u32(p(st.ctx_slc_count), cmd.slc_count);
             s.u64(p(st.ctx_uma), uma_state);
             s.u64(p(st.ctx_metrics), metrics_va);
             s.u64(p(st.ctx_counter), 1);
