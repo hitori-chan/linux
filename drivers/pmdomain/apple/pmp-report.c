@@ -5,6 +5,9 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include <linux/bitfield.h>
+#include <linux/cpu.h>
+#include <linux/cpufreq.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -12,9 +15,16 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/sched/topology.h>
+#include <linux/slab.h>
+#include <asm/sysreg.h>
 
 #define PMP_REPORT_READY 0x1
 #define PMP_REPORT_ONLINE_TIMEOUT_US (60 * USEC_PER_SEC)
+
+#define PMP_DVFS_VALID BIT_ULL(61)
+#define PMP_DVFS_DCS GENMASK_ULL(51, 48)
+#define PMP_DVFS_FAB GENMASK_ULL(35, 32)
 
 struct apple_pmp_report_offsets {
 	u32 tgt_read;
@@ -27,6 +37,8 @@ struct apple_pmp_report_offsets {
 	 * in place before it starts.
 	 */
 	bool wait_online;
+	/* SOC-DEV-DVFS's write map: a device's DCS and fabric level floor */
+	u32 dvfs_write;
 };
 
 struct apple_pmp_report {
@@ -34,7 +46,573 @@ struct apple_pmp_report {
 	const struct apple_pmp_report_offsets *offsets;
 	void __iomem *base;
 	spinlock_t lock;
+	struct apple_pmp_floor *floor;
 };
+
+/*
+ * The CPU's DRAM and fabric floor (SOC-DEV-DVFS PACC0 and PACC1): macOS's
+ * CLPC raises the P clusters' DCS and fabric floors for their work, and the
+ * PMP applies a cluster's floor only while the cluster is up, so a floor
+ * left up costs little at idle. The PMP takes the P clusters' floors only
+ * with their power requests (macOS's restoreACC), which their always-on
+ * report entries give. With the PMGR's keepalive a P core's lone DRAM miss
+ * takes 105 ns at the top levels against 290. Under a load the top levels
+ * cost about 1.5 W, and DCS 3 with FAB 1 about 0.5 W for 95 % of the top's
+ * bandwidth and xz faster for less energy than no floor, so the floor
+ * climbs a ladder. The stall policy
+ * reads, on each P core busy for PMP_FLOOR_BUSY_PCT of a period, the
+ * memory-stall counters CLPC reads (the first three of the always-on six,
+ * configured as CLPC's configure<0u>(true) does): the first level when the
+ * three stalled for PMP_FLOOR_STALL_PCT of its cycles, the top one when the
+ * third did for PMP_FLOOR_DRAM_PCT, DRAM's latency (a pointer chase counts
+ * 94 % of its cycles in the third, a dict walk 41 %, a stream 15 %; xz 6 % in
+ * the third and 18 % in all three; a spin none), or the first for
+ * PMP_FLOOR_QUEUE_PCT, the bandwidth (ten readers 55-62 % at every level, one
+ * reader 1-5 %, xz -T8 4-5 %). The load policy takes the top level for
+ * any busy P core. A level comes down after PMP_FLOOR_HOLD periods that ask
+ * for less. The E cores move the E cluster's floor (EACC0) the same way,
+ * from their own counters, when the DT names it, up to floor_e's level: with
+ * the keepalive an E core's lone DRAM miss takes 363 ns without a floor
+ * (macOS 392), 152 at the first level and 116 at the top, and xz on an E core
+ * runs 15 % faster for the same energy at the first, 20 % faster for 25 % more
+ * energy at the top. An E core counts only when busy for PMP_FLOOR_E_BUSY_PCT of
+ * a period (floor_e_busy): a real-time video decode, in bursts on the E cores,
+ * held the floor up 70 % of the time at 50 % for no speed, and 1 % at 90 %,
+ * where xz and a reader keep it all their run.
+ *
+ * The clpc policy is CLPC's own (NormalThreadGroup::runController and
+ * updateStallControllers): for each side, a PI controller on the first and
+ * third counters' share of the cycles picks the DCS level, one on the first
+ * and second's the fabric's, with CLPC's defaults, which this Mac's ADT
+ * leaves. The error is the largest of the cores' shares less the target,
+ * and the integral moves by the error times a gain for each 10 ms, its
+ * up-gain or its down-gain by the error's sign, between 0 and 1. A level is
+ * the highest whose threshold the integral reaches, the thresholds being
+ * the midpoints between the domain's rates. CLPC weights a thread group's
+ * share by its energy per instruction, which Linux does not know; here a
+ * core's is weighted by its busy share of the period, from the cores busy
+ * for PMP_FLOOR_CLPC_BUSY_PCT of it.
+ *
+ * A policy runs every PMP_FLOOR_PERIOD_MS. While the floor is down it runs
+ * on a deferrable timer, which no idle CPU wakes for, and each CPU has a
+ * deferrable timer of its own, its watch, pinned to it: firing only while
+ * its CPU is awake, it moves an overdue run onto that CPU. A core that
+ * starts a load is so seen within a period or two however long the CPU that
+ * ran the policy last sleeps, as CLPC, which the scheduler's callouts run on
+ * the busy core, sees it within 10 ms.
+ */
+#define PMP_FLOOR_PERIOD_MS 20
+#define PMP_FLOOR_HOLD 5
+#define PMP_FLOOR_BUSY_PCT 50
+#define PMP_FLOOR_E_BUSY_PCT 90
+#define PMP_FLOOR_STALL_PCT 10
+#define PMP_FLOOR_DRAM_PCT 25
+#define PMP_FLOOR_QUEUE_PCT 40
+#define PMP_FLOOR_CLPC_BUSY_PCT 10
+#define PMP_FLOOR_MAX_DEVS 3
+#define PMP_FLOOR_MAX_LEVELS 2
+
+#define AON_CPU_MSTALL_CTL0 sys_reg(3, 1, 15, 0, 3)
+#define AON_CPU_MSTALL_CTL1 sys_reg(3, 1, 15, 1, 3)
+#define AON_CPU_MSTALL_CTL2 sys_reg(3, 1, 15, 2, 3)
+#define AON_CPU_MSTALL_CTR(n) sys_reg(3, 1, 15, 8 + (n), 3)
+
+enum { FLOOR_OFF, FLOOR_LOAD, FLOOR_STALL, FLOOR_ALWAYS, FLOOR_CLPC };
+static const char *const apple_pmp_floor_names[] = { "off", "load", "stall", "always", "clpc" };
+static int floor_policy = FLOOR_STALL;
+static unsigned int floor_e = 1;
+static unsigned int floor_e_busy = PMP_FLOOR_E_BUSY_PCT;
+static unsigned int floor_stall = PMP_FLOOR_STALL_PCT;
+static unsigned int floor_dram = PMP_FLOOR_DRAM_PCT;
+static unsigned int floor_queue = PMP_FLOOR_QUEUE_PCT;
+
+struct apple_pmp_mstall {
+	u64 all;	/* counters 0-2 */
+	u64 queue;	/* counter 0 */
+	u64 dram;	/* counter 2 */
+};
+
+/* the P clusters' floors, moved by the P cores, and the E cluster's, by the E cores */
+enum { FLOOR_P, FLOOR_E, FLOOR_SIDES };
+
+/* the clpc policy's controllers: DCS from counters 0 and 2, the fabric from 0 and 1 */
+enum { CLPC_DCS, CLPC_FAB, CLPC_NCTL };
+
+/*
+ * CLPC's defaults, in 16.16 as its tunables are: {mem,soc}-cpu-stall-ratio-
+ * {target,ki-up,ki-down}-{p,e} (kp none)
+ */
+static const struct {
+	u32 target, ki_up, ki_down;
+} apple_pmp_clpc_pi[FLOOR_SIDES][CLPC_NCTL] = {
+	[FLOOR_P] = { { 0x148, 0x320000, 0xa0000 }, { 0x148, 0x320000, 0xa0000 } },
+	[FLOOR_E] = { { 0x4ccd, 0x8000, 0xa0000 }, { 0x4ccd, 0xa0000, 0x320000 } },
+};
+
+/* the domains' rates, as CLPC::init sets them */
+static const u16 apple_pmp_clpc_dcs_rate[] = { 767, 1533, 2133, 2733, 3200 };
+static const u16 apple_pmp_clpc_fab_rate[] = { 534, 800, 1068 };
+
+struct apple_pmp_floor_side {
+	u32 dev[PMP_FLOOR_MAX_DEVS];
+	unsigned int ndev, level, quiet;
+	u64 cur;		/* the value written */
+	u64 m[CLPC_NCTL];	/* the period's largest weighted share, 2^-24 */
+	s64 x[CLPC_NCTL];	/* the integral, 0 to 2^24 */
+};
+
+struct apple_pmp_floor {
+	struct apple_pmp_report *rep;
+	struct delayed_work poll;	/* deferrable: no wakeups while the floor is down */
+	struct delayed_work drop;	/* not deferrable: the floor comes down in an idle system */
+	struct mutex lock;
+	u64 val[PMP_FLOOR_MAX_LEVELS + 1];	/* [0]: no floor */
+	u8 dcs[PMP_FLOOR_MAX_LEVELS + 1], fab[PMP_FLOOR_MAX_LEVELS + 1];
+	u64 last_ns;
+	struct apple_pmp_floor_side side[FLOOR_SIDES];
+	unsigned int nlevel;
+	bool online;
+	bool suspended;
+	unsigned long due;	/* the next run's time, in jiffies: an earlier one does nothing */
+	u64 *idle, *wall;
+	struct apple_pmp_mstall *stall;
+	int cpuhp;
+};
+
+static struct apple_pmp_floor *apple_pmp_floor;
+/* the pointer's publication and removal against a parameter's kick */
+static DEFINE_MUTEX(apple_pmp_floor_param_lock);
+static DEFINE_PER_CPU(struct timer_list, apple_pmp_floor_watch);
+
+static void apple_pmp_floor_write(struct apple_pmp_floor *fl, int s, u64 val)
+{
+	struct apple_pmp_floor_side *sd = &fl->side[s];
+	unsigned int i;
+
+	if (sd->cur == val)
+		return;
+	sd->cur = val;
+	for (i = 0; i < sd->ndev; i++)
+		writeq(val, fl->rep->base + fl->rep->offsets->dvfs_write + 8 * sd->dev[i]);
+}
+
+static void apple_pmp_floor_set(struct apple_pmp_floor *fl, int s, unsigned int level)
+{
+	if (s == FLOOR_E)
+		level = min(level, floor_e);
+	fl->side[s].level = level;
+	apple_pmp_floor_write(fl, s, fl->val[level]);
+}
+
+static void apple_pmp_floor_set_all(struct apple_pmp_floor *fl, unsigned int level)
+{
+	int s;
+
+	for (s = 0; s < FLOOR_SIDES; s++) {
+		memset(fl->side[s].x, 0, sizeof(fl->side[s].x));
+		apple_pmp_floor_set(fl, s, level);
+	}
+}
+
+/* the highest level whose threshold V (2^-24) reaches: the midpoints between the N rates R */
+static unsigned int apple_pmp_clpc_level(const u16 *r, unsigned int n, s64 v)
+{
+	/* twice the scale's ends: half a step below the first rate, above the last */
+	s64 lo = max(2 * r[0] - (r[1] - r[0]), 0), span = 2 * r[n - 1] + (r[n - 1] - r[n - 2]) - lo;
+	unsigned int i;
+
+	for (i = 1; i < n; i++)
+		if (v * span < ((s64)r[i - 1] + r[i] - lo) << 24)
+			break;
+	return i - 1;
+}
+
+/* one side's controllers over DT_US of elapsed time, and the floor they ask for */
+static void apple_pmp_clpc_step(struct apple_pmp_floor *fl, int s, u64 dt_us)
+{
+	struct apple_pmp_floor_side *sd = &fl->side[s];
+	unsigned int top = s == FLOOR_E ? min(floor_e, fl->nlevel) : fl->nlevel, dcs, fab;
+	int c;
+
+	for (c = 0; c < CLPC_NCTL; c++) {
+		s64 err = (s64)sd->m[c] - ((s64)apple_pmp_clpc_pi[s][c].target << 8);
+		u32 ki = err > 0 ? apple_pmp_clpc_pi[s][c].ki_up : apple_pmp_clpc_pi[s][c].ki_down;
+
+		/* a gain is per 10 ms, as CLPC's setGainProperty makes it */
+		sd->x[c] = clamp(sd->x[c] + div_s64((err * ki >> 16) * (s64)dt_us, 10 * USEC_PER_MSEC),
+				 0LL, 1LL << 24);
+	}
+	dcs = min_t(unsigned int, fl->dcs[top],
+		    apple_pmp_clpc_level(apple_pmp_clpc_dcs_rate, ARRAY_SIZE(apple_pmp_clpc_dcs_rate),
+					 sd->x[CLPC_DCS]));
+	fab = min_t(unsigned int, fl->fab[top],
+		    apple_pmp_clpc_level(apple_pmp_clpc_fab_rate, ARRAY_SIZE(apple_pmp_clpc_fab_rate),
+					 sd->x[CLPC_FAB]));
+	apple_pmp_floor_write(fl, s, dcs || fab ? PMP_DVFS_VALID | FIELD_PREP(PMP_DVFS_DCS, dcs) |
+					      FIELD_PREP(PMP_DVFS_FAB, fab) : 0);
+}
+
+/* configure<0u>(true), in its order: the enables, then each selector's half */
+static int apple_pmp_mstall_on(unsigned int cpu)
+{
+	sysreg_clear_set_s(AON_CPU_MSTALL_CTL0, GENMASK_ULL(31, 0), 3);
+	sysreg_clear_set_s(AON_CPU_MSTALL_CTL0, GENMASK_ULL(63, 32), 0xC7847ULL << 32);
+	sysreg_clear_set_s(AON_CPU_MSTALL_CTL1, GENMASK_ULL(31, 0), 0xC7841);
+	sysreg_clear_set_s(AON_CPU_MSTALL_CTL1, GENMASK_ULL(63, 32), 0x805ULL << 32);
+	sysreg_clear_set_s(AON_CPU_MSTALL_CTL2, GENMASK_ULL(31, 0), 0x80D);
+	sysreg_clear_set_s(AON_CPU_MSTALL_CTL2, GENMASK_ULL(63, 32), 0x815ULL << 32);
+	isb();
+	return 0;
+}
+
+static void apple_pmp_mstall_read(void *info)
+{
+	struct apple_pmp_mstall *st = info;
+
+	st->queue = read_sysreg_s(AON_CPU_MSTALL_CTR(0)) & GENMASK_ULL(47, 0);
+	st->dram = read_sysreg_s(AON_CPU_MSTALL_CTR(2)) & GENMASK_ULL(47, 0);
+	st->all = st->queue + (read_sysreg_s(AON_CPU_MSTALL_CTR(1)) & GENMASK_ULL(47, 0)) +
+		  st->dram;
+}
+
+/* the level each side's cores ask for: 0 none, 1 to fl->nlevel */
+static void apple_pmp_floor_want(struct apple_pmp_floor *fl, unsigned int *want)
+{
+	unsigned int busy;
+	int cpu, s;
+
+	for (s = 0; s < FLOOR_SIDES; s++) {
+		want[s] = 0;
+		memset(fl->side[s].m, 0, sizeof(fl->side[s].m));
+	}
+	for_each_possible_cpu(cpu) {
+		u64 wall, idle = get_cpu_idle_time(cpu, &wall, 0);
+		u64 dw = wall - fl->wall[cpu], di = idle - fl->idle[cpu], cycles, da, dq, dd;
+		struct apple_pmp_mstall st, *prev = &fl->stall[cpu];
+
+		s = arch_scale_cpu_capacity(cpu) == SCHED_CAPACITY_SCALE ? FLOOR_P : FLOOR_E;
+		if (floor_policy == FLOOR_CLPC)
+			busy = PMP_FLOOR_CLPC_BUSY_PCT;
+		else
+			busy = s == FLOOR_E ? floor_e_busy : PMP_FLOOR_BUSY_PCT;
+		fl->idle[cpu] = idle;
+		fl->wall[cpu] = wall;
+		if (!cpu_online(cpu) || !fl->side[s].ndev ||
+		    !dw || dw <= di || (dw - di) * 100 < dw * busy) {
+			/* the next busy period's count starts over */
+			prev->all = U64_MAX;
+			continue;
+		}
+		if (floor_policy != FLOOR_STALL && floor_policy != FLOOR_CLPC) {
+			want[s] = fl->nlevel;
+			continue;
+		}
+		/* the core is busy, so awake: its own counters, read on it */
+		if (smp_call_function_single(cpu, apple_pmp_mstall_read, &st, 1))
+			continue;
+		cycles = (dw - di) * cpufreq_quick_get(cpu) / USEC_PER_MSEC;
+		da = st.all - prev->all;
+		dq = st.queue - prev->queue;
+		dd = st.dram - prev->dram;
+		/* sums of 48-bit counters: a wrap reads as a negative count */
+		if (floor_policy == FLOOR_CLPC) {
+			if (prev->all != U64_MAX && (s64)da > 0 && (s64)dq >= 0 && (s64)dd >= 0 &&
+			    da >= dd && cycles) {
+				struct apple_pmp_floor_side *sd = &fl->side[s];
+				u64 n[CLPC_NCTL] = { [CLPC_DCS] = dq + dd, [CLPC_FAB] = da - dd };
+				int c;
+
+				for (c = 0; c < CLPC_NCTL; c++)
+					sd->m[c] = max(sd->m[c], mul_u64_u64_div_u64(
+						mul_u64_u64_div_u64(n[c], 1ULL << 24, cycles), dw - di, dw));
+			}
+		} else if (prev->all != U64_MAX && (s64)da > 0 && (s64)dq >= 0 && (s64)dd >= 0 &&
+			   cycles) {
+			/* no cycles (no cpufreq policy for the CPU yet): every share would read as over */
+			if (dd * 100 >= cycles * READ_ONCE(floor_dram) ||
+			    dq * 100 >= cycles * READ_ONCE(floor_queue))
+				want[s] = fl->nlevel;
+			else if (da * 100 >= cycles * READ_ONCE(floor_stall))
+				want[s] = max(want[s], 1U);
+		}
+		*prev = st;
+	}
+}
+
+/* the next run, DW's, in DELAY */
+static void apple_pmp_floor_again(struct apple_pmp_floor *fl, struct delayed_work *dw,
+				  unsigned long delay)
+{
+	WRITE_ONCE(fl->due, jiffies + delay);
+	mod_delayed_work(system_percpu_wq, dw, delay);
+}
+
+static void apple_pmp_floor_run(struct apple_pmp_floor *fl)
+{
+	struct apple_pmp_report *rep = fl->rep;
+	unsigned long period = msecs_to_jiffies(PMP_FLOOR_PERIOD_MS);
+	unsigned int want[FLOOR_SIDES];
+	bool up = false;
+	u64 now, dt;
+	int s;
+
+	mutex_lock(&fl->lock);
+	/* suspended, or a second run queued for the time of one done */
+	if (fl->suspended || time_before(jiffies, fl->due))
+		goto out;
+	if (!fl->online) {
+		if (!(readq(rep->base + rep->offsets->status) & PMP_REPORT_READY)) {
+			apple_pmp_floor_again(fl, &fl->poll, msecs_to_jiffies(100));
+			goto out;
+		}
+		fl->online = true;
+	}
+
+	apple_pmp_floor_want(fl, want);
+	now = ktime_get_ns();
+	dt = min(now - fl->last_ns, (u64)NSEC_PER_SEC);
+	fl->last_ns = now;
+	if (floor_policy == FLOOR_OFF || floor_policy == FLOOR_ALWAYS) {
+		apple_pmp_floor_set_all(fl, floor_policy == FLOOR_ALWAYS ? fl->nlevel : 0);
+		goto out;	/* polled again only when the policy changes */
+	}
+	if (floor_policy == FLOOR_CLPC) {
+		for (s = 0; s < FLOOR_SIDES; s++) {
+			apple_pmp_clpc_step(fl, s, div_u64(dt, NSEC_PER_USEC));
+			fl->side[s].level = 0;
+			fl->side[s].quiet = 0;
+			up |= fl->side[s].cur != 0;
+		}
+		apple_pmp_floor_again(fl, up ? &fl->drop : &fl->poll, period);
+		goto out;
+	}
+	for (s = 0; s < FLOOR_SIDES; s++) {
+		struct apple_pmp_floor_side *sd = &fl->side[s];
+
+		if (want[s] >= sd->level || ++sd->quiet >= PMP_FLOOR_HOLD) {
+			sd->quiet = 0;
+			apple_pmp_floor_set(fl, s, want[s]);
+		}
+		up |= sd->level;
+	}
+	apple_pmp_floor_again(fl, up ? &fl->drop : &fl->poll, period);
+out:
+	mutex_unlock(&fl->lock);
+}
+
+static void apple_pmp_floor_poll(struct work_struct *work)
+{
+	apple_pmp_floor_run(container_of(to_delayed_work(work), struct apple_pmp_floor, poll));
+}
+
+static void apple_pmp_floor_drop(struct work_struct *work)
+{
+	apple_pmp_floor_run(container_of(to_delayed_work(work), struct apple_pmp_floor, drop));
+}
+
+static void apple_pmp_floor_kick(struct apple_pmp_floor *fl)
+{
+	cancel_delayed_work_sync(&fl->poll);
+	cancel_delayed_work_sync(&fl->drop);
+	WRITE_ONCE(fl->due, jiffies);
+	schedule_delayed_work(&fl->poll, 0);
+}
+
+/* a CPU's watch: an overdue run moves onto this CPU, which is awake */
+static void apple_pmp_floor_watch_fn(struct timer_list *t)
+{
+	struct apple_pmp_floor *fl = READ_ONCE(apple_pmp_floor);
+	int policy = READ_ONCE(floor_policy);
+
+	if (fl && !READ_ONCE(fl->suspended) && policy != FLOOR_OFF && policy != FLOOR_ALWAYS &&
+	    time_after(jiffies, READ_ONCE(fl->due)))
+		mod_delayed_work_on(smp_processor_id(), system_percpu_wq, &fl->poll, 0);
+	mod_timer(t, jiffies + msecs_to_jiffies(PMP_FLOOR_PERIOD_MS));
+}
+
+/* a CPU coming online: its stall counters and its watch */
+static int apple_pmp_floor_cpu_up(unsigned int cpu)
+{
+	struct timer_list *t = per_cpu_ptr(&apple_pmp_floor_watch, cpu);
+
+	apple_pmp_mstall_on(cpu);
+	t->expires = jiffies + msecs_to_jiffies(PMP_FLOOR_PERIOD_MS);
+	add_timer_on(t, cpu);
+	return 0;
+}
+
+static int apple_pmp_floor_cpu_down(unsigned int cpu)
+{
+	timer_delete_sync(per_cpu_ptr(&apple_pmp_floor_watch, cpu));
+	return 0;
+}
+
+/* a parameter's change, taken by a run at once: not after the floor's removal cancelled its runs */
+static void apple_pmp_floor_param_kick(void)
+{
+	mutex_lock(&apple_pmp_floor_param_lock);
+	if (apple_pmp_floor)
+		apple_pmp_floor_kick(apple_pmp_floor);
+	mutex_unlock(&apple_pmp_floor_param_lock);
+}
+
+static int apple_pmp_floor_param_set(const char *val, const struct kernel_param *kp)
+{
+	int i = sysfs_match_string(apple_pmp_floor_names, val);
+
+	if (i < 0)
+		return i;
+	floor_policy = i;
+	apple_pmp_floor_param_kick();
+	return 0;
+}
+
+static int apple_pmp_floor_param_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%s\n", apple_pmp_floor_names[floor_policy]);
+}
+
+static const struct kernel_param_ops apple_pmp_floor_param_ops = {
+	.set = apple_pmp_floor_param_set,
+	.get = apple_pmp_floor_param_get,
+};
+module_param_cb(floor, &apple_pmp_floor_param_ops, NULL, 0644);
+MODULE_PARM_DESC(floor, "the CPU's DRAM and fabric floor: off, load (the top level for the P cores' busy time), stall (a level by their memory stalls), always (the top), clpc (macOS's controllers on the stalls)");
+
+static int apple_pmp_floor_e_set(const char *val, const struct kernel_param *kp)
+{
+	unsigned int n;
+	int ret = kstrtouint(val, 0, &n);
+
+	if (ret)
+		return ret;
+	if (n > PMP_FLOOR_MAX_LEVELS)
+		return -EINVAL;
+	floor_e = n;
+	apple_pmp_floor_param_kick();
+	return 0;
+}
+
+static const struct kernel_param_ops apple_pmp_floor_e_ops = {
+	.set = apple_pmp_floor_e_set,
+	.get = param_get_uint,
+};
+module_param_cb(floor_e, &apple_pmp_floor_e_ops, &floor_e, 0644);
+MODULE_PARM_DESC(floor_e, "the E cluster's highest floor level, 0 for none");
+/* a share in percent: past 100 means nothing, and a product with a busy core's cycles could wrap */
+static int apple_pmp_floor_pct_set(const char *val, const struct kernel_param *kp)
+{
+	return param_set_uint_minmax(val, kp, 0, 100);
+}
+
+static const struct kernel_param_ops apple_pmp_floor_pct_ops = {
+	.set = apple_pmp_floor_pct_set,
+	.get = param_get_uint,
+};
+module_param_cb(floor_e_busy, &apple_pmp_floor_pct_ops, &floor_e_busy, 0644);
+MODULE_PARM_DESC(floor_e_busy, "the share of a period, in percent, an E core is busy before its stalls count");
+module_param_cb(floor_stall, &apple_pmp_floor_pct_ops, &floor_stall, 0644);
+MODULE_PARM_DESC(floor_stall, "the stall policy's first level: the share of a busy core's cycles, in percent, its first three stall counters reach");
+module_param_cb(floor_dram, &apple_pmp_floor_pct_ops, &floor_dram, 0644);
+MODULE_PARM_DESC(floor_dram, "the stall policy's top level: the share, in percent, its third counter (DRAM's latency) reaches");
+module_param_cb(floor_queue, &apple_pmp_floor_pct_ops, &floor_queue, 0644);
+MODULE_PARM_DESC(floor_queue, "the stall policy's top level: the share, in percent, its first counter (the bandwidth) reaches");
+
+static void apple_pmp_floor_remove(void *data)
+{
+	struct apple_pmp_floor *fl = data;
+
+	mutex_lock(&apple_pmp_floor_param_lock);
+	WRITE_ONCE(apple_pmp_floor, NULL);
+	mutex_unlock(&apple_pmp_floor_param_lock);
+	/* the watches first: one may queue a run */
+	if (fl->cpuhp > 0)
+		cpuhp_remove_state(fl->cpuhp);
+	cancel_delayed_work_sync(&fl->poll);
+	cancel_delayed_work_sync(&fl->drop);
+	apple_pmp_floor_set_all(fl, 0);
+}
+
+static int apple_pmp_floor_init(struct apple_pmp_report *rep)
+{
+	struct device *dev = rep->dev;
+	static const char *const prop[FLOOR_SIDES] = {
+		"apple,dvfs-floor-devices", "apple,dvfs-floor-e-devices",
+	};
+	struct apple_pmp_floor *fl;
+	u32 lv[2 * PMP_FLOOR_MAX_LEVELS];
+	int ret, n, i, s, cpu;
+
+	if (!of_property_present(dev->of_node, prop[FLOOR_P]))
+		return 0;
+	if (!rep->offsets->dvfs_write)
+		return -EINVAL;
+	fl = devm_kzalloc(dev, sizeof(*fl), GFP_KERNEL);
+	if (!fl)
+		return -ENOMEM;
+	for (s = 0; s < FLOOR_SIDES; s++) {
+		struct apple_pmp_floor_side *sd = &fl->side[s];
+
+		n = of_property_count_u32_elems(dev->of_node, prop[s]);
+		if (n == -EINVAL)
+			continue;
+		if (n < 1 || n > PMP_FLOOR_MAX_DEVS)
+			return -EINVAL;
+		sd->ndev = n;
+		ret = of_property_read_u32_array(dev->of_node, prop[s], sd->dev, n);
+		if (ret)
+			return ret;
+		for (i = 0; i < n; i++)
+			if (sd->dev[i] > 2)
+				return -EINVAL;
+	}
+
+	/* (DCS, FAB) pairs, the lowest first */
+	n = of_property_count_u32_elems(dev->of_node, "apple,dvfs-floor-levels");
+	if (n < 2 || n > ARRAY_SIZE(lv) || n % 2)
+		return -EINVAL;
+	ret = of_property_read_u32_array(dev->of_node, "apple,dvfs-floor-levels", lv, n);
+	if (ret)
+		return ret;
+	fl->nlevel = n / 2;
+	for (i = 0; i < fl->nlevel; i++) {
+		if (lv[2 * i] > 4 || lv[2 * i + 1] > 2)
+			return -EINVAL;
+		fl->val[i + 1] = PMP_DVFS_VALID | FIELD_PREP(PMP_DVFS_DCS, lv[2 * i]) |
+				 FIELD_PREP(PMP_DVFS_FAB, lv[2 * i + 1]);
+		fl->dcs[i + 1] = lv[2 * i];
+		fl->fab[i + 1] = lv[2 * i + 1];
+	}
+
+	fl->idle = devm_kcalloc(dev, nr_cpu_ids, sizeof(*fl->idle), GFP_KERNEL);
+	fl->wall = devm_kcalloc(dev, nr_cpu_ids, sizeof(*fl->wall), GFP_KERNEL);
+	fl->stall = devm_kcalloc(dev, nr_cpu_ids, sizeof(*fl->stall), GFP_KERNEL);
+	if (!fl->idle || !fl->wall || !fl->stall)
+		return -ENOMEM;
+	fl->rep = rep;
+	mutex_init(&fl->lock);
+	INIT_DEFERRABLE_WORK(&fl->poll, apple_pmp_floor_poll);
+	INIT_DELAYED_WORK(&fl->drop, apple_pmp_floor_drop);
+	fl->due = jiffies;
+	for_each_possible_cpu(cpu)
+		timer_setup(per_cpu_ptr(&apple_pmp_floor_watch, cpu), apple_pmp_floor_watch_fn,
+			    TIMER_DEFERRABLE | TIMER_PINNED);
+
+	/* each CPU's stall counters and watch, as each comes online */
+	fl->cpuhp = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN, "pmp_report:mstall",
+				      apple_pmp_floor_cpu_up, apple_pmp_floor_cpu_down);
+
+	rep->floor = fl;
+	ret = devm_add_action_or_reset(dev, apple_pmp_floor_remove, fl);
+	if (ret)
+		return ret;
+	/* the floor whole before a watch, which reads it unlocked, sees it */
+	mutex_lock(&apple_pmp_floor_param_lock);
+	smp_store_release(&apple_pmp_floor, fl);
+	mutex_unlock(&apple_pmp_floor_param_lock);
+	schedule_delayed_work(&fl->poll, 0);
+	return 0;
+}
 
 static int apple_pmp_report_probe(struct platform_device *pdev)
 {
@@ -54,6 +632,10 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 		return PTR_ERR(rep->base);
 	rep->offsets = of_device_get_match_data(dev);
 	dev_set_drvdata(dev, rep);
+	/* The floor is a performance setting: without it the domains still work. */
+	ret = apple_pmp_floor_init(rep);
+	if (ret)
+		dev_warn(dev, "no DVFS floor: %d\n", ret);
 	ret = of_platform_populate(np, NULL, NULL, dev);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to create child devices\n");
@@ -89,6 +671,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = {
 	.actual = 0x2080,
 	.status = 0x10,
 	.wait_online = true,
+	.dvfs_write = 0x11080,
 };
 
 static const struct apple_pmp_report_offsets apple_pmp_offsets_t8112 = {
@@ -115,11 +698,45 @@ static const struct of_device_id apple_pmp_report_of_match[] = {
 	{}
 };
 
+/* Through system sleep the floor is down, as CLPC's is. */
+static int apple_pmp_report_suspend(struct device *dev)
+{
+	struct apple_pmp_floor *fl = ((struct apple_pmp_report *)dev_get_drvdata(dev))->floor;
+
+	if (fl) {
+		mutex_lock(&fl->lock);
+		fl->suspended = true;
+		apple_pmp_floor_set_all(fl, 0);
+		mutex_unlock(&fl->lock);
+		cancel_delayed_work_sync(&fl->poll);
+		cancel_delayed_work_sync(&fl->drop);
+	}
+	return 0;
+}
+
+static int apple_pmp_report_resume(struct device *dev)
+{
+	struct apple_pmp_floor *fl = ((struct apple_pmp_report *)dev_get_drvdata(dev))->floor;
+
+	if (fl) {
+		mutex_lock(&fl->lock);
+		fl->suspended = false;
+		fl->due = jiffies;
+		mutex_unlock(&fl->lock);
+		schedule_delayed_work(&fl->poll, 0);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_pmp_report_pm_ops, apple_pmp_report_suspend,
+				apple_pmp_report_resume);
+
 static struct platform_driver apple_pmp_report_driver = {
 	.probe = apple_pmp_report_probe,
 	.driver = {
 		.name = "apple-pmp-report",
 		.of_match_table = apple_pmp_report_of_match,
+		.pm = pm_sleep_ptr(&apple_pmp_report_pm_ops),
 	},
 };
 
