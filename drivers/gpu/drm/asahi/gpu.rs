@@ -97,7 +97,11 @@ pub(crate) use g15::{
     G15ClChannel, G15ClJob, G15Hold, G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15Rt, G15Uma,
     G15_PROGRESS_MS, G15_UMA_POOLS,
 };
-use g15::{G15UmaMem, G15_FW_WORDS, G15_FW_WORD_STRIDE, G15_UMA_DEVICE_BLOCKS, G15_UMA_V27_2};
+use g15::{
+    G15UmaMem, G15_FW_NC_RECYCLE_CAP, G15_FW_NC_RECYCLE_KEEP, G15_FW_WORDS, G15_FW_WORD_STRIDE,
+    G15_JOB_HOLD_HIGH, G15_JOB_HOLD_KEEP, G15_JOB_RECYCLE_CAP, G15_JOB_RECYCLE_KEEP,
+    G15_UMA_DEVICE_BLOCKS, G15_UMA_V27_2,
+};
 
 /// Firmware endpoint for init & incoming notifications.
 const EP_FIRMWARE: u8 = 0x20;
@@ -698,7 +702,7 @@ impl GpuManager::ver {
             fmt!("Kernel Stamp"),
             false,
         )?;
-        let fw_nc = alloc::DefaultAllocator::new(
+        let mut fw_nc = alloc::DefaultAllocator::new(
             dev,
             uat.kernel_vm(),
             IOVA_KERN_FW_NC_RANGE,
@@ -720,7 +724,7 @@ impl GpuManager::ver {
             fmt!("Kernel GPU FW NC"),
             quarantine(16),
         )?;
-        let job = alloc::DefaultAllocator::new(
+        let mut job = alloc::DefaultAllocator::new(
             dev,
             uat.kernel_vm(),
             IOVA_KERN_JOB_RANGE,
@@ -731,7 +735,7 @@ impl GpuManager::ver {
             fmt!("Kernel Job"),
             true,
         )?;
-        let job_fw = alloc::DefaultAllocator::new(
+        let mut job_fw = alloc::DefaultAllocator::new(
             dev,
             uat.kernel_vm(),
             IOVA_KERN_JOB_FW_RANGE,
@@ -742,6 +746,15 @@ impl GpuManager::ver {
             fmt!("Kernel Job FW"),
             true,
         )?;
+        for a in [&mut job, &mut job_fw] {
+            a.hold_garbage(G15_JOB_HOLD_HIGH, G15_JOB_HOLD_KEEP);
+            if g15 {
+                a.recycle(G15_JOB_RECYCLE_KEEP, G15_JOB_RECYCLE_CAP);
+            }
+        }
+        if g15 {
+            fw_nc.recycle(G15_FW_NC_RECYCLE_KEEP, G15_FW_NC_RECYCLE_CAP);
+        }
 
         let mut alloc = KernelAllocators {
             private,
@@ -1764,13 +1777,15 @@ impl GpuManager for GpuManager::ver {
         }
 
         // G15's device-control ring takes 0x40-byte entries, not M1/M2's
-        // DestroyContext, which it never consumes: every flush would leave
-        // an entry behind until the ring fills. No G15 equivalent of the
-        // cache flush is known (nor verified to be needed), so the garbage
-        // is collected without one.
+        // DestroyContext, which it never consumes: its flush is device
+        // control 0x13 with no job slot (`g15_fw_flush`), sent with
+        // `asahi.g15_fw_flush`; otherwise the garbage is collected without.
         #[ver(G == G15)]
         if true {
-            return Ok(());
+            if crate::module_parameters::g15_fw_flush.value() == 0 {
+                return Ok(());
+            }
+            return self.g15_fw_flush();
         }
 
         // ctx_0 == 0xff or ctx_1 == 0xff cause no effect on context,
