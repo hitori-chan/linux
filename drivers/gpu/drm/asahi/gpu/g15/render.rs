@@ -166,6 +166,9 @@ pub(crate) struct G15RdCmd {
     /// TA job names the queue's payload buffer
     /// (`DRM_ASAHI_RENDER_MESH_PAYLOAD`).
     pub(crate) mesh_payload: bool,
+    /// The pass's TA depends on no earlier pass's 3D job, so it may run on
+    /// the queue's other pair (`DRM_ASAHI_RENDER_OVERLAP_VERTEX`).
+    pub(crate) overlap_vertex: bool,
     pub(crate) multisamplectl: u64,
     pub(crate) zls_pixels: u64,
     pub(crate) zls_ctrl: u64,
@@ -192,10 +195,11 @@ pub(crate) struct G15RdCmd {
 
 /// One job of a render pass, TA or 3D: its job state and stream, its own
 /// notifier when it has no pass notifier, and the records published ahead
-/// of it: a stamp barrier (a 3D job's on its TA job, a TA job's on the
-/// queue's previous 3D job), a TA job's second on the queue's last compute
-/// job, then a TA job's parameter-manager record
-/// (PMRebuild or PMGrow).
+/// of it: a stamp barrier (a 3D job's on its TA job, a TA job's on its
+/// pair's previous 3D job), a TA job's on the other pair's last TA job, a TA
+/// job's on the queue's last compute job or a 3D job's on the other pair's
+/// last 3D job, then a TA job's parameter-manager record (PMRebuild or
+/// PMGrow).
 pub(crate) struct G15RdJob {
     pub(crate) job_state: fw::types::GpuArray<u8>,
     /// The job's times (`perf::TIMES_SIZE`).
@@ -203,6 +207,7 @@ pub(crate) struct G15RdJob {
     pub(super) _stream: fw::types::GpuArray<u8>,
     pub(super) _notifier: Option<G15Notifier>,
     pub(crate) wait: Option<fw::types::GpuArray<u8>>,
+    pub(crate) wait_ta: Option<fw::types::GpuArray<u8>>,
     pub(crate) after: Option<fw::types::GpuArray<u8>>,
     pub(crate) pre: Option<fw::types::GpuArray<u8>>,
     pub(crate) stamp: u32,
@@ -214,6 +219,7 @@ impl G15RdJob {
     /// The record slots the job takes: its job state, and the records ahead.
     pub(super) fn records(&self) -> u32 {
         1 + u32::from(self.wait.is_some())
+            + u32::from(self.wait_ta.is_some())
             + u32::from(self.after.is_some())
             + u32::from(self.pre.is_some())
     }
@@ -258,6 +264,13 @@ pub(crate) struct G15RdQueue {
     /// for the device's TA and 3D pools.
     pub(super) uma: Option<Arc<G15Uma>>,
     pub(super) res: Option<G15RdRes>,
+    /// A second pair on `res`'s buffer, as a Metal command queue takes a
+    /// second 3D work queue (`AGXCommandQueue::choose3DWorkQueue`): a pass
+    /// whose TA depends on no earlier 3D job runs on the pair the last pass
+    /// did not, its TA under that pass's 3D job.
+    pub(super) res2: Option<G15RdRes>,
+    /// The last pass ran on `res2`.
+    pub(super) on2: bool,
     pub(super) passes: u32,
     /// The VM's allocator, which parameter buffers come from.
     pub(super) valloc: Arc<Mutex<alloc::DefaultAllocator>>,
@@ -271,9 +284,10 @@ pub(crate) struct G15RdQueue {
     pub(super) checked: Option<Instant<Monotonic>>,
     /// The buffer grew since the last TA job: the next carries PMGrow.
     pub(super) grown: bool,
-    /// The last pass's notifier, with its TA channel's stamp index: the next
-    /// pass of the submission joins it if it runs on the same list.
-    pub(super) ntf: Option<(Arc<G15Notifier>, u32)>,
+    /// Each pair's last notifier, with its TA channel's stamp index: the
+    /// next pass of the submission on that pair joins it if it runs on the
+    /// same list.
+    pub(super) ntf: [Option<(Arc<G15Notifier>, u32)>; 2],
     /// The TA-only render-target buffers of the queue's passes.
     pub(super) rt: Option<Arc<G15RtShared>>,
     /// The host stop the queue's parameter buffer was last started after
@@ -297,7 +311,14 @@ impl G15RdQueue {
     /// The 3D channel, if the queue has one: a pass is complete when its 3D
     /// job is.
     pub(crate) fn d3(&self) -> Option<&Arc<Mutex<G15ClChannel>>> {
-        self.res.as_ref().map(|r| &r.d3)
+        // The 3D jobs run in order across the pairs: the last pass's is the
+        // queue's last.
+        if self.on2 {
+            self.res2.as_ref()
+        } else {
+            self.res.as_ref()
+        }
+        .map(|r| &r.d3)
     }
 
     /// The queue's TA-only render-target buffers, for `g15_rt_new`.
@@ -491,6 +512,7 @@ impl GpuManager::ver {
         let mut slot = ch.submitted_records;
         let records = [
             job.wait.as_ref().map(va),
+            job.wait_ta.as_ref().map(va),
             job.after.as_ref().map(va),
             job.pre.as_ref().map(va),
             Some(va(&job.job_state)),
@@ -512,6 +534,7 @@ impl GpuManager::ver {
             Some(&job.job_state),
             Some(&job._stream),
             job.wait.as_ref(),
+            job.wait_ta.as_ref(),
             job.after.as_ref(),
             job.pre.as_ref(),
         ]
@@ -643,13 +666,15 @@ impl GpuManager::ver {
         G15RdQueue {
             uma,
             res: None,
+            res2: None,
+            on2: false,
             passes: 0,
             valloc: ualloc.clone(),
             ualloc: Some(ualloc.clone()),
             used: Instant::<Monotonic>::now(),
             checked: None,
             grown: false,
-            ntf: None,
+            ntf: [None, None],
             rt: None,
             gen: self.g15.reset_gen.load(Ordering::Relaxed),
             owner: kernel::current!().group_leader().pid() as u32,
@@ -686,9 +711,17 @@ impl GpuManager::ver {
     /// buffer's ID with the last pass that holds it. The caller's own queue,
     /// which it has locked, is passed over.
     pub(super) fn g15_rd_steal(&self) -> Option<G15RdChans> {
-        let res = {
+        let idle = |r: &G15RdRes| {
+            Self::g15_chan_idle(&r.ta.lock())
+                && {
+                    let d3 = r.d3.lock();
+                    Self::g15_chan_idle(&d3) && self.g15_chan_done(&d3)
+                }
+                && self.g15_chans_drained([&r.ta, &r.d3])
+        };
+        let (res, res2) = {
             let live = self.g15.rd_live.lock();
-            let mut res = None;
+            let mut res = (None, None);
             for rd in live.iter() {
                 let Some(mut q) = rd.try_lock() else {
                     continue;
@@ -697,22 +730,23 @@ impl GpuManager::ver {
                     continue;
                 };
                 if q.used.elapsed() < Delta::from_millis(G15_RD_STEAL_MS)
-                    || !Self::g15_chan_idle(&r.ta.lock())
-                    || !{
-                        let d3 = r.d3.lock();
-                        Self::g15_chan_idle(&d3) && self.g15_chan_done(&d3)
-                    }
-                    || !self.g15_chans_drained([&r.ta, &r.d3])
+                    || !idle(r)
+                    || !q.res2.as_ref().is_none_or(idle)
                 {
                     continue;
                 }
                 self.g15_pb_unregister(&q);
-                res = q.res.take();
+                res = (q.res.take(), q.res2.take());
+                q.on2 = false;
                 break;
             }
             res
         };
-        // The buffer is dropped with no lock held.
+        // The second pair goes to the pool; the buffer is dropped with no
+        // lock held.
+        if let Some(r) = res2 {
+            self.g15_rd_chans_keep((r.ta, r.d3));
+        }
         res.map(|r| (r.ta, r.d3))
     }
 
@@ -798,6 +832,37 @@ impl GpuManager::ver {
         Ok(())
     }
 
+    /// Gives queue `q`, which has its first pair, a second on the same
+    /// parameter buffer, as a Metal command queue takes a second 3D work
+    /// queue while under its maximum of two (`allocate3DWorkQueue`, which
+    /// shares the first's parameter manager). From the pool or new stamp
+    /// indices only: with none left the queue runs on its one pair, as it
+    /// does when the second has been stolen.
+    fn g15_rd_res2_get(&self, q: &mut G15RdQueue) -> Result {
+        if q.res2.is_some() {
+            return Ok(());
+        }
+        let Some(pb) = q.res.as_ref().map(|r| r.pb.clone()) else {
+            return Ok(());
+        };
+        let pooled = self.g15.free_rd_chans.lock().pop();
+        let (ta, d3) = match pooled {
+            Some(p) => p,
+            None => match self.g15_rd_chans_new() {
+                Ok((ta, d3)) => (
+                    Arc::pin_init(new_mutex!(ta, "g15_ta_chan"), GFP_KERNEL)?,
+                    Arc::pin_init(new_mutex!(d3, "g15_3d_chan"), GFP_KERNEL)?,
+                ),
+                Err(e) if e == EBUSY => return Ok(()),
+                Err(e) => return Err(e),
+            },
+        };
+        Self::g15_chan_owner(&ta.lock(), q.owner);
+        Self::g15_chan_owner(&d3.lock(), q.owner);
+        q.res2 = Some(G15RdRes { ta, d3, pb });
+        Ok(())
+    }
+
     /// Notes, once, that render passes wait for `what`, all in use.
     fn g15_rd_busy(&self, what: &str) {
         static WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -823,19 +888,19 @@ impl GpuManager::ver {
         let mut q = rd.lock();
         q.dead = true;
         self.g15_pb_unregister(&q);
-        let Some(G15RdRes { ta, d3, .. }) = q.res.take() else {
-            return;
-        };
+        let pairs = [q.res.take(), q.res2.take()];
+        drop(q);
         let idle = |c: &Arc<Mutex<G15ClChannel>>| Self::g15_chan_idle(&c.lock());
-        if idle(&ta) && idle(&d3) {
-            drop(q);
-            self.g15_chans_retire(G15Dead::Rd((ta, d3)));
-        } else {
-            dev_warn!(
-                self.dev.as_ref(),
-                "G15: render channels with an unfinished job are retired\n"
-            );
-            self.g15_dead_keep(G15Dead::Rd((ta, d3)));
+        for G15RdRes { ta, d3, .. } in pairs.into_iter().flatten() {
+            if idle(&ta) && idle(&d3) {
+                self.g15_chans_retire(G15Dead::Rd((ta, d3)));
+            } else {
+                dev_warn!(
+                    self.dev.as_ref(),
+                    "G15: render channels with an unfinished job are retired\n"
+                );
+                self.g15_dead_keep(G15Dead::Rd((ta, d3)));
+            }
         }
     }
 
@@ -862,10 +927,25 @@ impl GpuManager::ver {
     ) -> Result {
         let ctx = vm.slot();
         self.g15_rd_res_get(q)?;
-        let (tac, d3c, pb) = match q.res.as_ref() {
+        // A pass whose TA depends on no earlier 3D job takes the pair the
+        // last pass did not, so that its TA runs under that pass's 3D job;
+        // any other pass stays on the last pass's pair, whose previous 3D
+        // job its TA waits for.
+        let alternate = cmd.overlap_vertex && !cmd.wait_stores;
+        if alternate {
+            self.g15_rd_res2_get(q)?;
+        }
+        let on2 = q.res2.is_some() && (q.on2 != alternate);
+        let (cur, other) = if on2 {
+            (q.res2.as_ref(), q.res.as_ref())
+        } else {
+            (q.res.as_ref(), q.res2.as_ref())
+        };
+        let (tac, d3c, pb) = match cur {
             Some(r) => (r.ta.clone(), r.d3.clone(), r.pb.clone()),
             None => return Err(EIO),
         };
+        let other = other.map(|r| (r.ta.clone(), r.d3.clone()));
         let id = self.g15.rd_ids.fetch_add(2, Ordering::Relaxed);
         if q.passes == 0 {
             self.g15_pb_register(q);
@@ -893,7 +973,7 @@ impl GpuManager::ver {
             if q.gen != gen {
                 q.passes = 0;
                 q.gen = gen;
-                q.ntf = None;
+                q.ntf = [None, None];
             }
             // A set with no pass in flight at the last recovery, which
             // cleared the others.
@@ -914,7 +994,10 @@ impl GpuManager::ver {
             let wait_host = cmd.wait_stores || debug_enabled(DebugFlags::Debug6);
             let join = join && !wait_host;
             let list = tac.lock().stamp_index;
-            let ntf = match q.ntf.as_ref().filter(|n| join && n.1 == list) {
+            let ntf = match q.ntf[usize::from(on2)]
+                .as_ref()
+                .filter(|n| join && n.1 == list)
+            {
                 Some(n) => n.0.clone(),
                 None => {
                     let key = self.g15.ntf_keys.fetch_add(1, Ordering::Relaxed);
@@ -922,6 +1005,15 @@ impl GpuManager::ver {
                 }
             };
             let key = ntf.key.load(Ordering::Relaxed);
+            // The other pair's last TA and 3D jobs: one TA at a time on the
+            // buffer, in order, and the 3D jobs in order.
+            let (other_ta, other_3d) = match other.as_ref() {
+                Some((a, b)) => (
+                    self.g15_chan_after(&a.lock()),
+                    self.g15_chan_after(&b.lock()),
+                ),
+                None => (None, None),
+            };
             self.g15_wait_stamp_room(&[&tac, &d3c])?;
             let mut ta = tac.lock();
             let mut d3 = d3c.lock();
@@ -965,11 +1057,19 @@ impl GpuManager::ver {
                     self.g15_uma_get(G15UmaDm::D3)?,
                 ),
             };
-            let dj = self.g15_3d_job_new(&d3, &pb, &rt, ctx, id, key, scene, dl, cmd, &du)?;
+            let mut dj = self.g15_3d_job_new(&d3, &pb, &rt, ctx, id, key, scene, dl, cmd, &du)?;
             let mut tj =
                 self.g15_ta_job_new(&ta, &pb, &rt, ctx, id + 1, key, scene, tl, pm, cmd, &tu)?;
             tj.after = after
                 .map(|a| self.g15_barrier_rec(a, a.host, ta_stamp, id + 1))
+                .transpose()?;
+            // On the firmware words, as the TA's on its pair's previous 3D
+            // job: met at the job's retire.
+            tj.wait_ta = other_ta
+                .map(|a| self.g15_barrier_rec(a, false, ta_stamp, id + 1))
+                .transpose()?;
+            dj.after = other_3d
+                .map(|a| self.g15_barrier_rec(a, false, d3_stamp, id))
                 .transpose()?;
             self.g15_submit_in_progress(true);
             let kicks = ntf.add_kicks(2);
@@ -988,8 +1088,9 @@ impl GpuManager::ver {
             }
             q.passes += 1;
             q.grown = false;
+            q.on2 = on2;
             // Freed past the channel locks, if it was the last user.
-            let old_ntf = q.ntf.replace((ntf.clone(), list));
+            let old_ntf = q.ntf[usize::from(on2)].replace((ntf.clone(), list));
             mod_dev_dbg!(
                 self.dev,
                 "G15: render pass {} rung (ctx {ctx}, TA stamp {:#x}, 3D stamp {:#x})\n",
