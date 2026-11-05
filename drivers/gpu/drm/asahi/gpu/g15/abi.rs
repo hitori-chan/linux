@@ -693,6 +693,26 @@ pub(super) const TA_RECORDS: usize = {
     t
 };
 
+/// The power-control block's words the driver uses: the PPM target, its
+/// doorbell and the energy counter (spec/agx-g15c/power-block.md#the-power-control-block-0x6a0-b).
+pub(super) struct PwrCtl {
+    pub(super) ppm_target: usize,
+    pub(super) ppm_bell: usize,
+    pub(super) energy: usize,
+}
+
+#[versions(AGX)]
+pub(super) const PWR_CTL: PwrCtl = {
+    // `setPPMControllerTarget` and `getGPUAccumulatedEnergy`
+    // (0xfffffe0008bb5f54).
+    let t = PwrCtl {
+        ppm_target: 0x12C,
+        ppm_bell: 0x128,
+        energy: 0x5D0,
+    };
+    t
+};
+
 /// The firmware-to-host rings' record strides and the log's layout
 /// (spec/agx-g15c/rings.md#the-firmware-to-host-rings-0x48-b-records).
 pub(super) struct FwRings {
