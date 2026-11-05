@@ -312,6 +312,7 @@ impl GpuManager::ver {
             _stream: stream,
             _notifier: own,
             wait,
+            wait_ta: None,
             after: None,
             pre: None,
             stamp,
