@@ -531,6 +531,35 @@ impl GpuManager::ver {
         self.g15.perf.jobs_show(f)
     }
 
+    /// As `AGXArmFirmware::setPPMControllerTarget`: the PPM target in mW, then its doorbell,
+    /// which the firmware clears at its next power sample (`PWR_CTL`). The block is in `fw_nc`,
+    /// which the firmware reads from memory, not through this CPU's cache: each store goes
+    /// back to memory before the next, and the line is taken fresh first, so that a copy cached
+    /// before the firmware cleared the doorbell is not written back over it.
+    pub(crate) fn g15_ppm_target(&self, mw: u32) {
+        let p = self.initdata.pwr_ctl.raw_ptr();
+        let target = p.wrapping_add(PWR_CTL::ver.ppm_target / 4);
+        let bell = p.wrapping_add(PWR_CTL::ver.ppm_bell / 4);
+        crate::mem::dc_civac(target.cast::<u8>().cast_const(), 4);
+        // SAFETY: The power-control block (0x238 bytes, 27.2: 0x6a0), mapped for the device's life.
+        unsafe { target.write_volatile(mw) };
+        crate::mem::dc_civac(target.cast::<u8>().cast_const(), 4);
+        // SAFETY: as above.
+        unsafe { bell.write_volatile(1) };
+        crate::mem::dc_civac(bell.cast::<u8>().cast_const(), 4);
+    }
+
+    /// The firmware's energy counter, power-control block +0x1d8 (27.2:
+    /// +0x5d0), in nJ, read from memory: the firmware writes it there, and a
+    /// line this CPU cached would hold an old count.
+    pub(crate) fn g15_energy_nj(&self) -> u64 {
+        let p = self.initdata.pwr_ctl.raw_ptr();
+        let e = p.wrapping_add(PWR_CTL::ver.energy / 4).cast::<u64>();
+        crate::mem::dc_civac(e.cast::<u8>().cast_const(), 8);
+        // SAFETY: The block as above, 8-byte aligned; the firmware stores the word whole.
+        unsafe { e.read_volatile() }
+    }
+
     /// Prints the G15 performance counters, then those of the submit path's
     /// workarounds: late host stamps and how late they came, stamp-table
     /// waits, which path completed the jobs, the held submissions, ring
