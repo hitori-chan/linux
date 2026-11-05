@@ -853,7 +853,10 @@ impl GpuManager::ver {
                     Arc::pin_init(new_mutex!(ta, "g15_ta_chan"), GFP_KERNEL)?,
                     Arc::pin_init(new_mutex!(d3, "g15_3d_chan"), GFP_KERNEL)?,
                 ),
-                Err(e) if e == EBUSY => return Ok(()),
+                Err(e) if e == EBUSY => {
+                    self.g15.perf.rd_pair2_none.fetch_add(1, Ordering::Relaxed);
+                    return Ok(());
+                }
                 Err(e) => return Err(e),
             },
         };

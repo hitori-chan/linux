@@ -169,6 +169,9 @@ pub(crate) struct G15Perf {
     /// freed once it consumed the release (`asahi.g15_chan_release=1`).
     pub(super) chans_released: AtomicU64,
     pub(super) chans_freed: AtomicU64,
+    /// Passes that asked to overlap (`DRM_ASAHI_RENDER_OVERLAP_VERTEX`) on a
+    /// queue that found no second pair: none pooled and no stamp index left.
+    pub(super) rd_pair2_none: AtomicU64,
     /// Firmware data-cache flushes done (`asahi.g15_fw_flush`).
     pub(super) fw_flushes: AtomicU64,
     /// Submissions that found a stamp table at `G15_STAMP_JOBS_WAIT` and
@@ -224,6 +227,7 @@ impl G15Perf {
             poll_ns: AtomicU64::new(0),
             chans_released: AtomicU64::new(0),
             chans_freed: AtomicU64::new(0),
+            rd_pair2_none: AtomicU64::new(0),
             fw_flushes: AtomicU64::new(0),
             stamp_waits: AtomicU64::new(0),
             stamp_wait_us: AtomicU64::new(0),
@@ -641,13 +645,15 @@ impl GpuManager::ver {
         )?;
         writeln!(
             f,
-            "channels pooled_cl {} pooled_rd {} releasing {} released {} freed {} fw_flushes {}",
+            "channels pooled_cl {} pooled_rd {} releasing {} released {} freed {} fw_flushes {} stamp_ids_used {} rd_pair2_none {}",
             g.free_chans.lock().len(),
             g.free_rd_chans.lock().len(),
             g.releasing.lock().len(),
             g.perf.chans_released.load(Ordering::Relaxed),
             g.perf.chans_freed.load(Ordering::Relaxed),
-            g.perf.fw_flushes.load(Ordering::Relaxed)
+            g.perf.fw_flushes.load(Ordering::Relaxed),
+            g.stamp_ids.lock().count_ones() - 1,
+            g.perf.rd_pair2_none.load(Ordering::Relaxed)
         )
     }
 }
