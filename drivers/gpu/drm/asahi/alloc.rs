@@ -235,13 +235,32 @@ pub(crate) trait Allocator {
     fn usage(&self) -> (usize, usize) {
         (0, 0)
     }
+    /// Returns the address range in use (up to the top) and its dormant bytes, given back and
+    /// not backed. Optional.
+    fn va(&self) -> (usize, usize) {
+        (0, 0)
+    }
     /// Collect garbage for this allocator, up to the given object count. Optional.
     fn collect_garbage(&mut self, _count: usize) {}
+    /// Bounds the garbage by count at each allocation: past `high` objects the oldest are
+    /// collected down to `keep`. Optional.
+    fn hold_garbage(&mut self, _high: usize, _keep: usize) {}
+    /// Reuses freed objects of a size in the order they were freed, each once `keep` newer ones
+    /// of its size have been freed, holding at most `cap` a size. Optional.
+    fn recycle(&mut self, _keep: usize, _cap: usize) {}
     /// Returns how many of the oldest garbage objects must be collected to leave at most `bytes`
     /// of garbage. Optional.
     fn garbage_over(&self, _bytes: usize) -> usize {
         0
     }
+    /// Starts a firmware cache flush's epoch: blocks emptied before the returned value may be
+    /// given back once the flush is done. Optional.
+    fn mark_flush(&mut self) -> u64 {
+        0
+    }
+    /// Gives back the blocks emptied before epoch `flushed`, once they total `min` bytes.
+    /// Optional.
+    fn shrink(&mut self, _flushed: u64, _min: usize) {}
 
     /// Allocate a new GpuStruct object. See [`GpuObject::new`].
     #[inline(never)]
@@ -595,6 +614,8 @@ pub(crate) struct HeapAllocationInner {
     dev: AsahiDevRef,
     ptr: Option<NonNull<u8>>,
     real_size: usize,
+    /// Counted into its block's live count.
+    counted: bool,
 }
 
 /// SAFETY: `HeapAllocationInner` just points to raw memory and should be safe to send across threads.
@@ -618,6 +639,10 @@ impl Drop for HeapAllocation {
         let alloc = node.alloc_ref();
 
         alloc.with(|a| {
+            let node = match a.recycle_push(node) {
+                Ok(()) => return None,
+                Err(node) => node,
+            };
             if let Some(garbage) = a.garbage.as_mut() {
                 // Dropping the node here would take the mm lock again, and unmapping it is not
                 // safe before the firmware is done with it: with no memory for its slot, leak it.
@@ -662,6 +687,15 @@ impl mm::AllocInner<HeapAllocationInner> for HeapAllocatorInner {
             );
             self.allocated -= obj.real_size;
         }
+        if obj.counted {
+            let i = self.backing_objects.partition_point(|b| b.start <= start);
+            if let Some(block) = i.checked_sub(1).map(|i| &mut self.backing_objects[i]) {
+                block.live -= 1;
+                if block.live == 0 {
+                    block.empty_at = self.epoch;
+                }
+            }
+        }
     }
 }
 
@@ -669,8 +703,8 @@ impl RawAllocation for HeapAllocation {
     // SAFETY: This function must always return a valid pointer.
     // Since the HeapAllocation contains a reference to the
     // backing_objects array that contains the object backing this pointer,
-    // and objects are only ever added to it, this pointer is guaranteed to
-    // remain valid for the lifetime of the HeapAllocation.
+    // and a block leaves it only with no live allocation in it, this pointer
+    // is guaranteed to remain valid for the lifetime of the HeapAllocation.
     fn ptr(&self) -> Option<NonNull<u8>> {
         self.0.as_ref().unwrap().ptr
     }
@@ -690,16 +724,125 @@ impl RawAllocation for HeapAllocation {
 struct HeapAllocatorInner {
     dev: AsahiDevRef,
     allocated: usize,
-    backing_objects: KVec<(crate::gem::ObjectRef, mmu::KernelMapping, u64)>,
+    backing_objects: KVec<HeapBlock>,
     garbage: Option<KVec<mm::Node<HeapAllocatorInner, HeapAllocationInner>>>,
     total_garbage: usize,
     name: CString,
+    /// The firmware cache flushes begun (`mark_flush`).
+    epoch: u64,
+    /// Freed objects held for reuse, a ring for each size (`HeapAllocator::recycle`).
+    recycle: KVec<Recycle>,
+    /// How many newer objects of its size must be freed before one is reused, and how many a
+    /// size holds at most; 0 (the default) recycles nothing.
+    recycle_keep: usize,
+    recycle_cap: usize,
+}
+
+/// The sizes a heap recycles at most, and the largest it recycles.
+const RECYCLE_SIZES: usize = 8;
+const RECYCLE_MAX_SIZE: u64 = 0x4000;
+
+/// Freed objects of one size held for reuse, oldest first: a ring of `cap` slots.
+struct Recycle {
+    size: u64,
+    slots: KVec<Option<mm::Node<HeapAllocatorInner, HeapAllocationInner>>>,
+    head: usize,
+    len: usize,
+}
+
+impl HeapAllocatorInner {
+    /// Holds a freed node for reuse, or gives it back if its size is not recycled or its ring
+    /// is full.
+    fn recycle_push(
+        &mut self,
+        node: mm::Node<HeapAllocatorInner, HeapAllocationInner>,
+    ) -> core::result::Result<(), mm::Node<HeapAllocatorInner, HeapAllocationInner>> {
+        let cap = self.recycle_cap;
+        let size = node.size();
+        if cap == 0 || size > RECYCLE_MAX_SIZE {
+            return Err(node);
+        }
+        let i = match self.recycle.iter().position(|r| r.size == size) {
+            Some(i) => i,
+            None => {
+                if self.recycle.len() >= RECYCLE_SIZES {
+                    return Err(node);
+                }
+                let mut slots = KVec::new();
+                if slots.reserve(cap, GFP_KERNEL).is_err()
+                    || self.recycle.reserve(1, GFP_KERNEL).is_err()
+                {
+                    return Err(node);
+                }
+                for _ in 0..cap {
+                    // Within the capacity just reserved.
+                    let _ = slots.push(None, GFP_KERNEL);
+                }
+                let _ = self.recycle.push(
+                    Recycle {
+                        size,
+                        slots,
+                        head: 0,
+                        len: 0,
+                    },
+                    GFP_KERNEL,
+                );
+                self.recycle.len() - 1
+            }
+        };
+        let r = &mut self.recycle[i];
+        if r.len == cap {
+            return Err(node);
+        }
+        r.slots[(r.head + r.len) % cap] = Some(node);
+        r.len += 1;
+        Ok(())
+    }
+
+    /// Takes the oldest freed node of `size` bytes at `align` once `recycle_keep` newer ones
+    /// wait behind it, as an allocation of `real_size` bytes.
+    fn recycle_pop(
+        &mut self,
+        size: u64,
+        align: u64,
+        real_size: usize,
+    ) -> Option<mm::Node<HeapAllocatorInner, HeapAllocationInner>> {
+        let (keep, cap) = (self.recycle_keep, self.recycle_cap);
+        let r = self.recycle.iter_mut().find(|r| r.size == size)?;
+        if r.len <= keep {
+            return None;
+        }
+        // A node placed at a smaller alignment stays for an allocation that fits it.
+        if align > 1 && r.slots[r.head].as_ref()?.start() % align != 0 {
+            return None;
+        }
+        let mut node = r.slots[r.head].take()?;
+        r.head = (r.head + 1) % cap;
+        r.len -= 1;
+        let old = core::mem::replace(&mut node.as_mut().inner_mut().real_size, real_size);
+        self.allocated = self.allocated - old + real_size;
+        Some(node)
+    }
+}
+
+/// A backing block of a heap, sorted by `start` in `backing_objects`.
+struct HeapBlock {
+    obj: crate::gem::ObjectRef,
+    /// Held for its drop, the unmap.
+    _mapping: mmu::KernelMapping,
+    start: u64,
+    /// The allocations in it, garbage included.
+    live: usize,
+    /// The epoch in which `live` last fell to 0.
+    empty_at: u64,
 }
 
 /// A heap allocator which uses the DRM MM range allocator to manage its objects.
 ///
-/// The heap is composed of a series of GEM objects. This implementation only ever grows the heap,
-/// never shrinks it.
+/// The heap is composed of a series of GEM objects. It grows by a block at its top; with CPU
+/// mappings, `shrink` gives empty blocks back: their address ranges merge with their dormant
+/// neighbours and with the top, and an allocation placed in a dormant range backs a block's worth
+/// of it again.
 pub(crate) struct HeapAllocator {
     dev: AsahiDevRef,
     range: Range<u64>,
@@ -713,6 +856,12 @@ pub(crate) struct HeapAllocator {
     mm: mm::Allocator<HeapAllocatorInner, HeapAllocationInner>,
     name: CString,
     garbage: Option<KVec<mm::Node<HeapAllocatorInner, HeapAllocationInner>>>,
+    /// The ranges of the blocks given back, sorted by start, each followed by a guard node.
+    dormant: KVec<(u64, usize)>,
+    /// The bytes of the blocks in `backing_objects`.
+    backed: usize,
+    /// `hold_garbage`'s bounds, (high, keep) objects.
+    hold: Option<(usize, usize)>,
 }
 
 impl HeapAllocator {
@@ -751,6 +900,10 @@ impl HeapAllocator {
                 None
             },
             total_garbage: 0,
+            epoch: 0,
+            recycle: KVec::new(),
+            recycle_keep: 0,
+            recycle_cap: 0,
         };
 
         let mm = mm::Allocator::new(range.start, range.range(), inner)?;
@@ -776,18 +929,62 @@ impl HeapAllocator {
             } else {
                 None
             },
+            dormant: KVec::new(),
+            backed: 0,
+            hold: None,
         })
     }
 
-    /// Add a new backing block of the given size to this heap.
-    ///
-    /// If CPU mapping is enabled, this also adds a guard node to the range allocator to ensure that
-    /// objects cannot straddle backing block boundaries, since we cannot easily create a contiguous
-    /// CPU VA mapping for them. This can create some fragmentation. If CPU mapping is disabled, we
-    /// skip the guard blocks, since the GPU view of the heap is always contiguous.
+    /// The unmapped range after each block with CPU mappings: no allocation straddles two
+    /// blocks, as their CPU mappings are not contiguous. Without CPU mappings the GPU view of the
+    /// heap is contiguous, and blocks need none.
+    fn guard(&self) -> usize {
+        if self.cpu_maps {
+            self.min_align.max(mmu::UAT_PGSZ)
+        } else {
+            0
+        }
+    }
+
+    /// Reserves the guard range at `start`.
+    fn reserve_guard(
+        &mut self,
+        start: u64,
+    ) -> Result<mm::Node<HeapAllocatorInner, HeapAllocationInner>> {
+        let guard = self.guard() as u64;
+        mod_dev_dbg!(
+            self.dev,
+            "HeapAllocator[{}]: guard node {:#x}:{:#x}\n",
+            &*self.name,
+            start,
+            guard
+        );
+        let inner = HeapAllocationInner {
+            dev: self.dev.clone(),
+            ptr: None,
+            real_size: 0,
+            counted: false,
+        };
+        self.mm
+            .reserve_node(inner, start, guard, 0)
+            .inspect_err(|e| {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "HeapAllocator[{}]: Failed to reserve guard node {:#x}:{:#x}: {:?}\n",
+                    &*self.name,
+                    start,
+                    guard,
+                    e
+                );
+            })
+    }
+
+    /// Adds a backing block of `size` bytes at the top of the heap, and its guard.
     #[inline(never)]
     fn add_block(&mut self, size: usize) -> Result {
-        let size_aligned = (size + mmu::UAT_PGSZ - 1) & !mmu::UAT_PGMSK;
+        let size_aligned = size.next_multiple_of(mmu::UAT_PGSZ);
+        let guard = self.guard() as u64;
+        let new_top = self.top + size_aligned as u64;
 
         mod_dev_dbg!(
             &self.dev,
@@ -797,97 +994,26 @@ impl HeapAllocator {
             size_aligned,
         );
 
-        if self.top.saturating_add(size_aligned as u64) > self.range.end {
+        if new_top + guard > self.range.end {
             dev_err!(
                 self.dev.as_ref(),
                 "HeapAllocator[{}]::add_block: Exhausted VA space\n",
                 &*self.name,
             );
+            return Err(ENOSPC);
         }
 
-        let mut obj = crate::gem::new_kernel_object_in(&self.dev, size_aligned, &self.vm)?;
-        if self.cpu_maps && debug_enabled(DebugFlags::FillAllocations) {
-            let obj_size = obj.size();
-            if let Ok(vmap) = obj.vmap() {
-                for off in 0..obj_size {
-                    vmap.try_write8(0xde, off)?;
-                }
-            }
+        self.guard_nodes.reserve(1, GFP_KERNEL)?;
+        let guard_node = if guard > 0 {
+            Some(self.reserve_guard(new_top)?)
+        } else {
+            None
+        };
+        self.back(self.top, size_aligned)?;
+        if let Some(n) = guard_node {
+            let _ = self.guard_nodes.push_within_capacity(n);
         }
-
-        let gpu_ptr = self.top;
-        let mapping = obj
-            .map_at(&self.vm, gpu_ptr, self.prot, self.cpu_maps)
-            .inspect_err(|err| {
-                dev_err!(
-                    self.dev.as_ref(),
-                    "HeapAllocator[{}]::add_block: Failed to map at {:#x} ({:?})\n",
-                    &*self.name,
-                    gpu_ptr,
-                    err
-                );
-            })?;
-
-        if self.cpu_maps {
-            // Create virtual mapping here ahead of time so that the vmap() in
-            // alloc_inner() does not take the the object's dma_resv lock while
-            // the mm lock is locked. mmu::Vm requires the opposite lock order.
-            obj.vmap()?;
-        }
-
-        self.mm
-            .with_inner(|inner| inner.backing_objects.reserve(1, GFP_KERNEL))?;
-
-        let mut new_top = self.top + size_aligned as u64;
-        if self.cpu_maps {
-            let guard = self.min_align.max(mmu::UAT_PGSZ);
-            mod_dev_dbg!(
-                self.dev,
-                "HeapAllocator[{}]::add_block: Adding guard node {:#x}:{:#x}\n",
-                &*self.name,
-                new_top,
-                guard
-            );
-
-            let inner = HeapAllocationInner {
-                dev: self.dev.clone(),
-                ptr: None,
-                real_size: 0,
-            };
-
-            let node = match self.mm.reserve_node(inner, new_top, guard as u64, 0) {
-                Ok(a) => a,
-                Err(a) => {
-                    dev_err!(
-                        self.dev.as_ref(),
-                        "HeapAllocator[{}]::add_block: Failed to reserve guard node {:#x}:{:#x}: {:?}\n",
-                        &*self.name,
-                        guard,
-                        new_top,
-                        a
-                    );
-                    return Err(EIO);
-                }
-            };
-
-            self.guard_nodes.push(node, GFP_KERNEL)?;
-
-            new_top += guard as u64;
-        }
-        mod_dev_dbg!(
-            &self.dev,
-            "HeapAllocator[{}]::add_block: top={:#x}\n",
-            &*self.name,
-            new_top
-        );
-
-        self.mm.with_inner(|inner| {
-            inner
-                .backing_objects
-                .push((obj, mapping, gpu_ptr), GFP_KERNEL)
-        })?;
-
-        self.top = new_top;
+        self.top = new_top + guard;
 
         cls_dev_dbg!(
             MemStats,
@@ -900,6 +1026,134 @@ impl HeapAllocator {
         Ok(())
     }
 
+    /// Backs `size` bytes at `start` with a new block.
+    fn back(&mut self, start: u64, size: usize) -> Result {
+        let mut obj = crate::gem::new_kernel_object_in(&self.dev, size, &self.vm)?;
+        if self.cpu_maps && debug_enabled(DebugFlags::FillAllocations) {
+            let obj_size = obj.size();
+            if let Ok(vmap) = obj.vmap() {
+                for off in 0..obj_size {
+                    vmap.try_write8(0xde, off)?;
+                }
+            }
+        }
+
+        let mapping = obj
+            .map_at(&self.vm, start, self.prot, self.cpu_maps)
+            .inspect_err(|err| {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "HeapAllocator[{}]: Failed to map a block at {:#x} ({:?})\n",
+                    &*self.name,
+                    start,
+                    err
+                );
+            })?;
+
+        if self.cpu_maps {
+            // Create virtual mapping here ahead of time so that the vmap() in
+            // alloc_inner() does not take the the object's dma_resv lock while
+            // the mm lock is locked. mmu::Vm requires the opposite lock order.
+            obj.vmap()?;
+        }
+
+        let block = HeapBlock {
+            obj,
+            _mapping: mapping,
+            start,
+            live: 0,
+            empty_at: 0,
+        };
+        self.mm.with_inner(|inner| -> Result {
+            let objs = &mut inner.backing_objects;
+            objs.reserve(1, GFP_KERNEL)?;
+            let i = objs.partition_point(|b| b.start < start);
+            objs.insert_within_capacity(i, block).map_err(|_| ENOMEM)
+        })?;
+        self.backed += size;
+        Ok(())
+    }
+
+    /// The dormant range `addr` lies in.
+    fn dormant_at(&self, addr: u64) -> Option<usize> {
+        let i = self
+            .dormant
+            .partition_point(|&(s, _)| s <= addr)
+            .checked_sub(1)?;
+        let (s, size) = self.dormant[i];
+        (addr < s + size as u64).then_some(i)
+    }
+
+    /// Backs the start of dormant range `i` for an allocation placed in it that ends at `end`: a
+    /// block of `block_size`, or up to `end`. The rest stays dormant past a new guard, unless it
+    /// is too small to hold a page.
+    fn carve(&mut self, i: usize, end: u64) -> Result {
+        let (start, size) = self.dormant[i];
+        let dend = start + size as u64;
+        let guard = self.guard() as u64;
+        let pg = mmu::UAT_PGSZ as u64;
+        let mut bend = (start + self.block_size as u64).max(end.next_multiple_of(pg));
+        if bend + guard + pg > dend {
+            bend = dend;
+        }
+        self.guard_nodes.reserve(1, GFP_KERNEL)?;
+        let sep = if bend < dend {
+            Some(self.reserve_guard(bend)?)
+        } else {
+            None
+        };
+        self.back(start, (bend - start) as usize)?;
+        match sep {
+            Some(n) => {
+                let _ = self.guard_nodes.push_within_capacity(n);
+                self.dormant[i] = (bend + guard, (dend - bend - guard) as usize);
+            }
+            None => {
+                let _ = self.dormant.remove(i);
+            }
+        }
+        Ok(())
+    }
+
+    /// Merges the dormant ranges next to each other (the guard between two goes) and gives the
+    /// highest back to the top when it ends there.
+    fn coalesce(&mut self) {
+        let guard = self.guard() as u64;
+        let guard_at = |g: &mut KVec<mm::Node<HeapAllocatorInner, HeapAllocationInner>>,
+                        at: u64| {
+            g.iter()
+                .position(|n| n.start() == at)
+                .map(|j| drop(g.swap_remove(j)))
+                .is_some()
+        };
+        let mut i = 0;
+        while i + 1 < self.dormant.len() {
+            let (s, size) = self.dormant[i];
+            let (s2, size2) = self.dormant[i + 1];
+            let end = s + size as u64;
+            if end + guard == s2 && guard_at(&mut self.guard_nodes, end) {
+                self.dormant[i] = (s, size + guard as usize + size2);
+                let _ = self.dormant.remove(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+        if let Some(&(s, size)) = self.dormant.last() {
+            let end = s + size as u64;
+            if end + guard == self.top && guard_at(&mut self.guard_nodes, end) {
+                let _ = self.dormant.pop();
+                self.top = s;
+                cls_dev_dbg!(
+                    MemStats,
+                    &self.dev,
+                    "{} Heap: top down to {} bytes\n",
+                    &*self.name,
+                    self.top - self.range.start
+                );
+            }
+        }
+    }
+
     /// Where `addr` lies in the heap: the backing block that holds it, or
     /// the one whose guard page does, with the offset past that block's end.
     pub(crate) fn locate(&self, addr: u64) -> Option<(u64, usize, Option<u64>)> {
@@ -910,8 +1164,8 @@ impl HeapAllocator {
         };
         self.mm.with_inner(|inner| {
             let objs = &inner.backing_objects;
-            let i = objs.partition_point(|obj| obj.2 <= addr).checked_sub(1)?;
-            let (start, size) = (objs[i].2, objs[i].0.size());
+            let i = objs.partition_point(|b| b.start <= addr).checked_sub(1)?;
+            let (start, size) = (objs[i].start, objs[i].obj.size());
             let end = start + size as u64;
             if addr < end {
                 Some((start, size, None))
@@ -928,9 +1182,9 @@ impl HeapAllocator {
         self.mm.with_inner(|inner| {
             inner
                 .backing_objects
-                .binary_search_by(|obj| {
-                    let start = obj.2;
-                    let end = obj.2 + obj.0.size() as u64;
+                .binary_search_by(|b| {
+                    let start = b.start;
+                    let end = b.start + b.obj.size() as u64;
                     if start > addr {
                         Ordering::Greater
                     } else if end <= addr {
@@ -943,12 +1197,58 @@ impl HeapAllocator {
         })
     }
 
+    /// Places an allocation of `size` bytes in a hole between `lo` and `hi`.
+    fn insert(
+        &mut self,
+        size: usize,
+        size_aligned: usize,
+        align: usize,
+        lo: u64,
+        hi: u64,
+    ) -> Result<mm::Node<HeapAllocatorInner, HeapAllocationInner>> {
+        let inner = HeapAllocationInner {
+            dev: self.dev.clone(),
+            ptr: None,
+            real_size: size,
+            counted: false,
+        };
+        self.mm.insert_node_in_range(
+            inner,
+            size_aligned as u64,
+            align as u64,
+            0,
+            lo,
+            hi,
+            mm::InsertMode::Best,
+        )
+    }
+
     fn alloc_inner(&mut self, size: usize, align: usize) -> Result<HeapAllocation> {
         if align != 0 && !align.is_power_of_two() {
             return Err(EINVAL);
         }
         let align = self.min_align.max(align);
         let size_aligned = (size + align - 1) & !(align - 1);
+
+        // A recycled node of the size first, under the lock that also counts the garbage.
+        let (recycled, n) = self.mm.with_inner(|inner| {
+            (
+                inner.recycle_pop(size_aligned as u64, align as u64, size),
+                inner.garbage.as_ref().map_or(0, |g| g.len()),
+            )
+        });
+
+        // Here rather than in a periodic pass, so the bound holds at any rate of frees, recycled
+        // allocations included.
+        if let Some((high, keep)) = self.hold {
+            if n > high {
+                self.collect_garbage(n - keep);
+            }
+        }
+
+        if let Some(node) = recycled {
+            return Ok(HeapAllocation(Some(node)));
+        }
 
         mod_dev_dbg!(
             self.dev.as_ref(),
@@ -958,48 +1258,37 @@ impl HeapAllocator {
             size_aligned,
         );
 
-        let inner = HeapAllocationInner {
-            dev: self.dev.clone(),
-            ptr: None,
-            real_size: size,
-        };
-
-        let mut node = match self.mm.insert_node_generic(
-            inner,
-            size_aligned as u64,
-            align as u64,
-            0,
-            mm::InsertMode::Best,
-        ) {
-            Ok(a) => a,
-            Err(a) => {
-                dev_err!(
-                    self.dev.as_ref(),
-                    "HeapAllocator[{}]::new: Failed to insert node of size {:#x} / align {:#x}: {:?}\n",
-                    &*self.name, size_aligned, align, a
-                );
-                return Err(a);
-            }
-        };
+        // A hole below the top first: in a block, or in a dormant range, which a block then backs
+        // again. Only then the top, short of the range's end by the guard the block there needs.
+        let guard = self.guard() as u64;
+        let (top, limit) = (self.top, self.range.end - guard);
+        let mut node = match self.insert(size, size_aligned, align, self.range.start, top) {
+            Err(ENOSPC) if top < limit => self.insert(size, size_aligned, align, top, limit),
+            r => r,
+        }
+        .inspect_err(|a| {
+            dev_err!(
+                self.dev.as_ref(),
+                "HeapAllocator[{}]::new: Failed to insert node of size {:#x} / align {:#x}: {:?}\n",
+                &*self.name,
+                size_aligned,
+                align,
+                a
+            );
+        })?;
 
         self.mm.with_inner(|inner| inner.allocated += size);
 
-        let mut new_object = false;
         let start = node.start();
         let end = start + node.size();
         if end > self.top {
-            if start > self.top {
-                dev_warn!(
-                    self.dev.as_ref(),
-                    "HeapAllocator[{}]::alloc: top={:#x}, start={:#x}\n",
-                    &*self.name,
-                    self.top,
-                    start
-                );
-            }
-            let block_size = self.block_size.max((end - self.top) as usize);
+            let block_size = self
+                .block_size
+                .max((end - self.top) as usize)
+                .min((limit - self.top) as usize);
             self.add_block(block_size)?;
-            new_object = true;
+        } else if let Some(i) = self.dormant_at(start) {
+            self.carve(i, end)?;
         }
         assert!(end <= self.top);
 
@@ -1010,28 +1299,25 @@ impl HeapAllocator {
                 &*self.name
             );
 
-            let idx = if new_object {
-                None
-            } else {
-                Some(match self.find_obj(start) {
-                    Ok(a) => a,
-                    Err(_) => {
-                        dev_warn!(
-                            self.dev.as_ref(),
-                            "HeapAllocator[{}]::alloc: Failed to find object at {:#x}\n",
-                            &*self.name,
-                            start
-                        );
-                        return Err(EIO);
-                    }
-                })
+            let idx = match self.find_obj(start) {
+                Ok(a) => a,
+                Err(_) => {
+                    dev_warn!(
+                        self.dev.as_ref(),
+                        "HeapAllocator[{}]::alloc: Failed to find object at {:#x}\n",
+                        &*self.name,
+                        start
+                    );
+                    return Err(EIO);
+                }
             };
             let (obj_start, obj_size, p) = self.mm.with_inner(|inner| -> Result<_> {
-                let idx = idx.unwrap_or(inner.backing_objects.len() - 1);
-                let obj = &mut inner.backing_objects[idx];
-                let p = obj.0.vmap()?.addr.cast::<u8>();
-                Ok((obj.2, obj.0.size(), p))
+                let block = &mut inner.backing_objects[idx];
+                let p = block.obj.vmap()?.addr.cast::<u8>();
+                block.live += 1;
+                Ok((block.start, block.obj.size(), p))
             })?;
+            node.as_mut().inner_mut().counted = true;
             assert!(obj_start <= start);
             assert!(obj_start + obj_size as u64 >= end);
             node.as_mut().inner_mut().ptr =
@@ -1094,10 +1380,25 @@ impl Allocator for HeapAllocator {
     }
 
     fn usage(&self) -> (usize, usize) {
+        (self.backed, self.mm.with_inner(|inner| inner.allocated))
+    }
+
+    fn va(&self) -> (usize, usize) {
         (
             (self.top - self.range.start) as usize,
-            self.mm.with_inner(|inner| inner.allocated),
+            self.dormant.iter().map(|&(_, size)| size).sum(),
         )
+    }
+
+    fn hold_garbage(&mut self, high: usize, keep: usize) {
+        self.hold = Some((high, keep.min(high)));
+    }
+
+    fn recycle(&mut self, keep: usize, cap: usize) {
+        self.mm.with_inner(|inner| {
+            inner.recycle_keep = keep;
+            inner.recycle_cap = if cap > keep { cap } else { 0 };
+        });
     }
 
     fn garbage_over(&self, bytes: usize) -> usize {
@@ -1143,6 +1444,73 @@ impl Allocator for HeapAllocator {
                 garbage.clear();
             }
         }
+    }
+
+    fn mark_flush(&mut self) -> u64 {
+        self.mm.with_inner(|inner| {
+            inner.epoch += 1;
+            inner.epoch
+        })
+    }
+
+    fn shrink(&mut self, flushed: u64, min: usize) {
+        // Without CPU mappings no guard node bounds a block, so an allocation could straddle a
+        // dormant range and a live block.
+        if !self.cpu_maps {
+            return;
+        }
+        let gone = |b: &HeapBlock| b.live == 0 && b.empty_at < flushed;
+        let bytes: usize = self.mm.with_inner(|inner| {
+            inner
+                .backing_objects
+                .iter()
+                .filter(|b| gone(b))
+                .map(|b| b.obj.size())
+                .sum()
+        });
+        if bytes == 0 || bytes < min {
+            return;
+        }
+        // Take the blocks out under the mm lock, then unmap and free them outside it (the lock
+        // order of add_block's vmap).
+        let mut freed = KVec::new();
+        let taken = self.mm.with_inner(|inner| -> Result {
+            let objs = &mut inner.backing_objects;
+            let n = objs.iter().filter(|b| gone(b)).count();
+            let mut kept = KVec::with_capacity(objs.len() - n, GFP_KERNEL)?;
+            freed.reserve(n, GFP_KERNEL)?;
+            self.dormant.reserve(n, GFP_KERNEL)?;
+            for b in objs.drain_all() {
+                let _ = if gone(&b) {
+                    freed.push_within_capacity(b)
+                } else {
+                    kept.push_within_capacity(b)
+                };
+            }
+            *objs = kept;
+            Ok(())
+        });
+        if taken.is_err() {
+            return;
+        }
+        let n = freed.len();
+        for b in freed.drain_all() {
+            let (start, size) = (b.start, b.obj.size());
+            // Unmapped before its range can be backed again.
+            drop(b);
+            let i = self.dormant.partition_point(|&(s, _)| s < start);
+            let _ = self.dormant.insert_within_capacity(i, (start, size));
+            self.backed -= size;
+        }
+        self.coalesce();
+        cls_dev_dbg!(
+            MemStats,
+            &self.dev,
+            "{} Heap: gave back {} blocks, {} bytes\n",
+            &*self.name,
+            n,
+            bytes
+        );
     }
 }
 
