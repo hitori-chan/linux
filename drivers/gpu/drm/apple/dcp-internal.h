@@ -112,6 +112,8 @@ struct dcp_panel {
 	int height_mm;
 	/// panel has a mini-LED backlight
 	bool has_mini_led;
+	/// panel calibrated to Display P3 (apple,color-gamut)
+	bool display_p3;
 };
 
 struct apple_dcp_hw_data {
@@ -316,6 +318,8 @@ int dcp_keep_awake(struct apple_dcp *dcp, bool hold);
 extern bool panel_srgb;
 extern bool yuv_bt1886;
 extern unsigned int hdr_sdr_white;
+/* The panel's peak in nits: the ADT's LmaxProduct, DCP's max_system_brightness */
+#define DCP_EDR_PEAK 1600
 
 struct dcp_set_block_dcp_req;
 bool dcp_prc_pending(struct apple_dcp *dcp);
