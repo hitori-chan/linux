@@ -72,7 +72,18 @@ static_assert(offsetof(struct dcp_swap_v27_3_0, flags2) == 0x48);
 static_assert(offsetof(struct dcp_swap_v27_3_0, swap_id) == 0xd8);
 static_assert(offsetof(struct dcp_swap_v27_3_0, swap_type) == 0x1bc);
 static_assert(offsetof(struct dcp_swap_v27_3_0, bl_update) == 0x3b4);
+static_assert(offsetof(struct dcp_swap_v27_3_0, bl_limit_update) == 0x3b9);
+static_assert(offsetof(struct dcp_swap_v27_3_0, edr_update) == 0x3ba);
+static_assert(offsetof(struct dcp_swap_v27_3_0, edr_headroom_update) == 0x3bc);
 static_assert(offsetof(struct dcp_swap_v27_3_0, brightness) == 0x3be);
+static_assert(offsetof(struct dcp_swap_v27_3_0, bl_limit) == 0x3d6);
+static_assert(offsetof(struct dcp_swap_v27_3_0, edr_factor) == 0x3de);
+static_assert(offsetof(struct dcp_swap_v27_3_0, edr_headroom) == 0x446);
+static_assert(offsetof(struct dcp_swap_v27_3_0, lux_update) == 0x472);
+static_assert(offsetof(struct dcp_swap_v27_3_0, ce_update) == 0x47a);
+static_assert(offsetof(struct dcp_swap_v27_3_0, ce_strength) == 0x47e);
+static_assert(offsetof(struct dcp_swap_v27_3_0, gcp_update) == 0x482);
+static_assert(offsetof(struct dcp_swap_v27_3_0, gcp_strength) == 0x48a);
 
 /* A457 after the record moves by 0x150 (rda t603xdcp_273 sub_1D663C) */
 static_assert(offsetof(struct dcp_swap_submit_req_v27_3_0, surf) == 0x830);
