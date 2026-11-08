@@ -88,7 +88,22 @@ struct DCP_FW_NAME(dcp_swap) {
 #elif DCP_FW_VER < DCP_FW_VERSION(27, 2, 0)
 	u8 unk_2e2[3];
 #else
-	u8 unk_358[6];
+	/*
+	 * 27.2 inserts the indicator's nits cap's flag here, so every flag
+	 * after A457 +0x357 moves by one: +0x359 is now BLNitsCap's, the EDR
+	 * factor's +0x35A, in 27.3 0x60 on (rda t603xdcp_273 sub_1C891C
+	 * 0x1C8E64: the TBL copies the flags to the swap's, then sub_227A28
+	 * 0x228034 sets runtime property 0x75 BLNitsCap from the swap's
+	 * +0x910, and the EDR factor; IOMobileFramebuffer 27.2's kern_SwapSetBrightnessLimit and kern_SwapSetDisplayEdr write
+	 * these same bytes). 14.x's offsets put F into BLNitsCap: a nits cap
+	 * of 1, held until the DCP restarts.
+	 */
+	u8 unk_358;		/* the indicator's nits cap is valid */
+	u8 bl_limit_update;	/* A457 +0x3B9: bl_limit is valid */
+	u8 edr_update;		/* A457 +0x3BA: edr_factor is valid */
+	u8 unk_35b;
+	u8 edr_headroom_update;	/* A457 +0x3BC: edr_headroom is valid */
+	u8 unk_35d;
 #endif
 #if DCP_FW_VER < DCP_FW_VERSION(27, 2, 0)
 #if DCP_FW_VER < DCP_FW_VERSION(14, 7 ,0)
@@ -101,15 +116,59 @@ struct DCP_FW_NAME(dcp_swap) {
 	u8 unk_2f3[0x2d];
 #else
 	/*
-	 * A457 +0x3BE (14.7's A407 +0x35C), a double: the brightness in nits
-	 * (the backlight table's entries are its bits 24-55, 0x40 above)
+	 * A457 +0x3BE (14.7's A407 +0x35C), a double: the brightness in nits,
+	 * with an EDR factor the peak (the backlight table's entries are its
+	 * bits 24-55, 0x40 above).
 	 */
 	u64 brightness;
+	/* A457 +0x3C6: the indicator's nits, +0x3CE its cap (new in 27.2) */
+	u8 unk_366[0x10];
+	/*
+	 * A457 +0x3D6, a double: BLNitsCap, the backlight's cap in nits,
+	 * which the DCP keeps until another one comes (rda t603xdcp_273
+	 * sub_2CB99C, sub_2239D0, the cap at the controller's +0x28, read by
+	 * sub_18B854). The driver sends none: it starts at the panel's
+	 * maximum (0x2BFCCC).
+	 */
+	u64 bl_limit;
+	/*
+	 * A457 +0x3DE (14.7's A407 +0x374), a double: the EDR factor F = 1 / H
+	 * for a headroom H over the SDR level, which DCP puts at the brightness
+	 * times F; it scales each layer by F / (unk_num / unk_denom), 0 / 0 as 1
+	 * (rda t603xdcp_1483 0x18A2D4). 0 gives no light.
+	 */
+	u64 edr_factor;
+	u8 unk_386[0x60];
+	/*
+	 * A457 +0x446, a double: the headroom in use, H with EDR content
+	 * and 1.0 without (QuartzCore's swap_display_headroom_used); the
+	 * DCP turns the PCC2D's 0x14C708 on when it is not 1.0 (sub_29A7B8).
+	 */
+	u64 edr_headroom;
+	u8 unk_3ee[0x24];
+	/*
+	 * A457 +0x472/+0x476 the ambient lux (float), +0x47A/+0x47E the
+	 * contrast enhancer's strength (float), +0x482/+0x48A the gamma
+	 * contrast preservation's (double): IOMobileFramebuffer 27.2's
+	 * kern_SwapSetAmbientLux, kern_SwapSetCEStrength and
+	 * kern_SwapSetGCPStrength at the user struct's A457 + 0x18; the DCP
+	 * hands GCP's to runtime property 0xB2, GCPStrength (a nonzero one
+	 * turns its GCPHandler on, rda t603xdcp_273 sub_1B3664)
+	 */
+	u8 lux_update;
+	u8 unk_413[3];
+	__le32 lux;
+	u8 ce_update;
+	u8 unk_41b[3];
+	__le32 ce_strength;
+	u8 gcp_update;
+	u8 unk_423[7];
+	u64 gcp_strength;
 	/* 0x533 on is new; all zero, as the driver sets none of them */
 #if DCP_FW_VER < DCP_FW_VERSION(27, 3, 0)
-	u8 unk_366[0x37a];
+	u8 unk_432[0x2ae];
 #else
-	u8 unk_366[0x37a + 0xf0];
+	u8 unk_432[0x2ae + 0xf0];
 #endif
 #endif
 #if DCP_FW_VER >= DCP_FW_VERSION(13, 2, 0) && DCP_FW_VER < DCP_FW_VERSION(27, 2, 0)

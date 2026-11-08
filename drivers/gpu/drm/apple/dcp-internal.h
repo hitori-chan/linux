@@ -92,6 +92,14 @@ struct dcp_brightness {
 	int nits;
 	int scale;
 	bool update;
+	/* the headroom H last sent, 16.16 (its EDR factor is 1 / H); 0: SDR */
+	u32 edr;
+	/* the headroom in use last sent, 16.16; 0: none sent */
+	u32 edr_used;
+	/* the GCP strength last sent, a float's bits; 0: none */
+	u32 gcp;
+	/* the contrast enhancer's strength sent */
+	bool ce;
 };
 
 struct audiosrv_data;
@@ -290,6 +298,7 @@ bool dcp_has_panel(struct apple_dcp *dcp);
 int dcp_keep_awake(struct apple_dcp *dcp, bool hold);
 
 extern bool panel_srgb;
+extern unsigned int hdr_sdr_white;
 
 struct dcp_set_block_dcp_req;
 bool dcp_prc_pending(struct apple_dcp *dcp);
