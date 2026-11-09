@@ -10,6 +10,14 @@ apple-sep-sensor-y = sensor.o
 obj-$(CONFIG_APPLE_SEP) += apple-sep-disk.o
 apple-sep-disk-y = disk.o
 
+# the FIDO2 authenticator's HID device and ciphers (sep/fido.rs)
+obj-$(CONFIG_APPLE_SEP) += apple-sep-fido.o
+apple-sep-fido-y = fido.o
+
 # the SEP's entropy as a hwrng
 obj-$(CONFIG_APPLE_SEP) += apple-sep-rng.o
 apple-sep-rng-y = rng.o
+
+# the FIDO2 authenticator's resident credentials on the disk (sep/rk.rs)
+obj-$(CONFIG_APPLE_SEP) += apple-sep-store.o
+apple-sep-store-y = store.o
