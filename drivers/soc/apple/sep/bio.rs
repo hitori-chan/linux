@@ -23,7 +23,7 @@ use kernel::{
     uaccess::{UserPtr, UserSlice},
 };
 
-const VERSION: u32 = 4;
+const VERSION: u32 = 5;
 const STATE_READY: u32 = 1;
 const STATE_OPS: u32 = 2;
 const STATE_UNLOCKED: u32 = 4;
@@ -45,6 +45,7 @@ const R_NO_MATCH: u32 = 6;
 const R_CANCELLED: u32 = 7;
 const R_FAILED: u32 = 8;
 const R_LOCKED_OUT: u32 = 9;
+const R_TOUCH: u32 = 10;
 
 const INFO_LEN: usize = 32;
 const BLOB_LEN: usize = 24;
@@ -71,6 +72,8 @@ const UNLOCK: u32 = _IOWR::<[u8; UNLOCK_LEN]>(IOC, 0x0a);
 const DELETE: u32 = _IOW::<[u8; DELETE_LEN]>(IOC, 0x0c);
 const DELETE_LEN: usize = proto::REMOVE_TEMPLATE_LEN;
 const WAIT: u32 = _IOW::<[u8; 4]>(IOC, 0x0b);
+const REARM: u32 = _IOW::<[u8; 4]>(IOC, 0x0d);
+const PRESENCE: u32 = _IOWR::<[u8; CAPTURE_LEN]>(IOC, 0x0e);
 
 fn le32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]])
@@ -194,6 +197,8 @@ impl MiscDevice for Bio {
             UNLOCK => unlock(&data, user),
             WAIT => wait(&data, user),
             DELETE => delete(&data, user),
+            REARM => rearm(&data, user),
+            PRESENCE => presence_op(&data, user),
             CANCEL => {
                 data.bio_cancel.store(true, Relaxed);
                 Ok(0)
@@ -455,6 +460,69 @@ fn unlock(data: &SepData, user: UserPtr) -> Result<isize> {
     Ok(0)
 }
 
+/// PRESENCE: capture's struct, timeout_ms in, result out: one touch and its lift (presence), the image zeroed and
+/// never sent to the SEP; CANCEL stops it.
+fn presence_op(data: &SepData, user: UserPtr) -> Result<isize> {
+    let (mut r, mut w) = UserSlice::new(user, CAPTURE_LEN).reader_writer();
+    let mut b = [0u8; CAPTURE_LEN];
+    r.read_slice(&mut b)?;
+    let window = le32(&b, 0);
+    if window == 0 || window > crate::CAPTURE_MS {
+        return Err(EINVAL);
+    }
+    {
+        let st = data.bio_op.lock();
+        if !ops_open(data) {
+            return Err(EAGAIN);
+        }
+        if st.op.is_some() || st.save.is_some() {
+            return Err(EBUSY);
+        }
+    }
+    let result = match presence(data, window, &mut || !data.bio_cancel.load(Relaxed)) {
+        Presence::Touch => R_TOUCH,
+        Presence::Timeout => R_NO_FINGER,
+        Presence::Cancelled => R_CANCELLED,
+        Presence::Failed => R_FAILED,
+    };
+    b[4..].fill(0);
+    put32(&mut b, 4, result);
+    w.write_slice(&b)?;
+    Ok(0)
+}
+
+/// REARM: {u32 uid}, UNLOCK's user, once the host accepted the user's password: the session's unlock sent again
+/// (SepData::rearm), as macOS's lock screen sends it, which clears the SEP's lockout of the user's matches; then a
+/// save of the lockout record alone is open.
+fn rearm(data: &SepData, user: UserPtr) -> Result<isize> {
+    let mut b = [0u8; 4];
+    UserSlice::new(user, 4).reader().read_slice(&mut b)?;
+    let uid = le32(&b, 0);
+    let mut st = data.bio_op.lock();
+    if data.identity.as_ref().map(|id| id.uid) != Some(uid) {
+        return Err(EINVAL);
+    }
+    if st.op.is_some() || st.save.is_some() {
+        return Err(EBUSY);
+    }
+    data.rearm().map_err(|why| {
+        dev_err!(data.dev, "[sep2] bio: REARM for uid {}: {}\n", uid, why);
+        EIO
+    })?;
+    // the lockout record as the SEP now holds it, for userspace to keep (SAVE_NEXT, SAVE_CONFIRM), as biometrickitd
+    // saves it when the lock state shows the password validated: the kept one would restore the lockout at the
+    // next boot's load
+    st.save = Some(Save {
+        uid,
+        acm: None,
+        lockout: true,
+        order: KVec::new(),
+        next: 0,
+        handed: None,
+    });
+    Ok(0)
+}
+
 /// ENROL and MATCH, for the identity file's user only (the credential is its session's): the sensor brought up again
 /// as resetSensorAndLoadPatch runs it after the calibration (mesa_pass), then for an enrolment its contexts
 /// (enrol_contexts), the credential (cred_open) and BEGIN_ENROL; for a match the user's component active (0x6b) and no
@@ -566,6 +634,8 @@ struct Outcome {
     status: u32,
     uid: u32,
     uuid: [u8; 16],
+    /// 0x09's flags at 0x14 (a match): proto::MATCH_CREDENTIAL_ADDED.
+    flags: u32,
 }
 
 /// CAPTURE: one touch for the open operation, blocking up to its window for the finger.
@@ -612,7 +682,7 @@ fn touch(data: &SepData, op: &mut Op, window: u32) -> Result<Outcome> {
         return Ok(o);
     }
     if core::mem::take(&mut op.lift) {
-        match data.wait_lift(window) {
+        match data.wait_lift(window, &mut || true) {
             Ok(()) => {}
             Err(crate::CAPTURE_CANCELLED) => {
                 op.ended = true;
@@ -710,11 +780,20 @@ fn locked_out(data: &SepData, uid: u32) -> bool {
 /// A match's image as stage 14's run_match relays it: 0x23, 0x06 with the match's flags and user, 0x65, 0x07; 0x09
 /// for an image usable for a match; 0x22 after. Whether the result ends the match.
 fn match_relay(data: &SepData, op: &Op, i: u32, img: &[u8], ticks: u64, o: &mut Outcome) -> bool {
-    let init = proto::image_init_match(0, ticks, op.flags, op.uid);
-    let a = match data.relay_head(img, &init) {
+    // a match for a credential (verify with an ACM context): the context on every image
+    let head = match op.acm {
+        Some(acm) => data.relay_head(img, &proto::image_init_match_cred(0, ticks, op.uid, &acm)),
+        None => data.relay_head(img, &proto::image_init_match(0, ticks, op.flags, op.uid)),
+    };
+    let a = match head {
         Ok(a) => a,
         Err(why) => {
-            dev_err!(data.dev, "[sep2] bio: the match's image {} failed: {}\n", i, why);
+            dev_err!(
+                data.dev,
+                "[sep2] bio: the match's image {} failed: {}\n",
+                i,
+                why
+            );
             o.result = R_FAILED;
             return true;
         }
@@ -735,10 +814,15 @@ fn match_relay(data: &SepData, op: &Op, i: u32, img: &[u8], ticks: u64, o: &mut 
     } else {
         match data.sbio_query(proto::SBIO_MATCH_RESULT, &[], false) {
             Some(r) if r.status == 0 => match proto::parse_match(&r.data) {
-                Some(m) if m.user == u32::MAX => o.result = R_NO_MATCH,
+                Some(m) if m.user == u32::MAX => {
+                    o.result = R_NO_MATCH;
+                    data.uv_misses.store(data.uv_misses.load(Relaxed).saturating_add(1), Relaxed);
+                }
                 Some(m) => {
-                    vinfo!(data.dev, "[sep2] bio: match image {}: 0x09 names user {}\n", i, m.user as i32);
+                    data.uv_misses.store(0, Relaxed);
+                    vinfo!(data.dev, "[sep2] bio: match image {}: 0x09 names user {}, flags {:#x}\n", i, m.user as i32, m.retry);
                     o.result = R_MATCHED;
+                    o.flags = m.retry;
                     o.uid = m.user;
                     o.uuid = m.uuid;
                     ended = true;
@@ -780,6 +864,308 @@ fn match_relay(data: &SepData, op: &Op, i: u32, img: &[u8], ticks: u64, o: &mut 
         ended = true;
     }
     ended
+}
+
+/// User presence for the FIDO2 authenticator (fido.rs): one touch on the sensor within `window` ms, then its lift
+/// within another `window` (SepData::wait_lift), so one touch held on answers one request. The sensor is brought up as
+/// for an operation (mesa_pass) and its capture armed; the image is read and zeroed, never relayed to the SEP; then
+/// the sensor idles and goes off. The capture goes on in slices of PRESENCE_SLICE_MS, `tick` called
+/// after each (the host's keepalive); it returns false to stop (the host cancelled). Failed with an operation or a
+/// save open, the service not ready or the sensor's error.
+pub(crate) fn presence(data: &SepData, window: u32, tick: &mut dyn FnMut() -> bool) -> Presence {
+    let st = data.bio_op.lock();
+    if !ops_open(data) || st.op.is_some() || st.save.is_some() {
+        return Presence::Failed;
+    }
+    data.bio_cancel.store(false, Relaxed);
+    data.capture_armed.store(false, Relaxed);
+    if !data.mesa_pass(true) {
+        let _ = mesa::power(false);
+        return Presence::Failed;
+    }
+    let mut got = Presence::Failed;
+    if mesa::capture_arm(true).is_ok() {
+        let mut waited = 0u32;
+        loop {
+            let w = PRESENCE_SLICE_MS.min(window - waited);
+            match data.capture_image(w) {
+                Ok((mut img, _, at)) => {
+                    img.iter_mut().for_each(|b| *b = 0);
+                    // A touch counts once it ends: a finger held on answers no second request.
+                    got = match data.wait_lift(window, tick) {
+                        Ok(()) => Presence::Touch,
+                        Err(why) if why == crate::CAPTURE_CANCELLED => Presence::Cancelled,
+                        Err(why) if why == crate::CAPTURE_NO_IMAGE => Presence::Timeout,
+                        Err(why) => {
+                            dev_info!(
+                                data.dev,
+                                "[sep2] bio: the presence's lift failed: {}\n",
+                                why
+                            );
+                            Presence::Failed
+                        }
+                    };
+                    dev_info!(data.dev, "[sep2] bio: a touch for presence at {} ms, {}\n", waited + at,
+                              if matches!(got, Presence::Touch) { "lifted" } else { "not lifted" });
+                    break;
+                }
+                Err(why) if why == crate::CAPTURE_NO_IMAGE && waited + w < window => {
+                    waited += w;
+                    if !tick() {
+                        dev_info!(
+                            data.dev,
+                            "[sep2] bio: presence cancelled by the host at {} ms\n",
+                            waited
+                        );
+                        got = Presence::Cancelled;
+                        break;
+                    }
+                }
+                Err(why) if why == crate::CAPTURE_NO_IMAGE => {
+                    dev_info!(
+                        data.dev,
+                        "[sep2] bio: no touch for presence in {} ms\n",
+                        window
+                    );
+                    got = Presence::Timeout;
+                    break;
+                }
+                Err(why) => {
+                    dev_info!(data.dev, "[sep2] bio: no touch for presence: {}\n", why);
+                    break;
+                }
+            }
+        }
+    }
+    data.sensor_idle("the presence check's end");
+    let _ = mesa::capture_arm(false);
+    let _ = mesa::power(false);
+    drop(st);
+    got
+}
+
+/// User verification for the FIDO2 authenticator (fido.rs): a match of the session's user, run by the driver as MATCH
+/// and its CAPTUREs run it for userspace (match_relay), within `window` ms, `tick` called after each slice as in
+/// presence(). A finger the SEP does not name may try again, VERIFY_TRIES in all; an image the SEP does not use for a
+/// match counts as none. A match counts once the finger lifts. Unavailable with no identity this boot or the user's
+/// component not loaded (libfprint's first use loads it); Failed with an operation or a save open. The lockout
+/// record it changes is saved at userspace's next visit (`lockout_dirty`, SAVE_NEXT).
+/// `bound`: the match is made for a credential (MATCH_CREDENTIAL_SET) in a new ACM context, which Matched hands to
+/// the caller (SepData::uv_end deletes it): the SEP's key store takes it for a key whose ACL asks for the user's
+/// biometry. Any other outcome deletes the context.
+pub(crate) fn verify(data: &SepData, window: u32, tick: &mut dyn FnMut() -> bool, bound: bool) -> Verify {
+    let Some(uid) = data.identity.as_ref().map(|id| id.uid) else {
+        return Verify::Unavailable;
+    };
+    let st = data.bio_op.lock();
+    if !ops_open(data) || st.op.is_some() || st.save.is_some() {
+        return Verify::Failed;
+    }
+    if locked_out(data, uid) {
+        return Verify::LockedOut;
+    }
+    data.bio_cancel.store(false, Relaxed);
+    data.capture_armed.store(false, Relaxed);
+    if !data.mesa_pass(true) {
+        let _ = mesa::power(false);
+        return Verify::Failed;
+    }
+    let acm = if bound {
+        match data.uv_context() {
+            Ok(acm) => Some(acm),
+            Err(why) => {
+                dev_info!(
+                    data.dev,
+                    "[sep2] bio: no ACM context for user verification: {}\n",
+                    why
+                );
+                let _ = mesa::power(false);
+                return Verify::Failed;
+            }
+        }
+    } else {
+        None
+    };
+    let flags = if bound {
+        proto::MATCH_CREDENTIAL_SET
+    } else {
+        MATCH_FLAGS
+    };
+    let mut op = Op {
+        kind: Kind::Match,
+        uid,
+        flags,
+        acm,
+        touches: 0,
+        lift: false,
+        ended: false,
+        complete: false,
+    };
+    let mut got = match prepare(data, Kind::Match, uid) {
+        Ok(_) => None,
+        Err((_, why)) => {
+            dev_info!(
+                data.dev,
+                "[sep2] bio: no match for user verification: {}\n",
+                why
+            );
+            let unloaded = data.components("for user verification").is_some_and(|c| {
+                !c.iter()
+                    .any(|&(w, st)| w == uid as i32 && st & proto::COMPONENT_ACTIVE != 0)
+            });
+            Some(if unloaded {
+                Verify::Unavailable
+            } else {
+                Verify::Failed
+            })
+        }
+    };
+    let (mut waited, mut tries) = (0u32, 0u32);
+    while got.is_none() {
+        let w = PRESENCE_SLICE_MS.min(window - waited);
+        match data.capture_image(w) {
+            Ok((mut img, n, at)) => {
+                let ticks = mesa::ticks();
+                let mut o = Outcome::default();
+                data.image_check_log(&img, n, at, op.touches == 0);
+                let _ = match_relay(data, &op, op.touches, &img, ticks, &mut o);
+                op.touches += 1;
+                img.fill(0);
+                drop(img);
+                let mut named = o.result == R_MATCHED && o.uid == uid;
+                if named && bound && o.flags & proto::MATCH_CREDENTIAL_ADDED == 0 {
+                    dev_info!(data.dev, "[sep2] bio: user verification: the SEP named the user but added no credential (0x09's flags {:#x})\n", o.flags);
+                    named = false;
+                    o.result = R_FAILED;
+                }
+                let again = match o.result {
+                    R_MATCHED if named => false,
+                    R_RETRY => true,
+                    R_MATCHED | R_NO_MATCH => {
+                        tries += 1;
+                        if locked_out(data, uid) {
+                            got = Some(Verify::LockedOut);
+                        } else if tries >= VERIFY_TRIES {
+                            got = Some(Verify::NoMatch);
+                        }
+                        got.is_none()
+                    }
+                    _ => {
+                        got = Some(Verify::Failed);
+                        false
+                    }
+                };
+                dev_info!(
+                    data.dev,
+                    "[sep2] bio: user verification: touch {} at {} ms: result {}{}\n",
+                    op.touches,
+                    waited + at,
+                    o.result,
+                    if named { ", the session's user" } else { "" }
+                );
+                if named || again {
+                    match data.wait_lift(window, &mut *tick) {
+                        Ok(()) if named => got = Some(Verify::Matched(acm)),
+                        Ok(()) => {}
+                        Err(why) if why == crate::CAPTURE_CANCELLED => got = Some(Verify::Cancelled),
+                        Err(why) if why == crate::CAPTURE_NO_IMAGE => got = Some(Verify::Timeout),
+                        Err(why) => {
+                            dev_info!(
+                                data.dev,
+                                "[sep2] bio: user verification's lift failed: {}\n",
+                                why
+                            );
+                            got = Some(Verify::Failed);
+                        }
+                    }
+                }
+            }
+            Err(why) if why == crate::CAPTURE_NO_IMAGE && waited + w < window => {
+                waited += w;
+                if !tick() {
+                    got = Some(Verify::Cancelled);
+                }
+            }
+            Err(why) if why == crate::CAPTURE_NO_IMAGE => got = Some(Verify::Timeout),
+            Err(why) if why == crate::CAPTURE_CANCELLED => got = Some(Verify::Cancelled),
+            Err(why) => {
+                dev_info!(
+                    data.dev,
+                    "[sep2] bio: no touch for user verification: {}\n",
+                    why
+                );
+                got = Some(Verify::Failed);
+            }
+        }
+    }
+    stop(data, &op);
+    if op.touches > 0 {
+        data.lockout_dirty.store(true, Relaxed);
+    }
+    let got = got.unwrap_or(Verify::Failed);
+    if let (Some(acm), false) = (acm, matches!(got, Verify::Matched(_))) {
+        data.uv_end(&acm);
+    }
+    drop(st);
+    got
+}
+
+/// Whether verify() could run now: an identity this boot, operations open and the user not locked out. The user's
+/// component is checked by verify() itself (a request to the SEP).
+pub(crate) fn verify_ready(data: &SepData) -> bool {
+    data.identity.as_ref().is_some() && ops_open(data)
+}
+
+/// The fingers verify() takes before it answers NoMatch: under the SEP's five to its lockout.
+const VERIFY_TRIES: u32 = 3;
+
+/// The fingers the SEP does not name in a row before it locks the user's matches out.
+const LOCKOUT_MISSES: u32 = 5;
+
+/// How many more fingers the SEP would take before its lockout, as far as the driver saw: LOCKOUT_MISSES less the
+/// ones not named since the last one named or the session's last unlock; 0 once the SEP says locked out. The SEP
+/// keeps the count itself and does not tell it: the misses of an earlier boot are in its record, not here, so at
+/// least 1 while it is not locked out.
+pub(crate) fn uv_retries(data: &SepData) -> u32 {
+    let Some(uid) = data.identity.as_ref().map(|id| id.uid) else {
+        return 0;
+    };
+    if data.lock_state(uid).is_some_and(|l| l & (proto::LOCK_BIO | proto::LOCK_PASSCODE) != 0) {
+        return 0;
+    }
+    LOCKOUT_MISSES
+        .saturating_sub(data.uv_misses.load(Relaxed))
+        .max(1)
+}
+
+/// verify()'s outcome.
+pub(crate) enum Verify {
+    /// The SEP named the session's user, and the finger lifted; a bound verification's ACM context, which now holds
+    /// the match's credential.
+    Matched(Option<[u8; proto::ACM_HANDLE_LEN]>),
+    /// VERIFY_TRIES fingers the SEP did not name.
+    NoMatch,
+    /// The SEP reports the user's matches locked out.
+    LockedOut,
+    /// No identity this boot, or the user's component is not loaded.
+    Unavailable,
+    Timeout,
+    Cancelled,
+    Failed,
+}
+
+/// presence()'s capture slice: CTAPHID's keepalive comes at least every 100 ms.
+const PRESENCE_SLICE_MS: u32 = 100;
+
+/// presence()'s outcome.
+pub(crate) enum Presence {
+    /// A touch, then its lift.
+    Touch,
+    /// No touch within the window, or no lift within the next.
+    Timeout,
+    /// `tick` asked to stop.
+    Cancelled,
+    Failed,
 }
 
 /// The touches' end: an incomplete enrolment cancelled (0x05, commandCancel in mode 3), the sensor idle, its capture
@@ -852,6 +1238,12 @@ fn save_next(data: &SepData, user: UserPtr) -> Result<isize> {
     let mut st = data.bio_op.lock();
     if !ops_open(data) {
         return Err(EAGAIN);
+    }
+    if st.save.is_none() && st.op.is_none() && data.lockout_dirty.load(Relaxed) {
+        // a match the driver ran for the authenticator (verify) changed the lockout record: its save
+        let uid = data.identity.as_ref().map(|id| id.uid).ok_or(ENODATA)?;
+        data.lockout_dirty.store(false, Relaxed);
+        st.save = Some(Save { uid, acm: None, lockout: true, order: KVec::new(), next: 0, handed: None });
     }
     let s = st.save.as_mut().ok_or(ENODATA)?;
     let (kind, who, rec) = match s.order.get(s.next) {
@@ -1033,6 +1425,10 @@ fn abandon(data: &SepData, st: &mut OpState) {
     if let Some(s) = st.save.take() {
         if let Some(acm) = s.acm {
             cred = Some((acm, s.uid));
+        }
+        // the lockout record not kept: the next visit's SAVE_NEXT offers it again
+        if s.lockout {
+            data.lockout_dirty.store(true, Relaxed);
         }
     }
     if let (Some((acm, uid)), true) = (cred, ready(data)) {
