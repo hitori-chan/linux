@@ -108,7 +108,8 @@
 //! gigalocker is open. A root or locker write is refused at every stage (logged, never serviced, never answered),
 //! and so is a locker delete that finds its record; one that finds none is answered from stage 5. At stage 6 also
 //! sks's size and address ops and the key store's three start-up requests, at stage 7 the identity's eight commands, at stage 8 scrd's and sbio's enables, stage 8's
-//! SBIO queries and scrd's INITIALIZE, at stage 12 the enrolment's ops, at stage 13 the save's. The module has no APFS
+//! SBIO queries and scrd's INITIALIZE, at stage 12 the enrolment's ops, at stage 13 the save's; with the FIDO2
+//! authenticator on (`apple_sep.fido`, stage 17), the key store's kc_wrap, kc_unwrap and perform_operation. The module has no APFS
 //! code; its block-device access is disk.c's (stage 13), its sensor access sensor.c's; it sends no boot, reset or
 //! power message.
 
@@ -134,9 +135,11 @@ mod apfs;
 mod bio;
 mod ctl;
 mod disk;
+mod fido;
+mod inbox;
 mod mesa;
 mod proto;
-mod inbox;
+mod rk;
 mod shmem;
 mod sks;
 mod xarm;
@@ -808,8 +811,14 @@ fn write_through(
     }
     let w = store.write(k, data);
     match w {
-        xart::Write::Done { slot: s, old: o, .. } if s == slot && o == old => {}
-        _ => return Err("the copy's write went elsewhere than its plan: nothing written to the disk"),
+        xart::Write::Done {
+            slot: s, old: o, ..
+        } if s == slot && o == old => {}
+        _ => {
+            return Err(
+                "the copy's write went elsewhere than its plan: nothing written to the disk",
+            )
+        }
     }
     disk::write(ext, at, store.bytes(at, xart::SLOT))?;
     if let Some(o) = old {
@@ -1234,6 +1243,17 @@ type BagFile = Pin<KBox<debugfs::File<Mutex<KVec<u8>>>>>;
 type SaveFile = Pin<KBox<debugfs::File<Mutex<KVVec<u8>>>>>;
 type AckFile = Pin<KBox<debugfs::File<Atomic<u64>>>>;
 
+/// fido_work's requests, decided under SepData's `fido_req` with the channel in flight (`fido_busy`).
+#[derive(Default)]
+struct FidoReq {
+    /// The request fido_work runs next.
+    run: Option<(u32, KVec<u8>)>,
+    /// The request in flight lost its client: hidraw's last reader closed while it ran, and it was cancelled.
+    orphan: bool,
+    /// The next client's request, while the orphan winds down: run once it ends, in place of a busy answer.
+    parked: Option<(u32, KVec<u8>)>,
+}
+
 #[pin_data]
 struct SepData {
     dev: ARef<device::Device>,
@@ -1292,10 +1312,36 @@ struct SepData {
     /// Stage 15: one operation at a time, and what it left open (an enrolment or a match, a save).
     #[pin]
     bio_op: Mutex<bio::OpState>,
+    /// One key store request at a time (sks_call), whoever sends it: the bring-up, bio.rs, the authenticator.
+    #[pin]
+    sks_serial: Mutex<()>,
+    /// `apple_sep.fido`: the authenticator's CTAP2 state (fido.rs), held by the request in flight; its CTAPHID state,
+    /// held by the host's writer for one packet; its HID device (fido.c), sent to under `fido_tx`; and the handle its
+    /// keys use: the kept bag's from the bring-up, else the user's session's from the identity's unlock.
+    #[pin]
+    fido: Mutex<Option<fido::Auth>>,
+    #[pin]
+    fido_hid: Mutex<Option<fido::Hid>>,
+    #[pin]
+    fido_tx: Mutex<()>,
+    fido_dev: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
     /// rng.c's hwrng, from the bring-up's end to remove().
     rng_dev: core::sync::atomic::AtomicPtr<core::ffi::c_void>,
+    fido_handle: core::sync::atomic::AtomicI32,
+    /// The requests fido_work runs (FidoReq), the channel of the one in flight (0: none; written under `fido_req`)
+    /// and whether the host cancelled it.
+    #[pin]
+    fido_req: Mutex<FidoReq>,
+    fido_busy: core::sync::atomic::AtomicU32,
+    fido_cancel: core::sync::atomic::AtomicBool,
     /// Stage 15: a cancel asked for the operation in flight (bio.rs), checked by the capture's wait.
     bio_cancel: Atomic<bool>,
+    /// A match the driver ran itself (bio::verify) left the SEP a newer lockout record than userspace keeps: SAVE_NEXT
+    /// opens its save. Read and written under `bio_op`.
+    lockout_dirty: Atomic<bool>,
+    /// The fingers the SEP did not name since it last named one or the session was unlocked again: what the driver
+    /// knows of the SEP's own count to its lockout (bio::uv_retries).
+    uv_misses: Atomic<u32>,
     /// The last capture window ended with no finger and the sensor still armed: the next capture goes on from it.
     capture_armed: Atomic<bool>,
     /// Stage 15: `/dev/apple-sep-bio`, from probe until remove().
@@ -1306,11 +1352,14 @@ struct SepData {
     rx_work: Work<SepData, 0>,
     #[pin]
     bringup_work: Work<SepData, 1>,
+    #[pin]
+    fido_work: Work<SepData, 2>,
 }
 
 impl_has_work! {
     impl HasWork<Self, 0> for SepData { self.rx_work }
     impl HasWork<Self, 1> for SepData { self.bringup_work }
+    impl HasWork<Self, 2> for SepData { self.fido_work }
 }
 
 // SAFETY: every field is synchronised (the mutexes, the atomics, the inbox's atomic slots) or
@@ -1522,12 +1571,24 @@ impl SepData {
                 bio_ready: Atomic::new(false),
                 bio_stopped: Atomic::new(false),
                 bio_op <- new_mutex!(bio::OpState::default()),
+                sks_serial <- new_mutex!(()),
+                fido <- new_mutex!(None),
+                fido_hid <- new_mutex!(None),
+                fido_tx <- new_mutex!(()),
+                fido_dev: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
                 rng_dev: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+                fido_handle: core::sync::atomic::AtomicI32::new(0),
+                fido_req <- new_mutex!(FidoReq::default()),
+                fido_busy: core::sync::atomic::AtomicU32::new(0),
+                fido_cancel: core::sync::atomic::AtomicBool::new(false),
                 bio_cancel: Atomic::new(false),
+                lockout_dirty: Atomic::new(false),
+                uv_misses: Atomic::new(0),
                 capture_armed: Atomic::new(false),
                 service <- new_mutex!(None),
                 rx_work <- new_work!("SepData::rx_work"),
                 bringup_work <- new_work!("SepData::bringup_work"),
+                fido_work <- new_work!("SepData::fido_work"),
             }),
             GFP_KERNEL,
         )
@@ -1664,7 +1725,9 @@ impl SepData {
             proto::EP_CONTROL => match f.op {
                 0x0d => rx!("control: op 0x0d, the OS is active (after the boot or a resume)"),
                 0x10 => rx!("control: op 0x10, wrapping active (not answered)"),
-                0x11 => rx!("control: op 0x11; macOS answers it with op 0x12 (nap ok): NOT answered"),
+                0x11 => {
+                    rx!("control: op 0x11; macOS answers it with op 0x12 (nap ok): NOT answered")
+                }
                 0x15 => rx!("control: op 0x15, the OS is active"),
                 0x29 => rx!("control: op 0x29, SEP info"),
                 _ => rx!("control: unsolicited op (not answered)"),
@@ -2125,16 +2188,18 @@ impl SepData {
         if (root && len > xart::ROOT_MAX) || (!root && (len < 16 || len - 16 > xart::SESSION_MAX)) {
             return Err("a write whose length macOS refuses");
         }
-        let (crc_ok, uuid, data) = self.with_xarm_out(len, |o| {
-            let mut u = [0u8; 16];
-            let start = if root { 0 } else { 16 };
-            if !root {
-                u.copy_from_slice(&o[..16]);
-            }
-            let mut d = KVec::new();
-            d.extend_from_slice(&o[start..], GFP_KERNEL).map(|_| (xart::crc16(o) == r.crc16(), u, d))
-        })?
-        .map_err(|_| "no memory")?;
+        let (crc_ok, uuid, data) = self
+            .with_xarm_out(len, |o| {
+                let mut u = [0u8; 16];
+                let start = if root { 0 } else { 16 };
+                if !root {
+                    u.copy_from_slice(&o[..16]);
+                }
+                let mut d = KVec::new();
+                d.extend_from_slice(&o[start..], GFP_KERNEL)
+                    .map(|()| (xart::crc16(o) == r.crc16(), u, d))
+            })?
+            .map_err(|_| "no memory")?;
         if !crc_ok {
             return Err("a write whose CRC-16 fails (macOS panics)");
         }
@@ -2226,9 +2291,13 @@ impl SepData {
             xarm::OP_ROOT_WRITE | xarm::OP_SESSION_WRITE if self.stage >= 7 => {
                 Err(self.write_held(store.as_ref().ok_or("no .gl copy")?, &r))
             }
-            xarm::OP_SESSION_DELETE if self.stage >= 5 => self.session_delete(store.as_mut().ok_or("no .gl copy")?, msg, &r),
+            xarm::OP_SESSION_DELETE if self.stage >= 5 => {
+                self.session_delete(store.as_mut().ok_or("no .gl copy")?, msg, &r)
+            }
             _ if xarm::is_write(r.op()) => Err("a state-changing write: the step ends here"),
-            xarm::OP_QUERY_PROTECTED if r.len() == 0 => Ok(xarm::Req::of(msg).answer(xarm::STATUS_OK, 0, Some(self.pda))),
+            xarm::OP_QUERY_PROTECTED if r.len() == 0 => {
+                Ok(xarm::Req::of(msg).answer(xarm::STATUS_OK, 0, Some(self.pda)))
+            }
             xarm::OP_GET_OS_UUID if r.len() == 0 => match &self.os_uuid {
                 Some(u) => {
                     self.xarm_in_write(0, u, 0)?;
@@ -2236,12 +2305,18 @@ impl SepData {
                 }
                 None => Ok(xarm::Req::of(msg).answer(xarm::STATUS_NO_UUID, 0, None)),
             },
-            xarm::OP_ROOT_READ if r.len() == 0 => self.root_read(store.as_ref().ok_or("no .gl copy")?, msg, &r),
-            o if xarm::is_naming(o) => Ok(xarm::Req::of(msg).answer(xarm::STATUS_UNKNOWN_OP, 0, None)),
+            xarm::OP_ROOT_READ if r.len() == 0 => {
+                self.root_read(store.as_ref().ok_or("no .gl copy")?, msg, &r)
+            }
+            o if xarm::is_naming(o) => {
+                Ok(xarm::Req::of(msg).answer(xarm::STATUS_UNKNOWN_OP, 0, None))
+            }
             xarm::OP_SESSION_READ if self.stage >= 4 && r.len() == 0x10 => {
                 self.session_read(store.as_ref().ok_or("no .gl copy")?, msg, &r)
             }
-            xarm::OP_SESSION_READ if self.stage >= 4 => Err("a session read whose length is not 0x10"),
+            xarm::OP_SESSION_READ if self.stage >= 4 => {
+                Err("a session read whose length is not 0x10")
+            }
             xarm::OP_SESSION_READ => Err("the first session read: step 3 ends here"),
             _ => Err("a request this stage serves neither as a read nor as a write"),
         }
@@ -2423,7 +2498,16 @@ impl SepData {
             }
         }
         // a copied bag's or UUID's bytes are not logged: the version word and the blob's length only
-        let shown = r.body.len().min(if name.starts_with("copy_keybag") { 8 } else { 32 });
+        let shown = r.body.len().min(
+            if name.starts_with("copy_keybag")
+                || name.starts_with("kc_")
+                || name.starts_with("perform")
+            {
+                8
+            } else {
+                32
+            },
+        );
         vinfo!(
             self.dev,
             "[sep2] keystore: {}'s reply: header {:#x} bytes, v{}, flags {:#x}, time {} us, {}; body {:#x} bytes: {}{}\n",
@@ -2453,10 +2537,23 @@ impl SepData {
     /// One key store request (sep_deliver_msg_gated): its image at 0 of sks's in buffer, the word, then the wait
     /// for the reply that names its command and sequence number. The reply's word and image, or None (logged), which
     /// ends the start-up.
-    fn sks_call(&self, src: &str, cmd: u8, seq: u8, version: u32, body: &sks::Body) -> Option<(sks::Word, KVec<u8>)> {
+    fn sks_call(
+        &self,
+        src: &str,
+        cmd: u8,
+        seq: u8,
+        version: u32,
+        body: &sks::Body,
+    ) -> Option<(sks::Word, KVec<u8>)> {
+        let _one = self.sks_serial.lock();
         let name = sks::cmd_name(cmd);
         if let Some(why) = self.state.lock().stopped {
-            dev_err!(self.dev, "[sep2] keystore: the xART service stopped at {}: {} is not sent\n", why, name);
+            dev_err!(
+                self.dev,
+                "[sep2] keystore: the xART service stopped at {}: {} is not sent\n",
+                why,
+                name
+            );
             return None;
         }
         // SAFETY: reads of the kernel's clocks, callable from any context but NMI.
@@ -2734,6 +2831,9 @@ impl SepData {
         if !self.run_identity() {
             return Err(self.state.lock().sks.identity.unwrap_or("the identity's sequence stopped"));
         }
+        if let Some(uid) = self.identity.as_ref().map(|id| id.uid) {
+            self.fido_start(-(uid as i32));
+        }
         if !fresh {
             return Ok(None);
         }
@@ -2741,6 +2841,67 @@ impl SepData {
         let mut v = KVec::new();
         v.extend_from_slice(&f.lock(), GFP_KERNEL).map_err(|_| "no memory for the new bag")?;
         Ok(Some(v))
+    }
+
+    /// A new ACM context for the session's user, externalized, for a match that puts its credential into it
+    /// (bio::verify with `bound`): the enrolment's credential (cred_open) without its secret and policy.
+    pub(crate) fn uv_context(&self) -> core::result::Result<[u8; proto::ACM_HANDLE_LEN], &'static str> {
+        let id = self.identity.as_ref().ok_or("no identity this boot")?;
+        let Some((status, out)) = self.scrd_command("uv: ContextCreateWithTracking", proto::SCRD_CMD_CONTEXT_CREATE_TRACKED, &id.uid.to_le_bytes(), false) else {
+            return Err("the context create was not answered");
+        };
+        if status != 0 || out.len() < proto::ACM_HANDLE_LEN {
+            return Err("the context create was not answered status 0 with a handle");
+        }
+        let mut acm = [0u8; proto::ACM_HANDLE_LEN];
+        acm.copy_from_slice(&out[..proto::ACM_HANDLE_LEN]);
+        match self.scrd_command(
+            "uv: ExternalizeContext",
+            proto::SCRD_CMD_EXTERNALIZE,
+            &acm,
+            false,
+        ) {
+            Some((0, _)) => Ok(acm),
+            _ => {
+                self.uv_end(&acm);
+                Err("the externalize was not answered status 0")
+            }
+        }
+    }
+
+    /// uv_context's context deleted.
+    pub(crate) fn uv_end(&self, acm: &[u8; proto::ACM_HANDLE_LEN]) {
+        if !matches!(
+            self.scrd_command(
+                "uv: ContextDelete",
+                proto::SCRD_CMD_CONTEXT_DELETE,
+                acm,
+                false
+            ),
+            Some((0, _))
+        ) {
+            dev_info!(
+                self.dev,
+                "[sep2] bio: the user verification's ACM context was not deleted\n"
+            );
+        }
+    }
+
+    /// REARM (bio.rs): the session's unlock sent again with the identity's secret, step 7.8's device_state_transition,
+    /// as macOS's lock screen sends it once the user's password is typed. It clears the SEP's lockout of the user's
+    /// matches: the user's lock state (the SEP's request 1) goes from 0x44 to 0x228 (PasscodeValidated), then 0x208
+    /// (a lockout forced by SBIO 0x3d, 2026-11-10). The lockout record is saved by the save bio.rs opens after it.
+    pub(crate) fn rearm(&self) -> core::result::Result<(), &'static str> {
+        let id = self.identity.as_ref().ok_or("no identity this boot")?;
+        let session = -(id.uid as i32);
+        let before = self.lock_state(id.uid);
+        let Some((_, img)) = self.identity_call("rearm: unlock", sks::CMD_DEVICE_STATE_TRANSITION, self.sks_seq(), sks::device_state_unlock(session, &id.secret)) else {
+            return Err("device_state_transition was not answered status 0");
+        };
+        let parsed = sks::parse_device_state(self.reply_body(sks::CMD_DEVICE_STATE_TRANSITION, &img));
+        vinfo!(self.dev, "[sep2] bio: uid {}'s session unlocked again: mask and time {:x?}; the user's lock state {:x?} before\n", id.uid, parsed, before);
+        self.uv_misses.store(0, Relaxed);
+        Ok(())
     }
 
     /// Records how the identity's sequence ended; false, for the caller to return.
@@ -2795,9 +2956,24 @@ impl SepData {
     /// A read of a handle's state (get_device_state), logged whole up to 0x100 bytes: its lock state (`sls`), if
     /// any. Never ends the sequence.
     fn state_probe(&self, step: &str, handle: i32, seq: u8) -> Option<u8> {
-        let (_, img) = self.identity_call(step, sks::CMD_GET_DEVICE_STATE, seq, sks::get_device_state(handle))?;
+        let version = self.state.lock().sks.version;
+        let body = sks::get_device_state(handle).ok()?;
+        let (w, img) = self.sks_call(step, sks::CMD_GET_DEVICE_STATE, seq, version, &body)?;
+        if w.status != 0 {
+            // a probe's answer, not a failure: a session not designated yet answers -3
+            vinfo!(
+                self.dev,
+                "[sep2] identity: {}: get_device_state answered status {}\n",
+                step,
+                w.status
+            );
+            return None;
+        }
         let Some(b) = sks::parse_blob(self.reply_body(sks::CMD_GET_DEVICE_STATE, &img)) else {
-            dev_err!(self.dev, "[sep2] identity: get_device_state's reply is not {{0, blob}}\n");
+            dev_err!(
+                self.dev,
+                "[sep2] identity: get_device_state's reply is not {{0, blob}}\n"
+            );
             return None;
         };
         vinfo!(
@@ -2807,6 +2983,257 @@ impl SepData {
             b.len()
         );
         sks::lock_state(b)
+    }
+
+    /// A key store request of the authenticator's: its reply image on status 0, else None with the status logged.
+    fn key_call(&self, what: &str, cmd: u8, body: Result<sks::Body>) -> Option<KVec<u8>> {
+        let version = self.state.lock().sks.version;
+        let body = body.ok()?;
+        let (w, img) = self.sks_call(what, cmd, self.sks_seq(), version, &body)?;
+        if w.status != 0 {
+            dev_info!(
+                self.dev,
+                "[sep2] keys: {}: {} answered status {} ({:#x} bytes)\n",
+                what,
+                sks::cmd_name(cmd),
+                w.status,
+                w.len
+            );
+            return None;
+        }
+        Some(img)
+    }
+
+    /// A perform_operation on the authenticator's handle: the reply's DER result on status 0, else None (logged).
+    fn key_op(&self, what: &str, der: Result<KVec<u8>>) -> Option<KVec<u8>> {
+        self.key_op_on(self.fido_handle.load(CR), what, der)
+    }
+
+    /// Where the authenticator's bound keys live (`fido_bind`): class dku on the authenticator's handle (the bag
+    /// loaded at the bring-up, or the session), or class aku on the user's session.
+    fn uv_key_place(&self) -> (i32, u8) {
+        match (module_parameters::fido_bind.value() & 3, self.identity.as_ref()) {
+            (2, Some(id)) => (-(id.uid as i32), 9),
+            _ => (self.fido_handle.load(CR), 0xb),
+        }
+    }
+
+    /// As key_op, on `h`.
+    fn key_op_on(&self, h: i32, what: &str, der: Result<KVec<u8>>) -> Option<KVec<u8>> {
+        let der = der.ok()?;
+        let img = self.key_call(
+            what,
+            sks::CMD_PERFORM_OPERATION,
+            sks::perform_operation(h, 2, &der),
+        )?;
+        let Some(b) = sks::parse_blob(self.reply_body(sks::CMD_PERFORM_OPERATION, &img)) else {
+            dev_err!(
+                self.dev,
+                "[sep2] keys: {}: the reply is not {{0, blob}}\n",
+                what
+            );
+            return None;
+        };
+        let mut v = KVec::new();
+        v.extend_from_slice(b, GFP_KERNEL).ok()?;
+        Some(v)
+    }
+
+    /// The next key store sequence number, for requests after the identity's.
+    fn sks_seq(&self) -> u8 {
+        let mut st = self.state.lock();
+        let s = st.sks.next_seq;
+        st.sks.next_seq = s.wrapping_add(1);
+        s
+    }
+
+    /// Stage 17 with the authenticator on: the kept bag (`apple-sep-identity.kb`, the identity's, which holds no
+    /// secret) loaded with no secret at the bring-up's key store start-up, as the initramfs loads it before the root
+    /// is open, and the authenticator started on it: its keys are in class dku, which the loaded bag opens, and they
+    /// open on the user's session too. The handle stays loaded through the identity's unlock after (build 66).
+    fn keys_early(&self) {
+        if module_parameters::fido.value() == 0 {
+            return;
+        }
+        let Ok(fw) = Firmware::request_nowarn(IDENTITY_BAG_FW, &self.dev) else {
+            vinfo!(self.dev, "[sep2] keys: no apple-sep-identity.kb: the authenticator waits for the identity's unlock\n");
+            return;
+        };
+        {
+            // clear of the identity's own numbers (4 on)
+            let mut st = self.state.lock();
+            st.sks.next_seq = st.sks.next_seq.max(0x80);
+        }
+        let img = self.key_call(
+            "the kept bag",
+            sks::CMD_LOAD_KEYBAG,
+            sks::load_keybag(fw.data()),
+        );
+        let Some(h) = img
+            .as_ref()
+            .and_then(|i| sks::parse_handle(self.reply_body(sks::CMD_LOAD_KEYBAG, i)))
+        else {
+            dev_info!(self.dev, "[sep2] keys: the kept bag did not load\n");
+            return;
+        };
+        vinfo!(self.dev, "[sep2] keys: the kept bag loaded with no secret, handle {}\n", h);
+        self.fido_start(h);
+    }
+
+    /// The authenticator's HID device, its keys on `handle` (fido.rs), made once: the first handle stays.
+    fn fido_start(&self, handle: i32) {
+        if module_parameters::fido.value() == 0 || !self.fido_dev.load(CR).is_null() {
+            return;
+        }
+        self.fido_handle.store(handle, CR);
+        *self.fido.lock() = Some(fido::Auth::new(fido::Keys::now_s(self)));
+        *self.fido_hid.lock() = Some(fido::Hid::new());
+        let ctx = core::ptr::from_ref(self)
+            .cast_mut()
+            .cast::<core::ffi::c_void>();
+        // SAFETY: the device lives until remove(), which destroys the HID device, and with it its callbacks, before
+        // the SepData goes.
+        let f = unsafe {
+            fido::ffi::apple_sep_fido_create(self.dev.as_raw().cast(), ctx, fido_rx, fido_closed)
+        };
+        if f.is_null() || (f as isize) < 0 && (f as isize) >= -4095 {
+            dev_err!(
+                self.dev,
+                "[sep2] fido: the HID device was not made ({})\n",
+                f as isize
+            );
+            return;
+        }
+        self.fido_dev.store(f, CR);
+        dev_info!(self.dev, "[sep2] fido: the FIDO2 authenticator is up\n");
+    }
+
+    /// A CTAPHID message to the host, framed into input reports; none once remove() has the device.
+    fn fido_send(&self, cid: u32, cmd: u8, data: &[u8]) {
+        let _tx = self.fido_tx.lock();
+        let f = self.fido_dev.load(CR);
+        if f.is_null() {
+            return;
+        }
+        fido::Hid::frame(cid, cmd, data, |p: &[u8; 64]| {
+            // SAFETY: `f` is live: remove() takes it under `fido_tx` before destroying it; `p` is 64 bytes.
+            unsafe { fido::ffi::apple_sep_fido_send(f, p.as_ptr()) };
+        });
+    }
+
+    /// One CTAPHID packet from the host's write: CTAPHID's replies at once; a whole CTAP2 request to fido_work, so
+    /// the write never waits for the user and a CANCEL reaches the request waiting for the touch.
+    fn fido_packet(this: &Arc<SepData>, pkt: &[u8; 64]) {
+        let msg = {
+            let mut guard = this.fido_hid.lock();
+            let Some(hid) = Option::as_mut(&mut *guard) else {
+                return;
+            };
+            hid.packet(pkt)
+        };
+        match msg {
+            fido::Msg::None => {}
+            fido::Msg::Reply(cid, cmd, data) => this.fido_send(cid, cmd, &data),
+            fido::Msg::Cancel(cid) => {
+                if cid == 0 {
+                    return;
+                }
+                let parked = {
+                    let mut r = this.fido_req.lock();
+                    if r.parked.as_ref().is_some_and(|p| p.0 == cid) {
+                        r.parked.take()
+                    } else {
+                        None
+                    }
+                };
+                if parked.is_some() {
+                    // never begun: answered as a request cancelled in its wait is
+                    this.fido_send(cid, fido::REPLY_CBOR, &[fido::ERR_KEEPALIVE_CANCEL]);
+                } else if this.fido_busy.load(CR) == cid {
+                    this.fido_cancel.store(true, CR);
+                }
+            }
+            fido::Msg::Cbor(cid, req) => {
+                let mut r = this.fido_req.lock();
+                if this.fido_busy.load(CR) == 0 {
+                    this.fido_busy.store(cid, CR);
+                    this.fido_cancel.store(false, CR);
+                    r.run = Some((cid, req));
+                    drop(r);
+                    // one request at a time (fido_busy), so the work is never pending here
+                    let _ = workqueue::system_long().enqueue::<Arc<SepData>, 2>(this.clone());
+                    return;
+                }
+                // The request in flight lost its client to a close and ends at its wait's next slice (fido_closed):
+                // the next client's request (libfido2's getInfo at its open) runs after it, where a busy answer had
+                // libfido2 take the authenticator for a U2F key (#659). Two clients open at once still get busy.
+                if r.orphan && r.parked.is_none() {
+                    r.parked = Some((cid, req));
+                    return;
+                }
+                drop(r);
+                this.fido_send(cid, fido::CMD_ERROR, &[fido::ERR_CHANNEL_BUSY]);
+            }
+        }
+    }
+
+    /// fido_work: the request in flight, its reply sent; the channel free before the reply goes, so the host's next
+    /// request, which follows the reply, never finds it busy. A request parked behind an orphan takes the channel
+    /// then, uncancelled: true when there is one to run.
+    fn fido_run(&self) -> bool {
+        let Some((cid, req)) = self.fido_req.lock().run.take() else {
+            return false;
+        };
+        let cmd = req.first().copied().unwrap_or(0);
+        let reply = {
+            let mut guard = self.fido.lock();
+            match Option::as_mut(&mut *guard) {
+                Some(auth) => auth.request(self, cid, &req),
+                None => KVec::new(),
+            }
+        };
+        vinfo!(
+            self.dev,
+            "[sep2] fido: CTAP2 {:#04x}: status {:#04x}, {:#x} bytes\n",
+            cmd,
+            reply.first().copied().unwrap_or(0xff),
+            reply.len()
+        );
+        let next = {
+            let mut r = self.fido_req.lock();
+            r.orphan = false;
+            match r.parked.take() {
+                Some(p) => {
+                    self.fido_busy.store(p.0, CR);
+                    self.fido_cancel.store(false, CR);
+                    r.run = Some(p);
+                    true
+                }
+                None => {
+                    self.fido_busy.store(0, CR);
+                    false
+                }
+            }
+        };
+        if reply.is_empty() {
+            self.fido_send(cid, fido::CMD_ERROR, &[fido::ERR_OTHER]);
+        } else {
+            self.fido_send(cid, fido::REPLY_CBOR, &reply);
+        }
+        next
+    }
+
+    /// presence()'s tick, every 100 ms of the wait for the touch: KEEPALIVE (the user's touch needed) on the
+    /// request's channel; false once the host cancelled it or the driver goes away.
+    fn fido_keepalive(&self) -> bool {
+        if self.fido_cancel.load(CR) || self.closing.load(Relaxed) {
+            return false;
+        }
+        let cid = self.fido_busy.load(CR);
+        if cid != 0 {
+            self.fido_send(cid, fido::CMD_KEEPALIVE, &[fido::KEEPALIVE_UPNEEDED]);
+        }
+        true
     }
 
     /// Stage 7: Linux's identity key bag, kept by the host: with no kept bag, created (v5) and copied out wrapped
@@ -3468,12 +3895,28 @@ impl SepData {
         };
         let session = -(uid as i32);
         for flags in [0, sks::VERIFY_FLAGS] {
-            vinfo!(self.dev, "[sep2] credential: verify_secret on the session's bag {}, flags {:#x}\n", session, flags);
-            if let Some((_, img)) = self.identity_call("10.4 verify_secret", sks::CMD_VERIFY_SECRET, next(), sks::verify_secret(session, secret, acm, flags)) {
-                return sks::parse_verify(self.reply_body(sks::CMD_VERIFY_SECRET, &img)).ok_or("verify_secret's reply is not {1, mask}");
+            vinfo!(
+                self.dev,
+                "[sep2] credential: verify_secret on the session's bag {}, flags {:#x}\n",
+                session,
+                flags
+            );
+            if let Some((_, img)) = self.identity_call(
+                "10.4 verify_secret",
+                sks::CMD_VERIFY_SECRET,
+                next(),
+                sks::verify_secret(session, secret, acm, flags),
+            ) {
+                return sks::parse_verify(self.reply_body(sks::CMD_VERIFY_SECRET, &img))
+                    .ok_or("verify_secret's reply is not {1, mask}");
             }
         }
-        let Some((_, img)) = self.identity_call("10.3 load", sks::CMD_LOAD_KEYBAG, next(), sks::load_keybag(bag)) else {
+        let Some((_, img)) = self.identity_call(
+            "10.3 load",
+            sks::CMD_LOAD_KEYBAG,
+            next(),
+            sks::load_keybag(bag),
+        ) else {
             return Err("load_keybag of the kept bag was not answered status 0");
         };
         let Some(h) = sks::parse_handle(self.reply_body(sks::CMD_LOAD_KEYBAG, &img)) else {
@@ -3867,7 +4310,15 @@ impl SepData {
             how = self.enrol_save(uid);
         } else if begun {
             let cancelled = self.enrol_sbio(proto::SBIO_CANCEL, &[], true).is_some();
-            vinfo!(self.dev, "[sep2] enrol: the cancel {}\n", if cancelled { "answered status 0" } else { "NOT answered status 0" });
+            vinfo!(
+                self.dev,
+                "[sep2] enrol: the cancel {}\n",
+                if cancelled {
+                    "answered status 0"
+                } else {
+                    "NOT answered status 0"
+                }
+            );
             if how == ENROL_COMPLETE {
                 how = "the enrolment complete (0x08's done flag), cancelled before its save";
             } else if self.stage == 13 && cancelled {
@@ -4573,9 +5024,10 @@ impl SepData {
 
     /// Between touches, as AppleMesa does it (BS272, touchid-lift.md §1): with the finger still on after an image
     /// ([11] bit 1), PauseCapture, then the status read every CAPTURE_POLL_MS until the bit clears; then, the sensor
-    /// not idle, 10 ms, Sleep and 20 ms, so the next StartCapture finds it idle. No Idle between touches. Err
-    /// CAPTURE_CANCELLED on a cancel or the driver going away, CAPTURE_NO_IMAGE when the finger stays the whole window.
-    pub(crate) fn wait_lift(&self, window: u32) -> core::result::Result<(), &'static str> {
+    /// not idle, 10 ms, Sleep and 20 ms, so the next StartCapture finds it idle. No Idle between touches. `tick` runs
+    /// every 100 ms of the wait (the authenticator's keepalive) and stops it by returning false. Err CAPTURE_CANCELLED on
+    /// a cancel, the driver going away or `tick`, CAPTURE_NO_IMAGE when the finger stays the whole window.
+    pub(crate) fn wait_lift(&self, window: u32, tick: &mut dyn FnMut() -> bool) -> core::result::Result<(), &'static str> {
         let mut s = mesa::status().map_err(|_| "the status was not read before the lift")?;
         if s.finger() {
             mesa::command(mesa::T_PAUSE_CAPTURE).map_err(|_| "PauseCapture was not sent")?;
@@ -4588,6 +5040,9 @@ impl SepData {
                     return Err(CAPTURE_CANCELLED);
                 }
                 waited += CAPTURE_POLL_MS;
+                if waited % 100 == 0 && !tick() {
+                    return Err(CAPTURE_CANCELLED);
+                }
                 s = mesa::status().map_err(|_| "the status was not read during the lift")?;
                 if last != Some((s.state(), s.0[11])) {
                     last = Some((s.state(), s.0[11]));
@@ -5006,7 +5461,9 @@ impl SepData {
         };
         match r.status {
             0 => {}
-            proto::CALIBRATION_BAD_SIGNATURE => return self.mesa_end("SBIO 0x5B: the calibration's signature is not valid (0x12e)"),
+            proto::CALIBRATION_BAD_SIGNATURE => {
+                return self.mesa_end("SBIO 0x5B: the calibration's signature is not valid (0x12e)")
+            }
             proto::CALIBRATION_BAD_SERIAL => {
                 return self.mesa_end(
                     "SBIO 0x5B: the calibration's serial number is not the sensor's (0x12f)",
@@ -5577,6 +6034,9 @@ impl SepData {
             if self.stage >= 6 && !self.run_sks() {
                 break 'seq false;
             }
+            if self.stage >= 17 {
+                self.keys_early();
+            }
             if self.stage >= 8 && !self.run_sbio() {
                 break 'seq false;
             }
@@ -5803,12 +6263,25 @@ impl SepData {
     }
 
     fn remove(&self) {
+        // while the SEP still answers: the authenticator's ACM contexts deleted
+        if let Some(auth) = Option::as_mut(&mut *self.fido.lock()) {
+            auth.forget(self);
+        }
         self.closing.store(true, Relaxed);
         self.wq.notify_all();
+        // under `fido_tx`, so no send is under way when the device goes
+        let f = {
+            let _tx = self.fido_tx.lock();
+            self.fido_dev.swap(core::ptr::null_mut(), CR)
+        };
         let r = self.rng_dev.swap(core::ptr::null_mut(), CR);
         if !r.is_null() {
             // SAFETY: `r` is the hwrng apple_sep_rng_create made, destroyed once; its reads end with it.
             unsafe { rng_ffi::apple_sep_rng_destroy(r) };
+        }
+        if !f.is_null() {
+            // SAFETY: `f` is the device apple_sep_fido_create made, destroyed once; its callbacks end with it.
+            unsafe { fido::ffi::apple_sep_fido_destroy(f) };
         }
         // no new open, then the operation in flight ends (its waits see `closing`); the Service's Arc goes with it
         let service = self.service.lock().take();
@@ -5864,6 +6337,15 @@ impl WorkItem<1> for SepData {
             return;
         }
         this.bringup();
+    }
+}
+
+impl WorkItem<2> for SepData {
+    type Pointer = Arc<SepData>;
+
+    fn run(this: Arc<SepData>) {
+        // a request parked behind the one run is run next
+        while !this.closing.load(Relaxed) && this.fido_run() {}
     }
 }
 
@@ -5940,6 +6422,9 @@ impl platform::Driver for SepDriver {
         if stage >= 7 {
             sks::IDENTITY_ARMED.store(true, core::sync::atomic::Ordering::Relaxed);
         }
+        if stage >= 17 && module_parameters::fido.value() != 0 {
+            sks::KEYS_ARMED.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
         if stage >= 8 {
             proto::SBIO_ARMED.store(true, core::sync::atomic::Ordering::Relaxed);
         }
@@ -6009,12 +6494,47 @@ module_platform_driver! {
             default: 0,
             description: "The lab's logging: every message, SBIO transaction and the sensor's status (1)",
         },
+        fido_bind: u32 {
+            default: 1,
+            description: "The authenticator's hmac-secret after a user verification from a key the SEP uses only with the match's credential: 1 a dku key on the bag (default), 2 an aku key on the session, 0 off; a credential keeps what it was made with",
+        },
         attach: u32 {
             default: 1,
             description: "Touch ID's attach at boot (1, the default); 0 leaves a node without apple,sep2-stage unbound, so that a lab module gives it a stage and binds it in a boot with no registration sent (the disk test on a copy)",
         },
+        fido: u32 {
+            default: 1,
+            description: "The FIDO2 authenticator, its keys in the SEP and user presence by a Touch ID touch (1, the default; 0 off)",
+        },
     },
 }
+
+/// The authenticator's plain atomics (its HID device, its handle).
+const CR: core::sync::atomic::Ordering = core::sync::atomic::Ordering::Relaxed;
+
+/// Where the authenticator's resident credentials are kept (rk.rs): a directory the package makes (root, 0700), and
+/// the two files in it.
+const STORE_DIR: &core::ffi::CStr = c"/var/lib/apple-sep";
+const STORE_FILES: [&core::ffi::CStr; 2] = [
+    c"/var/lib/apple-sep/fido-store.0",
+    c"/var/lib/apple-sep/fido-store.1",
+];
+
+mod store_ffi {
+    use kernel::ffi::c_char;
+    extern "C" {
+        pub(crate) fn apple_sep_store_dir(dir: *const c_char) -> i32;
+        pub(crate) fn apple_sep_store_size(path: *const c_char) -> i64;
+        pub(crate) fn apple_sep_store_read(path: *const c_char, buf: *mut u8, max: usize) -> isize;
+        pub(crate) fn apple_sep_store_write(
+            dir: *const c_char,
+            path: *const c_char,
+            buf: *const u8,
+            len: usize,
+        ) -> i32;
+    }
+}
+
 mod rng_ffi {
     use core::ffi::c_void;
     pub(crate) type Read = unsafe extern "C" fn(ctx: *mut c_void, buf: *mut u8, max: usize) -> i32;
@@ -6052,7 +6572,339 @@ unsafe extern "C" fn rng_read(ctx: *mut core::ffi::c_void, buf: *mut u8, max: us
     n
 }
 
+/// fido.c's callback: one packet from hidraw's writer.
 ///
 /// # Safety
 ///
 /// `ctx` is the pointer fido_start registered; `pkt` is valid for 64 bytes.
+unsafe extern "C" fn fido_rx(ctx: *mut core::ffi::c_void, pkt: *const u8) {
+    // SAFETY: `ctx` is the SepData fido_start gave, which lives only in an Arc (SepData::new), so it is that Arc's
+    // `as_ptr`; the Arc outlives the HID device, which remove() destroys before the driver's reference goes. `pkt`
+    // is 64 bytes.
+    let (d, p) = unsafe {
+        (
+            kernel::sync::ArcBorrow::<SepData>::from_raw(ctx.cast::<SepData>()),
+            &*pkt.cast::<[u8; 64]>(),
+        )
+    };
+    if !d.closing.load(Relaxed) {
+        SepData::fido_packet(&d.into(), p);
+    }
+}
+
+/// fido.c's callback: hidraw's last reader closed the device. A request that client left waiting for the touch or
+/// the finger has no one to answer, and would keep every other client's channel busy until its timeout (libfido2
+/// then opens the device as U2F only): it is cancelled, as a CTAPHID CANCEL on its channel would, and marked an
+/// orphan. It ends at the presence wait's next slice and then turns the sensor off; a request of the next client
+/// meanwhile is parked and run after it (fido_packet, fido_run). Nothing here waits: hidraw calls this under its
+/// global `minors_rwsem`, which every hidraw device's open, write and ioctl take.
+///
+/// # Safety
+///
+/// `ctx` is the pointer fido_start registered.
+unsafe extern "C" fn fido_closed(ctx: *mut core::ffi::c_void) {
+    // SAFETY: as fido_rx's: `ctx` is the SepData's Arc pointer, which outlives the HID device.
+    let d = unsafe { kernel::sync::ArcBorrow::<SepData>::from_raw(ctx.cast::<SepData>()) };
+    if let Some(hid) = Option::as_mut(&mut *d.fido_hid.lock()) {
+        hid.closed();
+    }
+    let mut r = d.fido_req.lock();
+    // a parked request's client was a reader too: no one to answer it either
+    r.parked = None;
+    if d.fido_busy.load(CR) != 0 {
+        r.orphan = true;
+        d.fido_cancel.store(true, CR);
+        drop(r);
+    }
+}
+
+/// A ref key's type for `alg` (CTK's `-[TKLocalSEPRefKey _initWithKeyType:…]`, rda CTK 0x19fd00e74): 4 P-256, 3
+/// Ed25519.
+fn ref_key_type(alg: fido::Alg) -> u8 {
+    match alg {
+        fido::Alg::Es256 => 4,
+        fido::Alg::EdDsa => 3,
+    }
+}
+
+impl fido::Keys for SepData {
+    fn key_create(&self, alg: fido::Alg) -> Option<(KVec<u8>, fido::Public)> {
+        use sks::DerVal::{Int, Utf8};
+        let blob = self.key_op(
+            "fido create",
+            sks::der_dict(&[
+                (b"bc", Int(0xb)),
+                (b"kt", Int(ref_key_type(alg))),
+                (b"o", Utf8(b"oc")),
+            ]),
+        )?;
+        let public = fido::Keys::key_public(self, &blob).filter(|p| p.alg() == alg);
+        if public.is_none() {
+            dev_err!(
+                self.dev,
+                "[sep2] fido: a new ref key's public half is not its type's\n"
+            );
+        }
+        Some((blob, public?))
+    }
+
+    fn key_sign(&self, blob: &[u8], data: &[u8]) -> Option<KVec<u8>> {
+        use sks::DerVal::{Octets, Raw, Utf8};
+        let out = self.key_op(
+            "fido sign",
+            sks::der_dict(&[
+                (b"d", Octets(data)),
+                (b"o", Utf8(b"osgn")),
+                (b"rk", Raw(blob)),
+            ]),
+        )?;
+        let sig = match sks::der_next(&out) {
+            Some((0x04, v, _)) => v,
+            _ => &out[..],
+        };
+        let mut v = KVec::new();
+        v.extend_from_slice(sig, GFP_KERNEL).ok()?;
+        Some(v)
+    }
+
+    fn key_ecdh(&self, blob: &[u8], peer: &[u8; 65]) -> Option<[u8; 32]> {
+        use sks::DerVal::{Octets, Raw, Utf8};
+        let mut out = self.key_op(
+            "fido ecdh",
+            sks::der_dict(&[
+                (b"o", Utf8(b"ock")),
+                (b"pub", Octets(peer)),
+                (b"rk", Raw(blob)),
+            ]),
+        )?;
+        let r = match sks::der_next(&out) {
+            Some((0x04, v, _)) if v.len() == 32 => {
+                let mut x = [0u8; 32];
+                x.copy_from_slice(v);
+                Some(x)
+            }
+            _ => None,
+        };
+        out.iter_mut().for_each(|b| *b = 0);
+        r
+    }
+
+    fn seal(&self, data: &[u8]) -> Option<KVec<u8>> {
+        let h = self.fido_handle.load(CR);
+        let img = self.key_call("fido seal", sks::CMD_KC_WRAP, sks::kc_wrap(h, 0xb, data))?;
+        let (w, _) = sks::parse_kc_wrap(self.reply_body(sks::CMD_KC_WRAP, &img))?;
+        let mut v = KVec::new();
+        v.extend_from_slice(w, GFP_KERNEL).ok()?;
+        Some(v)
+    }
+
+    fn unseal(&self, blob: &[u8]) -> Option<KVec<u8>> {
+        let h = self.fido_handle.load(CR);
+        let mut img = self.key_call("fido unseal", sks::CMD_KC_UNWRAP, sks::kc_unwrap(h, 0xb, blob))?;
+        let r = sks::parse_kc_unwrap(self.reply_body(sks::CMD_KC_UNWRAP, &img)).and_then(|(d, _, _)| {
+            let mut v = KVec::new();
+            v.extend_from_slice(d, GFP_KERNEL).ok()?;
+            Some(v)
+        });
+        img.iter_mut().for_each(|b| *b = 0);
+        r
+    }
+
+    /// A touch on the Touch ID sensor within 30 s (bio::presence), CTAPHID's keepalive sent while it waits.
+    fn presence(&self) -> core::result::Result<(), u8> {
+        match bio::presence(self, 30_000, &mut || self.fido_keepalive()) {
+            bio::Presence::Touch => Ok(()),
+            bio::Presence::Timeout => Err(fido::ERR_USER_ACTION_TIMEOUT),
+            bio::Presence::Cancelled => Err(fido::ERR_KEEPALIVE_CANCEL),
+            bio::Presence::Failed => Err(fido::ERR_OPERATION_DENIED),
+        }
+    }
+
+    fn key_create_uv(&self, sign: Option<fido::Alg>) -> Option<(KVec<u8>, fido::Public)> {
+        use sks::DerVal::{Bool, Int, Raw, Utf8};
+        // ed, a raw SET as libaks sends it: {acl: {ock: {cbio: TRUE}, odel: TRUE}}, or osgn for a signing key; the SEP
+        // answers -8 to the operation with no biometric credential in the request's ACM context, and -19 once ed is
+        // changed in the blob
+        let cbio = sks::der_dict(&[(b"cbio", Bool(true))]).ok()?;
+        let acl = if sign.is_some() {
+            sks::der_dict(&[(b"odel", Bool(true)), (b"osgn", Raw(&cbio))]).ok()?
+        } else {
+            sks::der_dict(&[(b"ock", Raw(&cbio)), (b"odel", Bool(true))]).ok()?
+        };
+        let ed = sks::der_dict(&[(b"acl", Raw(&acl))]).ok()?;
+        let (h, class) = self.uv_key_place();
+        let alg = sign.unwrap_or(fido::Alg::Es256);
+        let blob = self.key_op_on(
+            h,
+            "fido create, bound",
+            sks::der_dict(&[
+                (b"bc", Int(class)),
+                (b"ed", Raw(&ed)),
+                (b"kt", Int(ref_key_type(alg))),
+                (b"o", Utf8(b"oc")),
+            ]),
+        )?;
+        let public = fido::Keys::key_public(self, &blob).filter(|p| p.alg() == alg)?;
+        Some((blob, public))
+    }
+
+    fn key_sign_uv(&self, blob: &[u8], data: &[u8], acm: &[u8; 16]) -> Option<KVec<u8>> {
+        use sks::DerVal::{Octets, Raw, Utf8};
+        let (h, _) = self.uv_key_place();
+        let out = self.key_op_on(
+            h,
+            "fido sign, bound",
+            sks::der_dict(&[
+                (b"acmh", Octets(acm)),
+                (b"d", Octets(data)),
+                (b"o", Utf8(b"osgn")),
+                (b"rk", Raw(blob)),
+            ]),
+        )?;
+        let sig = match sks::der_next(&out) {
+            Some((0x04, v, _)) => v,
+            _ => &out[..],
+        };
+        let mut v = KVec::new();
+        v.extend_from_slice(sig, GFP_KERNEL).ok()?;
+        Some(v)
+    }
+
+    fn key_ecdh_uv(&self, blob: &[u8], peer: &[u8; 65], acm: &[u8; 16]) -> Option<[u8; 32]> {
+        use sks::DerVal::{Octets, Raw, Utf8};
+        let (h, _) = self.uv_key_place();
+        let mut out = self.key_op_on(
+            h,
+            "fido ecdh, bound",
+            sks::der_dict(&[
+                (b"acmh", Octets(acm)),
+                (b"o", Utf8(b"ock")),
+                (b"pub", Octets(peer)),
+                (b"rk", Raw(blob)),
+            ]),
+        )?;
+        let r = match sks::der_next(&out) {
+            Some((0x04, v, _)) if v.len() == 32 => {
+                let mut x = [0u8; 32];
+                x.copy_from_slice(v);
+                Some(x)
+            }
+            _ => None,
+        };
+        out.iter_mut().for_each(|b| *b = 0);
+        r
+    }
+
+    fn uv_bind(&self) -> bool {
+        module_parameters::fido_bind.value() & 3 != 0
+    }
+
+    fn uv_end(&self, acm: &[u8; 16]) {
+        SepData::uv_end(self, acm);
+    }
+
+    fn verify(&self, bound: bool) -> core::result::Result<Option<[u8; 16]>, u8> {
+        match bio::verify(self, 30_000, &mut || self.fido_keepalive(), bound) {
+            bio::Verify::Matched(acm) => Ok(acm),
+            bio::Verify::NoMatch => Err(fido::ERR_UV_INVALID),
+            bio::Verify::LockedOut => Err(fido::ERR_UV_BLOCKED),
+            bio::Verify::Unavailable => Err(fido::ERR_UNSUPPORTED_OPTION),
+            bio::Verify::Timeout => Err(fido::ERR_USER_ACTION_TIMEOUT),
+            bio::Verify::Cancelled => Err(fido::ERR_KEEPALIVE_CANCEL),
+            bio::Verify::Failed => Err(fido::ERR_OPERATION_DENIED),
+        }
+    }
+
+    fn uv_ready(&self) -> bool {
+        bio::verify_ready(self)
+    }
+
+    fn uv_retries(&self) -> u32 {
+        bio::uv_retries(self)
+    }
+
+    fn random(&self, buf: &mut [u8]) {
+        // SAFETY: get_random_bytes writes `len` bytes at `buf`.
+        unsafe { bindings::get_random_bytes(buf.as_mut_ptr().cast(), buf.len()) };
+    }
+
+    /// By the blob's key type: 3 an Ed25519 key's 32 bytes, as they are (libaks's `aks_ref_key_get_public_key`,
+    /// rda AppleKeyStore 0xfffffe0009d8ec14); 4, or none given, a P-256 point (X9.63).
+    fn key_public(&self, blob: &[u8]) -> Option<fido::Public> {
+        let (_, _, rk) = sks::der_get(blob, b"rk")?;
+        let (t, public, _) = sks::der_get(rk, b"pub")?;
+        let kt = sks::der_get(rk, b"kt").map(|(_, v, _)| v);
+        if t != 0x04 {
+            return None;
+        }
+        match kt {
+            Some([3]) => Some(fido::Public::Ed25519(public.try_into().ok()?)),
+            None | Some([4]) if public.len() == 65 && public[0] == 4 => {
+                Some(fido::Public::P256(public.try_into().ok()?))
+            }
+            _ => None,
+        }
+    }
+
+    fn store_ok(&self) -> bool {
+        // SAFETY: a NUL-terminated path.
+        unsafe { store_ffi::apple_sep_store_dir(STORE_DIR.as_char_ptr()) == 0 }
+    }
+
+    fn store_read(&self, slot: u8) -> core::result::Result<Option<KVec<u8>>, ()> {
+        let path = STORE_FILES[usize::from(slot & 1)].as_char_ptr();
+        // SAFETY: a NUL-terminated path.
+        let size = unsafe { store_ffi::apple_sep_store_size(path) };
+        if size == i64::from(ENOENT.to_errno()) {
+            return Ok(None);
+        }
+        if size < 0 || size > rk::FILE_MAX as i64 {
+            dev_info!(self.dev, "[sep2] fido: the resident credentials' file {} is not ours to read (size or error {})\n", slot, size);
+            return Err(());
+        }
+        // one byte more than the size found: a file that grew meanwhile reads as too long
+        let room = size as usize + 1;
+        let mut buf = KVec::from_elem(0u8, room, GFP_KERNEL).map_err(|_| ())?;
+        // SAFETY: a NUL-terminated path, and `buf` holds `room` bytes.
+        let n = unsafe { store_ffi::apple_sep_store_read(path, buf.as_mut_ptr(), room) };
+        if n < 0 || n as usize >= room {
+            dev_info!(
+                self.dev,
+                "[sep2] fido: the resident credentials' file {} was not read ({})\n",
+                slot,
+                n
+            );
+            return Err(());
+        }
+        let mut v = KVec::new();
+        v.extend_from_slice(&buf[..n as usize], GFP_KERNEL)
+            .map_err(|_| ())?;
+        Ok(Some(v))
+    }
+
+    fn store_write(&self, slot: u8, data: &[u8]) -> bool {
+        // SAFETY: NUL-terminated paths, and `data` valid for its length.
+        let r = unsafe {
+            store_ffi::apple_sep_store_write(
+                STORE_DIR.as_char_ptr(),
+                STORE_FILES[usize::from(slot & 1)].as_char_ptr(),
+                data.as_ptr(),
+                data.len(),
+            )
+        };
+        if r != 0 {
+            dev_err!(
+                self.dev,
+                "[sep2] fido: the resident credentials' file {} was not written ({})\n",
+                slot,
+                r
+            );
+        }
+        r == 0
+    }
+
+    fn now_s(&self) -> u64 {
+        // SAFETY: no argument. The boot clock goes on through a suspend, so a token's time does not stretch over one.
+        (unsafe { bindings::ktime_get_boottime() } / 1_000_000_000) as u64
+    }
+}
