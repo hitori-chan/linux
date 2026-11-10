@@ -304,6 +304,8 @@ int dcp_keep_awake(struct apple_dcp *dcp, bool hold);
 extern bool panel_srgb;
 extern unsigned int idle_cache_ms;
 extern unsigned int hdr_sdr_white;
+extern unsigned int tr_hdr_colorspace, tr_hdr_xfer;
+extern bool tr_hdr_nofactor;
 /* The panel's peak in nits: the ADT's LmaxProduct, DCP's max_system_brightness */
 #define DCP_EDR_PEAK 1600
 void dcp_idle_cache_arm(struct apple_dcp *dcp);

@@ -1660,8 +1660,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		 * native colors.
 		 */
 		if (hdr && !new_state->fb->format->is_yuv) {
-			req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
-			req->surf[l].base.xfer_func = DCP_XFER_FUNC_PQ;
+			req->surf[l].base.colorspace = tr_hdr_colorspace;
+			req->surf[l].base.xfer_func = tr_hdr_xfer;
 		} else if (bt2020 && !new_state->fb->format->is_yuv) {
 			/* DCP converts BT.2020 to the panel's gamut, as for PQ */
 			req->surf[l].base.colorspace = DCP_COLORSPACE_BT2020;
@@ -1679,8 +1679,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		 * brightness and its highlights up to H times it. Other layers
 		 * keep 0 / 0, a factor of 1, so SDR white is at the brightness.
 		 */
-		if (h && hdr_sdr_white &&
-		    req->surf[l].base.xfer_func == DCP_XFER_FUNC_PQ) {
+		if (h && hdr_sdr_white && !tr_hdr_nofactor && hdr &&
+		    !new_state->fb->format->is_yuv) {
 			req->surf[l].base.unk_num =
 				div_u64((u64)hdr_sdr_white << 16, 100);
 			req->surf[l].base.unk_denom = 0x10000;
@@ -1724,7 +1724,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	 * swap; on leaving HDR 1.0, as DCP takes a factor of 0 as no light
 	 * (#355: the backlight at its minimum).
 	 */
-	if (dcp_has_panel(dcp) && h != dcp->brightness.edr) {
+	if (dcp_has_panel(dcp) && h != dcp->brightness.edr && !tr_hdr_nofactor) {
 		req->swap.edr_update = 1;
 		req->swap.edr_factor =
 			dcp_q16_to_double(h ? div_u64(1ULL << 32, h) : 0x10000);

@@ -65,6 +65,17 @@ unsigned int hdr_sdr_white = 203;
 module_param(hdr_sdr_white, uint, 0644);
 MODULE_PARM_DESC(hdr_sdr_white, "The PQ luminance the compositor gives SDR white, in nits: the internal panel shows it at its brightness, and HDR content up to the metadata's MaxCLL gets the headroom above it, up to 1600 nits (default 203, BT.2408's; 0: no headroom)");
 
+/* [tr] lab: the surface values of an RGB layer in HDR mode, to find what the firmware takes as PQ */
+unsigned int tr_hdr_colorspace = 9;
+module_param(tr_hdr_colorspace, uint, 0644);
+MODULE_PARM_DESC(tr_hdr_colorspace, "[tr] an RGB surface's colour primaries in HDR mode (default 9, BT.2020)");
+unsigned int tr_hdr_xfer = 16;
+module_param(tr_hdr_xfer, uint, 0644);
+MODULE_PARM_DESC(tr_hdr_xfer, "[tr] an RGB surface's transfer function in HDR mode (default 16, ST 2084)");
+bool tr_hdr_nofactor;
+module_param(tr_hdr_nofactor, bool, 0644);
+MODULE_PARM_DESC(tr_hdr_nofactor, "[tr] leave an HDR layer's own EDR factor at 0 / 0 and send the swap no EDR factor (set at boot: the state of a DCP that was never sent one)");
+
 unsigned int idle_cache_ms;
 module_param(idle_cache_ms, uint, 0644);
 MODULE_PARM_DESC(idle_cache_ms, "Hand the internal panel's DCP an idle-cache (replay) buffer after this many ms without a swap (default 0: off)");
