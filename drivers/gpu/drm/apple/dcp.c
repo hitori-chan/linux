@@ -65,6 +65,10 @@ unsigned int hdr_sdr_white = 203;
 module_param(hdr_sdr_white, uint, 0644);
 MODULE_PARM_DESC(hdr_sdr_white, "The PQ luminance the compositor gives SDR white, in nits: the internal panel shows it at its brightness, and HDR content up to the metadata's MaxCLL gets the headroom above it, up to 1600 nits (default 203, BT.2408's; 0: no headroom)");
 
+bool hdr_host_curve = true;
+module_param(hdr_host_curve, bool, 0644);
+MODULE_PARM_DESC(hdr_host_curve, "In HDR mode send each RGB layer of the internal panel its ST 2084 curve as an ICC block, as macOS does, instead of leaving the decode to the surface's transfer tag (default on; a layer that got a curve keeps the host's until the DCP restarts)");
+
 /* [tr] lab: the surface values of an RGB layer in HDR mode, to find what the firmware takes as PQ */
 unsigned int tr_hdr_colorspace = 9;
 module_param(tr_hdr_colorspace, uint, 0644);
@@ -75,6 +79,15 @@ MODULE_PARM_DESC(tr_hdr_xfer, "[tr] an RGB surface's transfer function in HDR mo
 bool tr_hdr_nofactor;
 module_param(tr_hdr_nofactor, bool, 0644);
 MODULE_PARM_DESC(tr_hdr_nofactor, "[tr] leave an HDR layer's own EDR factor at 0 / 0 and send the swap no EDR factor (set at boot: the state of a DCP that was never sent one)");
+unsigned int tr_hdr_curve = 7;
+module_param(tr_hdr_curve, uint, 0644);
+MODULE_PARM_DESC(tr_hdr_curve, "[tr] the curve type an HDR layer gets with hdr_host_curve: 7 ST 2084's EOTF (default), 6 its inverse, 4 sRGB's EOTF, 1 a power of tr_hdr_gamma / 1000, 0 none");
+unsigned int tr_hdr_gamma = 1000;
+module_param(tr_hdr_gamma, uint, 0644);
+MODULE_PARM_DESC(tr_hdr_gamma, "[tr] the exponent of tr_hdr_curve 1, in thousandths (default 1000: a linear table, which shows how the layer's degamma stage reads it)");
+bool tr_hdr_nofold;
+module_param(tr_hdr_nofold, bool, 0644);
+MODULE_PARM_DESC(tr_hdr_nofold, "[tr] leave the headroom out of the EDR factor of a layer that has a curve");
 
 unsigned int idle_cache_ms;
 module_param(idle_cache_ms, uint, 0644);
