@@ -482,6 +482,8 @@ pub(crate) trait Keys {
     fn store_write(&self, slot: u8, data: &[u8]) -> bool;
     /// Seconds on a clock that only goes on, for GetNextAssertion's 30 s.
     fn now_s(&self) -> u64;
+    /// [tr] The lab's `fido_p1`: GetInfo lists PIN/UV protocol 1 alone.
+    fn lab_p1(&self) -> bool;
 }
 
 /// The authenticator's CTAP2 state: the key agreement key of ClientPIN (a ref key made at the first use). CTAPHID's
@@ -818,7 +820,12 @@ impl Auth {
             o.text(b"plat")?.bool(false)?.text(b"credMgmt")?.bool(rk)?;
             o.text(b"pinUvAuthToken")?.bool(true)?.text(b"makeCredUvNotRqd")?.bool(true)?;
             o.int(5)?.int(MAX_MSG as i64)?;
-            o.int(6)?.array(2)?.int(2)?.int(1)?;
+            // [tr] the lab's fido_p1 lists protocol 1 alone, so libfido2 runs it
+            if k.lab_p1() {
+                o.int(6)?.array(1)?.int(1)?;
+            } else {
+                o.int(6)?.array(2)?.int(2)?.int(1)?;
+            }
             Ok(())
         };
         r().map_err(|_| ERR_OTHER)

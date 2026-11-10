@@ -4977,13 +4977,17 @@ module_platform_driver! {
             default: 0,
             description: "The lab's logging: every message, SBIO transaction and the sensor's status (1)",
         },
+        fido_p1: u32 {
+            default: 0,
+            description: "[tr] The lab's: the authenticator lists PIN/UV protocol 1 alone (1)",
+        },
         fido_bind: u32 {
             default: 0,
             description: "The authenticator's hmac-secret after a user verification from a key the SEP uses only with the match's credential: 1 a dku key on the bag, 2 an aku key on the session (0 off: not verified with a finger yet)",
         },
         fido: u32 {
             default: 1,
-            description: "The FIDO2 authenticator, its keys in the SEP and user presence by a Touch ID touch (1, the default; 0 off)",
+            description: "The FIDO2 authenticator, its keys in the SEP and user presence by a Touch ID touch (1, the default; 0 off); the lab's 2 grants presence without a touch, its 3 a verification without a finger too",
         },
     },
 }
@@ -5137,8 +5141,12 @@ impl fido::Keys for SepData {
         r
     }
 
-    /// A touch on the Touch ID sensor within 30 s (bio::presence), CTAPHID's keepalive sent while it waits.
+    /// A touch on the Touch ID sensor within 30 s (bio::presence), CTAPHID's keepalive sent while it waits; the lab's
+    /// `fido=2` grants it, for unattended runs.
     fn presence(&self) -> core::result::Result<(), u8> {
+        if module_parameters::fido.value() >= 2 {
+            return Ok(());
+        }
         match bio::presence(self, 30_000, &mut || self.fido_keepalive()) {
             bio::Presence::Touch => Ok(()),
             bio::Presence::Timeout => Err(fido::ERR_USER_ACTION_TIMEOUT),
@@ -5203,6 +5211,11 @@ impl fido::Keys for SepData {
     }
 
     fn verify(&self, bound: bool) -> core::result::Result<Option<[u8; 16]>, u8> {
+        // the lab's `fido=3`: a verification without a finger, for unattended runs; a bound one's ACM context is
+        // then empty, and the SEP must refuse the bound key
+        if module_parameters::fido.value() == 3 {
+            return if bound { self.uv_context().map(Some).map_err(|_| fido::ERR_OPERATION_DENIED) } else { Ok(None) };
+        }
         match bio::verify(self, 30_000, &mut || self.fido_keepalive(), bound) {
             bio::Verify::Matched(acm) => Ok(acm),
             bio::Verify::NoMatch => Err(fido::ERR_UV_INVALID),
@@ -5273,6 +5286,10 @@ impl fido::Keys for SepData {
             dev_err!(self.dev, "[sep2] fido: the resident credentials' file {} was not written ({})\n", slot, r);
         }
         r == 0
+    }
+
+    fn lab_p1(&self) -> bool {
+        module_parameters::fido_p1.value() != 0
     }
 
     fn now_s(&self) -> u64 {
