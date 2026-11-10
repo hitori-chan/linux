@@ -9,3 +9,7 @@ apple-sep-sensor-y = sensor.o
 # the xART store's disk writes at stage 13 (the .gl file's extents on the iBoot System Container, in place)
 obj-$(CONFIG_APPLE_SEP) += apple-sep-disk.o
 apple-sep-disk-y = disk.o
+
+# the SEP's entropy as a hwrng
+obj-$(CONFIG_APPLE_SEP) += apple-sep-rng.o
+apple-sep-rng-y = rng.o
