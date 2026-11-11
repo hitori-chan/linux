@@ -75,6 +75,7 @@ static void dwc3_xhci_plat_start(struct usb_hcd *hcd)
 	pdev = to_platform_device(hcd->self.controller);
 	dwc = dev_get_drvdata(pdev->dev.parent);
 
+	dwc3_pre_host_start(dwc);
 	dwc3_enable_susphy(dwc, true);
 }
 

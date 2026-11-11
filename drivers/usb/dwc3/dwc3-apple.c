@@ -342,6 +342,59 @@ static void dwc3_apple_tr_core(struct dwc3_apple *appledwc)
 	dev_info(appledwc->dev, "[tr] scratchpad at %pad:%s\n", &appledwc->tr_sp_dma, line);
 }
 
+/*
+ * [tr] macOS's dwc3 tunables (work/scratch/agents/usb-ss-macos.md, "The tunables Linux never applies": the live ADT's
+ * tunable_DRD_USB31_GBL_DEFAULT/GBL_HOST/DBG_DEFAULT and tunable_LINK_REGS_DEFAULT), at macOS's point: after HCRST,
+ * before the xHC runs (AppleT8122USBXHCI::reset). tr_tun is a mask: 1 the DMA side (0xc164 GBMUCTL, 0xc104
+ * GSBUSCFG1), 2 the link side (0xc604, 0xc638, 0xc680 with bit 13 cleared after as macOS does, 0xc628, 0xc62c,
+ * 0xd800, 0xd020, 0xd024, 0xd060), 4 GUCTL1, GUCTL and GUSB2PHYCFG. GSTS.CSR_TIMEOUT is checked before and after
+ * each read (the split read at the host switch, which sets it on purpose, is skipped with tr_tun); at the first
+ * timeout nothing more is written.
+ */
+static uint tr_tun;
+module_param(tr_tun, uint, 0444);
+MODULE_PARM_DESC(tr_tun, "[tr] macOS's dwc3 tunables before the xHC runs: 1 DMA, 2 link, 4 GUCTL");
+
+static const struct { u8 grp; u32 off, mask, val; } tr_tunables[] = {
+	{ 1, 0xc164, 0x00000002, 0x00000000 }, { 1, 0xc104, 0x0001ef00, 0x00002f00 },
+	{ 4, 0xc11c, 0x00000100, 0x00000000 }, { 4, 0xc12c, 0x000a07ff, 0x000a00c8 },
+	{ 4, 0xc200, 0x02000100, 0x02000100 },
+	{ 2, 0xc604, 0x00001000, 0x00000000 }, { 2, 0xc638, 0x00000800, 0x00000800 },
+	{ 2, 0xc680, 0xffffffff, 0x6f000006 }, { 2, 0xc628, 0xff0000ff, 0x06000006 },
+	{ 2, 0xc62c, 0xff0000ff, 0x08000008 }, { 2, 0xd800, 0x00000008, 0x00000008 },
+	{ 2, 0xd020, 0x7ff00000, 0x4e900000 }, { 2, 0xd024, 0x001f8000, 0x000b8000 },
+	{ 2, 0xd060, 0x0003ffff, 0x00000600 },
+};
+
+static void dwc3_apple_pre_host_start(struct dwc3 *dwc)
+{
+	struct dwc3_apple *appledwc = container_of(dwc, struct dwc3_apple, dwc);
+	void __iomem *regs = dwc->regs - DWC3_GLOBALS_REGS_START;
+
+	for (int i = 0; tr_tun && i < ARRAY_SIZE(tr_tunables); i++) {
+		u32 off = tr_tunables[i].off, v, n;
+
+		if (!(tr_tun & tr_tunables[i].grp))
+			continue;
+		if (readl(regs + DWC3_GSTS) & DWC3_GSTS_CSR_TIMEOUT) {
+			dev_info(appledwc->dev, "[tr] tunables stop at %#x: GSTS.CSR_TIMEOUT already set\n", off);
+			return;
+		}
+		v = readl(regs + off);
+		if (readl(regs + DWC3_GSTS) & DWC3_GSTS_CSR_TIMEOUT) {
+			dev_info(appledwc->dev, "[tr] tunables stop: the read of %#x timed out, not written\n", off);
+			return;
+		}
+		n = (v & ~tr_tunables[i].mask) | tr_tunables[i].val;
+		writel(n, regs + off);
+		dev_info(appledwc->dev, "[tr] tunable %#x: %08x -> %08x, reads %08x\n", off, v, n, readl(regs + off));
+	}
+}
+
+static const struct dwc3_glue_ops dwc3_apple_glue_ops = {
+	.pre_host_start = dwc3_apple_pre_host_start,
+};
+
 static void dwc3_apple_tr_fast(struct work_struct *work)
 {
 	struct dwc3_apple *appledwc = container_of(to_delayed_work(work), struct dwc3_apple, tr_fast);
@@ -457,6 +510,7 @@ static int dwc3_apple_core_probe(struct dwc3_apple *appledwc)
 	WARN_ON_ONCE(appledwc->state != DWC3_APPLE_PROBE_PENDING);
 
 	appledwc->dwc.dev = appledwc->dev;
+	appledwc->dwc.glue_ops = &dwc3_apple_glue_ops;
 	probe_data.dwc = &appledwc->dwc;
 	probe_data.res = appledwc->mmio_resource;
 	probe_data.ignore_clocks_and_resets = true;
@@ -546,7 +600,8 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		dwc3_apple_tr_regs(appledwc, "core init");
 		dwc3_apple_tr_core(appledwc);
 		dwc3_apple_set_ptrcap(appledwc, DWC3_GCTL_PRTCAP_HOST);
-		dwc3_apple_tr_split(appledwc);
+		if (!tr_tun)
+			dwc3_apple_tr_split(appledwc);
 		if (!tr_keep_evbuf)
 			dwc3_apple_host_evbuf_off(appledwc);
 		dwc3_apple_tr_regs(appledwc, tr_keep_evbuf ? "evbuf kept" : "evbuf off");

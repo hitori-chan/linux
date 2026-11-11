@@ -1002,10 +1002,12 @@ struct dwc3_scratchpad_array {
  *				need to be passed on to glue layer
  * @pre_set_role: Notify glue of role switch notifications
  * @pre_run_stop: Notify run stop enable/disable information to glue
+ * @pre_host_start: The xHCI was reset (HCRST) and is about to run: the glue's host-mode settings go here
  */
 struct dwc3_glue_ops {
 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
+	void	(*pre_host_start)(struct dwc3 *dwc);
 };
 
 /**
@@ -1672,6 +1674,12 @@ static inline void dwc3_pre_run_stop(struct dwc3 *dwc, bool is_on)
 {
 	if (dwc->glue_ops && dwc->glue_ops->pre_run_stop)
 		dwc->glue_ops->pre_run_stop(dwc, is_on);
+}
+
+static inline void dwc3_pre_host_start(struct dwc3 *dwc)
+{
+	if (dwc->glue_ops && dwc->glue_ops->pre_host_start)
+		dwc->glue_ops->pre_host_start(dwc);
 }
 
 #if IS_ENABLED(CONFIG_USB_DWC3_HOST) || IS_ENABLED(CONFIG_USB_DWC3_DUAL_ROLE)
