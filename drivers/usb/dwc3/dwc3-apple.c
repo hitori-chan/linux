@@ -187,6 +187,24 @@ static void dwc3_apple_set_ptrcap(struct dwc3_apple *appledwc, u32 mode)
 	dwc3_set_prtcap(&appledwc->dwc, mode, false);
 }
 
+/*
+ * dwc3_core_init() arms event buffer 0 for the gadget. The switch to host mode clears its address and keeps its size
+ * and interrupt, so an event the core still writes there lands at IOVA 0 plus its offset, which the DART refuses: the
+ * xHCI then stops with a Host System Error. Host mode reads no event: leave the buffer masked with no size, as macOS
+ * does, with the writes dwc3_event_buffers_cleanup() makes when a gadget goes. dwc3_core_init() arms it again for the
+ * next cable. Raw MMIO, as above.
+ */
+static void dwc3_apple_host_evbuf_off(struct dwc3_apple *appledwc)
+{
+	void __iomem *regs = appledwc->dwc.regs - DWC3_GLOBALS_REGS_START;
+
+	appledwc->dwc.ev_buf->lpos = 0;
+	writel(0, regs + DWC3_GEVNTADRLO(0));
+	writel(0, regs + DWC3_GEVNTADRHI(0));
+	writel(DWC3_GEVNTSIZ_INTMASK | DWC3_GEVNTSIZ_SIZE(0), regs + DWC3_GEVNTSIZ(0));
+	writel(readl(regs + DWC3_GEVNTCOUNT(0)), regs + DWC3_GEVNTCOUNT(0));
+}
+
 static int dwc3_apple_core_probe(struct dwc3_apple *appledwc)
 {
 	struct dwc3_probe_data probe_data = {};
@@ -283,6 +301,7 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 	case DWC3_APPLE_HOST:
 		appledwc->dwc.dr_mode = USB_DR_MODE_HOST;
 		dwc3_apple_set_ptrcap(appledwc, DWC3_GCTL_PRTCAP_HOST);
+		dwc3_apple_host_evbuf_off(appledwc);
 		/*
 		 * This platform requires SUSPHY to be enabled here already in order to properly
 		 * configure the PHY and switch dwc3's PIPE interface to USB3 PHY. The USB2 PHY
