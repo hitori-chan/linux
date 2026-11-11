@@ -216,6 +216,10 @@ module_param(tr_nohib, bool, 0444);
 MODULE_PARM_DESC(tr_nohib, "[tr] clear GCTL.GBLHIBERNATIONEN before the host switch");
 module_param(tr_honeypot, bool, 0444);
 MODULE_PARM_DESC(tr_honeypot, "[tr] a poisoned page at IOVA 0 in the controller's domain; log what lands in it");
+/* build 9: the honeypot write-only, so a read of page 0 before the stray write faults in the DART with its address */
+static bool tr_hp_wo;
+module_param(tr_hp_wo, bool, 0444);
+MODULE_PARM_DESC(tr_hp_wo, "[tr] map the honeypot write-only: the DART logs a read of it");
 #define TR_POISON 0xa5a5a5a5
 static uint tr_poison = TR_POISON;
 module_param(tr_poison, uint, 0444);
@@ -395,6 +399,35 @@ static const struct dwc3_glue_ops dwc3_apple_glue_ops = {
 	.pre_host_start = dwc3_apple_pre_host_start,
 };
 
+/*
+ * build 9: the xHC's own pointers at the catch, read through a mapping of our own (standard xHCI registers of a
+ * running controller): each interrupter's event ring registers (Linux programs interrupter 0 alone), the status,
+ * DCBAAP and both ports.
+ */
+static void dwc3_apple_tr_xhci(struct dwc3_apple *appledwc)
+{
+	struct resource *res = &appledwc->dwc.xhci_resources[0];
+	void __iomem *x = ioremap(res->start, 0x1000);
+	u32 cap, rt, intrs;
+
+	if (!x)
+		return;
+	cap = readl(x) & 0xff;
+	rt = readl(x + 0x18) & ~0x1f;
+	intrs = (readl(x + 4) >> 8) & 0x7ff;
+	dev_info(appledwc->dev, "[tr] xhci: USBSTS %08x CONFIG %08x DCBAAP %08x%08x PORTSC %08x %08x, %u interrupters\n",
+		 readl(x + cap + 4), readl(x + cap + 0x38), readl(x + cap + 0x34), readl(x + cap + 0x30),
+		 readl(x + cap + 0x400), readl(x + cap + 0x410), intrs);
+	for (u32 n = 0; n < min(intrs, 8u) && rt + 0x40 + 0x20 * n <= 0x1000; n++) {
+		void __iomem *ir = x + rt + 0x20 + 0x20 * n;
+
+		dev_info(appledwc->dev, "[tr] xhci: interrupter %u: IMAN %08x ERSTSZ %08x ERSTBA %08x%08x ERDP %08x%08x\n",
+			 n, readl(ir), readl(ir + 8), readl(ir + 0x14), readl(ir + 0x10), readl(ir + 0x1c),
+			 readl(ir + 0x18));
+	}
+	iounmap(x);
+}
+
 static void dwc3_apple_tr_fast(struct work_struct *work)
 {
 	struct dwc3_apple *appledwc = container_of(to_delayed_work(work), struct dwc3_apple, tr_fast);
@@ -417,6 +450,7 @@ static void dwc3_apple_tr_fast(struct work_struct *work)
 			trace_printk("[tr] %s honeypot written: +%#x=%08x\n", dev_name(appledwc->dev), i * 4, v);
 			dev_info(appledwc->dev, "[tr] honeypot: first write seen at host +%lld us: +%#x=%08x\n", us, i * 4,
 				 v);
+			dwc3_apple_tr_xhci(appledwc);
 			return;
 		}
 	}
@@ -460,9 +494,10 @@ static void dwc3_apple_tr_probe(struct dwc3_apple *appledwc)
 	if (!appledwc->tr_hp)
 		return;
 	memset32(appledwc->tr_hp, tr_poison, PAGE_SIZE / 4);
-	ret = iommu_map(dom, 0, iommu_iova_to_phys(dom, appledwc->tr_hp_dma), PAGE_SIZE, IOMMU_READ | IOMMU_WRITE,
-			GFP_KERNEL);
-	dev_info(appledwc->dev, "[tr] honeypot at IOVA 0 (%#zx bytes): %d\n", (size_t)PAGE_SIZE, ret);
+	ret = iommu_map(dom, 0, iommu_iova_to_phys(dom, appledwc->tr_hp_dma), PAGE_SIZE,
+			tr_hp_wo ? IOMMU_WRITE : IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	dev_info(appledwc->dev, "[tr] honeypot at IOVA 0 (%#zx bytes%s): %d\n", (size_t)PAGE_SIZE,
+		 tr_hp_wo ? ", write-only" : "", ret);
 	if (ret)
 		appledwc->tr_hp = NULL;
 }
