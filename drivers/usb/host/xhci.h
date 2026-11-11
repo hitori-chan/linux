@@ -1535,6 +1535,14 @@ struct xhci_hcd {
 	struct reset_control *reset;
 	/* data structures */
 	struct xhci_device_context_array	dcbaa;
+	/* [tr] the stray write (xhci-mem.c, tr_dummy) */
+	void			*tr_dummy;
+	dma_addr_t		tr_dummy_dma;
+	void			*tr_xsp;
+	dma_addr_t		tr_xsp_dma;
+	struct delayed_work	tr_scan;
+	ktime_t			tr_t0;
+	unsigned int		tr_seen;
 	struct xhci_interrupter **interrupters;
 	struct xhci_ring	*cmd_ring;
 	unsigned int            cmd_ring_state;
