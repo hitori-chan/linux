@@ -105,6 +105,9 @@ struct dwc3_apple {
 
 	u32 *tr_hp;
 	dma_addr_t tr_hp_dma;
+	u32 *tr_sp;
+	dma_addr_t tr_sp_dma;
+	bool tr_sp_seen;
 	struct delayed_work tr_work;
 	struct delayed_work tr_fast;
 	ktime_t tr_t0;
@@ -196,6 +199,21 @@ static bool tr_keep_evbuf;
 module_param(tr_keep_evbuf, bool, 0644);
 MODULE_PARM_DESC(tr_keep_evbuf, "[tr] leave event buffer 0 armed in host mode (the old behaviour)");
 static bool tr_honeypot;
+/*
+ * The core's own scratchpad (device generic commands 0x04/0x05), as m1n1's gadget sets one (usb_dwc3.c: 16 KB, after
+ * the soft reset with PRTCAPDIR at device). Linux sets GCTL.GBLHIBERNATIONEN on this core (GHWPARAMS1 power option
+ * HIB) but gives it none since upstream dropped scratch buffers, so the soft reset leaves its address at 0: a state
+ * save would land at IOVA 0 plus an offset. With tr_scratch a poisoned buffer takes that address before the host
+ * switch; with tr_nohib GBLHIBERNATIONEN is cleared there instead, as drd.c does for OTG.
+ */
+#define TR_SP_POISON 0x3c3c3c3c
+#define TR_SP_SIZE SZ_16K
+static bool tr_scratch;
+module_param(tr_scratch, bool, 0444);
+MODULE_PARM_DESC(tr_scratch, "[tr] a poisoned 16 KB scratchpad for the core before the host switch");
+static bool tr_nohib;
+module_param(tr_nohib, bool, 0444);
+MODULE_PARM_DESC(tr_nohib, "[tr] clear GCTL.GBLHIBERNATIONEN before the host switch");
 module_param(tr_honeypot, bool, 0444);
 MODULE_PARM_DESC(tr_honeypot, "[tr] a poisoned page at IOVA 0 in the controller's domain; log what lands in it");
 #define TR_POISON 0xa5a5a5a5
@@ -287,12 +305,59 @@ static void dwc3_apple_tr_work(struct work_struct *work)
 }
 
 /* every jiffy for 3 s after the host's start: when the first word lands, for the xhci-hcd trace's timeline */
+/* at core init, PRTCAPDIR still device: the registers answer, generic commands run */
+static void dwc3_apple_tr_core(struct dwc3_apple *appledwc)
+{
+	void __iomem *regs = appledwc->dwc.regs - DWC3_GLOBALS_REGS_START;
+	u32 p1 = readl(regs + DWC3_GHWPARAMS1), p4 = readl(regs + DWC3_GHWPARAMS4);
+	static const u32 cmd[] = { DWC3_DGCMD_SET_SCRATCHPAD_ADDR_LO, DWC3_DGCMD_SET_SCRATCHPAD_ADDR_HI };
+	char line[96];
+	int len = 0;
+
+	dev_info(appledwc->dev, "[tr] GHWPARAMS1 %08x (power option %u) GHWPARAMS4 %08x (scratch buffers %u)\n", p1,
+		 DWC3_GHWPARAMS1_EN_PWROPT(p1), p4, DWC3_GHWPARAMS4_HIBER_SCRATCHBUFS(p4));
+	if (tr_nohib) {
+		writel(readl(regs + DWC3_GCTL) & ~DWC3_GCTL_GBLHIBERNATIONEN, regs + DWC3_GCTL);
+		dev_info(appledwc->dev, "[tr] GBLHIBERNATIONEN cleared: GCTL %08x\n", readl(regs + DWC3_GCTL));
+	}
+	if (!tr_scratch)
+		return;
+	if (!appledwc->tr_sp) {
+		appledwc->tr_sp = dmam_alloc_coherent(appledwc->dev, TR_SP_SIZE, &appledwc->tr_sp_dma, GFP_KERNEL);
+		if (!appledwc->tr_sp)
+			return;
+	}
+	memset32(appledwc->tr_sp, TR_SP_POISON, TR_SP_SIZE / 4);
+	appledwc->tr_sp_seen = false;
+	for (int c = 0; c < 2; c++) {
+		u32 par = c ? upper_32_bits(appledwc->tr_sp_dma) : lower_32_bits(appledwc->tr_sp_dma), v = 0;
+		int t = 500;
+
+		writel(par, regs + DWC3_DGCMDPAR);
+		writel(cmd[c] | DWC3_DGCMD_CMDACT, regs + DWC3_DGCMD);
+		while (t-- && ((v = readl(regs + DWC3_DGCMD)) & DWC3_DGCMD_CMDACT))
+			udelay(1);
+		len += scnprintf(line + len, sizeof(line) - len, " %#x: DGCMD %08x", cmd[c], v);
+	}
+	dev_info(appledwc->dev, "[tr] scratchpad at %pad:%s\n", &appledwc->tr_sp_dma, line);
+}
+
 static void dwc3_apple_tr_fast(struct work_struct *work)
 {
 	struct dwc3_apple *appledwc = container_of(to_delayed_work(work), struct dwc3_apple, tr_fast);
 	s64 us = ktime_us_delta(ktime_get(), appledwc->tr_t0);
 
-	for (int i = 0; i < PAGE_SIZE / 4; i++) {
+	for (int i = 0; appledwc->tr_sp && !appledwc->tr_sp_seen && i < TR_SP_SIZE / 4; i++) {
+		u32 v = READ_ONCE(appledwc->tr_sp[i]);
+
+		if (v != TR_SP_POISON) {
+			appledwc->tr_sp_seen = true;
+			trace_printk("[tr] %s scratchpad written: +%#x=%08x\n", dev_name(appledwc->dev), i * 4, v);
+			dev_info(appledwc->dev, "[tr] scratchpad: first write seen at host +%lld us: +%#x=%08x\n", us,
+				 i * 4, v);
+		}
+	}
+	for (int i = 0; appledwc->tr_hp && i < PAGE_SIZE / 4; i++) {
 		u32 v = READ_ONCE(appledwc->tr_hp[i]);
 
 		if (v != tr_poison) {
@@ -479,6 +544,7 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 	case DWC3_APPLE_HOST:
 		appledwc->dwc.dr_mode = USB_DR_MODE_HOST;
 		dwc3_apple_tr_regs(appledwc, "core init");
+		dwc3_apple_tr_core(appledwc);
 		dwc3_apple_set_ptrcap(appledwc, DWC3_GCTL_PRTCAP_HOST);
 		dwc3_apple_tr_split(appledwc);
 		if (!tr_keep_evbuf)
