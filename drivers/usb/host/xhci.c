@@ -4222,6 +4222,23 @@ static int xhci_reserve_host_control_ep_resources(struct xhci_hcd *xhci)
  * Returns 0 if the xHC ran out of device slots, the Enable Slot command
  * timed out, or allocating memory failed.  Returns 1 on success.
  */
+/*
+ * [tr] macOS's order (AppleUSB20XHCIPort::resetAndCreateDevice, work/scratch/agents/usb-hse-macos-slot.md): a device
+ * on a root port gets its slot after the first port reset, from xhci_discover_or_reset_device(), never across one.
+ * On the M3's dwc3 an enabled, unaddressed slot whose USB 2 reset ends as the device trains SuperSpeed on the other
+ * port takes a stray 3-byte write at IOVA 0x15c (usb-hse.md).
+ */
+static bool tr_late_slot;
+module_param(tr_late_slot, bool, 0444);
+MODULE_PARM_DESC(tr_late_slot, "[tr] enable a root port device's slot after its first reset");
+
+static int xhci_alloc_dev_new(struct usb_hcd *hcd, struct usb_device *udev)
+{
+	if (tr_late_slot && udev->parent && !udev->parent->parent)
+		return 1;
+	return xhci_alloc_dev(hcd, udev);
+}
+
 int xhci_alloc_dev(struct usb_hcd *hcd, struct usb_device *udev)
 {
 	struct xhci_hcd *xhci = hcd_to_xhci(hcd);
@@ -5621,7 +5638,7 @@ static const struct hc_driver xhci_hc_driver = {
 	.unmap_urb_for_dma =    xhci_unmap_urb_for_dma,
 	.urb_enqueue =		xhci_urb_enqueue,
 	.urb_dequeue =		xhci_urb_dequeue,
-	.alloc_dev =		xhci_alloc_dev,
+	.alloc_dev =		xhci_alloc_dev_new,
 	.free_dev =		xhci_free_dev,
 	.alloc_streams =	xhci_alloc_streams,
 	.free_streams =		xhci_free_streams,
