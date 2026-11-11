@@ -106,6 +106,8 @@ struct dwc3_apple {
 	u32 *tr_hp;
 	dma_addr_t tr_hp_dma;
 	struct delayed_work tr_work;
+	struct delayed_work tr_fast;
+	ktime_t tr_t0;
 	int tr_n;
 };
 
@@ -197,6 +199,9 @@ static bool tr_honeypot;
 module_param(tr_honeypot, bool, 0444);
 MODULE_PARM_DESC(tr_honeypot, "[tr] a poisoned page at IOVA 0 in the controller's domain; log what lands in it");
 #define TR_POISON 0xa5a5a5a5
+static uint tr_poison = TR_POISON;
+module_param(tr_poison, uint, 0444);
+MODULE_PARM_DESC(tr_poison, "[tr] the honeypot's fill word (which bytes a write covers)");
 
 static struct dwc3_apple *tr_dev[4];
 
@@ -251,7 +256,7 @@ static void dwc3_apple_tr_hp(struct dwc3_apple *appledwc, const char *where)
 	for (int i = 0; i < PAGE_SIZE / 4; i++) {
 		u32 v = READ_ONCE(appledwc->tr_hp[i]);
 
-		if (v == TR_POISON)
+		if (v == tr_poison)
 			continue;
 		if (n++ < 16)
 			len += scnprintf(line + len, sizeof(line) - len, " +%#x=%08x", i * 4, v);
@@ -281,6 +286,26 @@ static void dwc3_apple_tr_work(struct work_struct *work)
 		schedule_delayed_work(&appledwc->tr_work, (at[appledwc->tr_n] - at[appledwc->tr_n - 1]) * HZ);
 }
 
+/* every jiffy for 3 s after the host's start: when the first word lands, for the xhci-hcd trace's timeline */
+static void dwc3_apple_tr_fast(struct work_struct *work)
+{
+	struct dwc3_apple *appledwc = container_of(to_delayed_work(work), struct dwc3_apple, tr_fast);
+	s64 us = ktime_us_delta(ktime_get(), appledwc->tr_t0);
+
+	for (int i = 0; i < PAGE_SIZE / 4; i++) {
+		u32 v = READ_ONCE(appledwc->tr_hp[i]);
+
+		if (v != tr_poison) {
+			trace_printk("[tr] %s honeypot written: +%#x=%08x\n", dev_name(appledwc->dev), i * 4, v);
+			dev_info(appledwc->dev, "[tr] honeypot: first write seen at host +%lld us: +%#x=%08x\n", us, i * 4,
+				 v);
+			return;
+		}
+	}
+	if (us < 3 * USEC_PER_SEC)
+		schedule_delayed_work(&appledwc->tr_fast, 1);
+}
+
 static int tr_dump_set(const char *val, const struct kernel_param *kp)
 {
 	for (int i = 0; i < ARRAY_SIZE(tr_dev); i++) {
@@ -307,6 +332,7 @@ static void dwc3_apple_tr_probe(struct dwc3_apple *appledwc)
 	int ret;
 
 	INIT_DELAYED_WORK(&appledwc->tr_work, dwc3_apple_tr_work);
+	INIT_DELAYED_WORK(&appledwc->tr_fast, dwc3_apple_tr_fast);
 	for (int i = 0; i < ARRAY_SIZE(tr_dev); i++)
 		if (!cmpxchg(&tr_dev[i], NULL, appledwc))
 			break;
@@ -315,7 +341,7 @@ static void dwc3_apple_tr_probe(struct dwc3_apple *appledwc)
 	appledwc->tr_hp = dmam_alloc_coherent(appledwc->dev, PAGE_SIZE, &appledwc->tr_hp_dma, GFP_KERNEL);
 	if (!appledwc->tr_hp)
 		return;
-	memset32(appledwc->tr_hp, TR_POISON, PAGE_SIZE / 4);
+	memset32(appledwc->tr_hp, tr_poison, PAGE_SIZE / 4);
 	ret = iommu_map(dom, 0, iommu_iova_to_phys(dom, appledwc->tr_hp_dma), PAGE_SIZE, IOMMU_READ | IOMMU_WRITE,
 			GFP_KERNEL);
 	dev_info(appledwc->dev, "[tr] honeypot at IOVA 0 (%#zx bytes): %d\n", (size_t)PAGE_SIZE, ret);
@@ -328,6 +354,7 @@ static void dwc3_apple_tr_remove(struct dwc3_apple *appledwc)
 	for (int i = 0; i < ARRAY_SIZE(tr_dev); i++)
 		cmpxchg(&tr_dev[i], appledwc, NULL);
 	cancel_delayed_work_sync(&appledwc->tr_work);
+	cancel_delayed_work_sync(&appledwc->tr_fast);
 	if (appledwc->tr_hp)
 		iommu_unmap(iommu_get_domain_for_dev(appledwc->dev), 0, PAGE_SIZE);
 }
@@ -458,6 +485,9 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 			dwc3_apple_host_evbuf_off(appledwc);
 		dwc3_apple_tr_regs(appledwc, tr_keep_evbuf ? "evbuf kept" : "evbuf off");
 		dwc3_apple_tr_hp(appledwc, "before host init");
+		appledwc->tr_t0 = ktime_get();
+		if (appledwc->tr_hp)
+			mod_delayed_work(system_wq, &appledwc->tr_fast, 0);
 		/*
 		 * This platform requires SUSPHY to be enabled here already in order to properly
 		 * configure the PHY and switch dwc3's PIPE interface to USB3 PHY. The USB2 PHY
