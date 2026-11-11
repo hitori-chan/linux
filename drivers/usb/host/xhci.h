@@ -1540,6 +1540,10 @@ struct xhci_hcd {
 	dma_addr_t		tr_dummy_dma;
 	void			*tr_xsp;
 	dma_addr_t		tr_xsp_dma;
+	void			*tr_tdc;	/* tr_tail: the DCBAA page's tail's targets */
+	dma_addr_t		tr_tdc_dma;
+	void			*tr_tsp;	/* tr_tail: the scratchpad array page's tail's targets */
+	dma_addr_t		tr_tsp_dma;
 	struct delayed_work	tr_scan;
 	ktime_t			tr_t0;
 	unsigned int		tr_seen;

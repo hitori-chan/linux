@@ -22,6 +22,7 @@
 
 /* [tr] the stray write's dummies (tr_dummy, below) */
 static bool tr_dummy;
+static bool tr_tail;
 static dma_addr_t tr_dummy_of(struct xhci_hcd *xhci, unsigned int slot);
 
 /*
@@ -1660,6 +1661,17 @@ MODULE_PARM_DESC(tr_dummy, "[tr] poisoned dummy contexts in unused DCBAA entries
 #define TR_DUMMY_CTX 0x800
 #define TR_EXTRA_SP 8
 #define TR_DPOISON 0x5a5a5a5a
+/*
+ * tr_tail: the rest of the DCBAA's page and of the scratchpad array's page (zero, so a pointer the xHC read there
+ * would be 0) point each entry at its own TR_TSTRIDE bytes of a poisoned region: a write through an entry past the
+ * ones in use lands at its index there.
+ */
+static bool tr_tail;
+module_param(tr_tail, bool, 0444);
+MODULE_PARM_DESC(tr_tail, "[tr] the DCBAA's and the scratchpad array's page tails point at poisoned targets");
+#define TR_TSTRIDE 0x200
+#define TR_TENTRIES (PAGE_SIZE / sizeof(u64))
+#define TR_TSIZE (TR_TENTRIES * TR_TSTRIDE)
 
 static dma_addr_t tr_dummy_of(struct xhci_hcd *xhci, unsigned int slot)
 {
@@ -1692,13 +1704,16 @@ static int tr_scan_region(struct xhci_hcd *xhci, const char *what, u32 *p, size_
 static void tr_scan_fn(struct work_struct *work)
 {
 	struct xhci_hcd *xhci = container_of(to_delayed_work(work), struct xhci_hcd, tr_scan);
-	static const char *const names[] = { "a dummy context (slot+offset)", "an extra scratchpad (index+offset)" };
-	u32 *base[] = { xhci->tr_dummy, xhci->tr_xsp };
-	size_t words[] = { (size_t)(xhci->max_slots + 1) * TR_DUMMY_CTX / 4, TR_EXTRA_SP * xhci->page_size / 4 };
-	size_t unit[] = { TR_DUMMY_CTX, xhci->page_size };
+	static const char *const names[] = { "a dummy context (slot+offset)", "an extra scratchpad (index+offset)",
+					     "the DCBAA's tail (entry+offset)",
+					     "the scratchpad array's tail (entry+offset)" };
+	u32 *base[] = { xhci->tr_dummy, xhci->tr_xsp, xhci->tr_tdc, xhci->tr_tsp };
+	size_t words[] = { (size_t)(xhci->max_slots + 1) * TR_DUMMY_CTX / 4, TR_EXTRA_SP * xhci->page_size / 4,
+			   TR_TSIZE / 4, TR_TSIZE / 4 };
+	size_t unit[] = { TR_DUMMY_CTX, xhci->page_size, TR_TSTRIDE, TR_TSTRIDE };
 	bool more = false;
 
-	for (int r = 0; r < 2; r++) {
+	for (int r = 0; r < 4; r++) {
 		if (!base[r] || (xhci->tr_seen & BIT(r)))
 			continue;
 		if (tr_scan_region(xhci, names[r], base[r], words[r], unit[r]))
@@ -1728,7 +1743,7 @@ static int scratchpad_alloc(struct xhci_hcd *xhci, gfp_t flags)
 		goto fail_sp;
 
 	xhci->scratchpad->sp_array = dma_alloc_coherent(dev,
-				     array_size(sizeof(u64), num_sp + (tr_dummy ? TR_EXTRA_SP : 0)),
+				     tr_tail ? PAGE_SIZE : array_size(sizeof(u64), num_sp + (tr_dummy ? TR_EXTRA_SP : 0)),
 				     &xhci->scratchpad->sp_dma, flags);
 	if (!xhci->scratchpad->sp_array)
 		goto fail_sp2;
@@ -1755,6 +1770,18 @@ static int scratchpad_alloc(struct xhci_hcd *xhci, gfp_t flags)
 			memset32(xhci->tr_xsp, TR_DPOISON, TR_EXTRA_SP * xhci->page_size / 4);
 			for (i = 0; i < TR_EXTRA_SP; i++)
 				xhci->scratchpad->sp_array[num_sp + i] = xhci->tr_xsp_dma + i * xhci->page_size;
+		}
+	}
+	if (tr_tail) {
+		unsigned int from = num_sp + (xhci->tr_xsp ? TR_EXTRA_SP : 0);
+
+		xhci->tr_tsp = dma_alloc_coherent(dev, TR_TSIZE, &xhci->tr_tsp_dma, flags);
+		if (xhci->tr_tsp) {
+			memset32(xhci->tr_tsp, TR_DPOISON, TR_TSIZE / 4);
+			for (i = from; i < TR_TENTRIES; i++)
+				xhci->scratchpad->sp_array[i] = xhci->tr_tsp_dma + i * TR_TSTRIDE;
+			xhci_info(xhci, "[tr] scratchpad array entries %u-%lu (of %d in use) at %pad\n", from,
+				  TR_TENTRIES - 1, num_sp, &xhci->tr_tsp_dma);
 		}
 	}
 
@@ -2006,8 +2033,14 @@ void xhci_mem_cleanup(struct xhci_hcd *xhci)
 	int i;
 
 	cancel_delayed_work_sync(&xhci->cmd_timer);
-	if (tr_dummy)
+	if (tr_dummy || tr_tail)
 		cancel_delayed_work_sync(&xhci->tr_scan);
+	if (xhci->tr_tdc)
+		dma_free_coherent(dev, TR_TSIZE, xhci->tr_tdc, xhci->tr_tdc_dma);
+	xhci->tr_tdc = NULL;
+	if (xhci->tr_tsp)
+		dma_free_coherent(dev, TR_TSIZE, xhci->tr_tsp, xhci->tr_tsp_dma);
+	xhci->tr_tsp = NULL;
 	if (xhci->tr_dummy)
 		dma_free_coherent(dev, (size_t)(xhci->max_slots + 1) * TR_DUMMY_CTX, xhci->tr_dummy, xhci->tr_dummy_dma);
 	xhci->tr_dummy = NULL;
@@ -2505,7 +2538,7 @@ int xhci_mem_init(struct xhci_hcd *xhci, gfp_t flags)
 		goto fail;
 
 	xhci->dcbaa.ctx_array =
-		dma_alloc_coherent(dev, array_size(sizeof(*dcbaa->ctx_array), xhci->max_slots + 1),
+		dma_alloc_coherent(dev, tr_tail ? PAGE_SIZE : array_size(sizeof(*dcbaa->ctx_array), xhci->max_slots + 1),
 				   &dcbaa->dma, flags);
 	if (!dcbaa->ctx_array)
 		goto fail;
@@ -2524,8 +2557,19 @@ int xhci_mem_init(struct xhci_hcd *xhci, gfp_t flags)
 			xhci_info(xhci, "[tr] dummy contexts for slots 1-%u at %pad\n", xhci->max_slots,
 				  &xhci->tr_dummy_dma);
 		}
-		INIT_DELAYED_WORK(&xhci->tr_scan, tr_scan_fn);
 	}
+	if (tr_tail) {
+		xhci->tr_tdc = dma_alloc_coherent(dev, TR_TSIZE, &xhci->tr_tdc_dma, flags);
+		if (xhci->tr_tdc) {
+			memset32(xhci->tr_tdc, TR_DPOISON, TR_TSIZE / 4);
+			for (unsigned long i = xhci->max_slots + 1; i < TR_TENTRIES; i++)
+				dcbaa->ctx_array[i] = cpu_to_le64(xhci->tr_tdc_dma + i * TR_TSTRIDE);
+			xhci_info(xhci, "[tr] DCBAA entries %u-%lu at %pad\n", xhci->max_slots + 1, TR_TENTRIES - 1,
+				  &xhci->tr_tdc_dma);
+		}
+	}
+	if (tr_dummy || tr_tail)
+		INIT_DELAYED_WORK(&xhci->tr_scan, tr_scan_fn);
 
 	/*
 	 * Initialize the ring segment pool.  The ring must be a contiguous
@@ -2603,7 +2647,7 @@ int xhci_mem_init(struct xhci_hcd *xhci, gfp_t flags)
 	if (xhci_setup_port_arrays(xhci, flags))
 		goto fail;
 
-	if (xhci->tr_dummy || xhci->tr_xsp) {
+	if (xhci->tr_dummy || xhci->tr_xsp || xhci->tr_tdc || xhci->tr_tsp) {
 		xhci->tr_t0 = ktime_get();
 		schedule_delayed_work(&xhci->tr_scan, 0);
 	}
