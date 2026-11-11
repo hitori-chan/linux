@@ -2662,6 +2662,13 @@ int xhci_mem_init(struct xhci_hcd *xhci, gfp_t flags)
 
 	xhci_dbg_trace(xhci, trace_xhci_dbg_init, "Allocated command ring at %p", xhci->cmd_ring);
 
+	/* [tr] build 11: dwc3's host limits the interrupters to one (num-hc-interrupters); tr_irs needs the xHC's own */
+	if (tr_irs) {
+		u32 n = FIELD_GET(HCS_MAX_INTRS, readl(&xhci->cap_regs->hcs_params1));
+
+		xhci->max_interrupters = min_t(u32, n, tr_irs + 1);
+		xhci_info(xhci, "[tr] %u interrupters for tr_irs (HCSPARAMS1 %u)\n", xhci->max_interrupters, n);
+	}
 	/* Allocate and set up primary interrupter 0 with an event ring. */
 	xhci_dbg_trace(xhci, trace_xhci_dbg_init, "Allocating primary event ring");
 	xhci->interrupters = kcalloc_node(xhci->max_interrupters, sizeof(*xhci->interrupters),
