@@ -198,14 +198,47 @@ module_param(tr_honeypot, bool, 0444);
 MODULE_PARM_DESC(tr_honeypot, "[tr] a poisoned page at IOVA 0 in the controller's domain; log what lands in it");
 #define TR_POISON 0xa5a5a5a5
 
+static struct dwc3_apple *tr_dev[4];
+
+/*
+ * In device mode every global register reads. In host mode a read of one of them sets GSTS.CSR_TIMEOUT (bit 5, seen
+ * on #549), so a host-mode line reads only GCTL, GSTS and GEVNTSIZ; split, at the switch, reads each of the others
+ * once with GSTS after it, the first bit 5 naming the register that timed out.
+ */
 static void dwc3_apple_tr_regs(struct dwc3_apple *appledwc, const char *where)
 {
 	void __iomem *regs = appledwc->dwc.regs - DWC3_GLOBALS_REGS_START;
+	u32 gctl = readl(regs + DWC3_GCTL), gsts = readl(regs + DWC3_GSTS);
 
+	if (DWC3_GSTS_CURMOD(gsts) == DWC3_GSTS_CURMOD_HOST) {
+		dev_info(appledwc->dev, "[tr] %s: GCTL %08x GSTS %08x SIZ %08x\n", where, gctl, gsts,
+			 readl(regs + DWC3_GEVNTSIZ(0)));
+		return;
+	}
 	dev_info(appledwc->dev, "[tr] %s: GCTL %08x GSTS %08x GBUSERRADDR %08x%08x GEVNTADR %08x%08x SIZ %08x COUNT %08x\n",
-		 where, readl(regs + DWC3_GCTL), readl(regs + DWC3_GSTS), readl(regs + DWC3_GBUSERRADDR1),
-		 readl(regs + DWC3_GBUSERRADDR0), readl(regs + DWC3_GEVNTADRHI(0)), readl(regs + DWC3_GEVNTADRLO(0)),
-		 readl(regs + DWC3_GEVNTSIZ(0)), readl(regs + DWC3_GEVNTCOUNT(0)));
+		 where, gctl, gsts, readl(regs + DWC3_GBUSERRADDR1), readl(regs + DWC3_GBUSERRADDR0),
+		 readl(regs + DWC3_GEVNTADRHI(0)), readl(regs + DWC3_GEVNTADRLO(0)), readl(regs + DWC3_GEVNTSIZ(0)),
+		 readl(regs + DWC3_GEVNTCOUNT(0)));
+}
+
+static void dwc3_apple_tr_split(struct dwc3_apple *appledwc)
+{
+	static const struct { u32 off; const char *name; } r[] = {
+		{ DWC3_GEVNTADRLO(0), "ADRLO" }, { DWC3_GEVNTADRHI(0), "ADRHI" }, { DWC3_GEVNTSIZ(0), "SIZ" },
+		{ DWC3_GEVNTCOUNT(0), "COUNT" }, { DWC3_GBUSERRADDR0, "BUSERR0" }, { DWC3_GBUSERRADDR1, "BUSERR1" },
+	};
+	void __iomem *regs = appledwc->dwc.regs - DWC3_GLOBALS_REGS_START;
+	char line[256];
+	int len;
+
+	len = scnprintf(line, sizeof(line), "GSTS %08x", readl(regs + DWC3_GSTS));
+	for (int i = 0; i < ARRAY_SIZE(r); i++) {
+		u32 v = readl(regs + r[i].off);
+
+		len += scnprintf(line + len, sizeof(line) - len, ", %s %08x GSTS %08x", r[i].name, v,
+				 readl(regs + DWC3_GSTS));
+	}
+	dev_info(appledwc->dev, "[tr] host, split: %s\n", line);
 }
 
 static void dwc3_apple_tr_hp(struct dwc3_apple *appledwc, const char *where)
@@ -248,12 +281,35 @@ static void dwc3_apple_tr_work(struct work_struct *work)
 		schedule_delayed_work(&appledwc->tr_work, (at[appledwc->tr_n] - at[appledwc->tr_n - 1]) * HZ);
 }
 
+static int tr_dump_set(const char *val, const struct kernel_param *kp)
+{
+	for (int i = 0; i < ARRAY_SIZE(tr_dev); i++) {
+		struct dwc3_apple *appledwc = READ_ONCE(tr_dev[i]);
+
+		if (!appledwc)
+			continue;
+		mutex_lock(&appledwc->lock);
+		if (appledwc->state == DWC3_APPLE_HOST)
+			dwc3_apple_tr_regs(appledwc, "dump");
+		mutex_unlock(&appledwc->lock);
+		dwc3_apple_tr_hp(appledwc, "dump");
+	}
+	return 0;
+}
+
+static const struct kernel_param_ops tr_dump_ops = { .set = tr_dump_set };
+module_param_cb(tr_dump, &tr_dump_ops, NULL, 0200);
+MODULE_PARM_DESC(tr_dump, "[tr] write anything: log each controller's honeypot and registers now");
+
 static void dwc3_apple_tr_probe(struct dwc3_apple *appledwc)
 {
 	struct iommu_domain *dom = iommu_get_domain_for_dev(appledwc->dev);
 	int ret;
 
 	INIT_DELAYED_WORK(&appledwc->tr_work, dwc3_apple_tr_work);
+	for (int i = 0; i < ARRAY_SIZE(tr_dev); i++)
+		if (!cmpxchg(&tr_dev[i], NULL, appledwc))
+			break;
 	if (!tr_honeypot || !dom)
 		return;
 	appledwc->tr_hp = dmam_alloc_coherent(appledwc->dev, PAGE_SIZE, &appledwc->tr_hp_dma, GFP_KERNEL);
@@ -269,6 +325,8 @@ static void dwc3_apple_tr_probe(struct dwc3_apple *appledwc)
 
 static void dwc3_apple_tr_remove(struct dwc3_apple *appledwc)
 {
+	for (int i = 0; i < ARRAY_SIZE(tr_dev); i++)
+		cmpxchg(&tr_dev[i], appledwc, NULL);
 	cancel_delayed_work_sync(&appledwc->tr_work);
 	if (appledwc->tr_hp)
 		iommu_unmap(iommu_get_domain_for_dev(appledwc->dev), 0, PAGE_SIZE);
@@ -395,7 +453,7 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		appledwc->dwc.dr_mode = USB_DR_MODE_HOST;
 		dwc3_apple_tr_regs(appledwc, "core init");
 		dwc3_apple_set_ptrcap(appledwc, DWC3_GCTL_PRTCAP_HOST);
-		dwc3_apple_tr_regs(appledwc, "prtcap host");
+		dwc3_apple_tr_split(appledwc);
 		if (!tr_keep_evbuf)
 			dwc3_apple_host_evbuf_off(appledwc);
 		dwc3_apple_tr_regs(appledwc, tr_keep_evbuf ? "evbuf kept" : "evbuf off");
