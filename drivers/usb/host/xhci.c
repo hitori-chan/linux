@@ -232,6 +232,8 @@ int xhci_reset(struct xhci_hcd *xhci, u64 timeout_us)
 	command = readl(&xhci->op_regs->command);
 	command |= CMD_RESET;
 	writel(command, &xhci->op_regs->command);
+	/* WIP build 12: the USB 3 ports' own warm reset starts here (xhci-hub.c, tr_ss_first) */
+	xhci->ss_first_t0 = ktime_get();
 
 	/* Existing Intel xHCI controllers require a delay of 1 mS,
 	 * after setting the CMD_RESET bit, and before accessing any

@@ -651,6 +651,8 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 		 */
 		dwc3_enable_susphy(&appledwc->dwc, true);
 		phy_set_mode(appledwc->dwc.usb3_generic_phy[0], PHY_MODE_USB_HOST);
+		/* WIP build 12: the USB 2 root port's reset against the USB 3 link (xhci_hcd.tr_ss_first) */
+		appledwc->dwc.xhci_ss_first = 1;
 		ret = dwc3_host_init(&appledwc->dwc);
 		if (ret) {
 			dev_err(appledwc->dev, "Failed to initialize host, ret=%d\n", ret);

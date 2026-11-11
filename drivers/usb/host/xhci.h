@@ -1581,6 +1581,7 @@ struct xhci_hcd {
 	/* Host controller watchdog timer structures */
 	unsigned int		xhc_state;
 	unsigned long		run_graceperiod;
+	ktime_t			ss_first_t0;	/* WIP build 12: the last HCRST */
 	struct s3_save		s3;
 /* Host controller is dying - not responding to commands. "I'm not dead yet!"
  *
@@ -1661,6 +1662,8 @@ struct xhci_hcd {
 #define XHCI_ETRON_HOST	BIT_ULL(49)
 #define XHCI_LIMIT_ENDPOINT_INTERVAL_9 BIT_ULL(50)
 #define XHCI_ASMEDIA_FW_QUIRK	BIT_ULL(51)
+/* WIP build 12: order a USB 2 root port's reset against its USB 3 peer's link (xhci-hub.c, tr_ss_first) */
+#define XHCI_SS_FIRST		BIT_ULL(52)
 
 	unsigned int		num_active_eps;
 	unsigned int		limit_active_eps;

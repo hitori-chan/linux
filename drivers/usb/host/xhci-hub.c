@@ -1178,6 +1178,114 @@ static u32 xhci_get_port_status(struct usb_hcd *hcd, struct xhci_bus_state *bus_
 	return status;
 }
 
+/*
+ * WIP build 12 (work/scratch/agents/usb-hse-ssfirst.md). The M3's dwc3 (XHCI_SS_FIRST, set by dwc3-apple) makes a
+ * stray 3-byte write at IOVA 0x15c when a USB 3 device that sat on the USB 2 root port in its fallback retries
+ * SuperSpeed after that port's reset and its link trains straight to U0. A device on the port before the xHC
+ * starts is in that fallback: CCS on the USB 2 port at Run, while the USB 3 port, back in RxDetect from the warm
+ * reset HCRST starts (104.3 ms), finds it only after the USB 2 reset, 10-27 ms after PR even when PR came 49 ms
+ * after that warm reset. Its link that came up through a warm reset (after a failed first try) never took the
+ * write. tr_ss_first orders the two on such a host:
+ *  1: an empty USB 3 peer (powered, RxDetect, no CCS, no reset running) is warm-reset with the USB 2 reset, so the
+ *     link the device retries comes up at the warm reset's end, about 104 ms on, after the 50 ms USB 2 reset;
+ *  2: as 1, and the USB 2 reset request returns once that warm reset is over and the link up or idle: enumeration
+ *     on USB 2 goes on only after SuperSpeed has had its chance (costs a USB 2-only device about 70 ms);
+ *  3: the USB 2 reset waits until the peer's own warm reset is over and its link settled (up, failed, or idle
+ *     past HCRST + 165 ms), and is skipped if the device left meanwhile: the order first asked for, which the
+ *     traces predict changes nothing.
+ * The peer is the USB 3 port of the same index, usbcore's peer for root hubs without location data.
+ */
+static int tr_ss_first;
+module_param(tr_ss_first, int, 0644);
+MODULE_PARM_DESC(tr_ss_first,
+		 "WIP: on XHCI_SS_FIRST hosts, a USB 2 root port's reset against its USB 3 peer: 1 warm-reset an empty peer with it, 2 and hold the reset until that warm reset is over, 3 wait for the peer to settle first");
+
+#define SS_FIRST_WR_MS		200	/* a warm reset's LFPS lasts 80-120 ms (tReset) */
+#define SS_FIRST_LINK_MS	20	/* the link after it: U0 came with WRC in the traces */
+#define SS_FIRST_SETTLE_MS	165	/* HCRST to the peer settled: its own warm reset 104.3 ms, then 60 ms */
+#define SS_FIRST_MAX_MS		400	/* macOS's cold-attach handler waits up to 387 ms while Polling */
+
+static struct xhci_port *xhci_ss_first_peer(struct xhci_hcd *xhci, struct xhci_port *port, int mode)
+{
+	if (mode < 1 || mode > 3 || !(xhci->quirks & XHCI_SS_FIRST) || port->rhub != &xhci->usb2_rhub ||
+	    port->hcd_portnum >= xhci->usb3_rhub.num_ports || !xhci->usb3_rhub.hcd)
+		return NULL;
+	return xhci->usb3_rhub.ports[port->hcd_portnum];
+}
+
+/* mode 3: the peer had its chance: its link up or failed, or idle in RxDetect past its own warm reset */
+static bool xhci_ss_first_settled(struct xhci_hcd *xhci, u32 ss)
+{
+	u32 pls = ss & PORT_PLS_MASK;
+
+	if ((ss & PORT_RESET) || pls == XDEV_POLLING)
+		return false;
+	if (pls == XDEV_RXDETECT && !(ss & PORT_CONNECT))
+		return ktime_ms_delta(ktime_get(), xhci->ss_first_t0) >= SS_FIRST_SETTLE_MS;
+	return true;
+}
+
+/*
+ * Before the USB 2 port's reset. Modes 1 and 2 warm-reset an empty peer and return true; mode 3 waits for the peer
+ * with the lock dropped. Called and returns with xhci->lock held.
+ */
+static bool xhci_ss_first_before(struct xhci_hcd *xhci, struct xhci_port *port, struct xhci_port *peer,
+				 int mode, unsigned long *flags)
+	__must_hold(&xhci->lock)
+{
+	int bus = port->rhub->hcd->self.busnum, pbus = peer->rhub->hcd->self.busnum;
+	u32 ss = xhci_portsc_readl(peer), ss0 = ss;
+	ktime_t t0 = ktime_get();
+
+	if (mode != 3) {
+		if (!(ss & PORT_POWER) || (ss & (PORT_CONNECT | PORT_RESET)) ||
+		    (ss & PORT_PLS_MASK) != XDEV_RXDETECT)
+			return false;
+		xhci_portsc_writel(peer, xhci_port_state_to_neutral(ss) | PORT_WR);
+		xhci_info(xhci, "[ss_first] %d-%d reset at HCRST +%lld ms: warm reset of %d-%d (%08x)\n", bus,
+			  port->hcd_portnum + 1, ktime_ms_delta(t0, xhci->ss_first_t0), pbus, peer->hcd_portnum + 1, ss);
+		return true;
+	}
+	spin_unlock_irqrestore(&xhci->lock, *flags);
+	while (!xhci_ss_first_settled(xhci, ss) && ktime_ms_delta(ktime_get(), t0) < SS_FIRST_MAX_MS) {
+		usleep_range(1000, 1500);
+		ss = xhci_portsc_readl(peer);
+	}
+	spin_lock_irqsave(&xhci->lock, *flags);
+	xhci_info(xhci, "[ss_first] %d-%d reset at HCRST +%lld ms: waited %lld us for %d-%d (%08x -> %08x)\n", bus,
+		  port->hcd_portnum + 1, ktime_ms_delta(t0, xhci->ss_first_t0), ktime_us_delta(ktime_get(), t0), pbus,
+		  peer->hcd_portnum + 1, ss0, ss);
+	return false;
+}
+
+/* mode 2, the USB 2 reset set with the peer's warm reset: wait, without the lock, until that is over */
+static void xhci_ss_first_hold(struct xhci_hcd *xhci, struct xhci_port *port, struct xhci_port *peer,
+			       unsigned long *flags)
+	__must_hold(&xhci->lock)
+{
+	ktime_t t0 = ktime_get(), t1;
+	u32 ss;
+
+	spin_unlock_irqrestore(&xhci->lock, *flags);
+	do {
+		usleep_range(1000, 1500);
+		ss = xhci_portsc_readl(peer);
+	} while ((ss & PORT_RESET) && ktime_ms_delta(ktime_get(), t0) < SS_FIRST_WR_MS);
+	/* then the link: Polling, or RxDetect while the device finds the port again */
+	t1 = ktime_get();
+	while (!(ss & PORT_RESET) && !(ss & PORT_CONNECT) &&
+	       ((ss & PORT_PLS_MASK) == XDEV_POLLING || (ss & PORT_PLS_MASK) == XDEV_RXDETECT) &&
+	       ktime_ms_delta(ktime_get(), t1) < SS_FIRST_LINK_MS) {
+		usleep_range(1000, 1500);
+		ss = xhci_portsc_readl(peer);
+	}
+	spin_lock_irqsave(&xhci->lock, *flags);
+	xhci_info(xhci, "[ss_first] %d-%d held %lld us for %d-%d's warm reset (%08x); %d-%d %08x\n",
+		  port->rhub->hcd->self.busnum, port->hcd_portnum + 1, ktime_us_delta(ktime_get(), t0),
+		  peer->rhub->hcd->self.busnum, peer->hcd_portnum + 1, ss, port->rhub->hcd->self.busnum,
+		  port->hcd_portnum + 1, xhci_portsc_readl(port));
+}
+
 int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
 		u16 wIndex, char *buf, u16 wLength)
 {
@@ -1196,6 +1304,9 @@ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
 	struct xhci_port **ports;
 	struct xhci_port *port;
 	int portnum;
+	struct xhci_port *ss_peer;	/* WIP build 12 */
+	bool ss_warm;
+	int ss_mode;
 
 	rhub = xhci_get_rhub(hcd);
 	ports = rhub->ports;
@@ -1466,8 +1577,30 @@ int xhci_hub_control(struct usb_hcd *hcd, u16 typeReq, u16 wValue,
 			xhci_set_port_power(xhci, port, true, &flags);
 			break;
 		case USB_PORT_FEAT_RESET:
+			ss_mode = READ_ONCE(tr_ss_first);
+			ss_peer = xhci_ss_first_peer(xhci, port, ss_mode);
+			ss_warm = ss_peer && xhci_ss_first_before(xhci, port, ss_peer, ss_mode, &flags);
+			if (ss_peer && ss_mode == 3) {
+				/* the lock was dropped: the port as it is now */
+				u32 now = xhci_portsc_readl(port);
+
+				if (now == ~(u32)0) {
+					xhci_hc_died(xhci);
+					retval = -ENODEV;
+					break;
+				}
+				/* the device left for SuperSpeed meanwhile: no reset of an empty port */
+				if (!(now & PORT_CONNECT)) {
+					xhci_info(xhci, "[ss_first] %d-%d: no reset, the device left (%08x)\n",
+						  hcd->self.busnum, portnum + 1, now);
+					break;
+				}
+				portsc = xhci_port_state_to_neutral(now);
+			}
 			portsc |= PORT_RESET;
 			xhci_portsc_writel(port, portsc);
+			if (ss_warm && ss_mode == 2)
+				xhci_ss_first_hold(xhci, port, ss_peer, &flags);
 
 			portsc = xhci_portsc_readl(port);
 			xhci_dbg(xhci, "set port reset, actual port %d-%d status  = 0x%x\n",
