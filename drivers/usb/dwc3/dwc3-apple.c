@@ -8,7 +8,10 @@
  *  - dwc3-of-simple.c Copyright (c) 2015 Texas Instruments Incorporated - https://www.ti.com
  */
 
+#include <linux/dma-mapping.h>
+#include <linux/iommu.h>
 #include <linux/of.h>
+#include <linux/workqueue.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
@@ -99,6 +102,11 @@ struct dwc3_apple {
 	struct mutex lock;
 
 	enum dwc3_apple_state state;
+
+	u32 *tr_hp;
+	dma_addr_t tr_hp_dma;
+	struct delayed_work tr_work;
+	int tr_n;
 };
 
 #define to_dwc3_apple(d) container_of((d), struct dwc3_apple, dwc)
@@ -179,6 +187,91 @@ static void dwc3_apple_setup_pwrdnscale(struct dwc3_apple *appledwc)
 	reg &= ~DWC3_GCTL_PWRDNSCALE_MASK;
 	reg |= DWC3_GCTL_PWRDNSCALE(APPLE_DWC3_PWRDNSCALE);
 	writel(reg, gctl);
+}
+
+/* [tr] the Host System Error's writer (work/scratch/agents/usb-hse.md, E4) */
+static bool tr_keep_evbuf;
+module_param(tr_keep_evbuf, bool, 0644);
+MODULE_PARM_DESC(tr_keep_evbuf, "[tr] leave event buffer 0 armed in host mode (the old behaviour)");
+static bool tr_honeypot;
+module_param(tr_honeypot, bool, 0444);
+MODULE_PARM_DESC(tr_honeypot, "[tr] a poisoned page at IOVA 0 in the controller's domain; log what lands in it");
+#define TR_POISON 0xa5a5a5a5
+
+static void dwc3_apple_tr_regs(struct dwc3_apple *appledwc, const char *where)
+{
+	void __iomem *regs = appledwc->dwc.regs - DWC3_GLOBALS_REGS_START;
+
+	dev_info(appledwc->dev, "[tr] %s: GCTL %08x GSTS %08x GBUSERRADDR %08x%08x GEVNTADR %08x%08x SIZ %08x COUNT %08x\n",
+		 where, readl(regs + DWC3_GCTL), readl(regs + DWC3_GSTS), readl(regs + DWC3_GBUSERRADDR1),
+		 readl(regs + DWC3_GBUSERRADDR0), readl(regs + DWC3_GEVNTADRHI(0)), readl(regs + DWC3_GEVNTADRLO(0)),
+		 readl(regs + DWC3_GEVNTSIZ(0)), readl(regs + DWC3_GEVNTCOUNT(0)));
+}
+
+static void dwc3_apple_tr_hp(struct dwc3_apple *appledwc, const char *where)
+{
+	char line[16 * 20];
+	int n = 0, len = 0;
+
+	if (!appledwc->tr_hp)
+		return;
+	for (int i = 0; i < PAGE_SIZE / 4; i++) {
+		u32 v = READ_ONCE(appledwc->tr_hp[i]);
+
+		if (v == TR_POISON)
+			continue;
+		if (n++ < 16)
+			len += scnprintf(line + len, sizeof(line) - len, " +%#x=%08x", i * 4, v);
+	}
+	dev_info(appledwc->dev, "[tr] honeypot %s: %d words written%s\n", where, n, n ? line : "");
+}
+
+static void dwc3_apple_tr_work(struct work_struct *work)
+{
+	/* seconds since the host's start: the first pass runs at 1 s */
+	static const int at[] = { 1, 5, 30 };
+	struct dwc3_apple *appledwc = container_of(to_delayed_work(work), struct dwc3_apple, tr_work);
+	char where[24];
+
+	/* a role switch holds the lock across its msleeps: never wait on it here */
+	if (!mutex_trylock(&appledwc->lock)) {
+		schedule_delayed_work(&appledwc->tr_work, HZ / 10);
+		return;
+	}
+	snprintf(where, sizeof(where), "host +%ds", at[appledwc->tr_n]);
+	/* the registers only while the core is up: an unpowered block's read hangs the CPU */
+	if (appledwc->state == DWC3_APPLE_HOST)
+		dwc3_apple_tr_regs(appledwc, where);
+	mutex_unlock(&appledwc->lock);
+	dwc3_apple_tr_hp(appledwc, where);
+	if (++appledwc->tr_n < ARRAY_SIZE(at))
+		schedule_delayed_work(&appledwc->tr_work, (at[appledwc->tr_n] - at[appledwc->tr_n - 1]) * HZ);
+}
+
+static void dwc3_apple_tr_probe(struct dwc3_apple *appledwc)
+{
+	struct iommu_domain *dom = iommu_get_domain_for_dev(appledwc->dev);
+	int ret;
+
+	INIT_DELAYED_WORK(&appledwc->tr_work, dwc3_apple_tr_work);
+	if (!tr_honeypot || !dom)
+		return;
+	appledwc->tr_hp = dmam_alloc_coherent(appledwc->dev, PAGE_SIZE, &appledwc->tr_hp_dma, GFP_KERNEL);
+	if (!appledwc->tr_hp)
+		return;
+	memset32(appledwc->tr_hp, TR_POISON, PAGE_SIZE / 4);
+	ret = iommu_map(dom, 0, iommu_iova_to_phys(dom, appledwc->tr_hp_dma), PAGE_SIZE, IOMMU_READ | IOMMU_WRITE,
+			GFP_KERNEL);
+	dev_info(appledwc->dev, "[tr] honeypot at IOVA 0 (%#zx bytes): %d\n", (size_t)PAGE_SIZE, ret);
+	if (ret)
+		appledwc->tr_hp = NULL;
+}
+
+static void dwc3_apple_tr_remove(struct dwc3_apple *appledwc)
+{
+	cancel_delayed_work_sync(&appledwc->tr_work);
+	if (appledwc->tr_hp)
+		iommu_unmap(iommu_get_domain_for_dev(appledwc->dev), 0, PAGE_SIZE);
 }
 
 static void dwc3_apple_set_ptrcap(struct dwc3_apple *appledwc, u32 mode)
@@ -300,8 +393,13 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 	switch (state) {
 	case DWC3_APPLE_HOST:
 		appledwc->dwc.dr_mode = USB_DR_MODE_HOST;
+		dwc3_apple_tr_regs(appledwc, "core init");
 		dwc3_apple_set_ptrcap(appledwc, DWC3_GCTL_PRTCAP_HOST);
-		dwc3_apple_host_evbuf_off(appledwc);
+		dwc3_apple_tr_regs(appledwc, "prtcap host");
+		if (!tr_keep_evbuf)
+			dwc3_apple_host_evbuf_off(appledwc);
+		dwc3_apple_tr_regs(appledwc, tr_keep_evbuf ? "evbuf kept" : "evbuf off");
+		dwc3_apple_tr_hp(appledwc, "before host init");
 		/*
 		 * This platform requires SUSPHY to be enabled here already in order to properly
 		 * configure the PHY and switch dwc3's PIPE interface to USB3 PHY. The USB2 PHY
@@ -314,6 +412,9 @@ static int dwc3_apple_init(struct dwc3_apple *appledwc, enum dwc3_apple_state st
 			dev_err(appledwc->dev, "Failed to initialize host, ret=%d\n", ret);
 			goto core_exit;
 		}
+		dwc3_apple_tr_regs(appledwc, "host init");
+		appledwc->tr_n = 0;
+		mod_delayed_work(system_wq, &appledwc->tr_work, HZ);
 
 		break;
 	case DWC3_APPLE_DEVICE:
@@ -519,9 +620,12 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	 * need it before that: a controller that never saw a cable crashed when unbound.
 	 */
 	platform_set_drvdata(pdev, &appledwc->dwc);
+	dwc3_apple_tr_probe(appledwc);
 	ret = dwc3_apple_setup_role_switch(appledwc);
-	if (ret)
+	if (ret) {
+		dwc3_apple_tr_remove(appledwc);
 		return dev_err_probe(&pdev->dev, ret, "Failed to setup role switch\n");
+	}
 
 	return 0;
 }
@@ -531,6 +635,7 @@ static void dwc3_apple_remove(struct platform_device *pdev)
 	struct dwc3 *dwc = platform_get_drvdata(pdev);
 	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
 
+	dwc3_apple_tr_remove(appledwc);
 	guard(mutex)(&appledwc->lock);
 
 	usb_role_switch_unregister(appledwc->role_sw);
