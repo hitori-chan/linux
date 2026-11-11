@@ -179,6 +179,36 @@ int xhci_start(struct xhci_hcd *xhci)
  * Transactions will be terminated immediately, and operational registers
  * will be set to their defaults.
  */
+/*
+ * [tr] build 10: macOS polls the Apple wrapper's config +0x0 bit 15 (RAM0_WR_ACTIVE) clear after HCRST, 20 us steps
+ * up to 1 ms, before it goes on (work/scratch/agents/usb-ss-macos.md, step 10). The block is 0x80000 below the dwc3.
+ * Read here at the same point, and polled the same way (up to 5 ms): how long the bit stays, which Linux never
+ * waits for.
+ */
+static bool tr_ram0;
+module_param(tr_ram0, bool, 0444);
+MODULE_PARM_DESC(tr_ram0, "[tr] Apple dwc3: read and wait for RAM0_WR_ACTIVE after HCRST");
+
+static void xhci_tr_ram0(struct xhci_hcd *xhci)
+{
+	struct usb_hcd *hcd = xhci_to_hcd(xhci);
+	void __iomem *c = ioremap(hcd->rsrc_start - 0x80000, 0x40);
+	ktime_t t0 = ktime_get();
+	u32 v0, v;
+	int n = 0;
+
+	if (!c)
+		return;
+	v0 = v = readl(c);
+	while ((v & BIT(15)) && n++ < 250) {
+		udelay(20);
+		v = readl(c);
+	}
+	xhci_info(xhci, "[tr] config +0x0 after HCRST: %08x; RAM0_WR_ACTIVE clear after %lld us (%08x); +0x28 %08x\n", v0,
+		  ktime_us_delta(ktime_get(), t0), v, readl(c + 0x28));
+	iounmap(c);
+}
+
 int xhci_reset(struct xhci_hcd *xhci, u64 timeout_us)
 {
 	u32 command;
@@ -216,6 +246,8 @@ int xhci_reset(struct xhci_hcd *xhci, u64 timeout_us)
 	ret = xhci_handshake(&xhci->op_regs->command, CMD_RESET, 0, timeout_us);
 	if (ret)
 		return ret;
+	if (tr_ram0 && !in_atomic() && !irqs_disabled())
+		xhci_tr_ram0(xhci);
 
 	if (xhci->quirks & XHCI_ASMEDIA_MODIFY_FLOWCONTROL)
 		usb_asmedia_modifyflowcontrol(to_pci_dev(xhci_to_hcd(xhci)->self.controller));
@@ -564,6 +596,7 @@ static void xhci_init(struct usb_hcd *hcd)
 	xhci_ring_init(xhci, xhci->interrupters[0]->event_ring);
 	xhci_add_interrupter(xhci, 0);
 	xhci->interrupters[0]->isoc_bei_interval = AVOID_BEI_INTERVAL_MAX;
+	xhci_tr_irs(xhci); /* [tr] */
 
 	/* Initializing Compliance Mode Recovery Data If Needed */
 	if (xhci_compliance_mode_recovery_timer_quirk_check()) {

@@ -1544,6 +1544,7 @@ struct xhci_hcd {
 	dma_addr_t		tr_tdc_dma;
 	void			*tr_tsp;	/* tr_tail: the scratchpad array page's tail's targets */
 	dma_addr_t		tr_tsp_dma;
+	u32			*tr_ir[3];	/* tr_irs: interrupters 1-3's event ring segments */
 	struct delayed_work	tr_scan;
 	ktime_t			tr_t0;
 	unsigned int		tr_seen;
@@ -1978,6 +1979,7 @@ void xhci_update_erst_dequeue(struct xhci_hcd *xhci,
 			      struct xhci_interrupter *ir,
 			      bool clear_ehb);
 void xhci_add_interrupter(struct xhci_hcd *xhci, unsigned int intr_num);
+void xhci_tr_irs(struct xhci_hcd *xhci);	/* [tr] */
 int xhci_usb_endpoint_maxp(struct usb_device *udev,
 			   struct usb_host_endpoint *host_ep);
 void xhci_portsc_writel(struct xhci_port *port, u32 val);

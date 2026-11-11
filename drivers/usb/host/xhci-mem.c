@@ -1706,14 +1706,19 @@ static void tr_scan_fn(struct work_struct *work)
 	struct xhci_hcd *xhci = container_of(to_delayed_work(work), struct xhci_hcd, tr_scan);
 	static const char *const names[] = { "a dummy context (slot+offset)", "an extra scratchpad (index+offset)",
 					     "the DCBAA's tail (entry+offset)",
-					     "the scratchpad array's tail (entry+offset)" };
-	u32 *base[] = { xhci->tr_dummy, xhci->tr_xsp, xhci->tr_tdc, xhci->tr_tsp };
+					     "the scratchpad array's tail (entry+offset)",
+					     "interrupter 1's event ring (TRB+offset)",
+					     "interrupter 2's event ring (TRB+offset)",
+					     "interrupter 3's event ring (TRB+offset)" };
+	u32 *base[] = { xhci->tr_dummy, xhci->tr_xsp, xhci->tr_tdc, xhci->tr_tsp,
+			READ_ONCE(xhci->tr_ir[0]), READ_ONCE(xhci->tr_ir[1]), READ_ONCE(xhci->tr_ir[2]) };
 	size_t words[] = { (size_t)(xhci->max_slots + 1) * TR_DUMMY_CTX / 4, TR_EXTRA_SP * xhci->page_size / 4,
-			   TR_TSIZE / 4, TR_TSIZE / 4 };
-	size_t unit[] = { TR_DUMMY_CTX, xhci->page_size, TR_TSTRIDE, TR_TSTRIDE };
+			   TR_TSIZE / 4, TR_TSIZE / 4, TRB_SEGMENT_SIZE / 4, TRB_SEGMENT_SIZE / 4,
+			   TRB_SEGMENT_SIZE / 4 };
+	size_t unit[] = { TR_DUMMY_CTX, xhci->page_size, TR_TSTRIDE, TR_TSTRIDE, 16, 16, 16 };
 	bool more = false;
 
-	for (int r = 0; r < 4; r++) {
+	for (int r = 0; r < 7; r++) {
 		if (!base[r] || (xhci->tr_seen & BIT(r)))
 			continue;
 		if (tr_scan_region(xhci, names[r], base[r], words[r], unit[r]))
@@ -1723,6 +1728,32 @@ static void tr_scan_fn(struct work_struct *work)
 	}
 	if (more && ktime_us_delta(ktime_get(), xhci->tr_t0) < 3 * USEC_PER_SEC)
 		schedule_delayed_work(&xhci->tr_scan, 1);
+}
+
+/*
+ * build 10: event rings for interrupters 1 to tr_irs (at most 3), as macOS sets three before Run; Linux programs
+ * interrupter 0 alone and leaves the others' ERSTBA and ERDP at 0. Their segments are poisoned and scanned: an event
+ * the xHC writes for one of them lands there, not at IOVA 0. Boot with tr_dummy=1 (the scan's work).
+ */
+static struct xhci_interrupter *xhci_alloc_interrupter(struct xhci_hcd *xhci, unsigned int segs, gfp_t flags);
+static uint tr_irs;
+module_param(tr_irs, uint, 0444);
+MODULE_PARM_DESC(tr_irs, "[tr] poisoned event rings for this many secondary interrupters (with tr_dummy=1)");
+
+void xhci_tr_irs(struct xhci_hcd *xhci)
+{
+	for (unsigned int i = 1; i <= tr_irs && i <= 3 && i < xhci->max_interrupters; i++) {
+		struct xhci_interrupter *ir = xhci_alloc_interrupter(xhci, 1, GFP_KERNEL);
+
+		if (!ir)
+			return;
+		xhci_ring_init(xhci, ir->event_ring);
+		memset32((u32 *)ir->event_ring->first_seg->trbs, TR_DPOISON, TRB_SEGMENT_SIZE / 4);
+		xhci->interrupters[i] = ir;
+		xhci_add_interrupter(xhci, i);
+		WRITE_ONCE(xhci->tr_ir[i - 1], (u32 *)ir->event_ring->first_seg->trbs);
+		xhci_info(xhci, "[tr] interrupter %u: an event ring at %pad\n", i, &ir->event_ring->first_seg->dma);
+	}
 }
 
 static int scratchpad_alloc(struct xhci_hcd *xhci, gfp_t flags)
@@ -2035,6 +2066,7 @@ void xhci_mem_cleanup(struct xhci_hcd *xhci)
 	cancel_delayed_work_sync(&xhci->cmd_timer);
 	if (tr_dummy || tr_tail)
 		cancel_delayed_work_sync(&xhci->tr_scan);
+	memset(xhci->tr_ir, 0, sizeof(xhci->tr_ir));
 	if (xhci->tr_tdc)
 		dma_free_coherent(dev, TR_TSIZE, xhci->tr_tdc, xhci->tr_tdc_dma);
 	xhci->tr_tdc = NULL;
