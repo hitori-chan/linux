@@ -510,7 +510,7 @@ static int __init apple_s2ram_init(void)
 		if (!of_property_read_u64(dn, "apple,cpu-start", &start) &&
 		    !of_property_read_u32(dn, "apple,cpu-start-bit", &apple_cpu_start_bit[cpu]) &&
 		    !apple_cpu_start)
-			apple_cpu_start = ioremap(start, 0x40);
+			apple_cpu_start = ioremap_np(start, 0x40);
 		of_node_put(dn);
 	}
 
@@ -529,7 +529,7 @@ static int __init apple_s2ram_init(void)
 		pr_info("apple_s2ram: no watchdog for the way back; deep not offered\n");
 		return 0;
 	}
-	apple_s2ram_dl = ioremap(APPLE_S2RAM_DEADLINE_PA, 4);
+	apple_s2ram_dl = ioremap_np(APPLE_S2RAM_DEADLINE_PA, 4);
 
 	suspend_set_ops(&apple_s2ram_ops);
 	pr_info("apple_s2ram: deep offered, flags %#x, the boot CPU's release address %#llx, start block %s, watchdog %u s, deadline %u s%s\n",
