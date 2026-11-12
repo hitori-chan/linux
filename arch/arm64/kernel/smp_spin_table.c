@@ -105,6 +105,8 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  *  64  start the PMGR's S2R timer in the boot CPU's last step, as macOS's quiesce does
  * 128  the CPU clusters' targets to 0 just before the boot CPU's own registers (quiesce row 8)
  * 256  the display's domains and DISP_INT down there too, once the DCP's CPU is stopped
+ * 512  the PMP slept in its late suspend (SetIOPPower 0x201), as macOS's PMP driver does before slpa
+ * 1024 the AOP told the AP sleeps (SetAPPower 0x201) in its late suspend, 0x20 at the wake
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
@@ -531,6 +533,13 @@ static int apple_s2ram_down(unsigned long unused)
 
 	return -EBUSY;
 }
+
+/* The flags while a suspend to RAM is under way, for the coprocessors' drivers; 0 otherwise */
+unsigned int apple_s2ram_mem_flags(void)
+{
+	return apple_s2ram_entering ? apple_s2ram : 0;
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_mem_flags);
 
 static int apple_s2ram_valid(suspend_state_t state)
 {

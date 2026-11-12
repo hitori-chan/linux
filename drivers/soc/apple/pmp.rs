@@ -409,6 +409,47 @@ impl platform::Driver for PmpDriver {
 
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
 
+    /*
+     * Suspend to RAM, experimental (SLEEP.md, apple_s2ram flag 512): macOS's PMP driver sleeps
+     * the PMP (SetIOPPower 0x201, its ack) before the SMC's slpa; the wake reloads its text only.
+     * Its CPU's RUN stays set, and nothing restarts it yet.
+     */
+    const HAS_SLEEP_LATE: bool = true;
+
+    fn suspend_late<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        // SAFETY: a plain read of the kernel's flags.
+        if unsafe { bindings::apple_s2ram_mem_flags() } & 512 == 0 {
+            return Ok(());
+        }
+        let r = {
+            let mut guard = this.0.rtkit.lock();
+            let rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
+            rtk.iop_sleep()
+        };
+        dev_info!(pdev.as_ref(), "s2r: IOP 0x201: {:?}\n", r);
+        r
+    }
+
+    fn resume_early<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        // SAFETY: a plain read of the kernel's flags.
+        if unsafe { bindings::apple_s2ram_mem_flags() } & 512 == 0 {
+            return Ok(());
+        }
+        let r = {
+            let mut guard = this.0.rtkit.lock();
+            let rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
+            rtk.wake()
+        };
+        dev_info!(pdev.as_ref(), "s2r: wake: {:?}\n", r);
+        Ok(())
+    }
+
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
         _info: Option<&'bound Self::IdInfo>,

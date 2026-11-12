@@ -43,6 +43,8 @@ pub trait AOP: Send + Sync {
     fn remove_fakehid_listener(&self, svc: &EPICService) -> bool;
     /// Internal method to detach the device.
     fn remove(&self);
+    /// Tells the AOP the AP sleeps (SetAPPower 0x201) or is back (0x20).
+    fn set_ap_asleep(&self, asleep: bool) -> Result;
 }
 
 /// Converts a text representation of a FourCC to u32

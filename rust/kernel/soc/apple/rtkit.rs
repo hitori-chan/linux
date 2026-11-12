@@ -262,6 +262,20 @@ impl<T: Operations> RtKit<T> {
         to_result(unsafe { bindings::apple_rtkit_wake(self.rtk) })
     }
 
+    /// Sleeps the coprocessor as macOS's RTBuddy does before it stops its CPU: SetIOPPower(0x201)
+    /// alone, waiting for the ack.
+    pub fn iop_sleep(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_iop_sleep(self.rtk) })
+    }
+
+    /// Tells the coprocessor the AP sleeps (SetAPPower 0x201) or is back (0x20); its CPU keeps
+    /// running.
+    pub fn set_ap_asleep(self: Pin<&mut Self>, asleep: bool) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_set_ap_asleep(self.rtk, asleep) })
+    }
+
     /// Takes one RTKit keep-awake reference on the co-processor.
     pub fn hold_awake(self: Pin<&mut Self>) -> Result {
         // SAFETY: `rtk` is valid per the type invariant.

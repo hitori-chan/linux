@@ -79,6 +79,9 @@ unsafe impl<T: Driver> driver::RegistrationOps for Adapter<T> {
             (*pdrv.get()).remove = Some(Self::remove_callback);
             (*pdrv.get()).driver.of_match_table = of_table;
             (*pdrv.get()).driver.acpi_match_table = acpi_table;
+            if T::HAS_SLEEP_LATE {
+                (*pdrv.get()).driver.pm = Self::pm_ops();
+            }
         }
 
         // SAFETY: `pdrv` is guaranteed to be a valid `DriverType`.
@@ -124,6 +127,47 @@ impl<T: Driver> Adapter<T> {
         let data = unsafe { pdev.as_ref().drvdata_borrow::<T::Data<'_>>() };
 
         T::unbind(pdev, data);
+    }
+
+    /// The bound platform device and its driver data behind a PM callback's `struct device`.
+    ///
+    /// # Safety
+    ///
+    /// `dev` must be the `struct device` of a platform device bound to this driver, as the PM
+    /// core passes it to the driver's `dev_pm_ops` while the device is bound.
+    unsafe fn pm_device<'a>(
+        dev: *mut bindings::device,
+    ) -> (&'a Device<device::CoreInternal<'a>>, Pin<&'a T::Data<'a>>) {
+        // SAFETY: by the safety requirements `dev` is embedded in a `struct platform_device`.
+        let pdev = unsafe { crate::container_of!(dev, bindings::platform_device, dev) };
+        // SAFETY: as in `remove_callback`, the device is bound, so `pdev` is valid and its
+        // driver data a `Pin<KBox<T::Data<'_>>>` set by `probe_callback`.
+        let pdev = unsafe { &*pdev.cast::<Device<device::CoreInternal<'_>>>() };
+        // SAFETY: see above.
+        let data = unsafe { pdev.as_ref().drvdata_borrow::<T::Data<'_>>() };
+        (pdev, data)
+    }
+
+    extern "C" fn suspend_late_callback(dev: *mut bindings::device) -> kernel::ffi::c_int {
+        // SAFETY: the PM core calls `suspend_late` only for a bound device of this driver.
+        let (pdev, data) = unsafe { Self::pm_device(dev) };
+        from_result(|| T::suspend_late(pdev, data).map(|()| 0))
+    }
+
+    extern "C" fn resume_early_callback(dev: *mut bindings::device) -> kernel::ffi::c_int {
+        // SAFETY: the PM core calls `resume_early` only for a bound device of this driver.
+        let (pdev, data) = unsafe { Self::pm_device(dev) };
+        from_result(|| T::resume_early(pdev, data).map(|()| 0))
+    }
+
+    const PM_OPS: bindings::dev_pm_ops = bindings::dev_pm_ops {
+        suspend_late: Some(Self::suspend_late_callback),
+        resume_early: Some(Self::resume_early_callback),
+        ..pin_init::zeroed()
+    };
+
+    const fn pm_ops() -> &'static bindings::dev_pm_ops {
+        &Self::PM_OPS
     }
 }
 
@@ -244,6 +288,30 @@ pub trait Driver {
     /// Otherwise, release operations for driver resources should be performed in `Drop`.
     fn unbind<'bound>(dev: &'bound Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) {
         let _ = (dev, this);
+    }
+
+    /// Whether the driver has [`Driver::suspend_late`] and [`Driver::resume_early`]: the
+    /// platform driver then gets `dev_pm_ops` with both.
+    const HAS_SLEEP_LATE: bool = false;
+
+    /// A system sleep's late suspend (`dev_pm_ops.suspend_late`), after every device's
+    /// `suspend` and before the `noirq` phase: interrupts still work, so a coprocessor can be
+    /// told and its answer waited for. Only called with [`Driver::HAS_SLEEP_LATE`].
+    fn suspend_late<'bound>(
+        dev: &'bound Device<device::Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        let _ = (dev, this);
+        Ok(())
+    }
+
+    /// The early resume (`dev_pm_ops.resume_early`) that undoes [`Driver::suspend_late`].
+    fn resume_early<'bound>(
+        dev: &'bound Device<device::Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        let _ = (dev, this);
+        Ok(())
     }
 }
 
