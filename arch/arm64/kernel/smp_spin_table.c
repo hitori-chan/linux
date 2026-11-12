@@ -111,6 +111,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_SEC_LATE	BIT(4)
 #define S2RAM_BOOT_AWAKE	BIT(5)
 #define S2RAM_S2RT	BIT(6)	/* start the PMGR's S2R timer before the cores, as macOS's quiesce does */
+#define S2RAM_CLU_OFF	BIT(7)	/* the CPU clusters' targets to 0 before the boot core's last step (quiesce row 8) */
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
@@ -334,6 +335,54 @@ static void __iomem *apple_s2ram_dl;
 #define APPLE_S2RAM_S2RT_PA	0x2a05c4000ULL
 static void __iomem *apple_s2ram_s2rt;
 
+/*
+ * The CPU power clusters' control words, pmgr_cio + 4 x the ADT's soc-clusters physical ID (PMGR.md): bits 3:0 the
+ * target and state, bit 4 busy. EACC 0, PACC0 1, PACC1 2 on t6031/t6034, none with a TVM. macOS's quiesceHW sets
+ * the three targets to 0 with the boot core running, no wait (row 8, work/scratch/agents/deep-sleep-272.md); the
+ * wake's program sets the boot cluster back, the kernel the others before the secondaries return.
+ */
+#define APPLE_PMGR_CLU_STATE	GENMASK(3, 0)
+#define APPLE_PMGR_CLU_BUSY	BIT(4)
+#define APPLE_S2RAM_CLU_PA	0x292818000ULL
+#define APPLE_S2RAM_CLU_CPU	3
+static void __iomem *apple_s2ram_clu;
+static u32 apple_s2ram_clu_saved[APPLE_S2RAM_CLU_CPU];
+static bool apple_s2ram_clu_down;
+
+static void apple_s2ram_clusters_off(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < APPLE_S2RAM_CLU_CPU; i++) {
+		u32 v = readl(apple_s2ram_clu + 4 * i);
+
+		apple_s2ram_clu_saved[i] = v;
+		writel(v & ~APPLE_PMGR_CLU_STATE, apple_s2ram_clu + 4 * i);
+	}
+	apple_s2ram_clu_down = true;
+}
+
+static void apple_s2ram_clusters_on(void)
+{
+	u64 t = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 100;
+	unsigned int i;
+	u32 v;
+
+	if (!apple_s2ram_clu_down)
+		return;
+	for (i = 0; i < APPLE_S2RAM_CLU_CPU; i++) {
+		v = readl(apple_s2ram_clu + 4 * i);
+		writel((v & ~APPLE_PMGR_CLU_STATE) | (apple_s2ram_clu_saved[i] & APPLE_PMGR_CLU_STATE),
+		       apple_s2ram_clu + 4 * i);
+	}
+	for (i = 0; i < APPLE_S2RAM_CLU_CPU; i++)
+		while (v = readl(apple_s2ram_clu + 4 * i),
+		       ((v & APPLE_PMGR_CLU_STATE) != (apple_s2ram_clu_saved[i] & APPLE_PMGR_CLU_STATE) ||
+			(v & APPLE_PMGR_CLU_BUSY)) && read_sysreg(cntvct_el0) < t)
+			cpu_relax();
+	apple_s2ram_clu_down = false;
+}
+
 static void apple_s2ram_deadline_arm(void)
 {
 	if (apple_s2ram_dl && apple_s2ram_deadline)
@@ -403,6 +452,9 @@ static int apple_s2ram_down(unsigned long unused)
 			cpu_relax();
 	}
 
+	if ((apple_s2ram & S2RAM_CLU_OFF) && own && apple_s2ram_clu)
+		apple_s2ram_clusters_off();
+
 	if (own) {
 		write_sysreg_s(c6 | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
 		write_sysreg_s(cyc | CYC_OVRD_SLEEP, SYS_IMP_APL_CYC_OVRD);
@@ -452,6 +504,8 @@ static int apple_s2ram_prepare(void)
 static int apple_s2ram_enter(suspend_state_t state)
 {
 	int ret = cpu_suspend(0, apple_s2ram_down);
+
+	apple_s2ram_clusters_on();
 
 	/* Through cpu_resume: the cores went through reset */
 	if (!ret && (apple_s2ram & S2RAM_SEC_PULSE))
@@ -537,6 +591,7 @@ static int __init apple_s2ram_init(void)
 	}
 	apple_s2ram_dl = ioremap_np(APPLE_S2RAM_DEADLINE_PA, 4);
 	apple_s2ram_s2rt = ioremap_np(APPLE_S2RAM_S2RT_PA, 4);
+	apple_s2ram_clu = ioremap_np(APPLE_S2RAM_CLU_PA, 4 * APPLE_S2RAM_CLU_CPU);
 
 	suspend_set_ops(&apple_s2ram_ops);
 	pr_info("apple_s2ram: deep offered, flags %#x, the boot CPU's release address %#llx, start block %s, watchdog %u s, deadline %u s%s\n",
