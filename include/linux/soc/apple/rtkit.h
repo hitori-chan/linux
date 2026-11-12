@@ -144,6 +144,7 @@ int apple_rtkit_release_awake(struct apple_rtkit *rtk);
  * again; the co-processor itself keeps running.
  */
 int apple_rtkit_set_ap_asleep(struct apple_rtkit *rtk, bool asleep);
+int apple_rtkit_iop_sleep(struct apple_rtkit *rtk);
 
 /*
  * Shutdown the co-processor

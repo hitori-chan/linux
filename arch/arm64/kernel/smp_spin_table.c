@@ -102,6 +102,9 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  *      boot CPU's last step sends them into their sleep WFI just before its own
  *  32  the boot CPU leaves its own two registers alone: its WFI only waits, so an entry that
  *      hangs with the secondaries' votes alone is told apart from the hardware's sleep
+ *  64  start the PMGR's S2R timer in the boot CPU's last step, as macOS's quiesce does
+ * 128  the CPU clusters' targets to 0 just before the boot CPU's own registers (quiesce row 8)
+ * 256  the display's domains and DISP_INT down there too, once the DCP's CPU is stopped
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
@@ -112,6 +115,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_BOOT_AWAKE	BIT(5)
 #define S2RAM_S2RT	BIT(6)	/* start the PMGR's S2R timer before the cores, as macOS's quiesce does */
 #define S2RAM_CLU_OFF	BIT(7)	/* the CPU clusters' targets to 0 before the boot core's last step (quiesce row 8) */
+#define S2RAM_DISP_OFF	BIT(8)	/* the display's domains and cluster down there, the DCP stopped by its driver */
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
@@ -362,6 +366,50 @@ static void apple_s2ram_clusters_off(void)
 	apple_s2ram_clu_down = true;
 }
 
+/*
+ * The display down after its driver stopped the DCP (IOP 0x201, RUN off; appledrm.s2r_stop): DISP_CPU's
+ * retention off, then DISP_FE, DISP_CPU and DISP_SYS off, children first, as the pmgr driver's genpd does
+ * (pmgr-pwrstate.c), and DISP_INT's cluster target 0, waiting for its busy bit (quiesce row 8). macOS's RTBuddy
+ * powers the DCP's domains off the same way (DCP.md); the always-on PMP report keeps genpd from it here.
+ * Addresses from the ADT (s2r-coprocessors.md, PMGR.md).
+ */
+bool apple_s2ram_disp_stopped;
+EXPORT_SYMBOL_GPL(apple_s2ram_disp_stopped);
+#define APPLE_S2RAM_DISP_RET_PA		0x292290a1cULL	/* DISP_CPU's pwrgate word; +0x24 its memory groups */
+#define APPLE_S2RAM_DISP_INT		4		/* DISP_INT's soc-clusters physical ID */
+static const u64 apple_s2ram_disp_ps[] = { 0x292280298, 0x2922802a0, 0x292280200 };	/* FE, CPU, SYS */
+static void __iomem *apple_s2ram_disp_psm[ARRAY_SIZE(apple_s2ram_disp_ps)];
+static void __iomem *apple_s2ram_disp_ret;
+static u32 apple_s2ram_disp_seen[ARRAY_SIZE(apple_s2ram_disp_ps) + 1];
+
+static u32 apple_s2ram_wait(void __iomem *r, u32 mask, u32 val)
+{
+	u64 t = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 100;
+	u32 v;
+
+	while (v = readl(r), (v & mask) != val && read_sysreg(cntvct_el0) < t)
+		cpu_relax();
+	return v;
+}
+
+static void apple_s2ram_disp_off(void)
+{
+	unsigned int i;
+	u32 v;
+
+	writel(readl(apple_s2ram_disp_ret) | GENMASK(1, 0), apple_s2ram_disp_ret);
+	writel(readl(apple_s2ram_disp_ret + 0x24) & ~GENMASK(1, 0), apple_s2ram_disp_ret + 0x24);
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_disp_ps); i++) {
+		v = readl(apple_s2ram_disp_psm[i]);
+		writel(v & ~(BIT(28) | GENMASK(9, 8) | GENMASK(3, 0)), apple_s2ram_disp_psm[i]);
+		apple_s2ram_disp_seen[i] = apple_s2ram_wait(apple_s2ram_disp_psm[i], GENMASK(7, 4), 0);
+	}
+	v = readl(apple_s2ram_clu + 4 * APPLE_S2RAM_DISP_INT);
+	writel(v & ~APPLE_PMGR_CLU_STATE, apple_s2ram_clu + 4 * APPLE_S2RAM_DISP_INT);
+	apple_s2ram_disp_seen[i] = apple_s2ram_wait(apple_s2ram_clu + 4 * APPLE_S2RAM_DISP_INT,
+						    APPLE_PMGR_CLU_STATE | APPLE_PMGR_CLU_BUSY, 0);
+}
+
 static void apple_s2ram_clusters_on(void)
 {
 	u64 t = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 100;
@@ -452,6 +500,9 @@ static int apple_s2ram_down(unsigned long unused)
 			cpu_relax();
 	}
 
+	if ((apple_s2ram & S2RAM_DISP_OFF) && READ_ONCE(apple_s2ram_disp_stopped) && apple_s2ram_disp_ret &&
+	    apple_s2ram_clu && apple_s2ram_disp_psm[0] && apple_s2ram_disp_psm[1] && apple_s2ram_disp_psm[2])
+		apple_s2ram_disp_off();
 	if ((apple_s2ram & S2RAM_CLU_OFF) && own && apple_s2ram_clu)
 		apple_s2ram_clusters_off();
 
@@ -514,6 +565,11 @@ static int apple_s2ram_enter(suspend_state_t state)
 		ret ? "the boot CPU did not go through reset" : "back through the reset vector", ret,
 		apple_s2ram, apple_s2ram_wfis, apple_s2ram_lost,
 		cpumask_weight(&apple_cpus_late_deep), cpumask_weight(&apple_cpus_parked));
+	if (apple_s2ram & S2RAM_DISP_OFF)
+		pr_info("apple_s2ram: the display %s: FE %#x, CPU %#x, SYS %#x, DISP_INT %#x\n",
+			READ_ONCE(apple_s2ram_disp_stopped) ? "down" : "left on (the DCP not stopped)",
+			apple_s2ram_disp_seen[0], apple_s2ram_disp_seen[1], apple_s2ram_disp_seen[2],
+			apple_s2ram_disp_seen[3]);
 	WRITE_ONCE(apple_s2ram_late_go, false);
 
 	return ret;
@@ -591,7 +647,10 @@ static int __init apple_s2ram_init(void)
 	}
 	apple_s2ram_dl = ioremap_np(APPLE_S2RAM_DEADLINE_PA, 4);
 	apple_s2ram_s2rt = ioremap_np(APPLE_S2RAM_S2RT_PA, 4);
-	apple_s2ram_clu = ioremap_np(APPLE_S2RAM_CLU_PA, 4 * APPLE_S2RAM_CLU_CPU);
+	apple_s2ram_clu = ioremap_np(APPLE_S2RAM_CLU_PA, 4 * (APPLE_S2RAM_DISP_INT + 1));
+	apple_s2ram_disp_ret = ioremap_np(APPLE_S2RAM_DISP_RET_PA, 0x28);
+	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_disp_ps); cpu++)
+		apple_s2ram_disp_psm[cpu] = ioremap_np(apple_s2ram_disp_ps[cpu], 4);
 
 	suspend_set_ops(&apple_s2ram_ops);
 	pr_info("apple_s2ram: deep offered, flags %#x, the boot CPU's release address %#llx, start block %s, watchdog %u s, deadline %u s%s\n",

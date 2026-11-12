@@ -1141,6 +1141,17 @@ int apple_rtkit_set_ap_asleep(struct apple_rtkit *rtk, bool asleep)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_set_ap_asleep);
 
+/*
+ * SetIOPPower(0x201) alone, waiting for its ack, as macOS's RTBuddy sleeps a
+ * user-power-managed coprocessor before it stops its CPU and powers it off
+ * (docs/hardware/DCP.md): the firmware saves its context and parks.
+ */
+int apple_rtkit_iop_sleep(struct apple_rtkit *rtk)
+{
+	return apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_iop_sleep);
+
 void apple_rtkit_free(struct apple_rtkit *rtk)
 {
 	apple_mbox_stop(rtk->mbox);
