@@ -345,9 +345,6 @@ static void __iomem *apple_s2ram_dl;
 /* macOS's AppleT6031PMGR::startS2RTimer: the AON master-mini PMGR + 0x4000 = 1 */
 #define APPLE_S2RAM_S2RT_PA	0x2a05c4000ULL
 static void __iomem *apple_s2ram_s2rt;
-/* [tr] bisecting a reset at about +12 s: 1 no WD1 in ->prepare and ->finish, 2 no deadline there */
-static unsigned int apple_s2ram_dbg;
-core_param(apple_s2ram_dbg, apple_s2ram_dbg, uint, 0644);
 
 /*
  * The CPU power clusters' control words, pmgr_cio + 4 x the ADT's soc-clusters physical ID (PMGR.md): bits 3:0 the
@@ -521,6 +518,9 @@ static void apple_s2ram_clusters_on(void)
 			cpu_relax();
 	apple_s2ram_clu_down = false;
 }
+/* [tr] bisecting a reset at about +12 s: 1 no WD1 in ->prepare and ->finish, 2 no deadline there */
+static unsigned int apple_s2ram_dbg;
+core_param(apple_s2ram_dbg, apple_s2ram_dbg, uint, 0644);
 
 static void apple_s2ram_deadline_arm(void)
 {
@@ -558,6 +558,158 @@ static void apple_s2ram_wdt_restore(void)
 	writel_relaxed(apple_s2ram_wdt_saved[1], apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
 	writel_relaxed(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
 	writel(apple_s2ram_wdt_saved[0], apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
+}
+
+/*
+ * [tr] The power states at prepare and at the WFI: the PMGR PS words of the blocks macOS stops
+ * before S2R, the cluster words, the S2R engine's triggers and wake polls (CPU addresses, from
+ * work/scratch/agents/s2r-coprocessors.md). Reads only; the last, outside the ADT, with dbg & 4.
+ */
+static const struct { const char *n; u64 pa; } apple_s2ram_ps[] = {
+	{ "DISP_SYS", 0x292280200 }, { "DISP_FE", 0x292280298 }, { "DISP_CPU", 0x2922802a0 },
+	{ "DISP_BE", 0x292280498 }, { "DISP_SPI", 0x2922804a0 }, { "DISP_SPMI", 0x2922804a8 },
+	{ "DISP_GP0", 0x2922804b0 }, { "DISP_GP1", 0x2922804b8 }, { "DISP_GPL", 0x2922804c0 },
+	{ "DISP_CMB", 0x2922804c8 }, { "DISP_PPP", 0x2922804d0 }, { "DISP_BRC", 0x2922804d8 },
+	{ "DISP_BLC", 0x2922804e0 }, { "SIO_CPU", 0x292280210 }, { "ANE_SYS", 0x292280520 },
+	{ "ANS", 0x292280550 }, { "SEP", 0x292280c00 }, { "PMP", 0x292800550 },
+	{ "PMS_SRAM", 0x292800560 }, { "AOP_BASE", 0x2a0284010 }, { "AFR", 0x408e80100 },
+	{ "GFX", 0x408e80110 },
+	{ "CLU0", 0x292818000 }, { "CLU1", 0x292818004 }, { "CLU2", 0x292818008 },
+	{ "CLU3", 0x29281800c }, { "CLU4", 0x292818010 }, { "CLU5", 0x292818014 },
+	{ "TRG_5c21c", 0x2a05c021c }, { "TRG_5c224", 0x2a05c0224 },
+	{ "TRG_2d404", 0x2a02d0404 }, { "TRG_2d40c", 0x2a02d040c },
+	{ "AON_2d11c", 0x2a02d011c }, { "AON_2d120", 0x2a02d0120 }, { "MPM_5c400c", 0x2a05c400c },
+	{ "AON_8c004", 0x2a008c004 },
+};
+static void __iomem *apple_s2ram_psm[ARRAY_SIZE(apple_s2ram_ps)];
+
+/* [tr] every PS word of the ADT's pmgr devices (CPU addresses), work/scratch/agents/s2r-coproc/psmap.py names them */
+static const u64 apple_s2ram_psall[] = {
+	0x292280100, 0x292280108, 0x292280110, 0x292280118,
+	0x292280120, 0x292280128, 0x292280138, 0x292280148,
+	0x292280158, 0x292280168, 0x292280178, 0x292280188,
+	0x292280198, 0x2922801a8, 0x2922801b8, 0x2922801c8,
+	0x2922801d8, 0x2922801e8, 0x2922801f8, 0x292280200,
+	0x292280208, 0x292280210, 0x292280218, 0x292280220,
+	0x292280228, 0x292280230, 0x292280238, 0x292280240,
+	0x292280248, 0x292280250, 0x292280258, 0x292280260,
+	0x292280268, 0x292280270, 0x292280278, 0x292280280,
+	0x292280288, 0x292280290, 0x292280298, 0x2922802a0,
+	0x2922802a8, 0x2922802b0, 0x2922802b8, 0x2922802c0,
+	0x2922802c8, 0x2922802d0, 0x2922802d8, 0x2922802e0,
+	0x2922802e8, 0x2922802f0, 0x2922802f8, 0x292280300,
+	0x292280308, 0x292280310, 0x292280318, 0x292280320,
+	0x292280328, 0x292280330, 0x292280338, 0x292280340,
+	0x292280348, 0x292280350, 0x292280360, 0x292280370,
+	0x292280380, 0x292280390, 0x2922803a0, 0x2922803b0,
+	0x2922803c0, 0x2922803d0, 0x2922803e0, 0x2922803f0,
+	0x292280400, 0x292280410, 0x292280420, 0x292280430,
+	0x292280440, 0x292280450, 0x292280460, 0x292280470,
+	0x292280480, 0x292280498, 0x2922804a0, 0x2922804a8,
+	0x2922804b0, 0x2922804b8, 0x2922804c0, 0x2922804c8,
+	0x2922804d0, 0x2922804d8, 0x2922804e0, 0x2922804e8,
+	0x2922804f0, 0x2922804f8, 0x292280500, 0x292280508,
+	0x292280510, 0x292280518, 0x292280520, 0x292280538,
+	0x292280540, 0x292280550, 0x292280560, 0x292280570,
+	0x292280580, 0x292280590, 0x2922805a0, 0x2922805a8,
+	0x2922805b8, 0x2922805c0, 0x292280c00, 0x292284008,
+	0x292284030, 0x292284038, 0x292284040, 0x292284048,
+	0x292284050, 0x292288000, 0x292288008, 0x292288010,
+	0x292288018, 0x292288020, 0x292800008, 0x292800010,
+	0x292800018, 0x292800030, 0x292800038, 0x292800040,
+	0x292800048, 0x292800050, 0x292800058, 0x292800060,
+	0x292800068, 0x292800070, 0x292800078, 0x292800080,
+	0x292800088, 0x292800090, 0x292800098, 0x2928000a0,
+	0x292800100, 0x292800108, 0x292800110, 0x292800118,
+	0x292800120, 0x292800128, 0x292800130, 0x292800138,
+	0x292800140, 0x292800148, 0x292800150, 0x292800158,
+	0x292800160, 0x292800168, 0x292800170, 0x292800180,
+	0x292800190, 0x2928001a0, 0x2928001b0, 0x2928001c0,
+	0x2928001d0, 0x2928001e0, 0x2928001f0, 0x292800200,
+	0x292800210, 0x292800220, 0x292800230, 0x292800240,
+	0x292800250, 0x292800260, 0x292800270, 0x292800280,
+	0x292800290, 0x2928002a0, 0x2928002b0, 0x2928002c0,
+	0x2928002d0, 0x2928002e0, 0x2928002f0, 0x292800300,
+	0x292800310, 0x292800320, 0x292800330, 0x292800340,
+	0x292800350, 0x292800360, 0x292800370, 0x292800380,
+	0x292800390, 0x2928003a0, 0x2928003b0, 0x2928003c0,
+	0x2928003d0, 0x2928003e0, 0x2928003f0, 0x292800400,
+	0x292800410, 0x292800418, 0x292800420, 0x292800428,
+	0x292800430, 0x292800438, 0x292800440, 0x292800448,
+	0x292800450, 0x292800458, 0x292800460, 0x292800468,
+	0x292800470, 0x292800478, 0x292800480, 0x292800488,
+	0x292800490, 0x292800498, 0x2928004a0, 0x2928004a8,
+	0x2928004b0, 0x2928004b8, 0x2928004c0, 0x2928004c8,
+	0x2928004d0, 0x2928004d8, 0x2928004e0, 0x2928004e8,
+	0x2928004f0, 0x2928004f8, 0x292800500, 0x292800508,
+	0x292800510, 0x292800518, 0x292800520, 0x292800528,
+	0x292800530, 0x292800538, 0x292800540, 0x292800548,
+	0x292800550, 0x292800560, 0x292800570, 0x292800578,
+	0x292800580, 0x292800588, 0x292800590, 0x292800598,
+	0x2928005a0, 0x2928005a8, 0x2928005b0, 0x2928005b8,
+	0x2928005c0, 0x2928005c8, 0x2928005d0, 0x2928005d8,
+	0x2928005e0, 0x2928005e8, 0x2928005f0, 0x2928005f8,
+	0x292800600, 0x292800608, 0x292800610, 0x292800618,
+	0x292800620, 0x292800638, 0x292800670, 0x2a0280058,
+	0x2a0280060, 0x2a0280068, 0x2a0280070, 0x2a0280078,
+	0x2a0280080, 0x2a0280090, 0x2a0280098, 0x2a02800a0,
+	0x2a02800a8, 0x2a02800b0, 0x2a02800b8, 0x2a02800c0,
+	0x2a02800c8, 0x2a02800d0, 0x2a02800d8, 0x2a02800e0,
+	0x2a02800e8, 0x2a02800f0, 0x2a02800f8, 0x2a0280100,
+	0x2a0280108, 0x2a0280110, 0x2a0280120, 0x2a0280130,
+	0x2a0280140, 0x2a0280148, 0x2a0280150, 0x2a0280158,
+	0x2a0282000, 0x2a0282008, 0x2a0282010, 0x2a0282018,
+	0x2a0282020, 0x2a0282028, 0x2a0282030, 0x2a0282038,
+	0x2a0282040, 0x2a0282048, 0x2a0282050, 0x2a0284000,
+	0x2a0284008, 0x2a0284010, 0x2a0284018, 0x2a0284020,
+	0x2a0284028, 0x2a0284030, 0x2a0284038, 0x2a0284040,
+	0x2a0284048, 0x2a0284050, 0x2a0284058, 0x2a0284060,
+	0x2a0284068, 0x2a0284070, 0x2a0284078, 0x2a0284080,
+	0x2a0284088, 0x2a0284090, 0x2a0284098, 0x2a02840a0,
+	0x2a02840a8, 0x2a02840b0, 0x2a02840b8, 0x2a02840c0,
+	0x2a02840c8, 0x2a02840d0, 0x2a02840d8, 0x2a02840e0,
+	0x2a02840f0, 0x2a02840f8, 0x2a0288010, 0x2a0288018,
+	0x2a0288020, 0x2a0288028, 0x2a0288030, 0x2a0288038,
+	0x2a0288040, 0x2a0288048, 0x2a0288050, 0x2a0288058,
+	0x2a0288060, 0x2a0288068, 0x2a0288070, 0x2a0288078,
+	0x2a0288080, 0x2a0288088, 0x2a0288090, 0x2a0288098,
+	0x408e80000, 0x408e80100, 0x408e80110,
+};
+static void __iomem *apple_s2ram_psallm[ARRAY_SIZE(apple_s2ram_psall)];
+static u32 apple_s2ram_psallv[2][ARRAY_SIZE(apple_s2ram_psall)];
+static u32 apple_s2ram_psv[2][ARRAY_SIZE(apple_s2ram_ps)];
+static bool apple_s2ram_psok[2];
+
+static void apple_s2ram_ps_read(int w)
+{
+	unsigned int i, n = ARRAY_SIZE(apple_s2ram_ps) - !(apple_s2ram_dbg & 4);
+
+	for (i = 0; i < n; i++)
+		if (apple_s2ram_psm[i])
+			apple_s2ram_psv[w][i] = readl(apple_s2ram_psm[i]);
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_psall); i++)
+		if (apple_s2ram_psallm[i])
+			apple_s2ram_psallv[w][i] = readl(apple_s2ram_psallm[i]);
+	apple_s2ram_psok[w] = true;
+}
+
+static void apple_s2ram_ps_print(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_ps); i++)
+		pr_info("apple_s2ram: [tr] %-10s %#llx prepare %#010x wfi %#010x\n",
+			apple_s2ram_ps[i].n, apple_s2ram_ps[i].pa,
+			apple_s2ram_psv[0][i], apple_s2ram_psv[1][i]);
+	/* the PS words whose block is not off at the WFI (actual state, bits 7:4), or that changed since prepare */
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_psall); i++) {
+		u32 a = apple_s2ram_psallv[0][i], b = apple_s2ram_psallv[1][i];
+
+		if ((b & 0xf0) || ((a ^ b) & 0xff))
+			pr_info("apple_s2ram: [tr] ps %#llx prepare %#010x wfi %#010x\n",
+				apple_s2ram_psall[i], a, b);
+	}
+	apple_s2ram_psok[0] = apple_s2ram_psok[1] = false;
 }
 
 /* The boot CPU's last steps: XNU's arm64_prepare_for_sleep(deep). Called by cpu_suspend(). */
@@ -610,6 +762,7 @@ static int apple_s2ram_down(unsigned long unused)
 		write_sysreg_s(cyc | CYC_OVRD_SLEEP, SYS_IMP_APL_CYC_OVRD);
 		isb();
 	}
+	apple_s2ram_ps_read(1);
 	end = read_sysreg(cntvct_el0) + 3 * read_sysreg(cntfrq_el0);
 	apple_s2ram_wfis = 0;
 	apple_s2ram_lost = 0;
@@ -657,6 +810,7 @@ static int apple_s2ram_prepare(void)
 		apple_s2ram_wdt_arm();
 	if (!(apple_s2ram_dbg & 2))
 		apple_s2ram_deadline_arm();
+	apple_s2ram_ps_read(0);
 	pr_info("apple_s2ram: prepared (dbg %#x)\n", apple_s2ram_dbg);
 	return 0;
 }
@@ -688,6 +842,8 @@ static int apple_s2ram_enter(suspend_state_t state)
 		ret ? "the boot CPU did not go through reset" : "back through the reset vector", ret,
 		apple_s2ram, apple_s2ram_wfis, apple_s2ram_lost,
 		cpumask_weight(&apple_cpus_late_deep), cpumask_weight(&apple_cpus_parked));
+	if (apple_s2ram_psok[1])
+		apple_s2ram_ps_print();
 	if (apple_s2ram & S2RAM_DISP_OFF)
 		pr_info("apple_s2ram: the display %s: FE %#x, CPU %#x, SYS %#x, DISP_INT %#x\n",
 			READ_ONCE(apple_s2ram_disp_stopped) ? "down" : "left on (the DCP not stopped)",
@@ -779,6 +935,22 @@ static int __init apple_s2ram_init(void)
 		apple_s2ram_amcc[cpu] = ioremap_np(APPLE_S2RAM_AMCC_PA + cpu * 0x2000000ULL, AMCC_CACHE_MODE + 4);
 	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_disp_ps); cpu++)
 		apple_s2ram_disp_psm[cpu] = ioremap_np(apple_s2ram_disp_ps[cpu], 4);
+	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_ps); cpu++)
+		apple_s2ram_psm[cpu] = ioremap_np(apple_s2ram_ps[cpu].pa, 4);
+	{
+		void __iomem *m = NULL;
+		u64 pg = 0;
+
+		for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_psall); cpu++) {
+			u64 a = apple_s2ram_psall[cpu] & ~0x3fffULL;
+
+			if (a != pg) {
+				m = ioremap_np(a, 0x4000);
+				pg = a;
+			}
+			apple_s2ram_psallm[cpu] = m ? m + (apple_s2ram_psall[cpu] - a) : NULL;
+		}
+	}
 
 	suspend_set_ops(&apple_s2ram_ops);
 	pr_info("apple_s2ram: deep offered, flags %#x, the boot CPU's release address %#llx, start block %s, watchdog %u s, deadline %u s%s\n",
