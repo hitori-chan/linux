@@ -19,6 +19,7 @@
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 
 #define SMC_ENDPOINT			0x20
@@ -67,6 +68,9 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 		return -EIO;
 	if (smc->atomic_mode)
 		return -EIO;
+	/* Told the AP sleeps: macOS blocks every key command until the wake */
+	if (smc->s2r_asleep)
+		return -EBUSY;
 
 	reinit_completion(&smc->cmd_done);
 
@@ -485,6 +489,110 @@ static int apple_smc_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * A suspend to RAM, as macOS 27.2 tells the SMC (AppleSMCPMU, AppleSMC, AppleSMCKeysEndpoint): MBSE = slpw before
+ * the drivers sleep, WKTP = 2 when the SMC sleeps, MBSE = slpa after its children (no key command after it until
+ * the wake) and the AP power state 0x201; at the wake 0x20, MBSE and MBSW (the wake reasons) read, MBSE = waka.
+ * Only for mem, which this platform offers only with arch/arm64's apple_s2ram.
+ */
+static bool apple_smc_s2r_handshake = true;
+module_param_named(s2r_handshake, apple_smc_s2r_handshake, bool, 0644);
+MODULE_PARM_DESC(s2r_handshake, "Tell the SMC of a suspend to RAM as macOS does");
+
+static int apple_smc_prepare(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+	int ret;
+
+	smc->s2r = apple_smc_s2r_handshake && pm_suspend_target_state == PM_SUSPEND_MEM;
+	if (!smc->s2r)
+		return 0;
+	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpw));
+	if (ret)
+		dev_warn(dev, "s2r: MBSE = slpw: %d\n", ret);
+	smc->s2r_told = true;
+	return 0;
+}
+
+static int apple_smc_suspend(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+	int ret;
+
+	if (!smc->s2r || !apple_smc_key_exists(smc, SMC_KEY(WKTP)))
+		return 0;
+	ret = apple_smc_write_u8(smc, SMC_KEY(WKTP), 2);
+	if (ret)
+		dev_warn(dev, "s2r: WKTP = 2: %d\n", ret);
+	return 0;
+}
+
+static int apple_smc_suspend_late(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+	int ret;
+
+	if (!smc->s2r)
+		return 0;
+	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
+	if (ret) {
+		dev_err(dev, "s2r: MBSE = slpa: %d\n", ret);
+		return ret;
+	}
+	mutex_lock(&smc->mutex);
+	smc->s2r_asleep = true;
+	mutex_unlock(&smc->mutex);
+	ret = apple_rtkit_set_ap_asleep(smc->rtk, true);
+	dev_info(dev, "s2r: told the SMC (slpa, AP power 0x201: %d)\n", ret);
+	return 0;
+}
+
+static void apple_smc_s2r_wake(struct apple_smc *smc)
+{
+	u32 mbse = 0;
+	u64 mbsw = 0;
+	int ret, r1, r2;
+
+	ret = apple_rtkit_set_ap_asleep(smc->rtk, false);
+	mutex_lock(&smc->mutex);
+	smc->s2r_asleep = false;
+	mutex_unlock(&smc->mutex);
+	r1 = apple_smc_read_u32(smc, SMC_KEY(MBSE), &mbse);
+	r2 = apple_smc_read(smc, SMC_KEY(MBSW), &mbsw, sizeof(mbsw));
+	dev_info(smc->dev, "s2r: AP power 0x20: %d; MBSE %#x (%d), wake reasons MBSW %#llx (%d)\n",
+		 ret, mbse, r1, mbsw, r2);
+	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
+	if (ret)
+		dev_warn(smc->dev, "s2r: MBSE = waka: %d\n", ret);
+	smc->s2r_told = false;
+}
+
+static int apple_smc_resume_early(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+
+	if (smc->s2r && smc->s2r_asleep)
+		apple_smc_s2r_wake(smc);
+	return 0;
+}
+
+/* An entry that stopped before ->suspend_late still told the SMC slpw: undo it as the wake does */
+static void apple_smc_complete(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+
+	if (smc->s2r && smc->s2r_told)
+		apple_smc_s2r_wake(smc);
+	smc->s2r = false;
+}
+
+static const struct dev_pm_ops apple_smc_pm_ops = {
+	.prepare = apple_smc_prepare,
+	.complete = apple_smc_complete,
+	SYSTEM_SLEEP_PM_OPS(apple_smc_suspend, NULL)
+	LATE_SYSTEM_SLEEP_PM_OPS(apple_smc_suspend_late, apple_smc_resume_early)
+};
+
 static const struct of_device_id apple_smc_of_match[] = {
 	{ .compatible = "apple,t8103-smc" },
 	{ .compatible = "apple,smc" },
@@ -496,6 +604,7 @@ static struct platform_driver apple_smc_driver = {
 	.driver = {
 		.name = "macsmc",
 		.of_match_table = apple_smc_of_match,
+		.pm = pm_sleep_ptr(&apple_smc_pm_ops),
 	},
 	.probe = apple_smc_probe,
 };

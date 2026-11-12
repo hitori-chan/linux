@@ -110,6 +110,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_SEC_PULSE	BIT(3)
 #define S2RAM_SEC_LATE	BIT(4)
 #define S2RAM_BOOT_AWAKE	BIT(5)
+#define S2RAM_S2RT	BIT(6)	/* start the PMGR's S2R timer before the cores, as macOS's quiesce does */
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
@@ -329,6 +330,9 @@ static u64 *apple_boot_release;
 static unsigned int apple_s2ram_deadline = 60;
 core_param(apple_s2ram_deadline, apple_s2ram_deadline, uint, 0644);
 static void __iomem *apple_s2ram_dl;
+/* macOS's AppleT6031PMGR::startS2RTimer: the AON master-mini PMGR + 0x4000 = 1 */
+#define APPLE_S2RAM_S2RT_PA	0x2a05c4000ULL
+static void __iomem *apple_s2ram_s2rt;
 
 static void apple_s2ram_deadline_arm(void)
 {
@@ -384,6 +388,8 @@ static int apple_s2ram_down(unsigned long unused)
 	if (apple_s2ram_wdt)
 		writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
 	apple_s2ram_deadline_arm();
+	if ((apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt)
+		writel(1, apple_s2ram_s2rt);
 
 	/* XNU's order: the parked secondaries into their sleep WFI, each acked, 10 ms at most */
 	if ((apple_s2ram & (S2RAM_SEC_DEEP | S2RAM_SEC_LATE)) == (S2RAM_SEC_DEEP | S2RAM_SEC_LATE)) {
@@ -530,6 +536,7 @@ static int __init apple_s2ram_init(void)
 		return 0;
 	}
 	apple_s2ram_dl = ioremap_np(APPLE_S2RAM_DEADLINE_PA, 4);
+	apple_s2ram_s2rt = ioremap_np(APPLE_S2RAM_S2RT_PA, 4);
 
 	suspend_set_ops(&apple_s2ram_ops);
 	pr_info("apple_s2ram: deep offered, flags %#x, the boot CPU's release address %#llx, start block %s, watchdog %u s, deadline %u s%s\n",
