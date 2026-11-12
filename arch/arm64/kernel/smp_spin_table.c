@@ -345,6 +345,9 @@ static void __iomem *apple_s2ram_dl;
 /* macOS's AppleT6031PMGR::startS2RTimer: the AON master-mini PMGR + 0x4000 = 1 */
 #define APPLE_S2RAM_S2RT_PA	0x2a05c4000ULL
 static void __iomem *apple_s2ram_s2rt;
+/* [tr] bisecting a reset at about +12 s: 1 no WD1 in ->prepare and ->finish, 2 no deadline there */
+static unsigned int apple_s2ram_dbg;
+core_param(apple_s2ram_dbg, apple_s2ram_dbg, uint, 0644);
 
 /*
  * The CPU power clusters' control words, pmgr_cio + 4 x the ADT's soc-clusters physical ID (PMGR.md): bits 3:0 the
@@ -650,8 +653,11 @@ static int apple_s2ram_begin(suspend_state_t state)
 static int apple_s2ram_prepare(void)
 {
 	cpumask_clear(&apple_cpus_late_deep);
-	apple_s2ram_wdt_arm();
-	apple_s2ram_deadline_arm();
+	if (!(apple_s2ram_dbg & 1))
+		apple_s2ram_wdt_arm();
+	if (!(apple_s2ram_dbg & 2))
+		apple_s2ram_deadline_arm();
+	pr_info("apple_s2ram: prepared (dbg %#x)\n", apple_s2ram_dbg);
 	return 0;
 }
 
@@ -694,9 +700,11 @@ static int apple_s2ram_enter(suspend_state_t state)
 
 static void apple_s2ram_finish(void)
 {
-	if (apple_s2ram_dl)
+	if (apple_s2ram_dl && !(apple_s2ram_dbg & 2))
 		writel(0, apple_s2ram_dl);
-	apple_s2ram_wdt_restore();
+	if (!(apple_s2ram_dbg & 1))
+		apple_s2ram_wdt_restore();
+	pr_info("apple_s2ram: finished (dbg %#x)\n", apple_s2ram_dbg);
 }
 
 static void apple_s2ram_end(void)
