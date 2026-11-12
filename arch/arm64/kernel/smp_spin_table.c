@@ -12,8 +12,10 @@
 #include <linux/io.h>
 #include <linux/of.h>
 #include <linux/smp.h>
+#include <linux/suspend.h>
 #include <linux/types.h>
 #include <linux/mm.h>
+#include <linux/moduleparam.h>
 
 #include <asm/cacheflush.h>
 #include <asm/cpu_ops.h>
@@ -22,6 +24,7 @@
 #include <asm/kexec.h>
 #include <asm/mmu_context.h>
 #include <asm/smp_plat.h>
+#include <asm/suspend.h>
 #include <asm/sysreg.h>
 
 extern void secondary_holding_pen(void);
@@ -75,8 +78,36 @@ static void write_pen_release(u64 val)
 #define SYS_IMP_APL_IPI_SR_EL1		sys_reg(3, 5, 15, 1, 1)
 #define IPI_SR_PENDING			BIT(0)
 
+/* Written by XNU's arm64_prepare_for_sleep() before a core's last WFI of a system sleep; unnamed */
+#define SYS_IMP_APL_S3_5_C15_C6_2	sys_reg(3, 5, 15, 6, 2)
+#define C6_2_SLEEP			(BIT_ULL(0) | BIT_ULL(63))
+#define CYC_OVRD_SLEEP			(FIELD_PREP(CYC_OVRD_WFI_MODE, CYC_OVRD_WFI_MODE_DOWN) | BIT_ULL(0))
+
 static bool apple_parks;
 static cpumask_t apple_cpus_parked, apple_cpus_revive;
+static int smp_spin_table_cpu_prepare(unsigned int cpu);
+
+/*
+ * Suspend to RAM, experimental (docs/hardware/SLEEP.md#toward-a-suspend-to-ram). Off unless
+ * "apple_s2ram=FLAGS" is given and m1n1 gave the boot CPU a release address, where its reset
+ * path jumps to the address left. One flag a step, so that a sitting tries them in turn:
+ *   1  mem_sleep offers "deep": the boot CPU sets macOS's two registers and waits in WFI
+ *   2  the secondaries park the same way for it
+ *   4  and set their bits in the PMGR's stopped mask, as macOS's cores do before a sleep
+ *   8  after a resume through m1n1 they come back by the PMGR's start pulse, not the IPI
+ * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
+ */
+#define S2RAM_ENTER	BIT(0)
+#define S2RAM_SEC_DEEP	BIT(1)
+#define S2RAM_SEC_MASK	BIT(2)
+#define S2RAM_SEC_PULSE	BIT(3)
+
+static unsigned int apple_s2ram;
+core_param(apple_s2ram, apple_s2ram, uint, 0644);
+static bool apple_s2ram_entering;
+static cpumask_t apple_cpus_in_reset;
+static void __iomem *apple_cpu_start;
+static u32 apple_cpu_start_bit[NR_CPUS];
 
 /* The WFI ends with x0 to x30 lost; the stack pointer is kept */
 asm(
@@ -128,12 +159,23 @@ static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 	typeof(cpu_soft_restart) *restart;
 	u64 siq = read_sysreg_s(SYS_IMP_APL_SIQ_CFG_EL1);
 	u64 cyc = read_sysreg_s(SYS_IMP_APL_CYC_OVRD);
+	bool deep = apple_s2ram_entering && (apple_s2ram & S2RAM_SEC_DEEP);
+	u64 c6 = 0;
 
-	write_sysreg_s(siq | SIQ_CFG_OFF, SYS_IMP_APL_SIQ_CFG_EL1);
-	write_sysreg_s((cyc & ~(CYC_OVRD_IRQ_MODE | CYC_OVRD_WFI_MODE)) |
-		       FIELD_PREP(CYC_OVRD_IRQ_MODE, CYC_OVRD_IRQ_MODE_OFF) |
-		       FIELD_PREP(CYC_OVRD_WFI_MODE, CYC_OVRD_WFI_MODE_DOWN),
-		       SYS_IMP_APL_CYC_OVRD);
+	if (deep) {
+		/* As macOS's cores go down for a system sleep; none is expected back here */
+		if ((apple_s2ram & S2RAM_SEC_MASK) && apple_cpu_start)
+			writel(BIT(apple_cpu_start_bit[cpu]), apple_cpu_start);
+		c6 = read_sysreg_s(SYS_IMP_APL_S3_5_C15_C6_2);
+		write_sysreg_s(c6 | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
+		write_sysreg_s(cyc | CYC_OVRD_SLEEP, SYS_IMP_APL_CYC_OVRD);
+	} else {
+		write_sysreg_s(siq | SIQ_CFG_OFF, SYS_IMP_APL_SIQ_CFG_EL1);
+		write_sysreg_s((cyc & ~(CYC_OVRD_IRQ_MODE | CYC_OVRD_WFI_MODE)) |
+			       FIELD_PREP(CYC_OVRD_IRQ_MODE, CYC_OVRD_IRQ_MODE_OFF) |
+			       FIELD_PREP(CYC_OVRD_WFI_MODE, CYC_OVRD_WFI_MODE_DOWN),
+			       SYS_IMP_APL_CYC_OVRD);
+	}
 	isb();
 
 	do {
@@ -144,6 +186,12 @@ static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 		isb();
 	} while (!cpumask_test_cpu(cpu, &apple_cpus_revive));
 
+	/* Still here after a sleep that did not power the core down */
+	if (deep) {
+		write_sysreg_s(c6, SYS_IMP_APL_S3_5_C15_C6_2);
+		if ((apple_s2ram & S2RAM_SEC_MASK) && apple_cpu_start)
+			writel(BIT(apple_cpu_start_bit[cpu]), apple_cpu_start + 0x4);
+	}
 	write_sysreg_s(cyc, SYS_IMP_APL_CYC_OVRD);
 	write_sysreg_s(siq, SYS_IMP_APL_SIQ_CFG_EL1);
 	isb();
@@ -179,12 +227,139 @@ static void apple_cpu_revive(unsigned int cpu)
 	if (!cpumask_test_cpu(cpu, &apple_cpus_parked))
 		return;
 
+	/*
+	 * Back from a power-down the core is in reset, as before its first start: m1n1's
+	 * sequence starts it into m1n1's reset path, which waits at the release address.
+	 */
+	if (cpumask_test_and_clear_cpu(cpu, &apple_cpus_in_reset) && apple_cpu_start) {
+		cpumask_clear_cpu(cpu, &apple_cpus_parked);
+		smp_spin_table_cpu_prepare(cpu);
+		writel(BIT(apple_cpu_start_bit[cpu]), apple_cpu_start + 0x4);
+		writel(BIT(MPIDR_AFFINITY_LEVEL(mpidr, 0)),
+		       apple_cpu_start + 0x8 + 4 * MPIDR_AFFINITY_LEVEL(mpidr, 1));
+		return;
+	}
+
 	cpumask_set_cpu(cpu, &apple_cpus_revive);
 	write_sysreg_s(FIELD_PREP(IPI_RR_CPU, MPIDR_AFFINITY_LEVEL(mpidr, 0)) |
 		       FIELD_PREP(IPI_RR_CLUSTER, MPIDR_AFFINITY_LEVEL(mpidr, 1)),
 		       SYS_IMP_APL_IPI_RR_GLOBAL_EL1);
 	isb();
 }
+
+#ifdef CONFIG_SUSPEND
+static u64 *apple_boot_release;
+
+/* The boot CPU's last steps: XNU's arm64_prepare_for_sleep(deep). Called by cpu_suspend(). */
+static int apple_s2ram_down(unsigned long unused)
+{
+	u64 c6 = read_sysreg_s(SYS_IMP_APL_S3_5_C15_C6_2);
+	u64 cyc = read_sysreg_s(SYS_IMP_APL_CYC_OVRD);
+	u64 end = read_sysreg(cntvct_el0) + 3 * read_sysreg(cntfrq_el0);
+
+	/* The way back: m1n1's reset path jumps here with the MMU off */
+	*apple_boot_release = __pa_symbol(cpu_resume);
+	dcache_clean_inval_poc((unsigned long)apple_boot_release,
+			       (unsigned long)(apple_boot_release + 1));
+
+	write_sysreg_s(c6 | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
+	write_sysreg_s(cyc | CYC_OVRD_SLEEP, SYS_IMP_APL_CYC_OVRD);
+	isb();
+	do {
+		dsb(sy);
+		wfi();
+	} while (read_sysreg(cntvct_el0) < end);
+
+	/* Three seconds of WFIs that returned: the core never went down */
+	write_sysreg_s(cyc, SYS_IMP_APL_CYC_OVRD);
+	write_sysreg_s(c6, SYS_IMP_APL_S3_5_C15_C6_2);
+	isb();
+	*apple_boot_release = 0;
+	dcache_clean_inval_poc((unsigned long)apple_boot_release,
+			       (unsigned long)(apple_boot_release + 1));
+
+	return -EBUSY;
+}
+
+static int apple_s2ram_valid(suspend_state_t state)
+{
+	return state == PM_SUSPEND_MEM && (apple_s2ram & S2RAM_ENTER);
+}
+
+static int apple_s2ram_begin(suspend_state_t state)
+{
+	apple_s2ram_entering = state == PM_SUSPEND_MEM;
+	return 0;
+}
+
+static int apple_s2ram_enter(suspend_state_t state)
+{
+	int ret = cpu_suspend(0, apple_s2ram_down);
+
+	/* Through cpu_resume: the cores went through reset */
+	if (!ret && (apple_s2ram & S2RAM_SEC_PULSE))
+		cpumask_copy(&apple_cpus_in_reset, &apple_cpus_parked);
+	pr_info("apple_s2ram: %s (%d), flags %#x\n",
+		ret ? "the boot CPU did not go down" : "back through the reset vector", ret,
+		apple_s2ram);
+
+	return ret;
+}
+
+static void apple_s2ram_end(void)
+{
+	apple_s2ram_entering = false;
+}
+
+static const struct platform_suspend_ops apple_s2ram_ops = {
+	.valid = apple_s2ram_valid,
+	.begin = apple_s2ram_begin,
+	.enter = apple_s2ram_enter,
+	.end = apple_s2ram_end,
+};
+
+static int __init apple_s2ram_init(void)
+{
+	struct device_node *dn;
+	unsigned int cpu;
+	u64 addr = 0;
+
+	if (!apple_parks || !(apple_s2ram & S2RAM_ENTER))
+		return 0;
+
+	dn = of_get_cpu_node(0, NULL);
+	if (dn)
+		of_property_read_u64(dn, "cpu-release-addr", &addr);
+	of_node_put(dn);
+	if (!addr) {
+		pr_info("apple_s2ram: no release address for the boot CPU (m1n1)\n");
+		return 0;
+	}
+	apple_boot_release = memremap(addr, sizeof(u64), MEMREMAP_WB);
+	if (!apple_boot_release)
+		return -ENOMEM;
+
+	for_each_possible_cpu(cpu) {
+		u64 start = 0;
+
+		dn = of_get_cpu_node(cpu, NULL);
+		if (!dn)
+			continue;
+		if (!of_property_read_u64(dn, "apple,cpu-start", &start) &&
+		    !of_property_read_u32(dn, "apple,cpu-start-bit", &apple_cpu_start_bit[cpu]) &&
+		    !apple_cpu_start)
+			apple_cpu_start = ioremap(start, 0x40);
+		of_node_put(dn);
+	}
+
+	suspend_set_ops(&apple_s2ram_ops);
+	pr_info("apple_s2ram: deep offered, flags %#x, the boot CPU's release address %#llx, start block %s\n",
+		apple_s2ram, addr, apple_cpu_start ? "mapped" : "absent");
+
+	return 0;
+}
+late_initcall(apple_s2ram_init);
+#endif
 
 /* A parked core stays in this kernel's text: no kexec leaves it behind */
 bool smp_spin_table_parks_cpus(void)
