@@ -6,11 +6,13 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/clk.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/smp.h>
 #include <linux/suspend.h>
 #include <linux/types.h>
@@ -136,6 +138,42 @@ asm(
 );
 void apple_cpu_park_wfi(void);
 
+/*
+ * The boot CPU's WFI for a suspend to RAM: as the park's, and returns 1 when x9's sentinel was
+ * lost across it, which says the core went down and resumed after the WFI rather than at reset.
+ */
+asm(
+	".pushsection .text, \"ax\"\n"
+	".type apple_cpu_sleep_wfi, @function\n"
+	"apple_cpu_sleep_wfi:\n"
+		"stp x29, x30, [sp, #-112]!\n"
+		"stp x19, x20, [sp, #16]\n"
+		"stp x21, x22, [sp, #32]\n"
+		"stp x23, x24, [sp, #48]\n"
+		"stp x25, x26, [sp, #64]\n"
+		"stp x27, x28, [sp, #80]\n"
+		"str x18, [sp, #96]\n"
+		"movz x9, #0x5a5a\n"
+		"movk x9, #0xa5a5, lsl #16\n"
+		"dsb sy\n"
+		"wfi\n"
+		"ldr x18, [sp, #96]\n"
+		"ldp x27, x28, [sp, #80]\n"
+		"ldp x25, x26, [sp, #64]\n"
+		"ldp x23, x24, [sp, #48]\n"
+		"ldp x21, x22, [sp, #32]\n"
+		"ldp x19, x20, [sp, #16]\n"
+		"ldp x29, x30, [sp], #112\n"
+		"movz x10, #0x5a5a\n"
+		"movk x10, #0xa5a5, lsl #16\n"
+		"cmp x9, x10\n"
+		"cset x0, ne\n"
+		"ret\n"
+	".size apple_cpu_sleep_wfi, . - apple_cpu_sleep_wfi\n"
+	".popsection\n"
+);
+unsigned long apple_cpu_sleep_wfi(void);
+
 static void apple_cpu_init(void)
 {
 	/* Only where it has run */
@@ -250,6 +288,42 @@ static void apple_cpu_revive(unsigned int cpu)
 #ifdef CONFIG_SUSPEND
 static u64 *apple_boot_release;
 
+/*
+ * The way back if the boot CPU never returns: the SoC watchdog's reset (WD1, as apple_wdt arms
+ * it; its suspend stopped it) for the length of the entry. With no PMGR quiesce the always-on
+ * block keeps counting. Its own resume re-arms it when it was in use.
+ */
+#define APPLE_WDT_WD1_CUR_TIME	0x10
+#define APPLE_WDT_WD1_BITE_TIME	0x14
+#define APPLE_WDT_WD1_CTRL	0x1c
+#define APPLE_WDT_CTRL_RESET_EN	BIT(2)
+#define APPLE_S2RAM_WDT_S	60
+static void __iomem *apple_s2ram_wdt;
+static unsigned long apple_s2ram_wdt_rate;
+static u32 apple_s2ram_wdt_saved[2];
+static unsigned int apple_s2ram_wfis, apple_s2ram_lost;
+
+static void apple_s2ram_wdt_arm(void)
+{
+	if (!apple_s2ram_wdt)
+		return;
+	apple_s2ram_wdt_saved[0] = readl_relaxed(apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
+	apple_s2ram_wdt_saved[1] = readl_relaxed(apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
+	writel_relaxed(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
+	writel_relaxed(apple_s2ram_wdt_rate * APPLE_S2RAM_WDT_S,
+		       apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
+	writel(APPLE_WDT_CTRL_RESET_EN, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
+}
+
+static void apple_s2ram_wdt_restore(void)
+{
+	if (!apple_s2ram_wdt)
+		return;
+	writel_relaxed(apple_s2ram_wdt_saved[1], apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
+	writel_relaxed(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
+	writel(apple_s2ram_wdt_saved[0], apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
+}
+
 /* The boot CPU's last steps: XNU's arm64_prepare_for_sleep(deep). Called by cpu_suspend(). */
 static int apple_s2ram_down(unsigned long unused)
 {
@@ -261,19 +335,23 @@ static int apple_s2ram_down(unsigned long unused)
 	*apple_boot_release = __pa_symbol(cpu_resume);
 	dcache_clean_inval_poc((unsigned long)apple_boot_release,
 			       (unsigned long)(apple_boot_release + 1));
+	apple_s2ram_wdt_arm();
 
 	write_sysreg_s(c6 | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
 	write_sysreg_s(cyc | CYC_OVRD_SLEEP, SYS_IMP_APL_CYC_OVRD);
 	isb();
+	apple_s2ram_wfis = 0;
+	apple_s2ram_lost = 0;
 	do {
-		dsb(sy);
-		wfi();
+		apple_s2ram_lost += apple_cpu_sleep_wfi();
+		apple_s2ram_wfis++;
 	} while (read_sysreg(cntvct_el0) < end);
 
-	/* Three seconds of WFIs that returned: the core never went down */
+	/* Three seconds of WFIs that returned: the core never went through reset */
 	write_sysreg_s(cyc, SYS_IMP_APL_CYC_OVRD);
 	write_sysreg_s(c6, SYS_IMP_APL_S3_5_C15_C6_2);
 	isb();
+	apple_s2ram_wdt_restore();
 	*apple_boot_release = 0;
 	dcache_clean_inval_poc((unsigned long)apple_boot_release,
 			       (unsigned long)(apple_boot_release + 1));
@@ -297,11 +375,14 @@ static int apple_s2ram_enter(suspend_state_t state)
 	int ret = cpu_suspend(0, apple_s2ram_down);
 
 	/* Through cpu_resume: the cores went through reset */
-	if (!ret && (apple_s2ram & S2RAM_SEC_PULSE))
-		cpumask_copy(&apple_cpus_in_reset, &apple_cpus_parked);
-	pr_info("apple_s2ram: %s (%d), flags %#x\n",
-		ret ? "the boot CPU did not go down" : "back through the reset vector", ret,
-		apple_s2ram);
+	if (!ret) {
+		apple_s2ram_wdt_restore();
+		if (apple_s2ram & S2RAM_SEC_PULSE)
+			cpumask_copy(&apple_cpus_in_reset, &apple_cpus_parked);
+	}
+	pr_info("apple_s2ram: %s (%d), flags %#x, %u WFIs returned, %u with the registers lost\n",
+		ret ? "the boot CPU did not go through reset" : "back through the reset vector", ret,
+		apple_s2ram, apple_s2ram_wfis, apple_s2ram_lost);
 
 	return ret;
 }
@@ -352,9 +433,25 @@ static int __init apple_s2ram_init(void)
 		of_node_put(dn);
 	}
 
+	dn = of_find_compatible_node(NULL, NULL, "apple,t8103-wdt");
+	if (dn) {
+		struct clk *clk = of_clk_get(dn, 0);
+
+		apple_s2ram_wdt_rate = IS_ERR(clk) ? 0 : clk_get_rate(clk);
+		if (!IS_ERR(clk))
+			clk_put(clk);
+		if (apple_s2ram_wdt_rate)
+			apple_s2ram_wdt = of_iomap(dn, 0);
+		of_node_put(dn);
+	}
+	if (!apple_s2ram_wdt) {
+		pr_info("apple_s2ram: no watchdog for the way back; deep not offered\n");
+		return 0;
+	}
+
 	suspend_set_ops(&apple_s2ram_ops);
-	pr_info("apple_s2ram: deep offered, flags %#x, the boot CPU's release address %#llx, start block %s\n",
-		apple_s2ram, addr, apple_cpu_start ? "mapped" : "absent");
+	pr_info("apple_s2ram: deep offered, flags %#x, the boot CPU's release address %#llx, start block %s, watchdog %u s\n",
+		apple_s2ram, addr, apple_cpu_start ? "mapped" : "absent", APPLE_S2RAM_WDT_S);
 
 	return 0;
 }
