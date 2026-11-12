@@ -11,6 +11,7 @@
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/smp.h>
@@ -97,17 +98,23 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  *   2  the secondaries park the same way for it
  *   4  and set their bits in the PMGR's stopped mask, as macOS's cores do before a sleep
  *   8  after a resume through m1n1 they come back by the PMGR's start pulse, not the IPI
+ *  16  with 2, in XNU's order (ml_arm_sleep): the secondaries park as for a CPU offline, and the
+ *      boot CPU's last step sends them into their sleep WFI just before its own
+ *  32  the boot CPU leaves its own two registers alone: its WFI only waits, so an entry that
+ *      hangs with the secondaries' votes alone is told apart from the hardware's sleep
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
 #define S2RAM_SEC_DEEP	BIT(1)
 #define S2RAM_SEC_MASK	BIT(2)
 #define S2RAM_SEC_PULSE	BIT(3)
+#define S2RAM_SEC_LATE	BIT(4)
+#define S2RAM_BOOT_AWAKE	BIT(5)
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
-static bool apple_s2ram_entering;
-static cpumask_t apple_cpus_in_reset;
+static bool apple_s2ram_entering, apple_s2ram_late_go;
+static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
 static void __iomem *apple_cpu_start;
 static u32 apple_cpu_start_bit[NR_CPUS];
 
@@ -198,9 +205,10 @@ static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 	u64 siq = read_sysreg_s(SYS_IMP_APL_SIQ_CFG_EL1);
 	u64 cyc = read_sysreg_s(SYS_IMP_APL_CYC_OVRD);
 	bool deep = apple_s2ram_entering && (apple_s2ram & S2RAM_SEC_DEEP);
+	bool late = deep && (apple_s2ram & S2RAM_SEC_LATE);
 	u64 c6 = 0;
 
-	if (deep) {
+	if (deep && !late) {
 		/* As macOS's cores go down for a system sleep; none is expected back here */
 		if ((apple_s2ram & S2RAM_SEC_MASK) && apple_cpu_start)
 			writel(BIT(apple_cpu_start_bit[cpu]), apple_cpu_start);
@@ -222,10 +230,22 @@ static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 		/* Interrupts are masked: nothing else takes the IPI that ended the WFI */
 		write_sysreg_s(IPI_SR_PENDING, SYS_IMP_APL_IPI_SR_EL1);
 		isb();
+		/* XNU's order: the boot CPU's last step sends this core into its sleep WFI */
+		if (late && READ_ONCE(apple_s2ram_late_go) &&
+		    !cpumask_test_cpu(cpu, &apple_cpus_late_deep)) {
+			if ((apple_s2ram & S2RAM_SEC_MASK) && apple_cpu_start)
+				writel(BIT(apple_cpu_start_bit[cpu]), apple_cpu_start);
+			c6 = read_sysreg_s(SYS_IMP_APL_S3_5_C15_C6_2);
+			write_sysreg_s(c6 | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
+			write_sysreg_s(read_sysreg_s(SYS_IMP_APL_CYC_OVRD) | CYC_OVRD_SLEEP,
+				       SYS_IMP_APL_CYC_OVRD);
+			isb();
+			cpumask_set_cpu(cpu, &apple_cpus_late_deep);
+		}
 	} while (!cpumask_test_cpu(cpu, &apple_cpus_revive));
 
 	/* Still here after a sleep that did not power the core down */
-	if (deep) {
+	if (deep && (!late || cpumask_test_and_clear_cpu(cpu, &apple_cpus_late_deep))) {
 		write_sysreg_s(c6, SYS_IMP_APL_S3_5_C15_C6_2);
 		if ((apple_s2ram & S2RAM_SEC_MASK) && apple_cpu_start)
 			writel(BIT(apple_cpu_start_bit[cpu]), apple_cpu_start + 0x4);
@@ -257,6 +277,17 @@ static int smp_spin_table_cpu_kill(unsigned int cpu)
 	return -ETIMEDOUT;
 }
 
+/* A fast IPI to a parked core, which ends its WFI */
+static void apple_cpu_ipi(unsigned int cpu)
+{
+	u64 mpidr = cpu_logical_map(cpu);
+
+	write_sysreg_s(FIELD_PREP(IPI_RR_CPU, MPIDR_AFFINITY_LEVEL(mpidr, 0)) |
+		       FIELD_PREP(IPI_RR_CLUSTER, MPIDR_AFFINITY_LEVEL(mpidr, 1)),
+		       SYS_IMP_APL_IPI_RR_GLOBAL_EL1);
+	isb();
+}
+
 /* Wake a parked core; the pen's release follows as at boot */
 static void apple_cpu_revive(unsigned int cpu)
 {
@@ -279,10 +310,7 @@ static void apple_cpu_revive(unsigned int cpu)
 	}
 
 	cpumask_set_cpu(cpu, &apple_cpus_revive);
-	write_sysreg_s(FIELD_PREP(IPI_RR_CPU, MPIDR_AFFINITY_LEVEL(mpidr, 0)) |
-		       FIELD_PREP(IPI_RR_CLUSTER, MPIDR_AFFINITY_LEVEL(mpidr, 1)),
-		       SYS_IMP_APL_IPI_RR_GLOBAL_EL1);
-	isb();
+	apple_cpu_ipi(cpu);
 }
 
 #ifdef CONFIG_SUSPEND
@@ -290,9 +318,25 @@ static u64 *apple_boot_release;
 
 /*
  * The way back if the boot CPU never returns: the SoC watchdog's reset (WD1, as apple_wdt arms
- * it; its suspend stopped it) for the length of the entry. With no PMGR quiesce the always-on
- * block keeps counting. Its own resume re-arms it when it was in use.
+ * it; its suspend stopped it), armed in ->prepare, before any secondary goes down, and restored in
+ * ->finish. Its own resume re-arms it when it was in use. WD1 did not fire once every core was
+ * down (2026-11-12): macOS turns it off and keeps a deadline word instead, the ADT wdt's reg[2],
+ * in seconds of the system counter, which resets the SoC once passed (tools/probe/wdtdl.c reset
+ * the awake SoC with it; m1n1 clears it at boot). The DT has no node for it: its address is the
+ * t6031/t6034 ADT's (work/scratch/agents/s2ram-wayback.md). apple_s2ram_deadline=SECONDS (0 none).
  */
+#define APPLE_S2RAM_DEADLINE_PA	0x2a02c0008ULL
+static unsigned int apple_s2ram_deadline = 60;
+core_param(apple_s2ram_deadline, apple_s2ram_deadline, uint, 0644);
+static void __iomem *apple_s2ram_dl;
+
+static void apple_s2ram_deadline_arm(void)
+{
+	if (apple_s2ram_dl && apple_s2ram_deadline)
+		writel(div_u64(read_sysreg(cntvct_el0), read_sysreg(cntfrq_el0)) + apple_s2ram_deadline,
+		       apple_s2ram_dl);
+}
+
 #define APPLE_WDT_WD1_CUR_TIME	0x10
 #define APPLE_WDT_WD1_BITE_TIME	0x14
 #define APPLE_WDT_WD1_CTRL	0x1c
@@ -329,17 +373,36 @@ static int apple_s2ram_down(unsigned long unused)
 {
 	u64 c6 = read_sysreg_s(SYS_IMP_APL_S3_5_C15_C6_2);
 	u64 cyc = read_sysreg_s(SYS_IMP_APL_CYC_OVRD);
-	u64 end = read_sysreg(cntvct_el0) + 3 * read_sysreg(cntfrq_el0);
+	u64 end, t;
+	bool own = !(apple_s2ram & S2RAM_BOOT_AWAKE);
+	unsigned int cpu;
 
 	/* The way back: m1n1's reset path jumps here with the MMU off */
 	*apple_boot_release = __pa_symbol(cpu_resume);
 	dcache_clean_inval_poc((unsigned long)apple_boot_release,
 			       (unsigned long)(apple_boot_release + 1));
-	apple_s2ram_wdt_arm();
+	if (apple_s2ram_wdt)
+		writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
+	apple_s2ram_deadline_arm();
 
-	write_sysreg_s(c6 | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
-	write_sysreg_s(cyc | CYC_OVRD_SLEEP, SYS_IMP_APL_CYC_OVRD);
-	isb();
+	/* XNU's order: the parked secondaries into their sleep WFI, each acked, 10 ms at most */
+	if ((apple_s2ram & (S2RAM_SEC_DEEP | S2RAM_SEC_LATE)) == (S2RAM_SEC_DEEP | S2RAM_SEC_LATE)) {
+		WRITE_ONCE(apple_s2ram_late_go, true);
+		dsb(ish);
+		for_each_cpu(cpu, &apple_cpus_parked)
+			apple_cpu_ipi(cpu);
+		t = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 100;
+		while (!cpumask_equal(&apple_cpus_late_deep, &apple_cpus_parked) &&
+		       read_sysreg(cntvct_el0) < t)
+			cpu_relax();
+	}
+
+	if (own) {
+		write_sysreg_s(c6 | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
+		write_sysreg_s(cyc | CYC_OVRD_SLEEP, SYS_IMP_APL_CYC_OVRD);
+		isb();
+	}
+	end = read_sysreg(cntvct_el0) + 3 * read_sysreg(cntfrq_el0);
 	apple_s2ram_wfis = 0;
 	apple_s2ram_lost = 0;
 	do {
@@ -348,10 +411,11 @@ static int apple_s2ram_down(unsigned long unused)
 	} while (read_sysreg(cntvct_el0) < end);
 
 	/* Three seconds of WFIs that returned: the core never went through reset */
-	write_sysreg_s(cyc, SYS_IMP_APL_CYC_OVRD);
-	write_sysreg_s(c6, SYS_IMP_APL_S3_5_C15_C6_2);
-	isb();
-	apple_s2ram_wdt_restore();
+	if (own) {
+		write_sysreg_s(cyc, SYS_IMP_APL_CYC_OVRD);
+		write_sysreg_s(c6, SYS_IMP_APL_S3_5_C15_C6_2);
+		isb();
+	}
 	*apple_boot_release = 0;
 	dcache_clean_inval_poc((unsigned long)apple_boot_release,
 			       (unsigned long)(apple_boot_release + 1));
@@ -370,21 +434,36 @@ static int apple_s2ram_begin(suspend_state_t state)
 	return 0;
 }
 
+/* The ways back, before any secondary goes down */
+static int apple_s2ram_prepare(void)
+{
+	cpumask_clear(&apple_cpus_late_deep);
+	apple_s2ram_wdt_arm();
+	apple_s2ram_deadline_arm();
+	return 0;
+}
+
 static int apple_s2ram_enter(suspend_state_t state)
 {
 	int ret = cpu_suspend(0, apple_s2ram_down);
 
 	/* Through cpu_resume: the cores went through reset */
-	if (!ret) {
-		apple_s2ram_wdt_restore();
-		if (apple_s2ram & S2RAM_SEC_PULSE)
-			cpumask_copy(&apple_cpus_in_reset, &apple_cpus_parked);
-	}
-	pr_info("apple_s2ram: %s (%d), flags %#x, %u WFIs returned, %u with the registers lost\n",
+	if (!ret && (apple_s2ram & S2RAM_SEC_PULSE))
+		cpumask_copy(&apple_cpus_in_reset, &apple_cpus_parked);
+	pr_info("apple_s2ram: %s (%d), flags %#x, %u WFIs returned, %u with the registers lost, %u of %u secondaries sent to sleep\n",
 		ret ? "the boot CPU did not go through reset" : "back through the reset vector", ret,
-		apple_s2ram, apple_s2ram_wfis, apple_s2ram_lost);
+		apple_s2ram, apple_s2ram_wfis, apple_s2ram_lost,
+		cpumask_weight(&apple_cpus_late_deep), cpumask_weight(&apple_cpus_parked));
+	WRITE_ONCE(apple_s2ram_late_go, false);
 
 	return ret;
+}
+
+static void apple_s2ram_finish(void)
+{
+	if (apple_s2ram_dl)
+		writel(0, apple_s2ram_dl);
+	apple_s2ram_wdt_restore();
 }
 
 static void apple_s2ram_end(void)
@@ -395,7 +474,9 @@ static void apple_s2ram_end(void)
 static const struct platform_suspend_ops apple_s2ram_ops = {
 	.valid = apple_s2ram_valid,
 	.begin = apple_s2ram_begin,
+	.prepare = apple_s2ram_prepare,
 	.enter = apple_s2ram_enter,
+	.finish = apple_s2ram_finish,
 	.end = apple_s2ram_end,
 };
 
@@ -448,10 +529,12 @@ static int __init apple_s2ram_init(void)
 		pr_info("apple_s2ram: no watchdog for the way back; deep not offered\n");
 		return 0;
 	}
+	apple_s2ram_dl = ioremap(APPLE_S2RAM_DEADLINE_PA, 4);
 
 	suspend_set_ops(&apple_s2ram_ops);
-	pr_info("apple_s2ram: deep offered, flags %#x, the boot CPU's release address %#llx, start block %s, watchdog %u s\n",
-		apple_s2ram, addr, apple_cpu_start ? "mapped" : "absent", APPLE_S2RAM_WDT_S);
+	pr_info("apple_s2ram: deep offered, flags %#x, the boot CPU's release address %#llx, start block %s, watchdog %u s, deadline %u s%s\n",
+		apple_s2ram, addr, apple_cpu_start ? "mapped" : "absent", APPLE_S2RAM_WDT_S,
+		apple_s2ram_deadline, apple_s2ram_dl ? "" : " (unmapped)");
 
 	return 0;
 }
