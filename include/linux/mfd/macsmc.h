@@ -101,6 +101,9 @@ enum apple_smc_boot_stage {
  * @mutex: Mutex for non-atomic mode
  * @lock: Spinlock for atomic mode
  */
+/* The steps of a suspend to RAM's handshake (macsmc.s2r_handshake) */
+extern unsigned int apple_smc_s2r_handshake;
+
 struct apple_smc {
 	struct device *dev;
 

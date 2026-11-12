@@ -284,7 +284,7 @@ static int macsmc_reboot_suspend_late(struct device *dev)
 {
 	struct macsmc_reboot *reboot = dev_get_drvdata(dev);
 
-	if (pm_suspend_target_state == PM_SUSPEND_MEM && reboot->nvm.boot_stage &&
+	if (pm_suspend_target_state == PM_SUSPEND_MEM && (apple_smc_s2r_handshake & BIT(4)) && reboot->nvm.boot_stage &&
 	    nvmem_cell_set_u8(reboot->nvm.boot_stage, BOOT_STAGE_SLEEP) < 0)
 		dev_err(dev, "Failed to write boot_stage\n");
 	return 0;
@@ -294,7 +294,7 @@ static int macsmc_reboot_resume_early(struct device *dev)
 {
 	struct macsmc_reboot *reboot = dev_get_drvdata(dev);
 
-	if (pm_suspend_target_state == PM_SUSPEND_MEM && reboot->nvm.boot_stage &&
+	if (pm_suspend_target_state == PM_SUSPEND_MEM && (apple_smc_s2r_handshake & BIT(4)) && reboot->nvm.boot_stage &&
 	    nvmem_cell_set_u8(reboot->nvm.boot_stage, BOOT_STAGE_KERNEL_STARTED) < 0)
 		dev_err(dev, "Failed to write boot_stage\n");
 	return 0;

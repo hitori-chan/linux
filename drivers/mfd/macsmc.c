@@ -495,9 +495,15 @@ static int apple_smc_probe(struct platform_device *pdev)
  * the wake) and the AP power state 0x201; at the wake 0x20, MBSE and MBSW (the wake reasons) read, MBSE = waka.
  * Only for mem, which this platform offers only with arch/arm64's apple_s2ram.
  */
-static bool apple_smc_s2r_handshake = true;
-module_param_named(s2r_handshake, apple_smc_s2r_handshake, bool, 0644);
-MODULE_PARM_DESC(s2r_handshake, "Tell the SMC of a suspend to RAM as macOS does");
+#define SMC_S2R_SLPW	BIT(0)
+#define SMC_S2R_WKTP	BIT(1)
+#define SMC_S2R_SLPA	BIT(2)
+#define SMC_S2R_APPWR	BIT(3)
+#define SMC_S2R_STAGE	BIT(4)	/* macsmc-reboot's boot stage 0x50 */
+unsigned int apple_smc_s2r_handshake = 0x1f;
+EXPORT_SYMBOL_GPL(apple_smc_s2r_handshake);
+module_param_named(s2r_handshake, apple_smc_s2r_handshake, uint, 0644);
+MODULE_PARM_DESC(s2r_handshake, "Tell the SMC of a suspend to RAM as macOS does: 1 slpw, 2 WKTP, 4 slpa, 8 AP power, 16 boot stage");
 
 static int apple_smc_prepare(struct device *dev)
 {
@@ -506,6 +512,9 @@ static int apple_smc_prepare(struct device *dev)
 
 	smc->s2r = apple_smc_s2r_handshake && pm_suspend_target_state == PM_SUSPEND_MEM;
 	if (!smc->s2r)
+		return 0;
+	dev_info(dev, "s2r: handshake %#x\n", apple_smc_s2r_handshake);
+	if (!(apple_smc_s2r_handshake & SMC_S2R_SLPW))
 		return 0;
 	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpw));
 	if (ret)
@@ -519,7 +528,7 @@ static int apple_smc_suspend(struct device *dev)
 	struct apple_smc *smc = dev_get_drvdata(dev);
 	int ret;
 
-	if (!smc->s2r || !apple_smc_key_exists(smc, SMC_KEY(WKTP)))
+	if (!smc->s2r || !(apple_smc_s2r_handshake & SMC_S2R_WKTP) || !apple_smc_key_exists(smc, SMC_KEY(WKTP)))
 		return 0;
 	ret = apple_smc_write_u8(smc, SMC_KEY(WKTP), 2);
 	if (ret)
@@ -532,17 +541,20 @@ static int apple_smc_suspend_late(struct device *dev)
 	struct apple_smc *smc = dev_get_drvdata(dev);
 	int ret;
 
-	if (!smc->s2r)
+	if (!smc->s2r || !(apple_smc_s2r_handshake & (SMC_S2R_SLPA | SMC_S2R_APPWR)))
 		return 0;
-	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
-	if (ret) {
-		dev_err(dev, "s2r: MBSE = slpa: %d\n", ret);
-		return ret;
+	if (apple_smc_s2r_handshake & SMC_S2R_SLPA) {
+		ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
+		if (ret) {
+			dev_err(dev, "s2r: MBSE = slpa: %d\n", ret);
+			return ret;
+		}
+		smc->s2r_told = true;
 	}
 	mutex_lock(&smc->mutex);
 	smc->s2r_asleep = true;
 	mutex_unlock(&smc->mutex);
-	ret = apple_rtkit_set_ap_asleep(smc->rtk, true);
+	ret = (apple_smc_s2r_handshake & SMC_S2R_APPWR) ? apple_rtkit_set_ap_asleep(smc->rtk, true) : -ENOEXEC;
 	dev_info(dev, "s2r: told the SMC (slpa, AP power 0x201: %d)\n", ret);
 	return 0;
 }
@@ -553,7 +565,7 @@ static void apple_smc_s2r_wake(struct apple_smc *smc)
 	u64 mbsw = 0;
 	int ret, r1, r2;
 
-	ret = apple_rtkit_set_ap_asleep(smc->rtk, false);
+	ret = (apple_smc_s2r_handshake & SMC_S2R_APPWR) ? apple_rtkit_set_ap_asleep(smc->rtk, false) : -ENOEXEC;
 	mutex_lock(&smc->mutex);
 	smc->s2r_asleep = false;
 	mutex_unlock(&smc->mutex);
