@@ -73,6 +73,8 @@ struct apple_cpu_priv {
 	struct device *cpu_dev;
 	void __iomem *reg_base;
 	const struct apple_soc_cpufreq_info *info;
+	/* the CPUs whose OPP tables init added: policy->cpus empties as they go offline */
+	cpumask_t opp_cpus;
 };
 
 static struct cpufreq_driver apple_soc_cpufreq_driver;
@@ -294,6 +296,7 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 	priv->cpu_dev = cpu_dev;
 	priv->reg_base = reg_base;
 	priv->info = info;
+	cpumask_copy(&priv->opp_cpus, policy->cpus);
 	policy->driver_data = priv;
 	policy->freq_table = freq_table;
 
@@ -324,7 +327,7 @@ static void apple_soc_cpufreq_exit(struct cpufreq_policy *policy)
 	struct apple_cpu_priv *priv = policy->driver_data;
 
 	dev_pm_opp_free_cpufreq_table(priv->cpu_dev, &policy->freq_table);
-	dev_pm_opp_of_cpumask_remove_table(policy->cpus);
+	dev_pm_opp_of_cpumask_remove_table(&priv->opp_cpus);
 	iounmap(priv->reg_base);
 	kfree(priv);
 }
