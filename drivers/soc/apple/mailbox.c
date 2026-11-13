@@ -531,6 +531,8 @@ static const struct apple_mbox_hw apple_mbox_m3_hw = {
 
 static const struct of_device_id apple_mbox_of_match[] = {
 	{ .compatible = "apple,t6030-asc-mailbox", .data = &apple_mbox_t6030_asc_hw },
+	/* The same wrapper: the I2A enable reads 1 on the PMP's (0x21101, build 17) */
+	{ .compatible = "apple,t6031-asc-mailbox", .data = &apple_mbox_t6030_asc_hw },
 	{ .compatible = "apple,asc-mailbox-v4", .data = &apple_mbox_asc_hw },
 	{ .compatible = "apple,t8015-asc-mailbox", .data = &apple_mbox_t8015_hw },
 	{ .compatible = "apple,m3-mailbox-v2", .data = &apple_mbox_m3_hw },
