@@ -732,7 +732,10 @@ static const u64 apple_s2ram_psall[] = {
 	0x408e80000, 0x408e80100, 0x408e80110,
 };
 static void __iomem *apple_s2ram_psallm[ARRAY_SIZE(apple_s2ram_psall)];
-static u32 apple_s2ram_psallv[2][ARRAY_SIZE(apple_s2ram_psall)];
+static u32 apple_s2ram_psallv[3][ARRAY_SIZE(apple_s2ram_psall)];
+/* dbg 32: each PS word the S2R sequencer changed in an awake rung, as put back and waited for */
+static u32 apple_s2ram_psallr[ARRAY_SIZE(apple_s2ram_psall)];
+static unsigned int apple_s2ram_restored, apple_s2ram_dropped;
 static u32 apple_s2ram_psv[3][ARRAY_SIZE(apple_s2ram_ps)];
 static bool apple_s2ram_psok[3];
 
@@ -743,7 +746,7 @@ static void apple_s2ram_ps_read(int w)
 	for (i = 0; i < ARRAY_SIZE(apple_s2ram_ps); i++)
 		if (apple_s2ram_psm[i] && (!apple_s2ram_ps[i].when || (apple_s2ram_ps[i].when & BIT(w))))
 			apple_s2ram_psv[w][i] = readl(apple_s2ram_psm[i]);
-	for (i = 0; i < ARRAY_SIZE(apple_s2ram_psall) && w < 2; i++)
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_psall); i++)
 		if (apple_s2ram_psallm[i])
 			apple_s2ram_psallv[w][i] = readl(apple_s2ram_psallm[i]);
 	apple_s2ram_psok[w] = true;
@@ -757,14 +760,21 @@ static void apple_s2ram_ps_print(void)
 		pr_info("apple_s2ram: [tr] %-10s %#llx prepare %#010x wfi %#010x after %#010x\n",
 			apple_s2ram_ps[i].n, apple_s2ram_ps[i].pa,
 			apple_s2ram_psv[0][i], apple_s2ram_psv[1][i], apple_s2ram_psv[2][i]);
-	/* the PS words whose block is not off at the WFI (actual state, bits 7:4), or that changed since prepare */
+	/*
+	 * the PS words whose block is not off at the WFI (actual state, bits 7:4), or that changed since prepare or
+	 * during the WFIs (the S2R sequencer's doing in an awake rung), with what dbg 32 put back
+	 */
 	for (i = 0; i < ARRAY_SIZE(apple_s2ram_psall); i++) {
-		u32 a = apple_s2ram_psallv[0][i], b = apple_s2ram_psallv[1][i];
+		u32 a = apple_s2ram_psallv[0][i], b = apple_s2ram_psallv[1][i], c = apple_s2ram_psallv[2][i];
 
-		if ((b & 0xf0) || ((a ^ b) & 0xff))
-			pr_info("apple_s2ram: [tr] ps %#llx prepare %#010x wfi %#010x\n",
-				apple_s2ram_psall[i], a, b);
+		if ((b & 0xf0) || ((a ^ b) & 0xff) || ((b ^ c) & 0x100004ff))
+			pr_info("apple_s2ram: [tr] ps %#llx prepare %#010x wfi %#010x after %#010x restored %#010x\n",
+				apple_s2ram_psall[i], a, b, c, apple_s2ram_psallr[i]);
 	}
+	pr_info("apple_s2ram: [tr] during the WFIs %u PS words went off (actual 0) with their controls unchanged, %u put back\n",
+		apple_s2ram_dropped, apple_s2ram_restored);
+	memset(apple_s2ram_psallr, 0, sizeof(apple_s2ram_psallr));
+	apple_s2ram_dropped = apple_s2ram_restored = 0;
 	apple_s2ram_psok[0] = apple_s2ram_psok[1] = apple_s2ram_psok[2] = false;
 	memset(apple_s2ram_psv, 0, sizeof(apple_s2ram_psv));
 }
@@ -934,6 +944,45 @@ static void apple_s2ram_secondaries_down(void)
 		cpu_relax();
 }
 
+/*
+ * [tr] dbg 32, an awake rung (the WFIs returned): each PS word whose controls (target, DEV_DISABLE, auto) the S2R
+ * sequencer changed during the WFIs gets Linux's back, as the PMGR driver writes them, all first and then each waited
+ * for (10 ms), so that the resume finds its blocks powered; one whose block went off with its controls unchanged
+ * is only counted. The clusters' targets the same.
+ */
+#define APPLE_S2RAM_PS_CTL	(GENMASK(3, 0) | BIT(10) | BIT(28))
+#define APPLE_S2RAM_PS_W1C	(BIT(11) | BIT(12) | BIT(31))
+static void apple_s2ram_ps_putback(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_psall); i++) {
+		u32 b = apple_s2ram_psallv[1][i], c = apple_s2ram_psallv[2][i];
+
+		if (!apple_s2ram_psallm[i])
+			continue;
+		if ((b ^ c) & APPLE_S2RAM_PS_CTL) {
+			writel((c & ~(APPLE_S2RAM_PS_CTL | APPLE_S2RAM_PS_W1C)) | (b & APPLE_S2RAM_PS_CTL),
+			       apple_s2ram_psallm[i]);
+			apple_s2ram_restored++;
+		} else if ((b & 0xf0) && !(c & 0xf0)) {
+			apple_s2ram_dropped++;
+		}
+	}
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_psall); i++) {
+		u32 b = apple_s2ram_psallv[1][i], c = apple_s2ram_psallv[2][i];
+
+		if (apple_s2ram_psallm[i] && ((b ^ c) & APPLE_S2RAM_PS_CTL))
+			apple_s2ram_psallr[i] = apple_s2ram_poll_ms(apple_s2ram_psallm[i], 0xf0, (b & 0xf) << 4, 10);
+	}
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_ps); i++) {
+		u32 b = apple_s2ram_psv[1][i], c = apple_s2ram_psv[2][i];
+
+		if (apple_s2ram_psm[i] && !strncmp(apple_s2ram_ps[i].n, "CLU", 3) && ((b ^ c) & 0xf))
+			writel((c & ~0xf) | (b & 0xf), apple_s2ram_psm[i]);
+	}
+}
+
 /* The boot CPU's last steps: XNU's arm64_prepare_for_sleep(deep). Called by cpu_suspend(). */
 static int apple_s2ram_down(unsigned long unused)
 {
@@ -1027,6 +1076,8 @@ static int apple_s2ram_down(unsigned long unused)
 		apple_s2ram_wfis++;
 	} while (read_sysreg(cntvct_el0) < end);
 	apple_s2ram_ps_read(2);
+	if (apple_s2ram_dbg & 32)
+		apple_s2ram_ps_putback();
 
 	/* Three seconds of WFIs that returned: the core never went through reset */
 	if (own) {
