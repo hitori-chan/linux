@@ -641,6 +641,11 @@ static const struct { const char *n; u64 pa; u8 when; } apple_s2ram_ps[] = {
 	{ "AON_2d008", 0x2a02d0008 }, { "AON_2d034", 0x2a02d0034 }, { "AON_2d040", 0x2a02d0040 },
 	{ "AON_2d044", 0x2a02d0044 }, { "AON_2d118", 0x2a02d0118 }, { "PMGR_1a024", 0x29281a024 },
 	{ "MCC_100024", 0x220100024 },
+	/* build 31: the sleep sequencer's residency counters (pmcnt -s; the always-on PMGR, group 19, counter i's
+	 * low count word at 0x2_a02d_8100 + 0x10 i + 8), counting once the sit enabled them (PMCNT_E=1) */
+	{ "SLPDDR_N", 0x2a02d8468 }, { "AWAKE_N", 0x2a02d8488 }, { "SLPS2R_T", 0x2a02d8498 },
+	{ "SLPS2R_N", 0x2a02d84a8 }, { "DEEPW_T", 0x2a02d84b8 }, { "DEEPW_N", 0x2a02d84c8 },
+	{ "SYSS2R_N", 0x2a02d8508 }, { "SYSDDR_N", 0x2a02d8528 },
 	{ "DVFS_E", 0x210e20050, 1 }, { "DVFS_P0", 0x211e20050, 1 }, { "DVFS_P1", 0x212e20050, 1 },
 };
 static void __iomem *apple_s2ram_psm[ARRAY_SIZE(apple_s2ram_ps)];
@@ -1277,11 +1282,22 @@ static int apple_s2ram_named(const char *n)
 	return -1;
 }
 
-static u32 apple_s2ram_after(const char *n)
+static u32 apple_s2ram_at(const char *n, int w)
 {
 	int k = apple_s2ram_named(n);
 
-	return k < 0 ? 0 : apple_s2ram_psv[2][k];
+	return k < 0 ? 0 : apple_s2ram_psv[w][k];
+}
+
+static u32 apple_s2ram_after(const char *n)
+{
+	return apple_s2ram_at(n, 2);
+}
+
+/* a counter's entries from prepare to after, at most 3 */
+static u32 apple_s2ram_entries(const char *n)
+{
+	return min(apple_s2ram_at(n, 2) - apple_s2ram_at(n, 0), 3U);
 }
 
 /*
@@ -1290,11 +1306,24 @@ static u32 apple_s2ram_after(const char *n)
  * 11: the waits: PMGR +0x1a024 bit 0 (bit 0), the memory controller's answer 0x2_2010_0024 bit 0 (bit 1), AON
  *     +0x44 bit 2 (bit 2), +0x4008's request, bit 31 (bit 3), AON +0x0 bit 0 (bit 4), +0x400c bit 31 (bit 5),
  *     AON +0x118 bit 0 (bit 6), the marker past 0x1f (bit 7)
+ * 12: the sequencer's counters (PMCNT_E=1): DEEP_WAIT's and SLP_S2R's and SLP_DDR's entries from prepare to after
+ *     (bits 1:0, 3:2, 5:4, at most 3), DEEP_WAIT's and SLP_S2R's time moving during the WFIs (bits 6, 7)
+ * 13: SYS_SLP_S2R's, SYS_SLP_DDR's and AWAKE's entries (bits 1:0, 3:2, 5:4), DEEP_WAIT's and SLP_S2R's entries
+ *     since the counters were enabled, non-zero (bits 6, 7)
  */
 static u8 apple_s2ram_packed(int which)
 {
 	u32 m = apple_s2ram_after("AON_2d120");
 
+	if (which == 2)
+		return apple_s2ram_entries("DEEPW_N") | apple_s2ram_entries("SLPS2R_N") << 2 |
+		       apple_s2ram_entries("SLPDDR_N") << 4 |
+		       (apple_s2ram_at("DEEPW_T", 2) != apple_s2ram_at("DEEPW_T", 1)) << 6 |
+		       (apple_s2ram_at("SLPS2R_T", 2) != apple_s2ram_at("SLPS2R_T", 1)) << 7;
+	if (which == 3)
+		return apple_s2ram_entries("SYSS2R_N") | apple_s2ram_entries("SYSDDR_N") << 2 |
+		       apple_s2ram_entries("AWAKE_N") << 4 | (apple_s2ram_after("DEEPW_N") > 0) << 6 |
+		       (apple_s2ram_after("SLPS2R_N") > 0) << 7;
 	if (!which)
 		return (m & 0x1f) | (apple_s2ram_after("MM_4004") == 0x101) << 5 |
 		       (apple_s2ram_after("AON_2d114") == 0x101) << 6 | !!(apple_s2ram_after("MM_4008") & BIT(24)) << 7;
@@ -1345,6 +1374,8 @@ static void apple_s2ram_report(void)
 	case 9: v = firstn < 0 ? 0xff : firstn; break;
 	case 10: v = apple_s2ram_packed(0); break;
 	case 11: v = apple_s2ram_packed(1); break;
+	case 12: v = apple_s2ram_packed(2); break;
+	case 13: v = apple_s2ram_packed(3); break;
 	}
 	pr_info("apple_s2ram: [tr] report %u: %#x; parked until WD1\n", sel, v);
 	fn(v);
