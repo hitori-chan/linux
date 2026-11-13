@@ -410,9 +410,26 @@ impl SepData {
             _ => return,
         }
         this.sep_power.store(PWR_RESUMING, CR);
-        if let Some(ps) = PsSep::map() {
-            let v = ps.read();
-            dev_info!(this.dev, "[sep2] s2r: wake: ps_sep {:#010x} (target {}, actual {})\n", v, ps_target(v), ps_actual(v));
+        let v = PsSep::map().map(|ps| ps.read());
+        if let Some(v) = v {
+            dev_info!(
+                this.dev,
+                "[sep2] s2r: wake: ps_sep {:#010x} (target {}, actual {}, auto {})\n",
+                v,
+                ps_target(v),
+                ps_actual(v),
+                ps_auto(v)
+            );
+        }
+        // [tr] A SEP that gated itself after SLEEP and was not power-cycled (no S2R: the boot core stayed up) may
+        // leave its block's registers unpowered: build 16's 8225 reset about 10 s into such a wake, as a panic does
+        // (an SError, inferred). Unless apple_s2ram flag 32768, the mailbox is left alone and the SEP reported lost.
+        // SAFETY: a plain read of the kernel's flags.
+        let touch = unsafe { bindings::apple_s2ram_mem_flags() } & 32768 != 0;
+        if v.is_some_and(|v| ps_actual(v) == 0) && !touch {
+            this.sep_power.store(PWR_LOST, CR);
+            dev_err!(this.dev, "[sep2] s2r: wake: the SEP is power-gated: its mailbox left alone (flag 32768 touches it); Touch ID is unavailable until a reboot\n");
+            return;
         }
         {
             let mut mb = this.mbox.lock();

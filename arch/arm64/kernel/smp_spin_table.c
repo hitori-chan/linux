@@ -113,6 +113,8 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  *      its PS waited to 0), the ROM's resume in its early resume
  * 16384 with 512, the PMP's mailbox receive enable off after the 0x201 ack and on before 0x220 (RTBuddy's
  *      stopCPU and startCPUWithOptions)
+ * 32768 with 8192, the SEP's wake touches its mailbox even when ps_sep reads it power-gated (otherwise the SEP
+ *      is reported lost: no S2R power-cycled it)
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
