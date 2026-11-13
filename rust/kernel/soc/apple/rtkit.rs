@@ -269,6 +269,13 @@ impl<T: Operations> RtKit<T> {
         to_result(unsafe { bindings::apple_rtkit_iop_sleep(self.rtk) })
     }
 
+    /// Wakes a coprocessor slept by [`Self::iop_sleep`] with its CPU left running: SetIOPPower
+    /// 0x220, acked with ON, as macOS's `wakeQuiesced` does.
+    pub fn iop_wake(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_iop_wake(self.rtk) })
+    }
+
     /// Tells the coprocessor the AP sleeps (SetAPPower 0x201) or is back (0x20); its CPU keeps
     /// running.
     pub fn set_ap_asleep(self: Pin<&mut Self>, asleep: bool) -> Result {

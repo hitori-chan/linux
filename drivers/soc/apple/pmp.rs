@@ -444,9 +444,9 @@ impl platform::Driver for PmpDriver {
         let r = {
             let mut guard = this.0.rtkit.lock();
             let rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
-            rtk.wake()
+            rtk.iop_wake()
         };
-        dev_info!(pdev.as_ref(), "s2r: wake: {:?}\n", r);
+        dev_info!(pdev.as_ref(), "s2r: IOP 0x220: {:?}\n", r);
         Ok(())
     }
 
