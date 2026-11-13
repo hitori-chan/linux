@@ -814,9 +814,9 @@ void apple_s2ram_mark(u8 stage)
 EXPORT_SYMBOL_GPL(apple_s2ram_mark);
 
 /*
- * [tr] dbg 16: the normal resume runs serially, each device's call marked 0x80 + its place in dpm_list shifted
- * right by dbg bits 10:8 (at most 0x7f), so the last mark names the device a reset cut short; the order is
- * /sys/kernel/debug/dpm_order's
+ * [tr] dbg 16: the normal resume runs serially, each device's call marked 0x80 + its place in dpm_list less dbg
+ * bits 31:16 (0 before them), shifted right by dbg bits 10:8 (at most 0x7f), so the last mark names the device a
+ * reset cut short; the order is /sys/kernel/debug/dpm_order's
  */
 bool apple_s2ram_dev_trace(void)
 {
@@ -827,8 +827,10 @@ void apple_s2ram_dev_mark(unsigned int place)
 {
 	void (*fn)(u8 stage) = READ_ONCE(apple_s2ram_mark_fn);
 
+	unsigned int off = apple_s2ram_dbg >> 16;
+
 	if (fn && apple_s2ram_dev_trace())
-		fn(0x80 | min(place >> ((apple_s2ram_dbg >> 8) & 7), 0x7fU));
+		fn(0x80 | (place < off ? 0 : min((place - off) >> ((apple_s2ram_dbg >> 8) & 7), 0x7fU)));
 }
 
 static int apple_s2ram_valid(suspend_state_t state)
