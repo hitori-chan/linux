@@ -134,6 +134,9 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  *      turns its mailbox's receive enable off and stops its CPU as macOS's stopCPU; then, after the SEP, quiesceHW's
  *      row 7 (unless mini +0x5D010 bits 19:18 are both set): GPU +0xC220 = 0, AFR (+0x100) to its state 4 and then
  *      0, each waited for; written back if the WFI returns. The GPU is lost until a reboot.
+ * 8388608 quiesceHW rows 5-6a before the S2R timer (after the SEP with 131072): MPMGR's fabric word
+ *      (0x2_9020_c000) bits 3:0 = 4, then DCS's (+0x400) = 8, then the fabric 3 and DCS 6, each waited for bit 31
+ *      clear (deep-sleep-272.md §4; the PMP holds 3 and 6 at idle, so they end where they were)
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
@@ -159,6 +162,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_SPMI_NOTIFY	BIT(19)
 #define S2RAM_SEP_DISABLE	BIT(20)
 #define S2RAM_GPU_STOP	BIT(22)
+#define S2RAM_PERF_ROWS	BIT(23)
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
@@ -858,6 +862,31 @@ void apple_s2ram_gpu_stopped(bool stopped)
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_gpu_stopped);
 
+/* [tr] quiesceHW rows 5-6a: the words before, each wait's last read, the words after */
+#define APPLE_S2RAM_MPMGR_PA	0x29020c000ULL
+static void __iomem *apple_s2ram_mpmgr;
+static u32 apple_s2ram_perf_seen[4], apple_s2ram_perf_was[2], apple_s2ram_perf_now[2];
+
+static void apple_s2ram_perf_set(void __iomem *r, u32 state, int i)
+{
+	writel((readl(r) & ~0xf) | state, r);
+	apple_s2ram_perf_seen[i] = apple_s2ram_poll_ms(r, BIT(31), 0, 10);
+}
+
+static void apple_s2ram_rows56(void)
+{
+	void __iomem *fab = apple_s2ram_mpmgr, *dcs = apple_s2ram_mpmgr + 0x400;
+
+	apple_s2ram_perf_was[0] = readl(fab);
+	apple_s2ram_perf_was[1] = readl(dcs);
+	apple_s2ram_perf_set(fab, 4, 0);
+	apple_s2ram_perf_set(dcs, 8, 1);
+	apple_s2ram_perf_set(fab, 3, 2);
+	apple_s2ram_perf_set(dcs, 6, 3);
+	apple_s2ram_perf_now[0] = readl(fab);
+	apple_s2ram_perf_now[1] = readl(dcs);
+}
+
 static void apple_s2ram_row7(void)
 {
 	void __iomem *afr = apple_s2ram_gpupm + APPLE_S2RAM_GPU_AFR;
@@ -1033,6 +1062,9 @@ static int apple_s2ram_down(unsigned long unused)
 		/* 89999: the SEP off (macOS waits for it there); iBoot's halt then sets its DEV_DISABLE */
 		if ((apple_s2ram & S2RAM_SEP_DISABLE) && apple_s2ram_soce)
 			apple_s2ram_sep_disable();
+		/* quiesceHW rows 5-6a: the fabric's and DCS's perf states */
+		if ((apple_s2ram & S2RAM_PERF_ROWS) && apple_s2ram_mpmgr)
+			apple_s2ram_rows56();
 		/* quiesceHW row 7: the GPU's AFR down, its firmware stopped first */
 		if ((apple_s2ram & S2RAM_GPU_STOP) && READ_ONCE(apple_s2ram_gpu_off) && apple_s2ram_mini5d &&
 		    apple_s2ram_gpupm)
@@ -1055,6 +1087,8 @@ static int apple_s2ram_down(unsigned long unused)
 		/* ml_arm_sleep: the others, then this core */
 		apple_s2ram_secondaries_down();
 	} else {
+		if ((apple_s2ram & S2RAM_PERF_ROWS) && apple_s2ram_mpmgr)
+			apple_s2ram_rows56();
 		if ((apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt)
 			writel(1, apple_s2ram_s2rt);
 		apple_s2ram_secondaries_down();
@@ -1196,6 +1230,11 @@ static int apple_s2ram_enter(suspend_state_t state)
 			apple_s2ram_row7_seen[0], apple_s2ram_row7_seen[1], apple_s2ram_row7_seen[2],
 			apple_s2ram_row7_seen[3], apple_s2ram_row7_seen[4], apple_s2ram_row7_seen[5]);
 	}
+	if ((apple_s2ram & S2RAM_PERF_ROWS) && apple_s2ram_mpmgr)
+		pr_info("apple_s2ram: [tr] rows 5-6a: fabric %#x, DCS %#x; the waits read %#x %#x %#x %#x; now %#x, %#x\n",
+			apple_s2ram_perf_was[0], apple_s2ram_perf_was[1], apple_s2ram_perf_seen[0],
+			apple_s2ram_perf_seen[1], apple_s2ram_perf_seen[2], apple_s2ram_perf_seen[3],
+			apple_s2ram_perf_now[0], apple_s2ram_perf_now[1]);
 	if (apple_s2ram & S2RAM_SEP_DISABLE) {
 		bool set = apple_s2ram_sep_set;
 
@@ -1450,6 +1489,7 @@ static int __init apple_s2ram_init(void)
 	}
 	apple_s2ram_dl = ioremap_np(APPLE_S2RAM_DEADLINE_PA, 4);
 	apple_s2ram_s2rt = ioremap_np(APPLE_S2RAM_S2RT_PA, 4);
+	apple_s2ram_mpmgr = ioremap_np(APPLE_S2RAM_MPMGR_PA, 0x404);
 	apple_s2ram_clu = ioremap_np(APPLE_S2RAM_CLU_PA, 4 * (APPLE_S2RAM_DISP_INT + 1));
 	apple_s2ram_disp_ret = ioremap_np(APPLE_S2RAM_DISP_RET_PA, 0x28);
 	apple_s2ram_wake = ioremap_np(APPLE_S2RAM_WAKE_PA, 0x54);
