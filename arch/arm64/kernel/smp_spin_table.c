@@ -108,6 +108,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  * 512  the PMP slept in its late suspend (SetIOPPower 0x201), as macOS's PMP driver does before slpa
  * 1024 the AOP told the AP sleeps (SetAPPower 0x201) in its late suspend, 0x20 at the wake
  * 2048 macOS's AP wake mask and every AIC line masked in the boot CPU's last step, both restored after
+ * 4096 the memory cache off in the boot CPU's last step, its ways waited for, as macOS's Quiesce 89000; on after
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
@@ -120,6 +121,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_CLU_OFF	BIT(7)	/* the CPU clusters' targets to 0 before the boot core's last step (quiesce row 8) */
 #define S2RAM_DISP_OFF	BIT(8)	/* the display's domains and cluster down there, the DCP stopped by its driver */
 #define S2RAM_WAKE_MASK	BIT(11)	/* macOS's AP wake mask and AIC's lines masked there (s2r-blockers.md) */
+#define S2RAM_SLC_OFF	BIT(12)	/* the memory cache off there, its ways waited for (spec/agx-g15c/slc.md) */
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
@@ -450,6 +452,51 @@ static void apple_s2ram_wake_mask_set(bool on)
 	}
 }
 
+/*
+ * The memory cache: AppleH15MemCacheController::mccEnableCacheMode(false) (rda AppleH15MCD
+ * 0xfffffe0009846c64) writes 0 to +0x1c1c00 of each AMCC, then _mccWaitForWaysPwrOn (0xfffffe0009846618)
+ * polls each plane's +0x1c04 until its data ways (bits 13:9) and tag ways (bits 8:4) read the target: 0
+ * off, 12 on, after a write of 1. Six AMCCs at CPU 0x2_2000_0000 + n * 0x200_0000, four planes each,
+ * 0x40000 apart (the ADT's plane-count-per-amcc). Mapped non-posted: posted writes to the AMCCs hung a
+ * boot (mcc.c).
+ */
+#define APPLE_S2RAM_AMCC_PA	0x220000000ULL
+#define APPLE_S2RAM_AMCCS	6
+#define APPLE_S2RAM_AMCC_PLANES	4
+#define AMCC_CACHE_MODE		0x1c1c00
+#define AMCC_PLANE_WAYS(p)	((p) * 0x40000 + 0x1c04)
+static void __iomem *apple_s2ram_amcc[APPLE_S2RAM_AMCCS];
+static u32 apple_s2ram_slc_seen[2];	/* plane 0 of AMCC 0's ways word after the off and after the on */
+static int apple_s2ram_slc_ret = 1;	/* 1 not tried, 0 off and back, -ETIMEDOUT */
+
+static int apple_s2ram_slc_set(bool on, u32 *seen)
+{
+	u32 want = on ? 12 : 0, v = 0;
+	unsigned int n, p;
+	u64 t;
+
+	for (n = 0; n < APPLE_S2RAM_AMCCS; n++)
+		writel(on, apple_s2ram_amcc[n] + AMCC_CACHE_MODE);
+	t = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 10;
+	for (n = 0; n < APPLE_S2RAM_AMCCS; n++) {
+		for (p = 0; p < APPLE_S2RAM_AMCC_PLANES; p++) {
+			do {
+				v = readl(apple_s2ram_amcc[n] + AMCC_PLANE_WAYS(p));
+				if (((v >> 9) & 0x1f) == want && ((v >> 4) & 0x1f) == want)
+					break;
+				if (read_sysreg(cntvct_el0) > t) {
+					*seen = v;
+					return -ETIMEDOUT;
+				}
+				cpu_relax();
+			} while (1);
+			if (!n && !p)
+				*seen = v;
+		}
+	}
+	return 0;
+}
+
 static void apple_s2ram_clusters_on(void)
 {
 	u64 t = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 100;
@@ -547,6 +594,12 @@ static int apple_s2ram_down(unsigned long unused)
 		apple_s2ram_clusters_off();
 	if ((apple_s2ram & S2RAM_WAKE_MASK) && apple_s2ram_wake)
 		apple_s2ram_wake_mask_set(true);
+	apple_s2ram_slc_ret = 1;
+	if ((apple_s2ram & S2RAM_SLC_OFF) && apple_s2ram_amcc[APPLE_S2RAM_AMCCS - 1]) {
+		apple_s2ram_slc_ret = apple_s2ram_slc_set(false, &apple_s2ram_slc_seen[0]);
+		if (apple_s2ram_slc_ret)	/* half off: back on before the WFI */
+			apple_s2ram_slc_set(true, &apple_s2ram_slc_seen[1]);
+	}
 
 	if (own) {
 		write_sysreg_s(c6 | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
@@ -606,6 +659,15 @@ static int apple_s2ram_enter(suspend_state_t state)
 	int ret = cpu_suspend(0, apple_s2ram_down);
 
 	apple_s2ram_clusters_on();
+	if (!apple_s2ram_slc_ret) {
+		int on = apple_s2ram_slc_set(true, &apple_s2ram_slc_seen[1]);
+
+		pr_info("apple_s2ram: the memory cache off (ways %#x), back on: %d (ways %#x)\n",
+			apple_s2ram_slc_seen[0], on, apple_s2ram_slc_seen[1]);
+	} else if (apple_s2ram_slc_ret < 0) {
+		pr_info("apple_s2ram: the memory cache did not go off (ways %#x), on again (ways %#x)\n",
+			apple_s2ram_slc_seen[0], apple_s2ram_slc_seen[1]);
+	}
 	if (apple_s2ram_wake_set) {
 		apple_s2ram_wake_mask_set(false);
 		pr_info("apple_s2ram: the wake mask restored (was %#x...), AIC masks %s\n",
@@ -704,6 +766,8 @@ static int __init apple_s2ram_init(void)
 	apple_s2ram_clu = ioremap_np(APPLE_S2RAM_CLU_PA, 4 * (APPLE_S2RAM_DISP_INT + 1));
 	apple_s2ram_disp_ret = ioremap_np(APPLE_S2RAM_DISP_RET_PA, 0x28);
 	apple_s2ram_wake = ioremap_np(APPLE_S2RAM_WAKE_PA, 0x54);
+	for (cpu = 0; cpu < APPLE_S2RAM_AMCCS; cpu++)
+		apple_s2ram_amcc[cpu] = ioremap_np(APPLE_S2RAM_AMCC_PA + cpu * 0x2000000ULL, AMCC_CACHE_MODE + 4);
 	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_disp_ps); cpu++)
 		apple_s2ram_disp_psm[cpu] = ioremap_np(apple_s2ram_disp_ps[cpu], 4);
 
