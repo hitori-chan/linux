@@ -292,6 +292,8 @@ impl SepData {
             return;
         }
         self.sep_power.store(PWR_ASLEEP, CR);
+        // SAFETY: [tr] a breadcrumb in the PMU's boot stage (0x54-0x56 the sleep, 0x5b-0x5d the wake).
+        unsafe { bindings::apple_s2ram_mark(0x54) };
         let rx_at_reply = self.rx_total();
         dev_info!(self.dev, "[sep2] s2r: SLEEP done after {} ms (op {:#04x}, data {:#010x})\n", ms, r.op, r.data);
 
@@ -313,8 +315,13 @@ impl SepData {
             None => dev_err!(self.dev, "[sep2] s2r: stopCPU: no mailbox: the outbox's enable left as it was\n"),
         }
 
+        // SAFETY: [tr] a breadcrumb.
+        unsafe { bindings::apple_s2ram_mark(0x55) };
+
         // 4. the quiesce
         self.gate_wait(ps.as_ref());
+        // SAFETY: [tr] a breadcrumb.
+        unsafe { bindings::apple_s2ram_mark(0x56) };
         dev_info!(self.dev, "[sep2] s2r: {} messages from the SEP after SLEEP's answer\n", self.rx_total() - rx_at_reply);
         self.check_panic("the sleep");
     }
@@ -410,6 +417,8 @@ impl SepData {
             _ => return,
         }
         this.sep_power.store(PWR_RESUMING, CR);
+        // SAFETY: [tr] a breadcrumb.
+        unsafe { bindings::apple_s2ram_mark(0x5b) };
         let v = PsSep::map().map(|ps| ps.read());
         if let Some(v) = v {
             dev_info!(
@@ -445,6 +454,8 @@ impl SepData {
                 }
             }
         }
+        // SAFETY: [tr] a breadcrumb.
+        unsafe { bindings::apple_s2ram_mark(0x5c) };
         let start = time::Instant::<time::Monotonic>::now();
         if let Err(why) = this.rom_resume() {
             this.sep_power.store(PWR_LOST, CR);
@@ -453,6 +464,8 @@ impl SepData {
             return;
         }
         this.sep_power.store(PWR_WAIT_ACTIVE, CR);
+        // SAFETY: [tr] a breadcrumb.
+        unsafe { bindings::apple_s2ram_mark(0x5d) };
         this.capture_armed.store(false, Relaxed);
         this.cancels_off();
         dev_info!(this.dev, "[sep2] s2r: the ROM resumed the SEP from RAM in {} ms\n", start.elapsed().as_millis());

@@ -12,6 +12,7 @@
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/rtkit.h>
 #include <linux/suspend.h>
 
 struct macsmc_reboot_nvmem {
@@ -214,6 +215,14 @@ static void macsmc_power_init_error_counts(struct macsmc_reboot *reboot)
 			dev_err(reboot->dev, "Failed to reset %s\n", names[i]);
 }
 
+/* [tr] s2ram's marks: the boot stage written at a step, read back as 0xf803 after a silent reset */
+static struct macsmc_reboot *macsmc_reboot_tr;
+
+static void macsmc_reboot_tr_mark(u8 stage)
+{
+	nvmem_cell_set_u8(macsmc_reboot_tr->nvm.boot_stage, stage);
+}
+
 static int macsmc_reboot_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
@@ -262,6 +271,12 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 
 	/* Display and clear the boot chain's error record */
 	macsmc_power_init_error_counts(reboot);
+
+	/* [tr] s2ram's marks in the boot stage */
+	if (reboot->nvm.boot_stage) {
+		macsmc_reboot_tr = reboot;
+		WRITE_ONCE(apple_s2ram_mark_fn, macsmc_reboot_tr_mark);
+	}
 
 	reboot->reboot_notify.notifier_call = macsmc_reboot_notify;
 

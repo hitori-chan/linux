@@ -796,6 +796,22 @@ unsigned int apple_s2ram_mem_flags(void)
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_mem_flags);
 
+/*
+ * [tr] A mark in the PMU's boot stage, which LLB copies into 0xf803 at the next boot when this one does
+ * not end cleanly (iboot-wake.md): the last step a silent reset reached. macsmc-reboot sets the writer.
+ */
+void (*apple_s2ram_mark_fn)(u8 stage);
+EXPORT_SYMBOL_GPL(apple_s2ram_mark_fn);
+
+void apple_s2ram_mark(u8 stage)
+{
+	void (*fn)(u8 stage) = READ_ONCE(apple_s2ram_mark_fn);
+
+	if (fn && apple_s2ram_entering)
+		fn(stage);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_mark);
+
 static int apple_s2ram_valid(suspend_state_t state)
 {
 	return state == PM_SUSPEND_MEM && (apple_s2ram & S2RAM_ENTER);
