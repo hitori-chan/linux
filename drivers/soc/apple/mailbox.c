@@ -259,13 +259,6 @@ int apple_mbox_poll(struct apple_mbox *mbox)
 }
 EXPORT_SYMBOL(apple_mbox_poll);
 
-/*
- * [tr] build 21: the I2A enable write at start for the t6031 mailboxes (GPU, ANS, ATC, the dies'), build 18's match,
- * off unless set (1: as builds 18-20), to tell whether it ends the resume
- */
-static bool t6031_enable;
-module_param(t6031_enable, bool, 0644);
-
 int apple_mbox_start(struct apple_mbox *mbox)
 {
 	int ret;
@@ -279,7 +272,7 @@ int apple_mbox_start(struct apple_mbox *mbox)
 		return ret;
 
 	/* ASCWrap v6 requires an explicit I2A FIFO enable write at handoff. */
-	if (mbox->hw->control_enable && (!mbox->t6031 || READ_ONCE(t6031_enable))) {
+	if (mbox->hw->control_enable) {
 		ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
 		writel_relaxed(ctrl | mbox->hw->control_enable,
 			       mbox->regs + mbox->hw->i2a_control);
@@ -425,7 +418,6 @@ static int apple_mbox_probe(struct platform_device *pdev)
 	mbox->hw = of_device_get_match_data(dev);
 	if (!mbox->hw)
 		return -EINVAL;
-	mbox->t6031 = of_device_is_compatible(dev->of_node, "apple,t6031-asc-mailbox");
 
 	mbox->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(mbox->regs))
@@ -539,8 +531,6 @@ static const struct apple_mbox_hw apple_mbox_m3_hw = {
 
 static const struct of_device_id apple_mbox_of_match[] = {
 	{ .compatible = "apple,t6030-asc-mailbox", .data = &apple_mbox_t6030_asc_hw },
-	/* The same wrapper: the I2A enable reads 1 on the PMP's (0x21101, build 17) */
-	{ .compatible = "apple,t6031-asc-mailbox", .data = &apple_mbox_t6030_asc_hw },
 	{ .compatible = "apple,asc-mailbox-v4", .data = &apple_mbox_asc_hw },
 	{ .compatible = "apple,t8015-asc-mailbox", .data = &apple_mbox_t8015_hw },
 	{ .compatible = "apple,m3-mailbox-v2", .data = &apple_mbox_m3_hw },

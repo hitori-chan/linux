@@ -128,6 +128,13 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_DISP_OFF	BIT(8)	/* the display's domains and cluster down there, the DCP stopped by its driver */
 #define S2RAM_WAKE_MASK	BIT(11)	/* macOS's AP wake mask and AIC's lines masked there (s2r-blockers.md) */
 #define S2RAM_SLC_OFF	BIT(12)	/* the memory cache off there, its ways waited for (spec/agx-g15c/slc.md) */
+/*
+ * The watchdogs as macOS leaves them at the WFI (AppleARMWatchdogTimer's Quiesce 80000,
+ * enableReconfigWatchdogMonitoring, deep-sleep-272.md §3): the deadline word 10 s ahead, WD0's
+ * control (+0xC) 0, and WD1 off, which macOS never arms. The deadline is then the only way back:
+ * an attended entry only.
+ */
+#define S2RAM_WD_OFF	BIT(16)
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
@@ -534,6 +541,7 @@ static void apple_s2ram_deadline_arm(void)
 		       apple_s2ram_dl);
 }
 
+#define APPLE_WDT_WD0_CTRL	0x0c
 #define APPLE_WDT_WD1_CUR_TIME	0x10
 #define APPLE_WDT_WD1_BITE_TIME	0x14
 #define APPLE_WDT_WD1_CTRL	0x1c
@@ -732,7 +740,14 @@ static int apple_s2ram_down(unsigned long unused)
 			       (unsigned long)(apple_boot_release + 1));
 	if (apple_s2ram_wdt)
 		writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
-	apple_s2ram_deadline_arm();
+	if ((apple_s2ram & S2RAM_WD_OFF) && apple_s2ram_wdt && apple_s2ram_dl) {
+		/* ->finish puts WD1 back as prepare found it */
+		writel(div_u64(read_sysreg(cntvct_el0), read_sysreg(cntfrq_el0)) + 10, apple_s2ram_dl);
+		writel(0, apple_s2ram_wdt + APPLE_WDT_WD0_CTRL);
+		writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
+	} else {
+		apple_s2ram_deadline_arm();
+	}
 	if ((apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt)
 		writel(1, apple_s2ram_s2rt);
 
