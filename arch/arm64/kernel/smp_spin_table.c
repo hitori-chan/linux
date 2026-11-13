@@ -137,6 +137,9 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  * 8388608 quiesceHW rows 5-6a before the S2R timer (after the SEP with 131072): MPMGR's fabric word
  *      (0x2_9020_c000) bits 3:0 = 4, then DCS's (+0x400) = 8, then the fabric 3 and DCS 6, each waited for bit 31
  *      clear (deep-sleep-272.md §4; the PMP holds 3 and 6 at idle, so they end where they were)
+ * 16777216 [tr] a real entry's observer: CPU apple_s2ram_obs (default 1) does not park; from the boot core's last
+ *      step on it polls for 15 s and writes what it saw to the PMU's boot-stage byte (SPMI, 0xf801), then fires
+ *      WD1 at once (apple_s2ram_observe())
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
@@ -163,6 +166,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_SEP_DISABLE	BIT(20)
 #define S2RAM_GPU_STOP	BIT(22)
 #define S2RAM_PERF_ROWS	BIT(23)
+#define S2RAM_OBSERVER	BIT(24)
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
@@ -252,6 +256,10 @@ static int smp_spin_table_cpu_disable(unsigned int cpu)
 	return smp_spin_table_cpu_can_disable(cpu) ? 0 : -EOPNOTSUPP;
 }
 
+static unsigned int apple_s2ram_obs = 1;
+core_param(apple_s2ram_obs, apple_s2ram_obs, uint, 0644);
+static bool apple_s2ram_observe(unsigned int cpu);
+
 static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 {
 	typeof(cpu_soft_restart) *restart;
@@ -261,6 +269,9 @@ static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 	bool late = deep && (apple_s2ram & S2RAM_SEC_LATE);
 	u64 c6 = 0;
 
+	/* [tr] the observer: back here only if no last step came (the entry ended first) */
+	if (late && (apple_s2ram & S2RAM_OBSERVER) && cpu == apple_s2ram_obs && apple_s2ram_observe(cpu))
+		late = deep = false;
 	if (deep && !late) {
 		/* As macOS's cores go down for a system sleep; none is expected back here */
 		if ((apple_s2ram & S2RAM_SEC_MASK) && apple_cpu_start)
@@ -577,6 +588,82 @@ static void apple_s2ram_deadline_arm(void)
 #define APPLE_S2RAM_WDT_S	60
 static void __iomem *apple_s2ram_wdt;
 static unsigned long apple_s2ram_wdt_rate;
+
+/*
+ * [tr] The observer (flag 16777216). What it reads, mapped at init: the boot core's PS (PCPU0_0), its cluster's CPM
+ * (PCPM0), the AON engine's bracket (+0x114), step marker (+0x120) and first wait (+0x44), the master mini's
+ * +0x4008. Its byte: bit 0 the boot core's actual state 0 seen, 1 PCPM0's, 2 +0x114 left 0x101 (the AON engine
+ * ran), 3 +0x4008 bit 24 set (the first acknowledge), 4 +0x44 bit 2 set, 5 the marker past 4 (any value but 0
+ * and 4), 6 the marker at 4 (the master's engine ran), 7 always 1. Written as the PMU's boot stage (SPMI target
+ * 0xb, 0xf801, an extended write as spmi-apple-controller.c sends it, polled), which LLB copies to 0xf803 at the
+ * next boot; then WD1 fires at once, as apple_wdt's restart does.
+ */
+static const u64 apple_s2ram_obs_pa[] = {
+	0x292800030, 0x292800098, 0x2a02d0114, 0x2a02d0120, 0x2a02d0044, 0x2a05c4008,
+};
+static void __iomem *apple_s2ram_obsm[ARRAY_SIZE(apple_s2ram_obs_pa)];
+static void __iomem *apple_s2ram_spmi;
+#define APPLE_S2RAM_SPMI_PA	0x2a1014000ULL
+
+static u32 apple_s2ram_spmi_write(u8 sid, u16 reg, u8 val)
+{
+	u64 end = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 100;
+
+	writel(BIT(0), apple_s2ram_spmi + 0xa4);	/* the FIFO flushed, as after a failure */
+	writel(0x30 | sid << 8 | (u32)reg << 16 | BIT(15), apple_s2ram_spmi + 0x4);
+	writel(val, apple_s2ram_spmi + 0x4);
+	while ((readl(apple_s2ram_spmi) & BIT(24)) && read_sysreg(cntvct_el0) < end)
+		cpu_relax();
+	return readl(apple_s2ram_spmi + 0x8);
+}
+
+static bool apple_s2ram_observe(unsigned int cpu)
+{
+	u64 f = read_sysreg(cntfrq_el0), end = read_sysreg(cntvct_el0) + 120 * f;
+	u8 v = BIT(7);
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_obsm); i++)
+		if (!apple_s2ram_obsm[i])
+			return true;
+	if (!apple_s2ram_spmi || !apple_s2ram_wdt)
+		return true;
+	cpumask_set_cpu(cpu, &apple_cpus_parked);
+	/* the boot core's last step, or the entry's end */
+	while (!READ_ONCE(apple_s2ram_late_go)) {
+		if (cpumask_test_cpu(cpu, &apple_cpus_revive) || read_sysreg(cntvct_el0) > end) {
+			cpumask_clear_cpu(cpu, &apple_cpus_parked);
+			return true;
+		}
+		cpu_relax();
+	}
+	cpumask_set_cpu(cpu, &apple_cpus_late_deep);
+	end = read_sysreg(cntvct_el0) + 15 * f;
+	while (read_sysreg(cntvct_el0) < end) {
+		u32 m = readl(apple_s2ram_obsm[3]);
+
+		if (!(readl(apple_s2ram_obsm[0]) & 0xf0))
+			v |= BIT(0);
+		if (!(readl(apple_s2ram_obsm[1]) & 0xf0))
+			v |= BIT(1);
+		if (readl(apple_s2ram_obsm[2]) != 0x101)
+			v |= BIT(2);
+		if (readl(apple_s2ram_obsm[5]) & BIT(24))
+			v |= BIT(3);
+		if (readl(apple_s2ram_obsm[4]) & BIT(2))
+			v |= BIT(4);
+		if (m && m != 4)
+			v |= BIT(5);
+		if (m == 4)
+			v |= BIT(6);
+	}
+	apple_s2ram_spmi_write(0xb, 0xf801, v);
+	writel(APPLE_WDT_CTRL_RESET_EN, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
+	writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
+	writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
+	for (;;)
+		wfe();
+}
 static u32 apple_s2ram_wdt_saved[2];
 static unsigned int apple_s2ram_wfis, apple_s2ram_lost;
 
@@ -1490,6 +1577,13 @@ static int __init apple_s2ram_init(void)
 	apple_s2ram_dl = ioremap_np(APPLE_S2RAM_DEADLINE_PA, 4);
 	apple_s2ram_s2rt = ioremap_np(APPLE_S2RAM_S2RT_PA, 4);
 	apple_s2ram_mpmgr = ioremap_np(APPLE_S2RAM_MPMGR_PA, 0x404);
+	/* [tr] the observer's reads and the SPMI controller (the flags are set per entry, so always) */
+	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_obs_pa); cpu++)
+		apple_s2ram_obsm[cpu] = ioremap_np(apple_s2ram_obs_pa[cpu], 4);
+	apple_s2ram_spmi = ioremap_np(APPLE_S2RAM_SPMI_PA, 0x100);
+	if (apple_s2ram_obs < nr_cpu_ids)
+		pr_info("apple_s2ram: [tr] the observer CPU %u: MPIDR %#llx\n", apple_s2ram_obs,
+			cpu_logical_map(apple_s2ram_obs));
 	apple_s2ram_clu = ioremap_np(APPLE_S2RAM_CLU_PA, 4 * (APPLE_S2RAM_DISP_INT + 1));
 	apple_s2ram_disp_ret = ioremap_np(APPLE_S2RAM_DISP_RET_PA, 0x28);
 	apple_s2ram_wake = ioremap_np(APPLE_S2RAM_WAKE_PA, 0x54);
