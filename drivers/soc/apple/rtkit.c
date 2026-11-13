@@ -1173,6 +1173,17 @@ int apple_rtkit_iop_wake(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_iop_wake);
 
+/*
+ * The mailbox's receive enable around a coprocessor's sleep, as RTBuddy runs
+ * stopCPU after the 0x201 ack (off) and startCPUWithOptions before 0x220
+ * (on). Returns the I2A control word read before the write.
+ */
+u32 apple_rtkit_mbox_recv(struct apple_rtkit *rtk, bool on)
+{
+	return on ? apple_mbox_recv_enable(rtk->mbox) : apple_mbox_recv_disable(rtk->mbox);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_mbox_recv);
+
 void apple_rtkit_free(struct apple_rtkit *rtk)
 {
 	apple_mbox_stop(rtk->mbox);

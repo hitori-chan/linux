@@ -169,7 +169,10 @@ impl PmpData {
             let key = u32::from_le_bytes([k0, k1, k2, k3]);
             let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
             idx += 8;
-            let val = arg_bytes.get_mut(idx..).and_then(|r| r.get_mut(..len)).ok_or(EINVAL)?;
+            let val = arg_bytes
+                .get_mut(idx..)
+                .and_then(|r| r.get_mut(..len))
+                .ok_or(EINVAL)?;
             if let Some((_, v)) = patches.iter().find(|(k, _)| *k == key) {
                 val.copy_from_slice((*v as u64).to_le_bytes().get(..len).ok_or(EINVAL)?);
             }
@@ -424,12 +427,21 @@ impl platform::Driver for PmpDriver {
         if unsafe { bindings::apple_s2ram_mem_flags() } & 512 == 0 {
             return Ok(());
         }
-        let r = {
+        // Flag 16384: the mailbox's receive enable off after the ack, as RTBuddy's stopCPU.
+        // SAFETY: a plain read of the kernel's flags.
+        let edge = unsafe { bindings::apple_s2ram_mem_flags() } & 16384 != 0;
+        let (r, ctl) = {
             let mut guard = this.0.rtkit.lock();
-            let rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
-            rtk.iop_sleep()
+            let mut rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
+            let r = rtk.as_mut().iop_sleep();
+            (r, (edge && r.is_ok()).then(|| rtk.mbox_recv(false)))
         };
-        dev_info!(pdev.as_ref(), "s2r: IOP 0x201: {:?}\n", r);
+        dev_info!(
+            pdev.as_ref(),
+            "s2r: IOP 0x201: {:?}, I2A control before off {:x?}\n",
+            r,
+            ctl
+        );
         r
     }
 
@@ -441,12 +453,21 @@ impl platform::Driver for PmpDriver {
         if unsafe { bindings::apple_s2ram_mem_flags() } & 512 == 0 {
             return Ok(());
         }
-        let r = {
+        // SAFETY: a plain read of the kernel's flags.
+        let edge = unsafe { bindings::apple_s2ram_mem_flags() } & 16384 != 0;
+        let (r, ctl) = {
             let mut guard = this.0.rtkit.lock();
-            let rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
-            rtk.iop_wake()
+            let mut rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
+            // on again before 0x220, as startCPUWithOptions
+            let ctl = edge.then(|| rtk.as_mut().mbox_recv(true));
+            (rtk.iop_wake(), ctl)
         };
-        dev_info!(pdev.as_ref(), "s2r: IOP 0x220: {:?}\n", r);
+        dev_info!(
+            pdev.as_ref(),
+            "s2r: IOP 0x220: {:?}, I2A control before on {:x?}\n",
+            r,
+            ctl
+        );
         Ok(())
     }
 

@@ -276,6 +276,13 @@ impl<T: Operations> RtKit<T> {
         to_result(unsafe { bindings::apple_rtkit_iop_wake(self.rtk) })
     }
 
+    /// The mailbox's receive enable off after [`Self::iop_sleep`] and on before [`Self::iop_wake`],
+    /// as RTBuddy's stopCPU and startCPUWithOptions do. Returns the I2A control word before.
+    pub fn mbox_recv(self: Pin<&mut Self>, on: bool) -> u32 {
+        // SAFETY: `rtk` is valid per the type invariant.
+        unsafe { bindings::apple_rtkit_mbox_recv(self.rtk, on) }
+    }
+
     /// Tells the coprocessor the AP sleeps (SetAPPower 0x201) or is back (0x20); its CPU keeps
     /// running.
     pub fn set_ap_asleep(self: Pin<&mut Self>, asleep: bool) -> Result {

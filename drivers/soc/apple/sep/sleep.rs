@@ -7,7 +7,8 @@
 //
 // Experimental, behind `apple_s2ram` flag 8192 (SepDriver's late suspend and early resume). sep_sleep and sep_wake take
 // no PM context, so an s2idle path can call them too. Nothing here fails a suspend: an outcome is logged and kept in
-// `SepData::sep_power`, and every wait has its timeout. The only MMIO is a read of ps_sep's power-state word.
+// `SepData::sep_power`, and every wait has its timeout. The MMIO: reads of ps_sep's power-state word, and stopCPU's
+// one write, the mailbox's I2A enable off (stop_cpu).
 
 use crate::{bio, proto, State, SepData, CR, POLL_MS};
 use kernel::{
@@ -124,6 +125,12 @@ const fn ps_actual(v: u32) -> u32 {
     (v >> 4) & 0xf
 }
 
+/// Bits 27:24, the state the block's auto-PM asks for (0xf: busy). Not written by macOS's PMGR (its
+/// `_setPSAutoMinLevel` writes 19:16), so a status: inferred.
+const fn ps_auto(v: u32) -> u32 {
+    (v >> 24) & 0xf
+}
+
 /// What waits for a ROM reply returns: the reply, or the ROM's panic.
 enum Rom {
     Reply(proto::Word),
@@ -194,8 +201,7 @@ impl SepData {
     ///    (not in this ADT) and no 0x2A (`_hasMessageBox` 0xfffffe0009db2a5c: ascwrap-v8 and later). macOS also sets the
     ///    SEP's DART mappers inactive first (`_setMapperState` 0xfffffe0009db2220); here the DART is the IOMMU
     ///    driver's;
-    /// 3. the IOP's `stopCPU`: with `cpu-ctrl-filtered`, the outbox and the mailbox's interrupts only (rda AppleA7IOP,
-    ///    14.8.3's, 0xfffffe0008eea430): the mailbox stopped;
+    /// 3. the IOP's `stopCPU`, at once: the outbox's enable off, then the mailbox's interrupts (stop_cpu);
     /// 4. the quiesce's wait for the SEP's own power gate (gate_wait), then the panic channel read, as macOS reads it
     ///    after that wait (`callPlatformFunction` 0xfffffe0009db2c34).
     pub(crate) fn sep_sleep(&self) {
@@ -286,25 +292,64 @@ impl SepData {
             return;
         }
         self.sep_power.store(PWR_ASLEEP, CR);
+        let rx_at_reply = self.rx_total();
         dev_info!(self.dev, "[sep2] s2r: SLEEP done after {} ms (op {:#04x}, data {:#010x})\n", ms, r.op, r.data);
 
-        // 3. stopCPU
-        let mbox = self.mbox.lock().take();
-        drop(mbox);
+        // 3. stopCPU, with no wait after SLEEP's answer, as `_sleepSEPAsync` calls it
+        let ps = PsSep::map();
+        let before = ps.as_ref().map_or(u32::MAX, PsSep::read);
+        match self.stop_cpu() {
+            Some(c) => dev_info!(
+                self.dev,
+                "[sep2] s2r: stopCPU: the outbox's enable off; I2A control was {:#010x} (enable {}, empty {}, {} queued); ps_sep {:#010x} (actual {}, auto {})\n",
+                c,
+                c & 1,
+                (c >> 17) & 1,
+                (c >> 20) & 0xf,
+                before,
+                ps_actual(before),
+                ps_auto(before)
+            ),
+            None => dev_err!(self.dev, "[sep2] s2r: stopCPU: no mailbox: the outbox's enable left as it was\n"),
+        }
 
         // 4. the quiesce
-        self.gate_wait();
+        self.gate_wait(ps.as_ref());
+        dev_info!(self.dev, "[sep2] s2r: {} messages from the SEP after SLEEP's answer\n", self.rx_total() - rx_at_reply);
         self.check_panic("the sleep");
+    }
+
+    /// The IOP's `stopCPU()` as 27.2 runs it on this node (rda AppleA7IOP_272 `stopCPU(bool, bool)`
+    /// 0xfffffe0008c11e50, called as (false, false) through slot 0x890 by `_sleepSEPAsync` right after SLEEP's
+    /// answer):
+    /// 1. the outbox's enable off: `AppleASCWrapV6::_enableOutbox(0)` (rda AppleA7IOP-ASCWrap-v6_272
+    ///    0xfffffe0008c0e80c): the wrapper's reg[0] + 0x8114, the mailbox's I2A control, read, bit 0 cleared, written
+    ///    back;
+    /// 2. the mailbox's interrupts masked (`enableMailboxInterrupts(false)`, host side): the Mailbox dropped;
+    /// 3. nothing else reaches the hardware: `cpu-ctrl-filtered` skips the idle poll and `_runCPU`'s write, the SEP's
+    ///    `_unmapFirmware` is empty, the mapper went inactive before SLEEP, and `_turnOffDomain`'s release of the
+    ///    clock gate leaves ps_sep as it is (the PMGR holds a device flagged 0x08, as the SEP's 0x29 is, at 0xF: rda
+    ///    ApplePMGR_272 `_updateDeviceStatus` 0xfffffe0009bb4a50).
+    ///
+    /// The wake's new Mailbox turns the enable on again (apple_mbox_start), as `startCPUWithOptions` does. Returns the
+    /// I2A control word read before the write; None with no mailbox.
+    fn stop_cpu(&self) -> Option<u32> {
+        let mut mb = self.mbox.lock();
+        let ctl = mb.as_ref().map(|m| m.recv_disable());
+        let m = mb.take();
+        drop(mb);
+        drop(m);
+        ctl
     }
 
     /// The quiesce's wait: macOS's `function-wait_for_power_gate` on `/arm-io/sep/iop-sep-nub` ({the PMGR, 'Wait',
     /// device 0x161}, 5 s) busy-polls the device's actual power state until it reads 0 (rda KC_PMGR `waitForActualPS`
     /// 0xfffffe0009bceb48), and panics on a timeout ("waiting for SEP to power-gate"). Read only, logged; the resume runs
-    /// either way, as SLEEP was answered done.
-    fn gate_wait(&self) {
-        let Some(ps) = PsSep::map() else {
+    /// either way, as SLEEP was answered done. Whether it gated.
+    fn gate_wait(&self, ps: Option<&PsSep>) -> bool {
+        let Some(ps) = ps else {
             dev_err!(self.dev, "[sep2] s2r: ps_sep not mapped: the SEP's power gate not checked\n");
-            return;
+            return false;
         };
         let start = time::Instant::<time::Monotonic>::now();
         let first = ps.read();
@@ -314,27 +359,29 @@ impl SepData {
             if ps_actual(last) == 0 {
                 dev_info!(
                     self.dev,
-                    "[sep2] s2r: the SEP gated itself after {} ms: ps_sep {:#010x} (target {}, actual 0; first {:#010x}, {} changes)\n",
+                    "[sep2] s2r: the SEP gated itself after {} ms: ps_sep {:#010x} (target {}, actual 0, auto {}; first {:#010x}, {} changes)\n",
                     ms,
                     last,
                     ps_target(last),
+                    ps_auto(last),
                     first,
                     changes
                 );
-                return;
+                return true;
             }
             if ms >= i64::from(GATE_MS) {
                 dev_err!(
                     self.dev,
-                    "[sep2] s2r: the SEP did not gate itself within {} ms: ps_sep {:#010x} (target {}, actual {}; first {:#010x}, {} changes)\n",
+                    "[sep2] s2r: the SEP did not gate itself within {} ms: ps_sep {:#010x} (target {}, actual {}, auto {}; first {:#010x}, {} changes)\n",
                     GATE_MS,
                     last,
                     ps_target(last),
                     ps_actual(last),
+                    ps_auto(last),
                     first,
                     changes
                 );
-                return;
+                return false;
             }
             time::delay::fsleep(time::Delta::from_millis(i64::from(GATE_POLL_MS)));
             let v = ps.read();

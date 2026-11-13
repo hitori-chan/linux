@@ -109,7 +109,10 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  * 1024 the AOP told the AP sleeps (SetAPPower 0x201) in its late suspend, 0x20 at the wake
  * 2048 macOS's AP wake mask and every AIC line masked in the boot CPU's last step, both restored after
  * 4096 the memory cache off in the boot CPU's last step, its ways waited for, as macOS's Quiesce 89000; on after
- * 8192 the SEP slept in its late suspend (SLEEP type 2, its PS waited to 0), the ROM's resume in its early resume
+ * 8192 the SEP slept in its late suspend (SLEEP type 2, its mailbox's receive enable off as macOS's stopCPU,
+ *      its PS waited to 0), the ROM's resume in its early resume
+ * 16384 with 512, the PMP's mailbox receive enable off after the 0x201 ack and on before 0x220 (RTBuddy's
+ *      stopCPU and startCPUWithOptions)
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
