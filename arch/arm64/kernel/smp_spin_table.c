@@ -115,6 +115,16 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  *      stopCPU and startCPUWithOptions)
  * 32768 with 8192, the SEP's wake touches its mailbox even when ps_sep reads it power-gated (otherwise the SEP
  *      is reported lost: no S2R power-cycled it)
+ * 131072 macOS's order in the boot CPU's last step (quiesceHW and the Quiesce priorities, deep-sleep-272.md §4):
+ *      the memory cache, the display and the clusters, the clocks (262144), the S2R timer (quiesceHW's last write,
+ *      row 13), the wake masks and AIC (97000), the timer again (the PMU's suspend_helper, 98000), and only then
+ *      the secondaries' sleep WFI (ml_arm_sleep); without it the timer goes first and the secondaries before the
+ *      display
+ * 262144 quiesceHW rows 10 and 11: SIO's and SIO_CPU's PS words (SOC East +0x1F8, +0x210) leave auto (bit 28),
+ *      each waited for its actual state to equal its target; the ClkGen SOC words +0x38070, +0x78, +0x74, +0x68,
+ *      +0x64 = (old & 0x70FFFFFF) | 0x80000000, each waited for bit 30 to clear; all written back if the WFI returns
+ * 524288 the SPMI controller's notify enable (+0x40) at 0x2000001, as macOS leaves it at Sleep (Linux has 0x1;
+ *      s2r-handshake.md §1); written back after
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
@@ -135,6 +145,9 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  * an attended entry only.
  */
 #define S2RAM_WD_OFF	BIT(16)
+#define S2RAM_MACOS_ORDER	BIT(17)
+#define S2RAM_CLK_QUIESCE	BIT(18)
+#define S2RAM_SPMI_NOTIFY	BIT(19)
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
@@ -576,7 +589,7 @@ static void apple_s2ram_wdt_restore(void)
 /*
  * [tr] The power states at prepare and at the WFI: the PMGR PS words of the blocks macOS stops
  * before S2R, the cluster words, the S2R engine's triggers and wake polls (CPU addresses, from
- * work/scratch/agents/s2r-coprocessors.md). Reads only; the last, outside the ADT, with dbg & 4.
+ * work/scratch/agents/s2r-coprocessors.md). Reads only; the last two with dbg & 4.
  */
 static const struct { const char *n; u64 pa; } apple_s2ram_ps[] = {
 	{ "DISP_SYS", 0x292280200 }, { "DISP_FE", 0x292280298 }, { "DISP_CPU", 0x2922802a0 },
@@ -592,7 +605,14 @@ static const struct { const char *n; u64 pa; } apple_s2ram_ps[] = {
 	{ "TRG_5c21c", 0x2a05c021c }, { "TRG_5c224", 0x2a05c0224 },
 	{ "TRG_2d404", 0x2a02d0404 }, { "TRG_2d40c", 0x2a02d040c },
 	{ "AON_2d11c", 0x2a02d011c }, { "AON_2d120", 0x2a02d0120 }, { "MPM_5c400c", 0x2a05c400c },
-	{ "AON_8c004", 0x2a008c004 },
+	/* build 25's reads (s2r-entry.md rung B0): the boot core's EDPRCR, SPMI's notify enable, MPMGR's fabric
+	 * and DCS words, the AOP global word, the S2R engine's first words, the five ClkGen muxes of row 11 */
+	{ "SPMI_4040", 0x2a1014040 }, { "MPMGR_FAB", 0x29020c000 },
+	{ "MPMGR_DCS", 0x29020c400 }, { "AOPG_4000", 0x2a0004000 }, { "S2RT_4000", 0x2a05c4000 },
+	{ "S2RT_4004", 0x2a05c4004 }, { "CKG_38064", 0x290038064 }, { "CKG_38068", 0x290038068 },
+	{ "CKG_38070", 0x290038070 }, { "CKG_38074", 0x290038074 }, { "CKG_38078", 0x290038078 },
+	/* the last two only with dbg & 4: outside the ADT's pmgr, and the boot core's own debug window */
+	{ "AON_8c004", 0x2a008c004 }, { "EDPRCR_b", 0x211010310 },
 };
 static void __iomem *apple_s2ram_psm[ARRAY_SIZE(apple_s2ram_ps)];
 
@@ -695,7 +715,7 @@ static bool apple_s2ram_psok[2];
 
 static void apple_s2ram_ps_read(int w)
 {
-	unsigned int i, n = ARRAY_SIZE(apple_s2ram_ps) - !(apple_s2ram_dbg & 4);
+	unsigned int i, n = ARRAY_SIZE(apple_s2ram_ps) - 2 * !(apple_s2ram_dbg & 4);
 
 	for (i = 0; i < n; i++)
 		if (apple_s2ram_psm[i])
@@ -725,14 +745,93 @@ static void apple_s2ram_ps_print(void)
 	apple_s2ram_psok[0] = apple_s2ram_psok[1] = false;
 }
 
+/* quiesceHW rows 10 and 11 (262144), and SPMI's notify enable (524288): CPU addresses */
+#define APPLE_S2RAM_SOCE_PA	0x292280000ULL
+#define APPLE_S2RAM_CKG_PA	0x290038000ULL
+#define APPLE_S2RAM_SPMI_PA	0x2a1014000ULL
+static const u16 apple_s2ram_row10[] = { 0x1f8, 0x210 };
+static const u16 apple_s2ram_row11[] = { 0x70, 0x78, 0x74, 0x68, 0x64 };
+static void __iomem *apple_s2ram_soce, *apple_s2ram_ckg, *apple_s2ram_spmi;
+static u32 apple_s2ram_row10_old[ARRAY_SIZE(apple_s2ram_row10)], apple_s2ram_row11_old[ARRAY_SIZE(apple_s2ram_row11)];
+static u32 apple_s2ram_row10_seen[ARRAY_SIZE(apple_s2ram_row10)], apple_s2ram_row11_seen[ARRAY_SIZE(apple_s2ram_row11)];
+static u32 apple_s2ram_spmi_old;
+static bool apple_s2ram_clk_set, apple_s2ram_spmi_set;
+
+/* Poll r up to 1 ms for (v & mask) == val; the last value read */
+static u32 apple_s2ram_poll_1ms(void __iomem *r, u32 mask, u32 val)
+{
+	u64 end = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 1000;
+	u32 v;
+
+	do {
+		v = readl(r);
+	} while ((v & mask) != val && read_sysreg(cntvct_el0) < end);
+	return v;
+}
+
+static void apple_s2ram_clk_quiesce(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_row10); i++) {
+		void __iomem *r = apple_s2ram_soce + apple_s2ram_row10[i];
+		u32 v = readl(r);
+
+		apple_s2ram_row10_old[i] = v;
+		writel(v & ~BIT(28), r);
+		apple_s2ram_row10_seen[i] = apple_s2ram_poll_1ms(r, 0xf0, (v & 0xf) << 4);
+	}
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_row11); i++) {
+		void __iomem *r = apple_s2ram_ckg + apple_s2ram_row11[i];
+		u32 v = readl(r);
+
+		apple_s2ram_row11_old[i] = v;
+		writel((v & 0x70ffffff) | 0x80000000, r);
+		apple_s2ram_row11_seen[i] = apple_s2ram_poll_1ms(r, BIT(30), 0);
+	}
+	apple_s2ram_clk_set = true;
+}
+
+/* Last first, as they were */
+static void apple_s2ram_clk_restore(void)
+{
+	int i;
+
+	for (i = ARRAY_SIZE(apple_s2ram_row11) - 1; i >= 0; i--) {
+		void __iomem *r = apple_s2ram_ckg + apple_s2ram_row11[i];
+
+		writel(apple_s2ram_row11_old[i], r);
+		apple_s2ram_poll_1ms(r, BIT(30), 0);
+	}
+	for (i = ARRAY_SIZE(apple_s2ram_row10) - 1; i >= 0; i--)
+		writel(apple_s2ram_row10_old[i], apple_s2ram_soce + apple_s2ram_row10[i]);
+	apple_s2ram_clk_set = false;
+}
+
+/* XNU's order: the parked secondaries into their sleep WFI, each acked, 10 ms at most */
+static void apple_s2ram_secondaries_down(void)
+{
+	unsigned int cpu;
+	u64 t;
+
+	if ((apple_s2ram & (S2RAM_SEC_DEEP | S2RAM_SEC_LATE)) != (S2RAM_SEC_DEEP | S2RAM_SEC_LATE))
+		return;
+	WRITE_ONCE(apple_s2ram_late_go, true);
+	dsb(ish);
+	for_each_cpu(cpu, &apple_cpus_parked)
+		apple_cpu_ipi(cpu);
+	t = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 100;
+	while (!cpumask_equal(&apple_cpus_late_deep, &apple_cpus_parked) && read_sysreg(cntvct_el0) < t)
+		cpu_relax();
+}
+
 /* The boot CPU's last steps: XNU's arm64_prepare_for_sleep(deep). Called by cpu_suspend(). */
 static int apple_s2ram_down(unsigned long unused)
 {
 	u64 c6 = read_sysreg_s(SYS_IMP_APL_S3_5_C15_C6_2);
 	u64 cyc = read_sysreg_s(SYS_IMP_APL_CYC_OVRD);
-	u64 end, t;
+	u64 end;
 	bool own = !(apple_s2ram & S2RAM_BOOT_AWAKE);
-	unsigned int cpu;
 
 	/* The way back: m1n1's reset path jumps here with the MMU off */
 	*apple_boot_release = __pa_symbol(cpu_resume);
@@ -748,33 +847,54 @@ static int apple_s2ram_down(unsigned long unused)
 	} else {
 		apple_s2ram_deadline_arm();
 	}
-	if ((apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt)
-		writel(1, apple_s2ram_s2rt);
-
-	/* XNU's order: the parked secondaries into their sleep WFI, each acked, 10 ms at most */
-	if ((apple_s2ram & (S2RAM_SEC_DEEP | S2RAM_SEC_LATE)) == (S2RAM_SEC_DEEP | S2RAM_SEC_LATE)) {
-		WRITE_ONCE(apple_s2ram_late_go, true);
-		dsb(ish);
-		for_each_cpu(cpu, &apple_cpus_parked)
-			apple_cpu_ipi(cpu);
-		t = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 100;
-		while (!cpumask_equal(&apple_cpus_late_deep, &apple_cpus_parked) &&
-		       read_sysreg(cntvct_el0) < t)
-			cpu_relax();
-	}
-
-	if ((apple_s2ram & S2RAM_DISP_OFF) && READ_ONCE(apple_s2ram_disp_stopped) && apple_s2ram_disp_ret &&
-	    apple_s2ram_clu && apple_s2ram_disp_psm[0] && apple_s2ram_disp_psm[1] && apple_s2ram_disp_psm[2])
-		apple_s2ram_disp_off();
-	if ((apple_s2ram & S2RAM_CLU_OFF) && own && apple_s2ram_clu)
-		apple_s2ram_clusters_off();
-	if ((apple_s2ram & S2RAM_WAKE_MASK) && apple_s2ram_wake)
-		apple_s2ram_wake_mask_set(true);
-	apple_s2ram_slc_ret = 1;
-	if ((apple_s2ram & S2RAM_SLC_OFF) && apple_s2ram_amcc[APPLE_S2RAM_AMCCS - 1]) {
-		apple_s2ram_slc_ret = apple_s2ram_slc_set(false, &apple_s2ram_slc_seen[0]);
-		if (apple_s2ram_slc_ret)	/* half off: back on before the WFI */
-			apple_s2ram_slc_set(true, &apple_s2ram_slc_seen[1]);
+	if (apple_s2ram & S2RAM_MACOS_ORDER) {
+		/* At Sleep: SPMI's notify enable */
+		if ((apple_s2ram & S2RAM_SPMI_NOTIFY) && apple_s2ram_spmi) {
+			apple_s2ram_spmi_old = readl(apple_s2ram_spmi + 0x40);
+			writel(0x2000001, apple_s2ram_spmi + 0x40);
+			apple_s2ram_spmi_set = true;
+		}
+		/* Quiesce 89000: the memory cache */
+		apple_s2ram_slc_ret = 1;
+		if ((apple_s2ram & S2RAM_SLC_OFF) && apple_s2ram_amcc[APPLE_S2RAM_AMCCS - 1]) {
+			apple_s2ram_slc_ret = apple_s2ram_slc_set(false, &apple_s2ram_slc_seen[0]);
+			if (apple_s2ram_slc_ret)	/* half off: back on before the WFI */
+				apple_s2ram_slc_set(true, &apple_s2ram_slc_seen[1]);
+		}
+		/* 90000, quiesceHW: row 8 (the display's cluster among them), rows 10 and 11, row 13 the timer */
+		if ((apple_s2ram & S2RAM_DISP_OFF) && READ_ONCE(apple_s2ram_disp_stopped) && apple_s2ram_disp_ret &&
+		    apple_s2ram_clu && apple_s2ram_disp_psm[0] && apple_s2ram_disp_psm[1] && apple_s2ram_disp_psm[2])
+			apple_s2ram_disp_off();
+		if ((apple_s2ram & S2RAM_CLU_OFF) && own && apple_s2ram_clu)
+			apple_s2ram_clusters_off();
+		if ((apple_s2ram & S2RAM_CLK_QUIESCE) && apple_s2ram_soce && apple_s2ram_ckg)
+			apple_s2ram_clk_quiesce();
+		if ((apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt)
+			writel(1, apple_s2ram_s2rt);
+		/* 97000, the AIC; 98000, the PMU's suspend_helper: the timer again */
+		if ((apple_s2ram & S2RAM_WAKE_MASK) && apple_s2ram_wake)
+			apple_s2ram_wake_mask_set(true);
+		if ((apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt)
+			writel(1, apple_s2ram_s2rt);
+		/* ml_arm_sleep: the others, then this core */
+		apple_s2ram_secondaries_down();
+	} else {
+		if ((apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt)
+			writel(1, apple_s2ram_s2rt);
+		apple_s2ram_secondaries_down();
+		if ((apple_s2ram & S2RAM_DISP_OFF) && READ_ONCE(apple_s2ram_disp_stopped) && apple_s2ram_disp_ret &&
+		    apple_s2ram_clu && apple_s2ram_disp_psm[0] && apple_s2ram_disp_psm[1] && apple_s2ram_disp_psm[2])
+			apple_s2ram_disp_off();
+		if ((apple_s2ram & S2RAM_CLU_OFF) && own && apple_s2ram_clu)
+			apple_s2ram_clusters_off();
+		if ((apple_s2ram & S2RAM_WAKE_MASK) && apple_s2ram_wake)
+			apple_s2ram_wake_mask_set(true);
+		apple_s2ram_slc_ret = 1;
+		if ((apple_s2ram & S2RAM_SLC_OFF) && apple_s2ram_amcc[APPLE_S2RAM_AMCCS - 1]) {
+			apple_s2ram_slc_ret = apple_s2ram_slc_set(false, &apple_s2ram_slc_seen[0]);
+			if (apple_s2ram_slc_ret)	/* half off: back on before the WFI */
+				apple_s2ram_slc_set(true, &apple_s2ram_slc_seen[1]);
+		}
 	}
 
 	if (own) {
@@ -875,7 +995,22 @@ static int apple_s2ram_prepare(void)
 static int apple_s2ram_enter(suspend_state_t state)
 {
 	int ret = cpu_suspend(0, apple_s2ram_down);
+	unsigned int i;
 
+	if (apple_s2ram_clk_set) {
+		apple_s2ram_clk_restore();
+		for (i = 0; i < ARRAY_SIZE(apple_s2ram_row10); i++)
+			pr_info("apple_s2ram: row 10 %#x: %#010x, then %#010x\n", apple_s2ram_row10[i],
+				apple_s2ram_row10_old[i], apple_s2ram_row10_seen[i]);
+		for (i = 0; i < ARRAY_SIZE(apple_s2ram_row11); i++)
+			pr_info("apple_s2ram: row 11 %#x: %#010x, then %#010x\n", apple_s2ram_row11[i],
+				apple_s2ram_row11_old[i], apple_s2ram_row11_seen[i]);
+	}
+	if (apple_s2ram_spmi_set) {
+		writel(apple_s2ram_spmi_old, apple_s2ram_spmi + 0x40);
+		apple_s2ram_spmi_set = false;
+		pr_info("apple_s2ram: SPMI's notify enable %#x restored\n", apple_s2ram_spmi_old);
+	}
 	apple_s2ram_clusters_on();
 	if (!apple_s2ram_slc_ret) {
 		int on = apple_s2ram_slc_set(true, &apple_s2ram_slc_seen[1]);
@@ -991,6 +1126,9 @@ static int __init apple_s2ram_init(void)
 	apple_s2ram_clu = ioremap_np(APPLE_S2RAM_CLU_PA, 4 * (APPLE_S2RAM_DISP_INT + 1));
 	apple_s2ram_disp_ret = ioremap_np(APPLE_S2RAM_DISP_RET_PA, 0x28);
 	apple_s2ram_wake = ioremap_np(APPLE_S2RAM_WAKE_PA, 0x54);
+	apple_s2ram_soce = ioremap_np(APPLE_S2RAM_SOCE_PA, 0x214);
+	apple_s2ram_ckg = ioremap_np(APPLE_S2RAM_CKG_PA, 0x7c);
+	apple_s2ram_spmi = ioremap_np(APPLE_S2RAM_SPMI_PA, 0x44);
 	for (cpu = 0; cpu < APPLE_S2RAM_AMCCS; cpu++)
 		apple_s2ram_amcc[cpu] = ioremap_np(APPLE_S2RAM_AMCC_PA + cpu * 0x2000000ULL, AMCC_CACHE_MODE + 4);
 	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_disp_ps); cpu++)
