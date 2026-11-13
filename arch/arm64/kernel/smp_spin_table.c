@@ -886,8 +886,9 @@ static void apple_s2ram_finish(void)
 
 static void apple_s2ram_end(void)
 {
-	/* [tr] every device resumed: the boot stage back to the kernel's (macsmc-reboot's 0x30) */
-	apple_s2ram_mark(0x30);
+	/* [tr] every device resumed: 0x7f, not the kernel's 0x30 (macsmc-reboot's at probe), so a reset after the resume
+	 * tells itself apart from one before any mark */
+	apple_s2ram_mark(0x7f);
 	apple_s2ram_entering = false;
 }
 

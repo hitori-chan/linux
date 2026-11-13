@@ -1720,7 +1720,9 @@ static const struct apple_dart_hw apple_dart_hw_t8110 = {
  * [tr] s2ram builds 16-17: a SEP that gated itself after SLEEP and was not power-cycled reset the Mac about
  * 10 s into the resume (the kernel back at stage 0x30). The SEP's DART sits in ps_sep's domain and its
  * resume resets and restores its registers before the SEP's own resume (a supplier). Read ps_sep (a PMGR
- * word, always safe) first, log it, and leave the registers alone while it reads gated.
+ * word, always safe) and log it. Build 18-19: leaving the registers alone while it read actual 0 left the SEP
+ * behind an unconfigured DART after every wake (each rung reset by the watchdog after mark 0x60); ps_sep idles
+ * auto-gated (0x1000030f), an access powers it, so the save and restore run as before.
  */
 #define APPLE_DART_TR_SEP_DART	0x388ac0000ULL
 #define APPLE_DART_TR_PS_SEP	0x292280c00ULL
@@ -1747,7 +1749,7 @@ static bool apple_dart_tr_sep_gated(struct apple_dart *dart, const char *when)
 	iounmap(ps);
 	apple_s2ram_mark(0x60 | ((v >> 4) & 0xf));
 	dev_info(dart->dev, "[tr] %s: ps_sep %#010x (actual %u, auto %u)%s\n", when, v, (v >> 4) & 0xf,
-		 (v >> 24) & 0xf, (v >> 4) & 0xf ? "" : ": gated, the registers left alone");
+		 (v >> 24) & 0xf, (v >> 4) & 0xf ? "" : ": off (auto-gated: an access powers it)");
 	return !((v >> 4) & 0xf);
 }
 
@@ -1759,10 +1761,10 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 	/* Locked DARTs can't be restored so skip saving their registers. */
 	if (dart->locked)
 		return 0;
-	if (apple_dart_tr_sep_gated(dart, "suspend"))
-		return 0;
-	if (apple_dart_tr_is_sep(dart))
+	if (apple_dart_tr_is_sep(dart)) {
+		apple_dart_tr_sep_gated(dart, "suspend");
 		apple_s2ram_mark(0x52);
+	}
 
 	for (sid = 0; sid < dart->num_streams; sid++) {
 		dart->save_tcr[sid] = readl(dart->regs + DART_TCR(dart, sid));
@@ -1785,10 +1787,10 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	/* Locked DARTs can't be restored, and they should not need it */
 	if (dart->locked)
 		return 0;
-	if (apple_dart_tr_sep_gated(dart, "resume"))
-		return 0;
-	if (apple_dart_tr_is_sep(dart))
+	if (apple_dart_tr_is_sep(dart)) {
+		apple_dart_tr_sep_gated(dart, "resume");
 		apple_s2ram_mark(0x59);
+	}
 
 	ret = apple_dart_hw_reset(dart);
 	if (ret) {
