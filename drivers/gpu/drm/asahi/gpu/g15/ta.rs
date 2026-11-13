@@ -159,6 +159,16 @@ impl GpuManager::ver {
             (0xD419, ((0x60 * 8) << 32) | (0x20 * 8)),
         ];
         let n_entries = variant_list(&mut entries, self.cfg.gpu_variant);
+        // The mesh payload buffer, in a pass with a payload as macOS's
+        // (between 0x10798 and 0xA5A0): the buffer's VA with bits 9:0 clear,
+        // the slice in KiB in bits 63:48.
+        let meshpay: Option<(u32, u64)> =
+            rt.meshpay.as_ref().filter(|_| cmd.mesh_payload).map(|b| {
+                (
+                    0x1CA48,
+                    h(b) & !0x3FF | (super::rt::MESHPAY_SLICE_KIB as u64) << 48,
+                )
+            });
         let tail: [(u32, u64); 4] = [
             (0x1C830, u64::from(pb.id)),
             (0x1CA30, slot_elem),
@@ -166,9 +176,9 @@ impl GpuManager::ver {
             (0x1C910, r1c910),
         ];
         // SAFETY: every store is in bounds of the job's own fresh buffers:
-        // the 0x930-byte job state (its 0x700-byte list body holds the 72
-        // entries' 0x360 bytes), the 0x400-byte stream (0x2D8 bytes used)
-        // and the 0x40-byte record.
+        // the 0x940-byte job state (its 0x700-byte list body holds the 73
+        // entries' 0x36C bytes at most), the 0x400-byte stream (0x2D8 bytes
+        // used; 27.2: 0x300) and the 0x40-byte record.
         unsafe {
             let j = W(job_state.raw_ptr());
             j.u32(0x00, 0); // tag = TA
@@ -181,6 +191,7 @@ impl GpuManager::ver {
             j.u64(o.scene, scene);
             j.u64(o.trailer, pb.trailer());
             let n = j.reglist(0x40, &entries[..n_entries]);
+            let n = n + j.reglist(0x40 + n as usize * 12, meshpay.as_slice());
             let n = n + j.reglist(0x40 + n as usize * 12, &tail);
             j.u64(0x740, js + 0x40);
             j.u32(0x748, (n * 12) << 16 | n);
@@ -194,8 +205,13 @@ impl GpuManager::ver {
             // Out of pages, the TA waits for the host to grow the buffer
             // (event 7, `g15_pb_grow_pending`) where it would otherwise
             // render in parts, as macOS's do in passes that must not
-            // (`desc+0xE0C`). At the cap it renders in parts.
-            if (pb.published.load(Ordering::Relaxed) as usize) < self.g15.pb_cap {
+            // (`desc+0xE0C`). At the cap it renders in parts. A pass with
+            // mesh payloads renders in parts as macOS's mesh passes do
+            // (Metal asks for the wait in memoryless passes only): mesh
+            // groups launched after the host's grow read all-zero payloads.
+            if (pb.published.load(Ordering::Relaxed) as usize) < self.g15.pb_cap
+                && !cmd.mesh_payload
+            {
                 j.u32(o.grow_wait, 1);
             }
             j.u64(c.host_word, words_va); // host stamp word
