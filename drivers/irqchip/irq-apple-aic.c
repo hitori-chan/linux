@@ -1131,6 +1131,51 @@ err_unmap:
 	return -ENODEV;
 }
 
+/*
+ * Suspend to RAM, experimental (SLEEP.md, apple_s2ram flag 2048): macOS's AIC quiesce sets every
+ * MASK_SET word before the PMGR's sleep and restores the masks after
+ * (AppleInterruptControllerV3::_aicPlatformQuiesceActions, Quiesce 97000). Called by the boot CPU
+ * alone with interrupts off. A MASK_SET word reads the mask; the driver masks every line at init,
+ * so a read of all zeros means the state is not readable, and nothing is touched.
+ */
+#define AIC_S2R_WORDS	256
+static u32 aic_s2r_saved[AIC_S2R_WORDS];
+static bool aic_s2r_masked;
+
+bool apple_aic_s2r_mask(bool mask)
+{
+	struct aic_irq_chip *ic = aic_irqc;
+	unsigned int n, die, i, any = 0;
+
+	if (!ic || !ic->info.mask_set || !ic->info.mask_clr)
+		return false;
+	n = ic->max_irq >> 5;
+	if (n * ic->nr_die > AIC_S2R_WORDS)
+		return false;
+	if (!mask) {
+		if (!aic_s2r_masked)
+			return false;
+		for (die = 0; die < ic->nr_die; die++)
+			for (i = 0; i < n; i++)
+				aic_ic_write(ic, ic->info.mask_clr + die * ic->info.die_stride + 4 * i,
+					     ~aic_s2r_saved[die * n + i]);
+		aic_s2r_masked = false;
+		return true;
+	}
+	for (die = 0; die < ic->nr_die; die++)
+		for (i = 0; i < n; i++)
+			any |= aic_s2r_saved[die * n + i] =
+				aic_ic_read(ic, ic->info.mask_set + die * ic->info.die_stride + 4 * i);
+	if (!any)
+		return false;
+	for (die = 0; die < ic->nr_die; die++)
+		for (i = 0; i < n; i++)
+			aic_ic_write(ic, ic->info.mask_set + die * ic->info.die_stride + 4 * i, U32_MAX);
+	aic_s2r_masked = true;
+	return true;
+}
+EXPORT_SYMBOL_GPL(apple_aic_s2r_mask);
+
 IRQCHIP_DECLARE(apple_aic, "apple,aic", aic_of_ic_init);
 IRQCHIP_DECLARE(apple_aic2, "apple,aic2", aic_of_ic_init);
 IRQCHIP_DECLARE(apple_aic3, "apple,t8122-aic3", aic_of_ic_init);

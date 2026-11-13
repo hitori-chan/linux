@@ -107,6 +107,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  * 256  the display's domains and DISP_INT down there too, once the DCP's CPU is stopped
  * 512  the PMP slept in its late suspend (SetIOPPower 0x201), as macOS's PMP driver does before slpa
  * 1024 the AOP told the AP sleeps (SetAPPower 0x201) in its late suspend, 0x20 at the wake
+ * 2048 macOS's AP wake mask and every AIC line masked in the boot CPU's last step, both restored after
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
@@ -118,6 +119,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_S2RT	BIT(6)	/* start the PMGR's S2R timer before the cores, as macOS's quiesce does */
 #define S2RAM_CLU_OFF	BIT(7)	/* the CPU clusters' targets to 0 before the boot core's last step (quiesce row 8) */
 #define S2RAM_DISP_OFF	BIT(8)	/* the display's domains and cluster down there, the DCP stopped by its driver */
+#define S2RAM_WAKE_MASK	BIT(11)	/* macOS's AP wake mask and AIC's lines masked there (s2r-blockers.md) */
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
@@ -412,6 +414,42 @@ static void apple_s2ram_disp_off(void)
 						    APPLE_PMGR_CLU_STATE | APPLE_PMGR_CLU_BUSY, 0);
 }
 
+/*
+ * The AP wake sources: AOP global + 0x400c to 0x402c is a disable mask, all 0 under Linux (every source
+ * enabled). macOS writes valid & ~enabled, the ADT's 22 ap-wake-sources enabled
+ * (AppleT6031PMGR::setAPWakeupSources, rda AppleT6031PMGR_272 0xfffffe0009f87ec8; s2r-blockers.md); the RTC's
+ * path, NUB.SPMI0, stays enabled. Bus 0xa0004000 in the ADT's pmgr reg.
+ */
+#define APPLE_S2RAM_WAKE_PA	0x2a0004000ULL
+static const u32 apple_s2ram_wake_mask[9] = {
+	0x9fff5fff, 0xfd0fb7ff, 0xffffffff, 0xfffdefff, 0xfff00fff, 0xffffefff, 0xffffffff, 0xffffffff, 0x3fff,
+};
+static void __iomem *apple_s2ram_wake;
+static u32 apple_s2ram_wake_saved[9];
+static bool apple_s2ram_wake_set, apple_s2ram_aic_set;
+bool apple_aic_s2r_mask(bool mask);
+
+static void apple_s2ram_wake_mask_set(bool on)
+{
+	unsigned int i;
+
+	if (on) {
+		for (i = 0; i < 9; i++) {
+			apple_s2ram_wake_saved[i] = readl(apple_s2ram_wake + 0xc + 4 * i);
+			writel(apple_s2ram_wake_mask[i], apple_s2ram_wake + 0xc + 4 * i);
+		}
+		apple_s2ram_wake_set = true;
+		apple_s2ram_aic_set = apple_aic_s2r_mask(true);
+	} else {
+		if (apple_s2ram_aic_set)
+			apple_aic_s2r_mask(false);
+		if (apple_s2ram_wake_set)
+			for (i = 0; i < 9; i++)
+				writel(apple_s2ram_wake_saved[i], apple_s2ram_wake + 0xc + 4 * i);
+		apple_s2ram_wake_set = false;
+	}
+}
+
 static void apple_s2ram_clusters_on(void)
 {
 	u64 t = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 100;
@@ -507,6 +545,8 @@ static int apple_s2ram_down(unsigned long unused)
 		apple_s2ram_disp_off();
 	if ((apple_s2ram & S2RAM_CLU_OFF) && own && apple_s2ram_clu)
 		apple_s2ram_clusters_off();
+	if ((apple_s2ram & S2RAM_WAKE_MASK) && apple_s2ram_wake)
+		apple_s2ram_wake_mask_set(true);
 
 	if (own) {
 		write_sysreg_s(c6 | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
@@ -566,6 +606,11 @@ static int apple_s2ram_enter(suspend_state_t state)
 	int ret = cpu_suspend(0, apple_s2ram_down);
 
 	apple_s2ram_clusters_on();
+	if (apple_s2ram_wake_set) {
+		apple_s2ram_wake_mask_set(false);
+		pr_info("apple_s2ram: the wake mask restored (was %#x...), AIC masks %s\n",
+			apple_s2ram_wake_saved[0], apple_s2ram_aic_set ? "restored" : "not readable, left");
+	}
 
 	/* Through cpu_resume: the cores went through reset */
 	if (!ret && (apple_s2ram & S2RAM_SEC_PULSE))
@@ -658,6 +703,7 @@ static int __init apple_s2ram_init(void)
 	apple_s2ram_s2rt = ioremap_np(APPLE_S2RAM_S2RT_PA, 4);
 	apple_s2ram_clu = ioremap_np(APPLE_S2RAM_CLU_PA, 4 * (APPLE_S2RAM_DISP_INT + 1));
 	apple_s2ram_disp_ret = ioremap_np(APPLE_S2RAM_DISP_RET_PA, 0x28);
+	apple_s2ram_wake = ioremap_np(APPLE_S2RAM_WAKE_PA, 0x54);
 	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_disp_ps); cpu++)
 		apple_s2ram_disp_psm[cpu] = ioremap_np(apple_s2ram_disp_ps[cpu], 4);
 
