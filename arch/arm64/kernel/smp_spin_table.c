@@ -130,6 +130,10 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  *      restoreHW (s2r-trigger.md § A)
  * 2097152 with 512, the PMP's CPU stopped after its 0x201 ack as macOS's stopCPU (ASC +0x44: RUN off, then
  *      bit 5 off; apple_pmp), RUN set again before the 0x220
+ * 4194304 with 131072, the GPU stopped first (rung B3): drm/asahi's late suspend sleeps its firmware (0x201),
+ *      turns its mailbox's receive enable off and stops its CPU as macOS's stopCPU; then, after the SEP, quiesceHW's
+ *      row 7 (unless mini +0x5D010 bits 19:18 are both set): GPU +0xC220 = 0, AFR (+0x100) to its state 4 and then
+ *      0, each waited for; written back if the WFI returns. The GPU is lost until a reboot.
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
@@ -154,6 +158,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_CLK_QUIESCE	BIT(18)
 #define S2RAM_SPMI_NOTIFY	BIT(19)
 #define S2RAM_SEP_DISABLE	BIT(20)
+#define S2RAM_GPU_STOP	BIT(22)
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
@@ -814,6 +819,55 @@ static void apple_s2ram_sep_disable(void)
 	apple_s2ram_sep_set = true;
 }
 
+/*
+ * 4194304: quiesceHW's row 7 (deep-sleep-272.md § 4), once drm/asahi stopped the GPU's firmware and CPU. CPU
+ * addresses: the mini PMGR's word (ADT pmgr reg[1] + 0x5D010) and the GPU's PMGR block (AFR's PS at +0x100).
+ */
+#define APPLE_S2RAM_MINI_5D010_PA	0x2a02dd010ULL
+#define APPLE_S2RAM_GPU_PM_PA	0x408e80000ULL
+#define APPLE_S2RAM_GPU_C220	0xc220
+#define APPLE_S2RAM_GPU_AFR	0x100
+static void __iomem *apple_s2ram_mini5d, *apple_s2ram_gpupm;
+static bool apple_s2ram_gpu_off, apple_s2ram_row7_set;
+static u32 apple_s2ram_row7_seen[6];
+
+void apple_s2ram_gpu_stopped(bool stopped)
+{
+	WRITE_ONCE(apple_s2ram_gpu_off, stopped);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_gpu_stopped);
+
+static void apple_s2ram_row7(void)
+{
+	void __iomem *afr = apple_s2ram_gpupm + APPLE_S2RAM_GPU_AFR;
+	u32 m = readl(apple_s2ram_mini5d), v;
+
+	apple_s2ram_row7_seen[0] = m;
+	if ((m & GENMASK(19, 18)) == GENMASK(19, 18))
+		return;
+	apple_s2ram_row7_seen[1] = readl(apple_s2ram_gpupm + APPLE_S2RAM_GPU_C220);
+	v = readl(afr);
+	apple_s2ram_row7_seen[2] = v;
+	apple_s2ram_row7_set = true;
+	writel(0, apple_s2ram_gpupm + APPLE_S2RAM_GPU_C220);
+	writel((v & 0xfff0ffff) | 0x40000, afr);
+	apple_s2ram_row7_seen[3] = apple_s2ram_poll_ms(afr, GENMASK(19, 16), 0x40000, 10);
+	apple_s2ram_row7_seen[4] = apple_s2ram_poll_ms(afr, GENMASK(7, 4), 0x40, 10);
+	writel(0, afr);
+	apple_s2ram_row7_seen[5] = apple_s2ram_poll_ms(afr, GENMASK(7, 4), 0, 10);
+}
+
+/* The WFI returned: AFR and +0xC220 as they were, AFR waited for its old state (the GPU stays stopped) */
+static void apple_s2ram_row7_restore(void)
+{
+	void __iomem *afr = apple_s2ram_gpupm + APPLE_S2RAM_GPU_AFR;
+
+	writel(apple_s2ram_row7_seen[2], afr);
+	apple_s2ram_poll_ms(afr, GENMASK(7, 4), apple_s2ram_row7_seen[2] & GENMASK(7, 4), 10);
+	writel(apple_s2ram_row7_seen[1], apple_s2ram_gpupm + APPLE_S2RAM_GPU_C220);
+	apple_s2ram_row7_set = false;
+}
+
 /* macOS's restoreHW: bit 10 cleared, bit 11 waited clear */
 static void apple_s2ram_sep_enable(void)
 {
@@ -919,6 +973,10 @@ static int apple_s2ram_down(unsigned long unused)
 		/* 89999: the SEP off (macOS waits for it there); iBoot's halt then sets its DEV_DISABLE */
 		if ((apple_s2ram & S2RAM_SEP_DISABLE) && apple_s2ram_soce)
 			apple_s2ram_sep_disable();
+		/* quiesceHW row 7: the GPU's AFR down, its firmware stopped first */
+		if ((apple_s2ram & S2RAM_GPU_STOP) && READ_ONCE(apple_s2ram_gpu_off) && apple_s2ram_mini5d &&
+		    apple_s2ram_gpupm)
+			apple_s2ram_row7();
 		/* 90000, quiesceHW: row 8 (the display's cluster among them), rows 10 and 11, row 13 the timer */
 		if ((apple_s2ram & S2RAM_DISP_OFF) && READ_ONCE(apple_s2ram_disp_stopped) && apple_s2ram_disp_ret &&
 		    apple_s2ram_clu && apple_s2ram_disp_psm[0] && apple_s2ram_disp_psm[1] && apple_s2ram_disp_psm[2])
@@ -1065,6 +1123,16 @@ static int apple_s2ram_enter(suspend_state_t state)
 			pr_info("apple_s2ram: row 11 %#x: %#010x, then %#010x\n", apple_s2ram_row11[i],
 				apple_s2ram_row11_old[i], apple_s2ram_row11_seen[i]);
 	}
+	if (apple_s2ram & S2RAM_GPU_STOP) {
+		bool set = apple_s2ram_row7_set;
+
+		if (set)
+			apple_s2ram_row7_restore();
+		pr_info("apple_s2ram: row 7 %s: mini +0x5D010 %#x, +0xC220 %#x, AFR %#x, then %#x, %#x, %#x\n",
+			!READ_ONCE(apple_s2ram_gpu_off) ? "skipped (the GPU not stopped)" : set ? "ran" : "not needed",
+			apple_s2ram_row7_seen[0], apple_s2ram_row7_seen[1], apple_s2ram_row7_seen[2],
+			apple_s2ram_row7_seen[3], apple_s2ram_row7_seen[4], apple_s2ram_row7_seen[5]);
+	}
 	if (apple_s2ram & S2RAM_SEP_DISABLE) {
 		bool set = apple_s2ram_sep_set;
 
@@ -1196,6 +1264,8 @@ static int __init apple_s2ram_init(void)
 	apple_s2ram_soce = ioremap_np(APPLE_S2RAM_SOCE_PA, APPLE_S2RAM_SEP_PS + 4);
 	apple_s2ram_ckg = ioremap_np(APPLE_S2RAM_CKG_PA, 0x7c);
 	apple_s2ram_spmi = ioremap_np(APPLE_S2RAM_SPMI_PA, 0x44);
+	apple_s2ram_mini5d = ioremap_np(APPLE_S2RAM_MINI_5D010_PA, 4);
+	apple_s2ram_gpupm = ioremap_np(APPLE_S2RAM_GPU_PM_PA, APPLE_S2RAM_GPU_C220 + 4);
 	for (cpu = 0; cpu < APPLE_S2RAM_AMCCS; cpu++)
 		apple_s2ram_amcc[cpu] = ioremap_np(APPLE_S2RAM_AMCC_PA + cpu * 0x2000000ULL, AMCC_CACHE_MODE + 4);
 	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_disp_ps); cpu++)
