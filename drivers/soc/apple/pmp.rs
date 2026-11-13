@@ -434,7 +434,12 @@ impl platform::Driver for PmpDriver {
             let mut guard = this.0.rtkit.lock();
             let mut rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
             let r = rtk.as_mut().iop_sleep();
-            (r, (edge && r.is_ok()).then(|| rtk.mbox_recv(false)))
+            // SAFETY: [tr] breadcrumbs in the PMU's boot stage (0x41-0x42 the sleep, 0x48-0x4a the wake).
+            unsafe { bindings::apple_s2ram_mark(0x41) };
+            let ctl = (edge && r.is_ok()).then(|| rtk.mbox_recv(false));
+            // SAFETY: [tr] a breadcrumb.
+            unsafe { bindings::apple_s2ram_mark(0x42) };
+            (r, ctl)
         };
         dev_info!(
             pdev.as_ref(),
@@ -458,9 +463,16 @@ impl platform::Driver for PmpDriver {
         let (r, ctl) = {
             let mut guard = this.0.rtkit.lock();
             let mut rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
+            // SAFETY: [tr] a breadcrumb.
+            unsafe { bindings::apple_s2ram_mark(0x48) };
             // on again before 0x220, as startCPUWithOptions
             let ctl = edge.then(|| rtk.as_mut().mbox_recv(true));
-            (rtk.iop_wake(), ctl)
+            // SAFETY: [tr] a breadcrumb.
+            unsafe { bindings::apple_s2ram_mark(0x49) };
+            let r = rtk.iop_wake();
+            // SAFETY: [tr] a breadcrumb.
+            unsafe { bindings::apple_s2ram_mark(0x4a) };
+            (r, ctl)
         };
         dev_info!(
             pdev.as_ref(),

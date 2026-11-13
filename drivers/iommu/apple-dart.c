@@ -1745,6 +1745,7 @@ static bool apple_dart_tr_sep_gated(struct apple_dart *dart, const char *when)
 		return false;
 	v = readl(ps);
 	iounmap(ps);
+	apple_s2ram_mark(0x60 | ((v >> 4) & 0xf));
 	dev_info(dart->dev, "[tr] %s: ps_sep %#010x (actual %u, auto %u)%s\n", when, v, (v >> 4) & 0xf,
 		 (v >> 24) & 0xf, (v >> 4) & 0xf ? "" : ": gated, the registers left alone");
 	return !((v >> 4) & 0xf);
