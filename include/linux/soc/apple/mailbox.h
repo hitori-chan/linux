@@ -22,6 +22,8 @@ struct apple_mbox {
 	void __iomem *regs;
 	const struct apple_mbox_hw *hw;
 	bool active;
+	/* [tr] probed as apple,t6031-asc-mailbox (build 18's match) */
+	bool t6031;
 
 	int irq_recv_not_empty;
 	int irq_send_empty;
