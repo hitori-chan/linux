@@ -635,6 +635,12 @@ static const struct { const char *n; u64 pa; u8 when; } apple_s2ram_ps[] = {
 	{ "AON_2d40c", 0x2a02d040c }, { "AON_2d410", 0x2a02d0410 }, { "AON_2d414", 0x2a02d0414 },
 	{ "AON_2d418", 0x2a02d0418 }, { "AON_2d41c", 0x2a02d041c }, { "AON_2d420", 0x2a02d0420 },
 	{ "CPM_PG_E", 0x292828100 }, { "CPM_PG_P0", 0x292828108 }, { "CPM_PG_P1", 0x292828110 },
+	/* build 30 (s2r-sequence.md): the S2R master mini's request, the AON engine's controls, syncs and first wait,
+	 * the memory controller's request and its answer the entry programs poll */
+	{ "MM_4004", 0x2a05c4004 }, { "AON_2d000", 0x2a02d0000 }, { "AON_2d004", 0x2a02d0004 },
+	{ "AON_2d008", 0x2a02d0008 }, { "AON_2d034", 0x2a02d0034 }, { "AON_2d040", 0x2a02d0040 },
+	{ "AON_2d044", 0x2a02d0044 }, { "AON_2d118", 0x2a02d0118 }, { "PMGR_1a024", 0x29281a024 },
+	{ "MCC_100024", 0x220100024 },
 	{ "DVFS_E", 0x210e20050, 1 }, { "DVFS_P0", 0x211e20050, 1 }, { "DVFS_P1", 0x212e20050, 1 },
 };
 static void __iomem *apple_s2ram_psm[ARRAY_SIZE(apple_s2ram_ps)];
@@ -1068,7 +1074,8 @@ static int apple_s2ram_down(unsigned long unused)
 		isb();
 	}
 	apple_s2ram_ps_read(1);
-	end = read_sysreg(cntvct_el0) + 3 * read_sysreg(cntfrq_el0);
+	/* [tr] dbg bits 23:20: the WFIs' seconds (0: 3), an awake rung's window for the S2R sequencer */
+	end = read_sysreg(cntvct_el0) + (((apple_s2ram_dbg >> 20) & 0xf) ?: 3) * read_sysreg(cntfrq_el0);
 	apple_s2ram_wfis = 0;
 	apple_s2ram_lost = 0;
 	do {
@@ -1270,6 +1277,33 @@ static int apple_s2ram_named(const char *n)
 	return -1;
 }
 
+static u32 apple_s2ram_after(const char *n)
+{
+	int k = apple_s2ram_named(n);
+
+	return k < 0 ? 0 : apple_s2ram_psv[2][k];
+}
+
+/*
+ * 10: where the entry programs stopped: the AON step marker (bits 4:0), the master mini's +0x4004 at 0x101 (between
+ *     programs, bit 5), the AON engine's +0x114 at 0x101 (bit 6), +0x4008's acknowledge, bit 24 (bit 7)
+ * 11: the waits: PMGR +0x1a024 bit 0 (bit 0), the memory controller's answer 0x2_2010_0024 bit 0 (bit 1), AON
+ *     +0x44 bit 2 (bit 2), +0x4008's request, bit 31 (bit 3), AON +0x0 bit 0 (bit 4), +0x400c bit 31 (bit 5),
+ *     AON +0x118 bit 0 (bit 6), the marker past 0x1f (bit 7)
+ */
+static u8 apple_s2ram_packed(int which)
+{
+	u32 m = apple_s2ram_after("AON_2d120");
+
+	if (!which)
+		return (m & 0x1f) | (apple_s2ram_after("MM_4004") == 0x101) << 5 |
+		       (apple_s2ram_after("AON_2d114") == 0x101) << 6 | !!(apple_s2ram_after("MM_4008") & BIT(24)) << 7;
+	return (apple_s2ram_after("PMGR_1a024") & 1) | (apple_s2ram_after("MCC_100024") & 1) << 1 |
+	       !!(apple_s2ram_after("AON_2d044") & BIT(2)) << 2 | !!(apple_s2ram_after("MM_4008") & BIT(31)) << 3 |
+	       (apple_s2ram_after("AON_2d000") & 1) << 4 | !!(apple_s2ram_after("MM_400c") & BIT(31)) << 5 |
+	       (apple_s2ram_after("AON_2d118") & 1) << 6 | (m > 0x1f) << 7;
+}
+
 static void apple_s2ram_report(void)
 {
 	void (*fn)(u8 stage) = READ_ONCE(apple_s2ram_mark_fn);
@@ -1309,6 +1343,8 @@ static void apple_s2ram_report(void)
 	case 7: v = first < 0 ? 0xff : first >> 8; break;
 	case 8: v = min(named, 255U); break;
 	case 9: v = firstn < 0 ? 0xff : firstn; break;
+	case 10: v = apple_s2ram_packed(0); break;
+	case 11: v = apple_s2ram_packed(1); break;
 	}
 	pr_info("apple_s2ram: [tr] report %u: %#x; parked until WD1\n", sel, v);
 	fn(v);
