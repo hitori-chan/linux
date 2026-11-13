@@ -1220,7 +1220,7 @@ static int apple_s2ram_enter(suspend_state_t state)
 		ret ? "the boot CPU did not go through reset" : "back through the reset vector", ret,
 		apple_s2ram, apple_s2ram_wfis, apple_s2ram_lost,
 		cpumask_weight(&apple_cpus_late_deep), cpumask_weight(&apple_cpus_parked));
-	if (apple_s2ram_psok[1])
+	if (apple_s2ram_psok[1] && !(apple_s2ram_dbg & 64))	/* dbg 64 reports from them in ->wake */
 		apple_s2ram_ps_print();
 	if (apple_s2ram & S2RAM_DISP_OFF)
 		pr_info("apple_s2ram: the display %s: FE %#x, CPU %#x, SYS %#x, DISP_INT %#x\n",
@@ -1249,11 +1249,85 @@ static void apple_s2ram_end(void)
 	apple_s2ram_entering = false;
 }
 
+/*
+ * [tr] dbg 64: an awake rung whose resume dies before its log is kept (the S2R timer written with the boot core
+ * awake: a reset in the SEP DART's resume, builds 26-28) reports one byte through the PMU's boot stage, which the next
+ * boot reads as its boot error stage: ->wake (interrupts on, before the devices' resume) writes it and parks until
+ * WD1. dbg bits 15:12 choose it, from the WFI's snapshot (b) and the one after the WFIs (c):
+ *  0 PS words whose controls changed (bits 7:4, at most 15) and that went off with them unchanged (bits 3:0)
+ *  1, 2 the SEP's PS after, bits 7:0 and 31:24     3, 4 the master mini's +0x400c and +0x4008 after, bits 31:24
+ *  5 the AON step marker 0x2a02d0120 after          6, 7 the first PS word that went off: its index, bits 7:0, 15:8
+ *  8 the named words that changed (at most 255)     9 the first of them: its index
+ * Use with dbg 8 (no other marks).
+ */
+static int apple_s2ram_named(const char *n)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_ps); i++)
+		if (!strcmp(apple_s2ram_ps[i].n, n))
+			return i;
+	return -1;
+}
+
+static void apple_s2ram_report(void)
+{
+	void (*fn)(u8 stage) = READ_ONCE(apple_s2ram_mark_fn);
+	unsigned int sel = (apple_s2ram_dbg >> 12) & 0xf, i, ctl = 0, off = 0, named = 0;
+	int first = -1, firstn = -1, k;
+	u8 v = 0xff;
+
+	if (!fn || !apple_s2ram_psok[2])
+		return;
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_psall); i++) {
+		u32 b = apple_s2ram_psallv[1][i], c = apple_s2ram_psallv[2][i];
+
+		if ((b ^ c) & APPLE_S2RAM_PS_CTL)
+			ctl++;
+		else if ((b & 0xf0) && !(c & 0xf0))
+			off++;
+		if ((b & 0xf0) && !(c & 0xf0) && first < 0)
+			first = i;
+	}
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_ps); i++) {
+		if (apple_s2ram_ps[i].when && !(apple_s2ram_ps[i].when & BIT(2)))
+			continue;
+		if (apple_s2ram_psv[1][i] != apple_s2ram_psv[2][i]) {
+			named++;
+			if (firstn < 0)
+				firstn = i;
+		}
+	}
+	switch (sel) {
+	case 0: v = min(ctl, 15U) << 4 | min(off, 15U); break;
+	case 1: k = apple_s2ram_named("SEP"); v = k < 0 ? 0xff : apple_s2ram_psv[2][k]; break;
+	case 2: k = apple_s2ram_named("SEP"); v = k < 0 ? 0xff : apple_s2ram_psv[2][k] >> 24; break;
+	case 3: k = apple_s2ram_named("MM_400c"); v = k < 0 ? 0xff : apple_s2ram_psv[2][k] >> 24; break;
+	case 4: k = apple_s2ram_named("MM_4008"); v = k < 0 ? 0xff : apple_s2ram_psv[2][k] >> 24; break;
+	case 5: k = apple_s2ram_named("AON_2d120"); v = k < 0 ? 0xff : apple_s2ram_psv[2][k]; break;
+	case 6: v = first < 0 ? 0xff : first & 0xff; break;
+	case 7: v = first < 0 ? 0xff : first >> 8; break;
+	case 8: v = min(named, 255U); break;
+	case 9: v = firstn < 0 ? 0xff : firstn; break;
+	}
+	pr_info("apple_s2ram: [tr] report %u: %#x; parked until WD1\n", sel, v);
+	fn(v);
+	for (;;)
+		msleep(1000);
+}
+
+static void apple_s2ram_wake_cb(void)
+{
+	if (apple_s2ram_dbg & 64)
+		apple_s2ram_report();
+}
+
 static const struct platform_suspend_ops apple_s2ram_ops = {
 	.valid = apple_s2ram_valid,
 	.begin = apple_s2ram_begin,
 	.prepare = apple_s2ram_prepare,
 	.enter = apple_s2ram_enter,
+	.wake = apple_s2ram_wake_cb,
 	.finish = apple_s2ram_finish,
 	.end = apple_s2ram_end,
 };
