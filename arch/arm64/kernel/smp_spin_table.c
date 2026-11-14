@@ -140,6 +140,8 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  * 16777216 [tr] a real entry's observer: CPU apple_s2ram_obs (default 1) does not park; from the boot core's last
  *      step on it polls for 15 s and writes what it saw to the PMU's boot-stage byte (SPMI, 0xf801), then fires
  *      WD1 at once (apple_s2ram_observe())
+ * 33554432 [tr] with 16777216, the observer writes its byte as soon as the AON engine leaves its bracket (or after
+ *      its 15 s) and then goes down as the other secondaries, so that every core is down: no WD1 of its own
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
@@ -167,6 +169,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_GPU_STOP	BIT(22)
 #define S2RAM_PERF_ROWS	BIT(23)
 #define S2RAM_OBSERVER	BIT(24)
+#define S2RAM_OBS_PARK	BIT(25)
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
@@ -670,9 +673,21 @@ static bool apple_s2ram_observe(unsigned int cpu)
 			v |= BIT(5);
 		if (m == 4)
 			v |= BIT(6);
+		if ((apple_s2ram & S2RAM_OBS_PARK) && (v & BIT(2)))
+			break;
 	}
 report:
 	apple_s2ram_spmi_write(0xb, 0xf801, v);
+	if ((v & BIT(7)) && (apple_s2ram & S2RAM_OBS_PARK)) {
+		/* down as the late secondaries go (smp_spin_table_cpu_die()), for good: a wake restarts at m1n1 */
+		if ((apple_s2ram & S2RAM_SEC_MASK) && apple_cpu_start)
+			writel(BIT(apple_cpu_start_bit[cpu]), apple_cpu_start);
+		write_sysreg_s(read_sysreg_s(SYS_IMP_APL_S3_5_C15_C6_2) | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
+		write_sysreg_s(read_sysreg_s(SYS_IMP_APL_CYC_OVRD) | CYC_OVRD_SLEEP, SYS_IMP_APL_CYC_OVRD);
+		isb();
+		for (;;)
+			apple_cpu_park_wfi();
+	}
 	writel(APPLE_WDT_CTRL_RESET_EN, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
 	writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
 	writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
