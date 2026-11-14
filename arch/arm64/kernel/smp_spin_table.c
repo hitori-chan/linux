@@ -588,7 +588,9 @@ static void apple_s2ram_deadline_arm(void)
 #define APPLE_WDT_WD1_BITE_TIME	0x14
 #define APPLE_WDT_WD1_CTRL	0x1c
 #define APPLE_WDT_CTRL_RESET_EN	BIT(2)
-#define APPLE_S2RAM_WDT_S	60
+/* [tr] WD1's seconds in an entry: past the AON engine's own timed waits (about 89 s) shows what it does then */
+static unsigned int apple_s2ram_wdt_s = 60;
+core_param(apple_s2ram_wdt_s, apple_s2ram_wdt_s, uint, 0644);
 static void __iomem *apple_s2ram_wdt;
 static unsigned long apple_s2ram_wdt_rate;
 
@@ -704,7 +706,7 @@ static void apple_s2ram_wdt_arm(void)
 	apple_s2ram_wdt_saved[0] = readl_relaxed(apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
 	apple_s2ram_wdt_saved[1] = readl_relaxed(apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
 	writel_relaxed(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
-	writel_relaxed(apple_s2ram_wdt_rate * APPLE_S2RAM_WDT_S,
+	writel_relaxed(min_t(u64, (u64)apple_s2ram_wdt_rate * apple_s2ram_wdt_s, U32_MAX),	/* 178 s at 24 MHz */
 		       apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
 	writel(APPLE_WDT_CTRL_RESET_EN, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
 }
@@ -1660,7 +1662,7 @@ static int __init apple_s2ram_init(void)
 
 	suspend_set_ops(&apple_s2ram_ops);
 	pr_info("apple_s2ram: deep offered, flags %#x, the boot CPU's release address %#llx, start block %s, watchdog %u s, deadline %u s%s\n",
-		apple_s2ram, addr, apple_cpu_start ? "mapped" : "absent", APPLE_S2RAM_WDT_S,
+		apple_s2ram, addr, apple_cpu_start ? "mapped" : "absent", apple_s2ram_wdt_s,
 		apple_s2ram_deadline, apple_s2ram_dl ? "" : " (unmapped)");
 
 	return 0;
