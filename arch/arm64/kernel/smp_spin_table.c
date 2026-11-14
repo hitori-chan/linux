@@ -142,6 +142,9 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  *      WD1 at once (apple_s2ram_observe())
  * 33554432 [tr] with 16777216, the observer writes its byte as soon as the AON engine leaves its bracket (or after
  *      its 15 s) and then goes down as the other secondaries, so that every core is down: no WD1 of its own
+ * 67108864 [tr] iBoot's halt on the PMU (pmu-sleep.md §2): 0x2810 = 1 on chapel_main (SPMI target 0xb) as the
+ *      boot core's last step begins, after the SMC's slps (macsmc.s2r_handshake 32) and pm_setting's bit 1
+ *      cleared (the caller's, over the PMU's nvmem). macOS does neither; it may cut the power: attended only
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
@@ -170,6 +173,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_PERF_ROWS	BIT(23)
 #define S2RAM_OBSERVER	BIT(24)
 #define S2RAM_OBS_PARK	BIT(25)
+#define S2RAM_PMU_HALT	BIT(26)
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
@@ -612,6 +616,7 @@ static void __iomem *apple_s2ram_obsm[ARRAY_SIZE(apple_s2ram_obs_pa)];
 static u32 apple_s2ram_step;
 #define APPLE_S2RAM_STEP(n)	do { WRITE_ONCE(apple_s2ram_step, (n)); dsb(sy); } while (0)
 static void __iomem *apple_s2ram_spmi;
+static u32 apple_s2ram_pmu_ret;	/* [tr] the SPMI reply to S2RAM_PMU_HALT's write */
 #define APPLE_S2RAM_SPMI_PA	0x2a1014000ULL
 
 static u32 apple_s2ram_spmi_write(u8 sid, u16 reg, u8 val)
@@ -1163,6 +1168,9 @@ static int apple_s2ram_down(unsigned long unused)
 	} else {
 		apple_s2ram_deadline_arm();
 	}
+	/* [tr] iBoot's halt: the PMU told before the power-down */
+	if ((apple_s2ram & S2RAM_PMU_HALT) && apple_s2ram_spmi)
+		apple_s2ram_pmu_ret = apple_s2ram_spmi_write(0xb, 0x2810, 1);
 	APPLE_S2RAM_STEP(1);
 	if (apple_s2ram & S2RAM_MACOS_ORDER) {
 		/* At Sleep: SPMI's notify enable */
@@ -1378,6 +1386,8 @@ static int apple_s2ram_enter(suspend_state_t state)
 		apple_s2ram_spmi_set = false;
 		pr_info("apple_s2ram: SPMI's notify enable %#x restored\n", apple_s2ram_spmi_old);
 	}
+	if (apple_s2ram & S2RAM_PMU_HALT)
+		pr_info("apple_s2ram: [tr] PMU 0x2810 = 1, the reply %#x\n", apple_s2ram_pmu_ret);
 	apple_s2ram_clusters_on();
 	if (!apple_s2ram_slc_ret) {
 		int on = apple_s2ram_slc_set(true, &apple_s2ram_slc_seen[1]);

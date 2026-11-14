@@ -500,10 +500,12 @@ static int apple_smc_probe(struct platform_device *pdev)
 #define SMC_S2R_SLPA	BIT(2)
 #define SMC_S2R_APPWR	BIT(3)
 #define SMC_S2R_STAGE	BIT(4)	/* macsmc-reboot's boot stage 0x50 */
+/* [tr] iBoot's halt word, slps, in place of slpa (pmu-sleep.md §2): an attended entry only */
+#define SMC_S2R_SLPS	BIT(5)
 unsigned int apple_smc_s2r_handshake = 0x1f;
 EXPORT_SYMBOL_GPL(apple_smc_s2r_handshake);
 module_param_named(s2r_handshake, apple_smc_s2r_handshake, uint, 0644);
-MODULE_PARM_DESC(s2r_handshake, "Tell the SMC of a suspend to RAM as macOS does: 1 slpw, 2 WKTP, 4 slpa, 8 AP power, 16 boot stage");
+MODULE_PARM_DESC(s2r_handshake, "Tell the SMC of a suspend to RAM as macOS does: 1 slpw, 2 WKTP, 4 slpa, 8 AP power, 16 boot stage; 32 [tr] slps for slpa");
 
 static int apple_smc_prepare(struct device *dev)
 {
@@ -544,9 +546,11 @@ static int apple_smc_suspend_late(struct device *dev)
 	if (!smc->s2r || !(apple_smc_s2r_handshake & (SMC_S2R_SLPA | SMC_S2R_APPWR)))
 		return 0;
 	if (apple_smc_s2r_handshake & SMC_S2R_SLPA) {
-		ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
+		bool slps = apple_smc_s2r_handshake & SMC_S2R_SLPS;
+
+		ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), slps ? SMC_KEY(slps) : SMC_KEY(slpa));
 		if (ret) {
-			dev_err(dev, "s2r: MBSE = slpa: %d\n", ret);
+			dev_err(dev, "s2r: MBSE = %s: %d\n", slps ? "slps" : "slpa", ret);
 			return ret;
 		}
 		smc->s2r_told = true;
@@ -555,7 +559,8 @@ static int apple_smc_suspend_late(struct device *dev)
 	smc->s2r_asleep = true;
 	mutex_unlock(&smc->mutex);
 	ret = (apple_smc_s2r_handshake & SMC_S2R_APPWR) ? apple_rtkit_set_ap_asleep(smc->rtk, true) : -ENOEXEC;
-	dev_info(dev, "s2r: told the SMC (slpa, AP power 0x201: %d)\n", ret);
+	dev_info(dev, "s2r: told the SMC (%s, AP power 0x201: %d)\n",
+		 (apple_smc_s2r_handshake & SMC_S2R_SLPS) ? "slps" : "slpa", ret);
 	return 0;
 }
 
