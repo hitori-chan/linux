@@ -2,6 +2,7 @@
 TARGETS += acct
 TARGETS += alloc_tag
 TARGETS += alsa
+TARGETS += alsa/p3s
 TARGETS += amd-pstate
 TARGETS += arm64
 TARGETS += bpf
