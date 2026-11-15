@@ -16,6 +16,7 @@ TARGETS += cgroup
 TARGETS += clone3
 TARGETS += connector
 TARGETS += core
+TARGETS += coredump/p3s
 TARGETS += cpufreq
 TARGETS += cpu-hotplug
 TARGETS += damon
