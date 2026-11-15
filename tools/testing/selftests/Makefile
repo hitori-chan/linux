@@ -131,6 +131,7 @@ TARGETS += pstore
 TARGETS += ptrace
 TARGETS += rdma
 TARGETS += resctrl
+TARGETS += ring-buffer/p3s
 TARGETS += riscv
 TARGETS += rlimits
 TARGETS += rseq
