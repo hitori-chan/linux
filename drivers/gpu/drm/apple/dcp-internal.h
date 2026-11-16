@@ -195,6 +195,10 @@ struct apple_dcp {
 	/* swap id of the last completed swap */
 	u32 last_swap_id;
 	ktime_t swap_start;
+	/* when the last swap's completion came: the panel's frame grid */
+	ktime_t last_present;
+	/* present_grid 2: a slow stream ran recently, every swap takes the hold margin */
+	ktime_t present_hold_until;
 
 	/* Current display mode */
 	bool during_modeset;
@@ -317,6 +321,10 @@ int dcp_keep_awake(struct apple_dcp *dcp, bool hold);
 
 extern bool panel_srgb;
 extern bool yuv_bt1886;
+extern unsigned int present_grid;
+extern int present_lead_us;
+extern unsigned int present_margin_us;
+extern unsigned int present_hold_margin_us;
 extern unsigned int hdr_sdr_white;
 /* The panel's peak in nits: the ADT's LmaxProduct, DCP's max_system_brightness */
 #define DCP_EDR_PEAK 1600
