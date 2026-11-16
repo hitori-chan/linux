@@ -143,6 +143,10 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 	trace_iomfb_swap_complete(dcp, resp->swap_id);
 	dcp->last_swap_id = resp->swap_id;
 
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+	WRITE_ONCE(dcp->last_present, now);
+#endif
+
 	dcp_drm_crtc_page_flip(dcp, now);
 	if (dcp->crc_enabled) {
 		u32 crc32 = 0;
@@ -1944,6 +1948,68 @@ static u64 ns_to_mach(u64 ns)
 	return ns * 3 / 125;
 }
 
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+/*
+ * A swap's presentation time, as a delay from DCP's now in its ticks: the
+ * panel controller holds the frame until the subframe (4.17 ms at 120 Hz)
+ * whose window holds it, and starts a late one at the next subframe. With
+ * grid, it is the first grid point of the mode's refresh after the last
+ * frame's completion that is present_margin_us away, plus present_lead_us,
+ * so a steady stream of swaps keeps the mode's rate as a fixed-rate mode
+ * does. Never 0: DCP holds a frame with a presentation time of 0 for four
+ * subframes (60 Hz).
+ *
+ * The controller rescans the held frame at fixed points of a long hold (its
+ * polarity compensation's repeats, 3 to 7 subframes) once the hold outlasts
+ * the last frame's, unless the next frame is already queued at the
+ * subframe before its start. A swap that comes later than that, after an
+ * off-cadence frame shortened the last hold, starts a subframe late (9
+ * subframes between a 30 fps video's frames, which a browser counts as a
+ * drop). So while a stream at 40 fps or less runs (a frame due three
+ * periods or more after the last, and for PRESENT_HOLD_MS after it) every
+ * swap takes present_hold_margin_us: it is queued a subframe and the
+ * controller's lead ahead of its start, at a constant period of latency.
+ * Every swap, so a client's other commits between the stream's frames (a
+ * browser's title) keep their place against it rather than jump a period
+ * ahead. Whole periods keep the phase, which a client reads back from the
+ * flip times and follows. Faster frames do not renew the hold, so input at
+ * the panel's rate has it back within PRESENT_HOLD_MS.
+ */
+#define PRESENT_HOLD_MS 100
+
+static u64 dcp_present_delay(struct apple_dcp *dcp,
+			     struct drm_crtc_state *crtc_state, bool grid)
+{
+	ktime_t last = READ_ONCE(dcp->last_present);
+	int hz = drm_mode_vrefresh(&crtc_state->adjusted_mode);
+	s64 delay = 0;
+
+	if (present_grid >= 2 && grid && hz > 0 && last) {
+		s64 period = div_s64(NSEC_PER_SEC, hz);
+		ktime_t now = ktime_get();
+		s64 since = ktime_to_ns(ktime_sub(now, last));
+		s64 ahead = since + (s64)present_margin_us * NSEC_PER_USEC;
+
+		if (since >= 0 && since < NSEC_PER_SEC) {
+			s64 k = max_t(s64, 1, div64_s64(ahead + period - 1, period));
+
+			if (k >= 3)
+				dcp->present_hold_until = ktime_add_ms(now, PRESENT_HOLD_MS);
+			if (present_hold_margin_us > present_margin_us &&
+			    ktime_before(now, dcp->present_hold_until)) {
+				ahead = since + (s64)present_hold_margin_us * NSEC_PER_USEC;
+				k = max_t(s64, k, div64_s64(ahead + period - 1, period));
+			}
+
+			delay = k * period + (s64)present_lead_us * NSEC_PER_USEC - since;
+			delay = clamp_t(s64, delay, 0, 100 * NSEC_PER_MSEC);
+		}
+	}
+
+	return max_t(u64, 1, ns_to_mach(delay));
+}
+#endif
+
 /*
  * Sends the layers' new blocks one by one, then the fixed blocks not sent yet,
  * then swaps: a block is the layer's from the next swap, which programs every
@@ -2192,6 +2258,13 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->swap.unk_pres_ts1 = ns_to_mach(ktime_get_ns());
 		req->swap.unk_pres_ts2 = ns_to_mach(ktime_to_ns(dcp->swap_start));
 		req->swap.unk_pres_ts3 = req->swap.unk_pres_ts1;
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+		if (present_grid) {
+			req->swap.unk_pres_ts1 = dcp_present_delay(dcp, crtc_state,
+				!(crtc_state->vrr_enabled || force_vrr));
+			req->swap.pres_relative = 1;
+		}
+#endif
 	}
 
 	/* These fields should be set together */
