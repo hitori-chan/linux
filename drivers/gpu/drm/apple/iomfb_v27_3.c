@@ -71,6 +71,7 @@ static_assert(sizeof(struct dcp_surface_v27_3_0) == 0x22c);
 static_assert(offsetof(struct dcp_swap_v27_3_0, flags2) == 0x48);
 static_assert(offsetof(struct dcp_swap_v27_3_0, swap_id) == 0xd8);
 static_assert(offsetof(struct dcp_swap_v27_3_0, swap_type) == 0x1bc);
+static_assert(offsetof(struct dcp_swap_v27_3_0, pres_relative) == 0x398);
 static_assert(offsetof(struct dcp_swap_v27_3_0, bl_update) == 0x3b4);
 static_assert(offsetof(struct dcp_swap_v27_3_0, bl_limit_update) == 0x3b9);
 static_assert(offsetof(struct dcp_swap_v27_3_0, edr_update) == 0x3ba);
