@@ -197,6 +197,13 @@ static bool ane_channel_recv(struct ane_channel *c, u64 *addr, u64 *w1, u64 *w2)
 	return true;
 }
 
+/* The engine's surfaces changed: each file's mirror follows at its next attach */
+static void ane_surfaces_changed(struct apple_ane *ane)
+{
+	if (!++ane->surf_gen)
+		ane->surf_gen = 1;
+}
+
 /* processSharedMallocRequest 0xfffffe000977d5a0 */
 static void ane_serve_malloc(struct apple_ane *ane, struct ane_channel *c, u64 addr, u64 size, u64 tag)
 {
@@ -210,10 +217,16 @@ static void ane_serve_malloc(struct apple_ane *ane, struct ane_channel *c, u64 a
 		list_for_each_entry(s, &ane->surfaces, node) {
 			if (s->buf.iova == addr) {
 				list_del(&s->node);
-				dev_dbg(ane->dev, "shared free %#llx: %#zx bytes for %#x\n", addr, s->buf.size,
-					s->tag);
-				ane_free(ane, &s->buf);
-				kfree(s);
+				dev_dbg(ane->dev, "shared free %#llx: %#zx bytes for %#x%s\n", addr, s->buf.size,
+					s->tag, s->engine ? ", parked" : "");
+				if (s->engine) {
+					/* the engine's tables map it till their next attach (ane_vm_attach) */
+					list_add(&s->node, &ane->parked);
+					ane_surfaces_changed(ane);
+				} else {
+					ane_free(ane, &s->buf);
+					kfree(s);
+				}
 				break;
 			}
 		}
@@ -225,7 +238,10 @@ static void ane_serve_malloc(struct apple_ane *ane, struct ane_channel *c, u64 a
 		}
 		if (s) {
 			s->tag = tag;
+			s->engine = ane_vm_engine_surface(tag);
 			list_add(&s->node, &ane->surfaces);
+			if (s->engine)
+				ane_surfaces_changed(ane);
 			iova = s->buf.iova;
 			len = s->buf.size;
 		} else {
@@ -444,16 +460,22 @@ static void ane_unmap_fwheap(struct apple_ane *ane)
 	ane_free(ane, &ane->fwheap);
 }
 
+/*
+ * The firmware stopped, its IRQ off: the engine runs nothing before an attach, which drops the mirrors of
+ * what is freed here (ane_vm_attach)
+ */
 static void ane_free_all(struct apple_ane *ane)
 {
 	struct ane_surface *s, *t;
 
 	mutex_lock(&ane->ring_lock);
+	list_splice_init(&ane->parked, &ane->surfaces);
 	list_for_each_entry_safe(s, t, &ane->surfaces, node) {
 		list_del(&s->node);
 		ane_free(ane, &s->buf);
 		kfree(s);
 	}
+	ane_surfaces_changed(ane);
 	mutex_unlock(&ane->ring_lock);
 	ane_unmap_fwheap(ane);
 	ane_unmap_segments(ane);
@@ -595,6 +617,9 @@ static void ane_power_off(struct apple_ane *ane)
 {
 	unsigned int i;
 
+	/* the engine's device first: an active child would keep ane0 up */
+	if (ane->engine)
+		pm_runtime_put_sync(ane->engine);
 	pm_runtime_put_sync(ane->dev);
 	for (i = 0; ane->pd_list && i < ane->pd_list->num_pds; i++) {
 		struct device *pd = ane->pd_list->pd_devs[i];
@@ -621,6 +646,17 @@ int ane_fw_boot(struct apple_ane *ane)
 	ret = pm_runtime_resume_and_get(ane->dev);
 	if (ret)
 		return ret;
+	/*
+	 * BRD and BWR with it (their device links): resumed for the whole run, so that no DART suspends and
+	 * resets under the engine's DMA, and restored with the tables of the address space last on them.
+	 */
+	if (ane->engine) {
+		ret = pm_runtime_resume_and_get(ane->engine);
+		if (ret) {
+			pm_runtime_put_sync(ane->dev);
+			return ret;
+		}
+	}
 
 	ret = ane_map_segments(ane);
 	if (ret)
