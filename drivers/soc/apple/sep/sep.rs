@@ -240,6 +240,13 @@ const SCRD_TIMEOUT_MS: u32 = 5000;
 /// status (the interrupt is not wired).
 const CAPTURE_MS: u32 = 120_000;
 const CAPTURE_POLL_MS: u32 = 10;
+/// With the sensor's interrupt, the longest wait between status reads: AppleMesa's capture watchdog
+/// (`captureWatchdogAction` 0xfffffe000920d8c8, 500 ms; work/scratch/agents/sep-users-lock-irq.md sec. 1).
+const CAPTURE_WATCHDOG_MS: u32 = 500;
+/// At shutdown: how long the clients' requests in flight may take to end before SLEEP, and SLEEP's own answer
+/// (macOS's `systemWillShutdown` waits 15 s for it).
+const SHUTDOWN_QUIET_MS: u32 = 5000;
+const SLEEP_REPLY_MS: u32 = 15000;
 /// Stage 12: the images an enrolment may take (the SEP says when it is complete, and macOS has no count; 10c and
 /// 10d completed at the 7th touch), the window for each (macOS's enrolment times out; 60 s here), and the pause after each for the finger
 /// to lift and come back (each image its own touch: the touch's first, as after a finger detect).
@@ -255,6 +262,9 @@ const ENROL_COMPLETE: &str = "the enrolment complete (0x08's done flag)";
 const CAPTURE_CANCELLED: &str = "the capture cancelled";
 /// capture_image's answer when no finger came.
 const CAPTURE_NO_IMAGE: &str = "no image within the window";
+/// capture_image's and wait_lift's answer to a signal in the caller's system call, the freezer's at a suspend among
+/// them: the sensor stays as it was, and the call restarts (bio.rs: -ERESTARTSYS).
+const CAPTURE_INTERRUPTED: &str = "a signal pending in the capture's system call";
 /// save_components' answer when every record went to the host.
 const ENROL_SAVED: &str =
     "the enrolment saved: the catacombs kept and confirmed, the lockout record kept";
@@ -3279,6 +3289,7 @@ impl SepData {
                     this.fido_send(cid, fido::REPLY_CBOR, &[fido::ERR_KEEPALIVE_CANCEL]);
                 } else if this.fido_busy.load(CR) == cid {
                     this.fido_cancel.store(true, CR);
+                    mesa::irq_kick();
                 }
             }
             fido::Msg::Cbor(cid, req) => {
@@ -4268,10 +4279,11 @@ impl SepData {
     /// while a finger is placed: each change of state or of bytes 8, 10 and 11 logged with the time since the window
     /// began; in state 7 with 0x7200 bytes ready (else 0x4800, as handleStateMachine) the image read once. The image,
     /// the bytes ready and the time, or why not. Stops at an SPI error, a reset or recovery event, state 9, a cancel,
-    /// or the window's end. A window that ends with no finger leaves the sensor armed, and the next goes on from it
-    /// without a StartCapture: macOS keeps the capture armed until the operation ends (AppleMesaSEPDriver
-    /// sensorStateHandler: Idle only when the command mode leaves enrol and match), and an Idle there never took effect
-    /// (builds 50 to 53: the status stays armed, `11 02 21 80 04 80 80 80 80`). A cancel leaves it to the end's Idle.
+    /// a signal in the caller's system call (as the window's end) or the window's end. A window that ends with no
+    /// finger leaves the sensor armed, and the next goes on from it without a StartCapture: macOS keeps the capture
+    /// armed until the operation ends (AppleMesaSEPDriver sensorStateHandler: Idle only when the command mode leaves
+    /// enrol and match), and an Idle there never took effect (builds 50 to 53: the status stays armed,
+    /// `11 02 21 80 04 80 80 80 80`). A cancel leaves it to the end's Idle.
     fn capture_image(
         &self,
         window: u32,
@@ -4312,6 +4324,7 @@ impl SepData {
         let mut last: Option<(u8, u8, u8, u8)> = None;
         let mut waited = 0u32;
         loop {
+            let since = mesa::irq_count();
             let s = mesa::status().map_err(|_| "a status read failed during the capture")?;
             if last != Some((s.state(), s.0[8], s.0[10], s.0[11])) {
                 last = Some((s.state(), s.0[8], s.0[10], s.0[11]));
@@ -4354,11 +4367,36 @@ impl SepData {
             if self.bio_cancel.load(Relaxed) {
                 return Err(CAPTURE_CANCELLED);
             }
-            if !self.nap(CAPTURE_POLL_MS) {
-                return Err("the driver is going away");
+            // a system call's window (bio.rs) ends at a signal as at its end, the sensor left armed for the next
+            if kernel::current!().signal_pending() {
+                self.capture_armed
+                    .store(s.state() == mesa::STATE_ARMED, Relaxed);
+                return Err(CAPTURE_INTERRUPTED);
             }
-            waited += CAPTURE_POLL_MS;
+            match self.sensor_wait(since, CAPTURE_WATCHDOG_MS.min(window - waited), true) {
+                Some(ms) => waited += ms,
+                None => return Err("the driver is going away"),
+            }
         }
+    }
+
+    /// Between two status reads of a capture's wait: with the sensor's interrupt, until it asserts after `since`
+    /// (mesa::irq_count() before the last read), a cancel or the driver going away, at most `ms`; without it,
+    /// CAPTURE_POLL_MS. `intr`: a signal ends it too, for a caller that looks for one before its next wait. The
+    /// milliseconds it took (at least 1), or None when the driver is going away.
+    fn sensor_wait(&self, since: Option<i32>, ms: u32, intr: bool) -> Option<u32> {
+        let Some(n) = since else {
+            return self.nap(CAPTURE_POLL_MS).then_some(CAPTURE_POLL_MS);
+        };
+        if self.closing.load(Relaxed) {
+            return None;
+        }
+        let t = time::Instant::<time::Monotonic>::now();
+        mesa::irq_wait(n, ms.max(1), intr);
+        let took = u32::try_from(t.elapsed().as_millis())
+            .unwrap_or(u32::MAX)
+            .max(1);
+        (!self.closing.load(Relaxed)).then_some(took)
     }
 
     /// The image's checks as macOS (12 slices, each its length and CRC-16) and with one CRC-16 over the whole read,
@@ -5128,11 +5166,23 @@ impl SepData {
         }
         let mut waited = 0u32;
         let mut s = first;
-        while waited < mesa::STEP_MS && self.nap(CAPTURE_POLL_MS) {
-            waited += CAPTURE_POLL_MS;
+        let mut since = mesa::irq_count();
+        while waited < mesa::STEP_MS {
+            match self.sensor_wait(since, mesa::STEP_MS - waited, false) {
+                Some(ms) => waited += ms,
+                None => break,
+            }
+            since = mesa::irq_count();
             s = mesa::status().ok()?;
             if s.sane() && s.state() == mesa::STATE_IDLE {
-                vinfo!(self.dev, "[sep2] idle ({}): Idle took effect in {} ms ({} before, {} after)\n", why, waited, Hex(&first.0), Hex(&s.0));
+                vinfo!(
+                    self.dev,
+                    "[sep2] idle ({}): Idle took effect in {} ms ({} before, {} after)\n",
+                    why,
+                    waited,
+                    Hex(&first.0),
+                    Hex(&s.0)
+                );
                 return Some(s);
             }
         }
@@ -5162,23 +5212,45 @@ impl SepData {
     /// ([11] bit 1), PauseCapture, then the status read every CAPTURE_POLL_MS until the bit clears; then, the sensor
     /// not idle, 10 ms, Sleep and 20 ms, so the next StartCapture finds it idle. No Idle between touches. `tick` runs
     /// every 100 ms of the wait (the authenticator's keepalive) and stops it by returning false. Err CAPTURE_CANCELLED on
-    /// a cancel, the driver going away or `tick`, CAPTURE_NO_IMAGE when the finger stays the whole window.
-    pub(crate) fn wait_lift(&self, window: u32, tick: &mut dyn FnMut() -> bool) -> core::result::Result<(), &'static str> {
+    /// a cancel, the driver going away or `tick`, CAPTURE_NO_IMAGE when the finger stays the whole window,
+    /// CAPTURE_INTERRUPTED at a signal in the caller's system call.
+    pub(crate) fn wait_lift(
+        &self,
+        window: u32,
+        tick: &mut dyn FnMut() -> bool,
+    ) -> core::result::Result<(), &'static str> {
         let mut s = mesa::status().map_err(|_| "the status was not read before the lift")?;
         if s.finger() {
+            let mut since = mesa::irq_count();
             mesa::command(mesa::T_PAUSE_CAPTURE).map_err(|_| "PauseCapture was not sent")?;
-            vinfo!(self.dev, "[sep2] lift: the finger still on ({}): PauseCapture\n", Hex(&s.0));
+            vinfo!(
+                self.dev,
+                "[sep2] lift: the finger still on ({}): PauseCapture\n",
+                Hex(&s.0)
+            );
             let mut waited = 0u32;
+            let mut next_tick = 100u32;
             let mut last = None;
             let mut dropped = 0u32;
             loop {
-                if self.bio_cancel.load(Relaxed) || !self.nap(CAPTURE_POLL_MS) {
+                if self.bio_cancel.load(Relaxed) {
                     return Err(CAPTURE_CANCELLED);
                 }
-                waited += CAPTURE_POLL_MS;
-                if waited % 100 == 0 && !tick() {
-                    return Err(CAPTURE_CANCELLED);
+                if kernel::current!().signal_pending() {
+                    return Err(CAPTURE_INTERRUPTED);
                 }
+                // `tick` keeps its 100 ms whether the interrupt or the timeout ends the wait
+                match self.sensor_wait(since, next_tick.saturating_sub(waited), true) {
+                    Some(ms) => waited += ms,
+                    None => return Err(CAPTURE_CANCELLED),
+                }
+                if waited >= next_tick {
+                    next_tick = waited - waited % 100 + 100;
+                    if !tick() {
+                        return Err(CAPTURE_CANCELLED);
+                    }
+                }
+                since = mesa::irq_count();
                 s = mesa::status().map_err(|_| "the status was not read during the lift")?;
                 if last != Some((s.state(), s.0[11])) {
                     last = Some((s.state(), s.0[11]));
@@ -6423,6 +6495,7 @@ impl SepData {
             auth.forget(self);
         }
         self.closing.store(true, Relaxed);
+        mesa::irq_kick();
         self.wq.notify_all();
         // under `fido_tx`, so no send is under way when the device goes
         let f = {
@@ -6833,6 +6906,7 @@ unsafe extern "C" fn fido_closed(ctx: *mut core::ffi::c_void) {
         r.orphan = true;
         d.fido_cancel.store(true, CR);
         drop(r);
+        mesa::irq_kick();
     }
 }
 
@@ -6933,7 +7007,7 @@ impl fido::Keys for SepData {
         match bio::presence(self, 30_000, &mut || self.fido_keepalive()) {
             bio::Presence::Touch => Ok(()),
             bio::Presence::Timeout => Err(fido::ERR_USER_ACTION_TIMEOUT),
-            bio::Presence::Cancelled => Err(fido::ERR_KEEPALIVE_CANCEL),
+            bio::Presence::Cancelled | bio::Presence::Interrupted => Err(fido::ERR_KEEPALIVE_CANCEL),
             bio::Presence::Failed => Err(fido::ERR_OPERATION_DENIED),
         }
     }
