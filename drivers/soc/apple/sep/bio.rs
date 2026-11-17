@@ -208,6 +208,7 @@ impl MiscDevice for Bio {
             CHANGE_SECRET => change_secret(&data, user),
             CANCEL => {
                 data.bio_cancel.store(true, Relaxed);
+                mesa::irq_kick();
                 Ok(0)
             }
             _ => Err(ENOTTY),
@@ -539,6 +540,7 @@ fn presence_op(data: &SepData, user: UserPtr) -> Result<isize> {
         Presence::Touch => R_TOUCH,
         Presence::Timeout => R_NO_FINGER,
         Presence::Cancelled => R_CANCELLED,
+        Presence::Interrupted => return Err(ERESTARTSYS),
         Presence::Failed => R_FAILED,
     };
     b[4..].fill(0);
@@ -754,6 +756,11 @@ fn touch(data: &SepData, op: &mut Op, window: u32) -> Result<Outcome> {
                 o.result = R_NO_FINGER;
                 return Ok(o);
             }
+            Err(crate::CAPTURE_INTERRUPTED) => {
+                // a signal (the freezer's at a suspend): the call restarts and waits for the lift again
+                op.lift = true;
+                return Err(ERESTARTSYS);
+            }
             Err(why) => {
                 op.ended = true;
                 dev_err!(data.dev, "[sep2] bio: the lift failed: {}\n", why);
@@ -772,6 +779,8 @@ fn touch(data: &SepData, op: &mut Op, window: u32) -> Result<Outcome> {
             // the sensor stays armed for the next window (capture_image); the end idles it (stop)
             match why {
                 crate::CAPTURE_NO_IMAGE => o.result = R_NO_FINGER,
+                // a signal (the freezer's at a suspend): the call restarts on the armed sensor
+                crate::CAPTURE_INTERRUPTED => return Err(ERESTARTSYS),
                 crate::CAPTURE_CANCELLED => {
                     op.ended = true;
                     o.result = R_CANCELLED;
@@ -1063,6 +1072,7 @@ pub(crate) fn presence(data: &SepData, window: u32, tick: &mut dyn FnMut() -> bo
                         Ok(()) => Presence::Touch,
                         Err(why) if why == crate::CAPTURE_CANCELLED => Presence::Cancelled,
                         Err(why) if why == crate::CAPTURE_NO_IMAGE => Presence::Timeout,
+                        Err(why) if why == crate::CAPTURE_INTERRUPTED => Presence::Interrupted,
                         Err(why) => {
                             dev_info!(
                                 data.dev,
@@ -1095,6 +1105,10 @@ pub(crate) fn presence(data: &SepData, window: u32, tick: &mut dyn FnMut() -> bo
                         window
                     );
                     got = Presence::Timeout;
+                    break;
+                }
+                Err(why) if why == crate::CAPTURE_INTERRUPTED => {
+                    got = Presence::Interrupted;
                     break;
                 }
                 Err(why) => {
@@ -1332,6 +1346,9 @@ pub(crate) enum Presence {
     Timeout,
     /// `tick` asked to stop.
     Cancelled,
+    /// A signal in the caller's system call (the freezer's at a suspend): the call restarts (PRESENCE). The
+    /// authenticator's requests run in a worker, which takes none.
+    Interrupted,
     Failed,
 }
 
