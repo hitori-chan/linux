@@ -6023,6 +6023,11 @@ fallback:
 		goto fallback;
 	}
 
+	if (is_cow && p3s_reuse_file_cow_folio(folio, NULL, vmf)) {
+		ret = 0;
+		goto unlock;
+	}
+
 	if (!is_cow && unlikely(folio_ref_count_over_limit(folio))) {
 		ret = VM_FAULT_SIGBUS;
 		goto unlock;
