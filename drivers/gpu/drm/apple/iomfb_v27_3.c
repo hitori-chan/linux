@@ -20,6 +20,7 @@
 static const struct dcp_method_entry dcp_methods[dcpep_num_methods] = {
 	IOMFB_METHOD("A000", dcpep_late_init_signal),
 	IOMFB_METHOD("A027", dcpep_setup_video_limits),
+	IOMFB_METHOD("A135", dcpep_init_ca_pmu),
 	IOMFB_METHOD("A136", iomfbep_a131_pmu_service_matched),
 	IOMFB_METHOD("A137", iomfbep_a132_backlight_service_matched),
 	IOMFB_METHOD("A390", dcpep_set_create_dfb),
