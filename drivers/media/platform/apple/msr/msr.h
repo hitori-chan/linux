@@ -83,6 +83,7 @@ struct msr_dev {
 	struct video_device *vfd;
 	struct device *dev;
 	void __iomem *base;
+	struct dev_pm_domain_list *pd_list;
 	struct piodma_ctx *piodma;
 	u32 version;
 	/* vfd lock */
