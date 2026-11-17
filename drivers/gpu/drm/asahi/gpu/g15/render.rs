@@ -12,6 +12,10 @@
 
 use super::*;
 
+/// [tr] debugfs `asahi/tr_ta_ahead`: how far a TA may run ahead of the 3D jobs on one pair (1..=16), or 0 for
+/// the second pair.
+pub(crate) static TR_TA_AHEAD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
 /// A render queue's TA and 3D channels.
 pub(crate) type G15RdChans = (Arc<Mutex<G15ClChannel>>, Arc<Mutex<G15ClChannel>>);
 
@@ -934,7 +938,11 @@ impl GpuManager::ver {
         // last pass did not, so that its TA runs under that pass's 3D job;
         // any other pass stays on the last pass's pair, whose previous 3D
         // job its TA waits for.
-        let alternate = cmd.overlap_vertex && !cmd.wait_stores;
+        // [tr] debugfs `asahi/tr_ta_ahead`: 0 the second pair as above; K >= 1
+        // one pair, the TA of a pass that may overlap waiting on the 3D job
+        // K passes back (1: the previous one, as always).
+        let ahead = TR_TA_AHEAD.load(Ordering::Relaxed); // [tr]
+        let alternate = ahead == 0 && cmd.overlap_vertex && !cmd.wait_stores; // [tr]
         if alternate {
             self.g15_rd_res2_get(q)?;
         }
@@ -1023,7 +1031,9 @@ impl GpuManager::ver {
             self.g15_chan_fresh(&mut ta);
             self.g15_chan_fresh(&mut d3);
             let (ta_stamp, d3_stamp) = ((ta.submitted + 1) << 8, (d3.submitted + 1) << 8);
-            let prev_3d = if self.g15_chan_done(&d3) {
+            // [tr] the 3D job K passes back, K > 1 only for a pass that may overlap
+            let k = if ahead > 1 && cmd.overlap_vertex && !wait_host { ahead } else { 1 }; // [tr]
+            let prev_3d = if self.g15_chan_done(&d3) || d3.submitted < k { // [tr]
                 0
             } else {
                 va(&d3.words) + 4
@@ -1041,7 +1051,7 @@ impl GpuManager::ver {
                 // them all on it.
                 wait_word: prev_3d,
                 wait_index: d3.stamp_index,
-                wait_stamp: d3.submitted << 8,
+                wait_stamp: (d3.submitted + 1).saturating_sub(k) << 8, // [tr]
                 wait_host,
             };
             let dl = G15RdLink {
