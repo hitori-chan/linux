@@ -116,6 +116,10 @@ pub(crate) struct G15ClChannel {
     pub(super) stamp_ids: Option<Arc<Mutex<u128>>>,
     /// The host stop the channel was last set up after (`G15State::reset_gen`).
     pub(super) epoch: u32,
+    /// A kill command was sent on the channel: the firmware marks its
+    /// job-slot object dead for good, so the channel is never reused
+    /// (`g15_kill_queue`).
+    pub(super) kill_unsure: bool,
 }
 
 impl G15ClChannel {
@@ -290,6 +294,7 @@ impl GpuManager::ver {
             stamp_index,
             stamp_ids: Some(self.g15.stamp_ids.clone()),
             epoch: self.g15.reset_gen.load(Ordering::Relaxed),
+            kill_unsure: false,
         };
         index.dismiss();
         core::mem::drop(guard);
@@ -672,6 +677,21 @@ impl GpuManager::ver {
             let (d, end) = &mut rel[i];
             match end {
                 None if d.chans().all(|c| self.g15_chan_drained(&c.lock())) => {
+                    // 27.2: a killed channel waits until every kill sent has
+                    // posted its event, as the firmware's worker writes the
+                    // job-slot object until then (`g15_kill_queue`). The
+                    // worker takes its batch in order and a host stop leaves
+                    // it pending (only the worker and the firmware's init
+                    // clear it: `sub_FFFFFC000003D504` 0x3d6f8,
+                    // `AGFA_InitDataGrab` 0x3356c), so a late event holds
+                    // every later killed channel until it comes.
+                    if d.chans().any(|c| c.lock().kill_unsure)
+                        && self.g15.perf.kills_done.load(Ordering::Relaxed)
+                            < self.g15.perf.kills_sent.load(Ordering::Relaxed)
+                    {
+                        i += 1;
+                        continue;
+                    }
                     // A stopped or restarting firmware drops new entries
                     // (`g15_fw_flush`): the release waits until it runs
                     // again, or until the host stop that makes it needless.
@@ -709,7 +729,11 @@ impl GpuManager::ver {
     /// firmware has consumed the release (the kext waits for it); otherwise
     /// they go back to their pools for reuse.
     pub(super) fn g15_chans_retire(&self, d: G15Dead) {
-        if crate::module_parameters::g15_chan_release.value() == 0 {
+        // 27.2: a killed channel's job-slot object stays dead
+        // (`g15_kill_queue`): it is released, never kept.
+        let keep = crate::module_parameters::g15_chan_release.value() == 0
+            && !d.chans().any(|c| c.lock().kill_unsure);
+        if keep {
             match d {
                 G15Dead::Cl(ch) => self.g15_cl_chan_keep(ch),
                 G15Dead::Rd(pair) => self.g15_rd_chans_keep(pair),
@@ -800,8 +824,149 @@ impl GpuManager::ver {
         Ok(())
     }
 
+    /// Ends the jobs still running on a destroyed queue's channels, its
+    /// compute channel `cl` and its render queue `rd`'s TA and 3D channels,
+    /// as macOS 27.2 ends a dead process's 250 ms after it died (device
+    /// control 0x29). Returns the commands sent; with `asahi.g15_kill=0`,
+    /// none.
+    ///
+    /// The firmware reads its job table at the index with no check, so a
+    /// command goes only for a channel set up since the last host stop,
+    /// before its release (the queue still holds it) and once the firmware
+    /// has set its index. This waits until it has consumed the commands
+    /// (`G15_RING_WAIT_MS` at most; past that the firmware's consumer is
+    /// stuck), and a killed channel is never reused (`kill_unsure`).
+    ///
+    /// The command (0x29, `processExitTimeoutHandler` 0xfffffe0008b7a9f0)
+    /// is {+0x04 the job-slot object's FW VA, +0x0C a cookie, which event 0xC
+    /// returns at +0x04}. The firmware's worker sets the object's +0x34
+    /// (`sub_FFFFFC000003D504`, 0x3d620), asks for a context store (reason
+    /// 0xC) of the channel's jobs on the GPU and posts the event; the context record of every later job on
+    /// a stamp index bound to the object reads +0x34 through the job table
+    /// and ends the job as stale (`sub_FFFFFC0000018070` 0x191d4 TA, 0x19460
+    /// 3D, 0x1a490 CL), and the scheduler's gate holds no stale job
+    /// (`sub_FFFFFC0000017BA0`). Only the firmware's own reclaim of the job
+    /// index clears +0x34 (`sub_FFFFFC0000015318`), so a killed channel
+    /// keeps `kill_unsure` and is released and freed, never reused
+    /// (`g15_chans_retire`), once every kill sent has posted its event: the
+    /// worker waits while the firmware is busy (its state bits 0x78), and
+    /// would otherwise write a freed object (`g15_reclaim_dead`).
+    pub(crate) fn g15_kill_queue(
+        &self,
+        cl: Option<&Arc<Mutex<G15ClChannel>>>,
+        rd: Option<&Arc<Mutex<G15RdQueue>>>,
+    ) -> u32 {
+        if crate::module_parameters::g15_kill.value() == 0 || self.g15_fw_stopped() {
+            return 0;
+        }
+        let mut chans: KVec<Arc<Mutex<G15ClChannel>>> = KVec::new();
+        if chans.reserve(3, GFP_KERNEL).is_err() {
+            return 0;
+        }
+        if let Some(c) = cl {
+            let _ = chans.push(c.clone(), GFP_KERNEL);
+        }
+        if let Some(rd) = rd {
+            // Off the live queues first, and dead, as `g15_rd_queue_put`
+            // leaves it: another queue short of a pair would otherwise steal
+            // this one's idle pair (`g15_rd_steal`) with the command in
+            // flight, whose firmware then marks the pair's job-slot objects
+            // dead under the thief's jobs, which end as stale without
+            // running.
+            self.g15_rd_dead(rd);
+            if let Some(r) = rd.lock().res.as_ref() {
+                let _ = chans.push(r.ta.clone(), GFP_KERNEL);
+                let _ = chans.push(r.d3.clone(), GFP_KERNEL);
+            }
+        }
+        // The channels with a job unfinished, which alone get the command:
+        // an idle one has nothing to end.
+        let mut busy = [false; 3];
+        {
+            let pending = self.g15.pending.lock();
+            for (c, b) in chans.iter().zip(busy.iter_mut()) {
+                *b = pending.iter().any(|p| {
+                    !p.signaled
+                        && (Arc::ptr_eq(&p.chan, c)
+                            || p.ta.as_ref().is_some_and(|(t, _)| Arc::ptr_eq(t, c)))
+                });
+            }
+        }
+        if !busy.contains(&true) {
+            return 0;
+        }
+        let epoch = self.g15.reset_gen.load(Ordering::Relaxed);
+        let mut sent = 0;
+        let mut end = None;
+        for (c, _) in chans.iter().zip(busy).filter(|&(_, b)| b) {
+            let mut ch = c.lock();
+            if ch.epoch != epoch {
+                continue;
+            }
+            let p = ch.job_slot.raw_ptr();
+            crate::mem::dc_civac(p.cast_const(), 0x38);
+            // SAFETY: an in-bounds byte read of the 0x38-byte job-slot object.
+            let index = unsafe { p.add(0x01).read_volatile() };
+            if index == 0xff {
+                continue;
+            }
+            ch.kill_unsure = true;
+            let cookie = self.g15.perf.kills_sent.fetch_add(1, Ordering::Relaxed);
+            let mut b = [0u8; CTL::ver.entry];
+            {
+                b[0..4].copy_from_slice(&0x29u32.to_le_bytes());
+                b[4..12].copy_from_slice(&ch.job_slot.gpu_va().get().to_le_bytes());
+                b[12..20].copy_from_slice(&cookie.to_le_bytes());
+            }
+            let mut w = [0u32; CTL::ver.words];
+            for (w, b) in w.iter_mut().zip(b.chunks_exact(4)) {
+                *w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            }
+            match self.g15_ctl_send(&w) {
+                Ok(e) => {
+                    end = Some(e);
+                    sent += 1;
+                }
+                Err(e) => {
+                    ch.kill_unsure = false;
+                    self.g15.perf.kills_sent.fetch_sub(1, Ordering::Relaxed);
+                    dev_err!(
+                        self.dev.as_ref(),
+                        "G15: a kill command was not sent ({e:?})\n"
+                    );
+                    break;
+                }
+            }
+        }
+        let start = Instant::<Monotonic>::now();
+        while !self.g15_ctl_consumed(end) {
+            if start.elapsed() >= Delta::from_millis(G15_RING_WAIT_MS) {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "G15: {sent} kill command(s) not consumed after {G15_RING_WAIT_MS} ms: their channels are never reused\n"
+                );
+                return sent;
+            }
+            kernel::time::delay::fsleep(Delta::from_micros(50));
+        }
+        // 27.2: a killed channel stays dead (above).
+        sent
+    }
+
     /// Keeps an idle compute channel for reuse; it is never freed.
     fn g15_cl_chan_keep(&self, ch: Arc<Mutex<G15ClChannel>>) {
+        {
+            let c = ch.lock();
+            if c.kill_unsure {
+                dev_err!(
+                    self.dev.as_ref(),
+                    "G15: a CL channel whose kill was not seen consumed is never reused\n"
+                );
+                core::mem::drop(c);
+                core::mem::forget(ch);
+                return;
+            }
+        }
         let mut pool = self.g15.free_chans.lock();
         if pool.reserve(1, GFP_KERNEL).is_err() {
             dev_err!(self.dev.as_ref(), "G15: cannot keep a CL channel\n");
