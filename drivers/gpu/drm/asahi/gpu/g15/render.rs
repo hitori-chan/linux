@@ -676,6 +676,20 @@ impl GpuManager::ver {
     /// Keeps an idle channel pair for reuse. A pair is never freed: the
     /// firmware's job table holds each channel's job-slot object.
     pub(super) fn g15_rd_chans_keep(&self, pair: G15RdChans) {
+        // A pair whose kill was not seen consumed is never reused, as a
+        // compute channel (`g15_cl_chan_keep`); the others' kill words are
+        // armed again for the next queue.
+        // One channel locked at a time.
+        if pair.0.lock().kill_unsure || pair.1.lock().kill_unsure {
+            dev_err!(
+                self.dev.as_ref(),
+                "G15: a render channel pair whose kill was not seen consumed is never reused\n"
+            );
+            core::mem::forget(pair);
+            return;
+        }
+        Self::g15_kill_word_arm(&pair.0.lock());
+        Self::g15_kill_word_arm(&pair.1.lock());
         let mut pool = self.g15.free_rd_chans.lock();
         if pool.reserve(1, GFP_KERNEL).is_err() {
             dev_err!(
