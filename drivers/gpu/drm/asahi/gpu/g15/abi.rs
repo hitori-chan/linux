@@ -770,6 +770,14 @@ pub(super) const EV_UMA_DONE: u32 = {
     t
 };
 
+/// The process-exit event, which ends a kill command (device control 0x29,
+/// `g15_kill_queue`): 14.8.3's 0xD, 27.2's 0xC (spec/agx-g15c/rings.md#the-firmware-to-host-rings-0x48-b-records).
+#[versions(AGX)]
+pub(super) const EV_PROC_EXIT: u32 = {
+    let t = 0xC;
+    t
+};
+
 /// 27.2's statistics record types for the two the counters take
 /// (utilization; the performance state), and 14.8.3's numbers for them,
 /// which `G15Perf::stats_record` matches: the kext's

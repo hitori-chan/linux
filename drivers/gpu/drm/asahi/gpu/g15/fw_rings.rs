@@ -169,6 +169,12 @@ impl GpuManager::ver {
                                     rec.add(4).read_volatile()
                                 );
                             }
+                            (FwRing::Event, EV_PROC_EXIT::ver) => {
+                                // A kill command done (device control 0x29,
+                                // `g15_kill_queue`; event 0xC, 14.8.3: 0xD):
+                                // +0x04 its cookie.
+                                self.g15.perf.kills_done.fetch_add(1, Ordering::Relaxed);
+                            }
                             (FwRing::Event, _) => {}
                             (FwRing::Stats, _) => {
                                 // A performance-state change (0xF) or a
