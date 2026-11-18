@@ -8,15 +8,45 @@
 #include <linux/init.h>
 #include <linux/cpuidle.h>
 #include <linux/cpu_pm.h>
+#include <linux/instrumentation.h>
+#include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
 #include <asm/cpuidle.h>
+#include <asm/fpsimd.h>
 
 enum idle_state {
 	STATE_WFI,
+	STATE_RET,
 	STATE_PWRDOWN,
 	STATE_COUNT
 };
+
+/*
+ * The retention state: the core powers down in its WFI, keeps its system
+ * registers, SP and PC, and loses x0-x30 (and, assumed until tested, the
+ * FP/SIMD registers). It is the state CPU PD enters by force; macOS idles
+ * every core in it whenever its next timer is past 50 us.
+ *
+ * ret_mode is CYC_OVRD's WFI mode (bits 25:24) during the WFI: 3 forces
+ * the retention, 0 leaves the choice to the core (macOS's idle mode,
+ * inferred). Every other WFI in the kernel keeps m1n1's 2 (clock-gated).
+ */
+static bool ret_on;
+module_param_named(ret, ret_on, bool, 0444);
+MODULE_PARM_DESC(ret, "Enable the retention state on every CPU at boot");
+
+static unsigned int ret_mode = 3;
+module_param(ret_mode, uint, 0644);
+MODULE_PARM_DESC(ret_mode, "CYC_OVRD WFI mode in the retention state: 3 (forced) or 0 (the core's choice)");
+
+static unsigned int ret_latency_us = 10;
+module_param(ret_latency_us, uint, 0444);
+MODULE_PARM_DESC(ret_latency_us, "Exit latency of the retention state");
+
+static unsigned int ret_residency_us = 500;
+module_param(ret_residency_us, uint, 0444);
+MODULE_PARM_DESC(ret_residency_us, "Target residency of the retention state");
 
 asm(
 	".pushsection .cpuidle.text, \"ax\"\n"
@@ -59,9 +89,83 @@ asm(
 
 void apple_cpu_deep_wfi(void);
 
+/*
+ * x0: the WFI mode (0 or 3). Returns nonzero if the core retained, i.e.
+ * lost its general registers: x19 holds 1 across the WFI and a retention
+ * zeroes it (XNU tests LR the same way).
+ */
+asm(
+	".pushsection .cpuidle.text, \"ax\"\n"
+	".type apple_cpu_ret_wfi, @function\n"
+	"apple_cpu_ret_wfi:\n"
+		"stp x29, x30, [sp, #-112]!\n"
+		"mov x29, sp\n"
+		"stp x18, x19, [sp, #16]\n"
+		"stp x20, x21, [sp, #32]\n"
+		"stp x22, x23, [sp, #48]\n"
+		"stp x24, x25, [sp, #64]\n"
+		"stp x26, x27, [sp, #80]\n"
+		"str x28, [sp, #96]\n"
+
+		"mrs x1, s3_5_c15_c5_0\n"
+		"bic x1, x1, #(3 << 24)\n"
+		"orr x1, x1, x0, lsl #24\n"
+		"msr s3_5_c15_c5_0, x1\n"
+		"isb\n"
+		"mov x19, #1\n"
+
+	"1:\n"
+		"dsb sy\n"
+		"wfi\n"
+
+		"mrs x0, ISR_EL1\n"
+		"cbz x0, 1b\n"
+
+		"mrs x1, s3_5_c15_c5_0\n"
+		"bic x1, x1, #(3 << 24)\n"
+		"orr x1, x1, #(2 << 24)\n"
+		"msr s3_5_c15_c5_0, x1\n"
+		"isb\n"
+
+		"eor x0, x19, #1\n"
+
+		"ldr x28, [sp, #96]\n"
+		"ldp x26, x27, [sp, #80]\n"
+		"ldp x24, x25, [sp, #64]\n"
+		"ldp x22, x23, [sp, #48]\n"
+		"ldp x20, x21, [sp, #32]\n"
+		"ldp x18, x19, [sp, #16]\n"
+		"ldp x29, x30, [sp], #112\n"
+		"ret\n"
+	".size apple_cpu_ret_wfi, . - apple_cpu_ret_wfi\n"
+	".popsection\n"
+);
+
+unsigned long apple_cpu_ret_wfi(unsigned long mode);
+
 static __cpuidle int apple_enter_wfi(struct cpuidle_device *dev, struct cpuidle_driver *drv, int index)
 {
 	cpu_do_idle();
+	return index;
+}
+
+static __cpuidle int apple_enter_ret(struct cpuidle_device *dev, struct cpuidle_driver *drv, int index)
+{
+	unsigned long mode = READ_ONCE(ret_mode) ? 3 : 0;
+
+	/*
+	 * Only the FP/SIMD registers need care: the CPU's FP owner is
+	 * dropped so that the next task reloads its state. The system
+	 * registers survive, so no other CPU PM notifier runs.
+	 */
+	instrumentation_begin();
+	fpsimd_save_and_flush_cpu_state();
+	instrumentation_end();
+
+	ct_cpuidle_enter();
+	apple_cpu_ret_wfi(mode);
+	ct_cpuidle_exit();
+
 	return index;
 }
 
@@ -107,6 +211,13 @@ static struct cpuidle_driver apple_idle_driver = {
 			.desc			= "CPU clock-gated",
 			.flags			= 0,
 		},
+		[STATE_RET] = {
+			.enter			= apple_enter_ret,
+			.power_usage		= 1,
+			.name			= "RET",
+			.desc			= "CPU retention",
+			.flags			= CPUIDLE_FLAG_RCU_IDLE,
+		},
 		[STATE_PWRDOWN] = {
 			.enter			= apple_enter_idle,
 			.enter_s2idle		= apple_enter_idle,
@@ -124,6 +235,13 @@ static struct cpuidle_driver apple_idle_driver = {
 
 static int apple_cpuidle_probe(struct platform_device *pdev)
 {
+	struct cpuidle_state *ret = &apple_idle_driver.states[STATE_RET];
+
+	ret->exit_latency = ret_latency_us;
+	ret->target_residency = ret_residency_us;
+	if (!ret_on)
+		ret->flags |= CPUIDLE_FLAG_OFF;
+
 	return cpuidle_register(&apple_idle_driver, NULL);
 }
 
