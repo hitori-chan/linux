@@ -16,6 +16,10 @@
 #include <linux/of.h>
 #include <asm/cpuidle.h>
 #include <asm/fpsimd.h>
+#include <asm/apple_m1_pmu.h>
+#include <asm/virt.h>
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
 
 enum idle_state {
 	STATE_WFI,
@@ -115,6 +119,9 @@ asm(
 		"msr s3_5_c15_c5_0, x1\n"
 		"isb\n"
 		"mov x19, #1\n"
+		/* [tr] FP marker */
+		".arch_extension fp\n"
+		"fmov d8, x19\n"
 
 	"1:\n"
 		"dsb sy\n"
@@ -130,6 +137,11 @@ asm(
 		"isb\n"
 
 		"eor x0, x19, #1\n"
+		/* [tr] bit 1: d8 lost */
+		"fmov x1, d8\n"
+		"cmp x1, #1\n"
+		"cset x1, ne\n"
+		"orr x0, x0, x1, lsl #1\n"
 
 		"ldr x28, [sp, #96]\n"
 		"ldp x26, x27, [sp, #80]\n"
@@ -151,9 +163,36 @@ static __cpuidle int apple_enter_wfi(struct cpuidle_device *dev, struct cpuidle_
 	return index;
 }
 
+/* [tr] what the retention kept, per CPU */
+enum { TR_CNTKCTL, TR_VBAR, TR_TPIDR, TR_MDCR, TR_PMCR0, TR_PMCR1, TR_FPCR, TR_NREGS };
+static const char * const tr_names[TR_NREGS] = {
+	"cntkctl", "vbar", "tpidr", "mdcr_el2", "pmcr0", "pmcr1", "fpcr",
+};
+struct tr_stats {
+	u64 entries, gpr_lost, fp_lost;
+	u64 mismatch[TR_NREGS];
+	u64 before[TR_NREGS], after[TR_NREGS];
+};
+static DEFINE_PER_CPU(struct tr_stats, tr_stats);
+
+static __always_inline void tr_read(u64 *r)
+{
+	r[TR_CNTKCTL] = read_sysreg(cntkctl_el1);
+	r[TR_VBAR] = read_sysreg(vbar_el1);
+	r[TR_TPIDR] = is_kernel_in_hyp_mode() ? read_sysreg(tpidr_el2) : read_sysreg(tpidr_el1);
+	r[TR_MDCR] = is_kernel_in_hyp_mode() ? read_sysreg(mdcr_el2) : 0;
+	r[TR_PMCR0] = read_sysreg_s(SYS_IMP_APL_PMCR0_EL1);
+	r[TR_PMCR1] = read_sysreg_s(SYS_IMP_APL_PMCR1_EL1);
+	r[TR_FPCR] = read_sysreg_s(SYS_FPCR);
+}
+
 static __cpuidle int apple_enter_ret(struct cpuidle_device *dev, struct cpuidle_driver *drv, int index)
 {
 	unsigned long mode = READ_ONCE(ret_mode) ? 3 : 0;
+	struct tr_stats *st = this_cpu_ptr(&tr_stats);
+	u64 before[TR_NREGS], after[TR_NREGS];
+	unsigned long lost;
+	int i;
 
 	/*
 	 * Only the FP/SIMD registers need care: the CPU's FP owner is
@@ -165,11 +204,43 @@ static __cpuidle int apple_enter_ret(struct cpuidle_device *dev, struct cpuidle_
 	instrumentation_end();
 
 	ct_cpuidle_enter();
-	apple_cpu_ret_wfi(mode);
+	tr_read(before);
+	lost = apple_cpu_ret_wfi(mode);
+	tr_read(after);
 	ct_cpuidle_exit();
+
+	st->entries++;
+	st->gpr_lost += lost & 1;
+	st->fp_lost += (lost >> 1) & 1;
+	for (i = 0; i < TR_NREGS; i++) {
+		if (before[i] != after[i]) {
+			st->mismatch[i]++;
+			st->before[i] = before[i];
+			st->after[i] = after[i];
+		}
+	}
 
 	return index;
 }
+
+static int tr_show(struct seq_file *m, void *v)
+{
+	int cpu, i;
+
+	for_each_possible_cpu(cpu) {
+		struct tr_stats *st = per_cpu_ptr(&tr_stats, cpu);
+
+		seq_printf(m, "cpu%d entries %llu gpr_lost %llu fp_lost %llu",
+			   cpu, st->entries, st->gpr_lost, st->fp_lost);
+		for (i = 0; i < TR_NREGS; i++)
+			if (st->mismatch[i])
+				seq_printf(m, " %s %llu (%llx->%llx)", tr_names[i],
+					   st->mismatch[i], st->before[i], st->after[i]);
+		seq_putc(m, '\n');
+	}
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tr);
 
 static __cpuidle int apple_enter_idle(struct cpuidle_device *dev, struct cpuidle_driver *drv, int index)
 {
@@ -275,6 +346,9 @@ static int apple_cpuidle_probe(struct platform_device *pdev)
 	ret->target_residency = ret_residency_us;
 	if (!ret_on)
 		ret->flags |= CPUIDLE_FLAG_OFF;
+
+	debugfs_create_file("ret_stats", 0444,
+			    debugfs_create_dir("apple_cpuidle", NULL), NULL, &tr_fops);
 
 	return cpuidle_register(&apple_idle_driver, NULL);
 }
