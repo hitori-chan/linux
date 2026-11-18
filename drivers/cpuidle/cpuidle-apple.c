@@ -7,6 +7,8 @@
 
 #include <linux/init.h>
 #include <linux/cpuidle.h>
+#include <linux/moduleparam.h>
+#include <linux/sysfs.h>
 #include <linux/cpu_pm.h>
 #include <linux/instrumentation.h>
 #include <linux/moduleparam.h>
@@ -232,6 +234,38 @@ static struct cpuidle_driver apple_idle_driver = {
 	.safe_state_index = STATE_WFI,
 	.state_count = STATE_COUNT,
 };
+
+/*
+ * [tr] The power-down state's target residency in us, settable at run time
+ * (cpuidle_apple.tr_pd_residency_us): the governor reads it at each choice.
+ */
+static int tr_pd_residency_set(const char *val, const struct kernel_param *kp)
+{
+	struct cpuidle_state *s = &apple_idle_driver.states[STATE_PWRDOWN];
+	unsigned int us;
+	int ret;
+
+	ret = kstrtouint(val, 0, &us);
+	if (ret)
+		return ret;
+	if (us < s->exit_latency || us > 100000)
+		return -EINVAL;
+	WRITE_ONCE(s->target_residency, us);
+	WRITE_ONCE(s->target_residency_ns, (s64)us * NSEC_PER_USEC);
+	return 0;
+}
+
+static int tr_pd_residency_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%u\n",
+			  READ_ONCE(apple_idle_driver.states[STATE_PWRDOWN].target_residency));
+}
+
+static const struct kernel_param_ops tr_pd_residency_ops = {
+	.set = tr_pd_residency_set,
+	.get = tr_pd_residency_get,
+};
+module_param_cb(tr_pd_residency_us, &tr_pd_residency_ops, NULL, 0644);
 
 static int apple_cpuidle_probe(struct platform_device *pdev)
 {
