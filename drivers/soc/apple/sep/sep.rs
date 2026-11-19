@@ -3519,7 +3519,9 @@ impl SepData {
             .cast::<core::ffi::c_void>();
         // SAFETY: the device lives until remove(), which destroys the HID device, and with it its callbacks, before
         // the SepData goes.
-        let f = unsafe { fido::ffi::apple_sep_fido_create(self.dev.as_raw().cast(), ctx, fido_rx) };
+        let f = unsafe {
+            fido::ffi::apple_sep_fido_create(self.dev.as_raw().cast(), ctx, fido_rx, fido_closed)
+        };
         if f.is_null() || (f as isize) < 0 && (f as isize) >= -4095 {
             dev_err!(
                 self.dev,
@@ -7245,6 +7247,34 @@ unsafe extern "C" fn fido_rx(ctx: *mut core::ffi::c_void, pkt: *const u8) {
     };
     if !d.closing.load(Relaxed) {
         SepData::fido_packet(&d.into(), p);
+    }
+}
+
+/// fido.c's callback: hidraw's last reader closed the device. A request that client left waiting for the touch or
+/// the finger has no one to answer, and would keep every other client's channel busy until its timeout (libfido2
+/// then opens the device as U2F only): it is cancelled, as a CTAPHID CANCEL on its channel would.
+///
+/// # Safety
+///
+/// `ctx` is the pointer fido_start registered.
+unsafe extern "C" fn fido_closed(ctx: *mut core::ffi::c_void) {
+    // SAFETY: as fido_rx's: `ctx` is the SepData's Arc pointer, which outlives the HID device.
+    let d = unsafe { kernel::sync::ArcBorrow::<SepData>::from_raw(ctx.cast::<SepData>()) };
+    if let Some(hid) = Option::as_mut(&mut *d.fido_hid.lock()) {
+        hid.closed();
+    }
+    if d.fido_busy.load(CR) != 0 {
+        d.fido_cancel.store(true, CR);
+        mesa::irq_kick();
+        // The request ends at the presence wait's next slice and then turns the sensor off; until then another
+        // channel's request is answered busy, and a client opening the device next (libfido2's getInfo) takes it
+        // for a U2F key (50 ms after a kill, #659). The last reader's close waits for it, 1 s at most.
+        for _ in 0..100 {
+            if d.fido_busy.load(CR) == 0 {
+                break;
+            }
+            time::delay::fsleep(time::Delta::from_millis(10));
+        }
     }
 }
 
