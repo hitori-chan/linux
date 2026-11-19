@@ -1719,14 +1719,15 @@ impl SepData {
 
     // --- stage 5: the writes, into the copy in memory ---
 
-    /// A write's byte 5: bit 0 the owner, the SEP's records or the user's. macOS reads only that bit; the traces
-    /// have no other set.
-    fn write_owner(r: &xarm::Req) -> core::result::Result<bool, &'static str> {
-        match r.owner() {
-            0 => Ok(false),
-            1 => Ok(true),
-            _ => Err("a write whose byte 5 holds more than the owner bit"),
+    /// A write's byte 5: bit 0 the owner, the SEP's records or the user's. macOS reads only that bit
+    /// (_handle_sep_driven_msg, AppleSEPManager_272 0xfffffe0009db4b24: the key type `(byte5 & 1) + 1` or `+ 3`), so
+    /// another bit is logged and the write served as macOS serves it: a stopped service leaves the SEP waiting at
+    /// its next lock state change. The traces have no other bit set.
+    fn write_owner(&self, r: &xarm::Req) -> bool {
+        if r.owner() & !1 != 0 {
+            dev_warn!(self.dev, "[sep2] xart: op {} with byte 5 {:#04x}: only its owner bit read, as macOS does\n", r.op(), r.owner());
         }
+        r.owner() & 1 != 0
     }
 
     /// Stage 7: a root write (op 1) or a locker write (op 6) is logged and held, never answered. An answer would let
@@ -1735,10 +1736,7 @@ impl SepData {
     /// buffer, a locker's after its UUID; _handle_sep_driven_msg's cases 1 and 6) and whether the key holds a record;
     /// never the bytes or the UUID.
     fn write_held(&self, store: &xart::Store, r: &xarm::Req) -> &'static str {
-        let sep = match Self::write_owner(r) {
-            Ok(sep) => sep,
-            Err(why) => return why,
-        };
+        let sep = self.write_owner(r);
         let root = r.op() == xarm::OP_ROOT_WRITE;
         let len = usize::from(r.len());
         let seen = self.with_xarm_out(len.min(xart::DATA_MAX), |o| {
@@ -1779,7 +1777,7 @@ impl SepData {
     /// written. The bytes and the UUID are never logged.
     fn write_served(&self, store: &mut xart::Store, msg: &Message, r: &xarm::Req) -> core::result::Result<Message, &'static str> {
         let ext = self.disk.as_ref().ok_or("no extents")?;
-        let sep = Self::write_owner(r)?;
+        let sep = self.write_owner(r);
         let root = r.op() == xarm::OP_ROOT_WRITE;
         let len = usize::from(r.len());
         if (root && len > xart::ROOT_MAX) || (!root && (len < 16 || len - 16 > xart::SESSION_MAX)) {
@@ -1827,7 +1825,7 @@ impl SepData {
     /// nothing deleted, as macOS 14.8.3 answered at sep-1.log 2081 (_handle_sep_driven_msg's case 7, which checks
     /// no CRC-16 and takes 0x10-0x8000 bytes; the traces have 0x10).
     fn session_delete(&self, store: &mut xart::Store, msg: &Message, r: &xarm::Req) -> core::result::Result<Message, &'static str> {
-        let sep = Self::write_owner(r)?;
+        let sep = self.write_owner(r);
         if r.len() != 0x10 {
             return Err("a session delete whose length is not 0x10");
         }
