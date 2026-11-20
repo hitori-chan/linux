@@ -10,7 +10,11 @@ use core::{
     cmp,
     marker::Unpin,
     mem,
-    ptr, //
+    ptr,
+    sync::atomic::{
+        AtomicBool,
+        Ordering, //
+    }, //
 };
 
 use kernel::{
@@ -53,7 +57,15 @@ use kernel::{
         Arc,
         ArcBorrow,
         CondVar,
+        CondVarTimeoutResult,
         Mutex, //
+    },
+    time::{
+        delay::fsleep,
+        msecs_to_jiffies,
+        Delta,
+        Instant,
+        Monotonic, //
     },
     types::ForeignOwnable,
     workqueue::{
@@ -80,12 +92,17 @@ const AFK_OPC_INIT_TX: u64 = 0x8a;
 const AFK_OPC_INIT_UNK: u64 = 0x8c;
 const AFK_OPC_SEND: u64 = 0xa2;
 const AFK_OPC_START_ACK: u64 = 0x86;
+const AFK_OPC_STOP_ACK: u64 = 0x87;
 const AFK_OPC_SHUTDOWN_ACK: u64 = 0xc1;
 const AFK_OPC_RECV: u64 = 0x85;
 const AFK_MSG_GET_BUF_ACK: u64 = 0xa1 << 48;
 const AFK_MSG_INIT: u64 = AFK_OPC_INIT << 48;
 const AFK_MSG_INIT_ACK: u64 = 0xa0 << 48;
 const AFK_MSG_START: u64 = 0xa3 << 48;
+const AFK_MSG_STOP: u64 = 0xa4 << 48;
+// How long a queue's stop or start at a system sleep waits for its acknowledgement: RTKit's own
+// wait for a power state's echo
+const AFK_QUEUE_TIMEOUT: Delta = Delta::from_secs(1);
 const AFK_MSG_SHUTDOWN: u64 = 0xc0 << 48;
 const AFK_RB_BLOCK_STEP: usize = 0x40;
 const EPIC_TYPE_NOTIFY: u32 = 0;
@@ -153,6 +170,36 @@ struct EPICServiceAnnounce {
     _unk3: u32,
 }
 
+/// Waits on `cv` until `done` holds for `lock`'s value or `timeout` passes; whether it held. A
+/// signal pending on the caller ends an interruptible sleep at once, so with one the wait polls in
+/// short uninterruptible sleeps instead.
+fn wait_until<T: Unpin>(
+    lock: &Mutex<T>,
+    cv: &CondVar,
+    timeout: Delta,
+    mut done: impl FnMut(&mut T) -> bool,
+) -> bool {
+    let start = Instant::<Monotonic>::now();
+    let mut guard = lock.lock();
+    loop {
+        if done(&mut *guard) {
+            return true;
+        }
+        let left = timeout - start.elapsed();
+        if left <= Delta::ZERO {
+            return false;
+        }
+        let jiffies = msecs_to_jiffies(left.as_millis_ceil().try_into().unwrap_or(u32::MAX));
+        if let CondVarTimeoutResult::Signal { .. } =
+            cv.wait_interruptible_timeout(&mut guard, jiffies)
+        {
+            drop(guard);
+            fsleep(Delta::from_millis(1));
+            guard = lock.lock();
+        }
+    }
+}
+
 #[pin_data]
 struct FutureValue<T> {
     #[pin]
@@ -181,6 +228,15 @@ impl<T: Unpin> FutureValue<T> {
         }
         ret_guard.take().unwrap()
     }
+    // `None` once `timeout` passed without the value
+    fn wait_timeout(&self, timeout: Delta) -> Option<T> {
+        let mut val = None;
+        wait_until(&self.val, &self.completion, timeout, |v| {
+            val = v.take();
+            val.is_some()
+        });
+        val
+    }
     fn reset(&self) {
         *self.val.lock() = None;
     }
@@ -205,6 +261,11 @@ struct AFKEndpoint {
     seq: u16,
     calls: [Option<Arc<FutureValue<CallResult>>>; AOP_MAX_CALLS],
     call_returns: [Option<KVec<u8>>; AOP_MAX_CALLS],
+    // The last queue start or stop acknowledgement (0x86, 0x87), which a system sleep waits for
+    queue_ack: Option<u64>,
+    // Whether a system sleep stopped the queue (0xA4 sent): EPIC calls fail until resume
+    // restarts it
+    queue_stopped: bool,
 }
 
 unsafe impl Send for AFKEndpoint {}
@@ -219,6 +280,8 @@ impl AFKEndpoint {
             seq: 0,
             calls: [const { None }; AOP_MAX_CALLS],
             call_returns: [const { None }; AOP_MAX_CALLS],
+            queue_ack: None,
+            queue_stopped: false,
         }
     }
 
@@ -245,7 +308,10 @@ impl AFKEndpoint {
                 self.recv_get_buf(client.dev.clone(), rtkit, msg)?;
             }
             AFK_OPC_INIT_UNK => {} // no-op
-            AFK_OPC_START_ACK => {}
+            AFK_OPC_START_ACK | AFK_OPC_STOP_ACK => {
+                self.queue_ack = Some(opc);
+                client.queue_acked.notify_all();
+            }
             AFK_OPC_INIT_RX => {
                 if self.rxbuf.is_some() {
                     dev_err!(
@@ -646,6 +712,10 @@ impl AFKEndpoint {
         data: &[u8],
         ret: Option<KVec<u8>>,
     ) -> Result<Arc<FutureValue<CallResult>>> {
+        // A stopped queue answers no call until it restarts
+        if self.queue_stopped {
+            return Err(EBUSY);
+        }
         let mut tag = 0;
         for i in 0..self.calls.len() {
             if self.calls[i].is_none() {
@@ -703,6 +773,11 @@ struct AopData {
     endpoints: [Mutex<AFKEndpoint>; AFK_ENDPOINT_COUNT as usize],
     #[pin]
     ep_shutdown: FutureValue<()>,
+    // Notified on each queue start or stop acknowledgement
+    #[pin]
+    queue_acked: CondVar,
+    // Whether a system sleep told the AOP the AP sleeps (AP power state 0x201)
+    ap_asleep: AtomicBool,
     #[pin]
     hid_listeners: Mutex<KVec<ListenerEntry>>,
     #[pin]
@@ -795,6 +870,8 @@ impl AopData {
                         new_mutex!(AFKEndpoint::new(AFK_ENDPOINT_START + i as u8))
                     }),
                     ep_shutdown <- FutureValue::pin_init(),
+                    queue_acked <- new_condvar!(),
+                    ap_asleep: AtomicBool::new(false),
                     hid_listeners <- new_mutex!(KVec::new()),
                     subdevices <- new_mutex!(KVec::new()),
                 }
@@ -879,6 +956,55 @@ impl AopData {
         Ok(())
     }
 
+    /// Stops (`stop`) or restarts endpoint `idx`'s queue, as AppleSPU::_stopQueue and
+    /// _startQueue: 0xA4, answered by 0x87, or 0xA3, answered by 0x86. Only a queue whose rings
+    /// are set up is stopped, and only one stopped here restarted. Its state follows the message
+    /// sent, not the answer, so a resume restarts a queue whose stop was not acknowledged.
+    fn set_queue(&self, idx: usize, stop: bool) -> Result {
+        let (msg, ack) = if stop {
+            (AFK_MSG_STOP, AFK_OPC_STOP_ACK)
+        } else {
+            (AFK_MSG_START, AFK_OPC_START_ACK)
+        };
+        let ep = &self.endpoints[idx];
+        {
+            let mut guard = self.rtkit.lock();
+            let rtk = guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
+            let mut ep_guard = ep.lock();
+            if ep_guard.queue_stopped == stop
+                || ep_guard.txbuf.is_none()
+                || ep_guard.rxbuf.is_none()
+            {
+                return Ok(());
+            }
+            ep_guard.queue_ack = None;
+            rtk.send_message(ep_guard.index, msg)?;
+            ep_guard.queue_stopped = stop;
+        }
+        // Both locks dropped: the acknowledgement's handler takes them
+        if wait_until(ep, &self.queue_acked, AFK_QUEUE_TIMEOUT, |e| {
+            e.queue_ack == Some(ack)
+        }) {
+            Ok(())
+        } else {
+            Err(ETIMEDOUT)
+        }
+    }
+
+    fn send_call(
+        &self,
+        svc: &EPICService,
+        subtype: u16,
+        msg_bytes: &[u8],
+        ret: Option<KVec<u8>>,
+    ) -> Result<Arc<FutureValue<CallResult>>> {
+        let ep_idx = svc.endpoint - AFK_ENDPOINT_START;
+        let mut rtk_guard = self.rtkit.lock();
+        let mut rtk = rtk_guard.as_mut().as_pin_mut().unwrap();
+        let mut ep_guard = self.endpoints[ep_idx as usize].lock();
+        ep_guard.epic_notify(self, rtk.as_mut(), svc.channel, subtype, msg_bytes, ret)
+    }
+
     fn patch_bootargs(
         &self,
         aop_mmio: &Mmio<'_, Region<AOP_MMIO_SIZE>>,
@@ -916,14 +1042,21 @@ impl AopData {
 
 impl AOP for AopData {
     fn epic_call(&self, svc: &EPICService, subtype: u16, msg_bytes: &[u8]) -> Result<u32> {
-        let ep_idx = svc.endpoint - AFK_ENDPOINT_START;
-        let call = {
-            let mut rtk_guard = self.rtkit.lock();
-            let mut rtk = rtk_guard.as_mut().as_pin_mut().unwrap();
-            let mut ep_guard = self.endpoints[ep_idx as usize].lock();
-            ep_guard.epic_notify(self, rtk.as_mut(), svc.channel, subtype, msg_bytes, None)?
-        };
+        let call = self.send_call(svc, subtype, msg_bytes, None)?;
         Ok(call.wait().retcode)
+    }
+    fn epic_call_timeout(
+        &self,
+        svc: &EPICService,
+        subtype: u16,
+        msg_bytes: &[u8],
+        timeout: Delta,
+    ) -> Result<u32> {
+        let call = self.send_call(svc, subtype, msg_bytes, None)?;
+        // A call that timed out keeps its tag's slot: a late answer completes it then, where a
+        // freed slot's tag would be an error that stops the ring's reading
+        let res = call.wait_timeout(timeout).ok_or(ETIMEDOUT)?;
+        Ok(res.retcode)
     }
     fn epic_call_ret(
         &self,
@@ -932,22 +1065,9 @@ impl AOP for AopData {
         msg_bytes: &[u8],
         ret_len: usize,
     ) -> Result<(u32, KVec<u8>)> {
-        let ep_idx = svc.endpoint - AFK_ENDPOINT_START;
-        let call = {
-            let mut rtk_guard = self.rtkit.lock();
-            let mut rtk = rtk_guard.as_mut().as_pin_mut().unwrap();
-            let mut ep_guard = self.endpoints[ep_idx as usize].lock();
-            let mut ret_buf = KVec::new();
-            ret_buf.resize(ret_len, 0, GFP_KERNEL)?;
-            ep_guard.epic_notify(
-                self,
-                rtk.as_mut(),
-                svc.channel,
-                subtype,
-                msg_bytes,
-                Some(ret_buf),
-            )?
-        };
+        let mut ret_buf = KVec::new();
+        ret_buf.resize(ret_len, 0, GFP_KERNEL)?;
+        let call = self.send_call(svc, subtype, msg_bytes, Some(ret_buf))?;
         let res = call.wait();
         Ok((res.retcode, res.extra_data.unwrap()))
     }
@@ -978,6 +1098,50 @@ impl AOP for AopData {
         for pdev in &*guard {
             unsafe {
                 bindings::platform_device_unregister(*pdev);
+            }
+        }
+    }
+    fn suspend(&self) {
+        for idx in 0..self.endpoints.len() {
+            if let Err(e) = self.set_queue(idx, true) {
+                dev_err!(
+                    self.dev,
+                    "Failed to stop endpoint {:#x}'s queue: {:?}\n",
+                    usize::from(AFK_ENDPOINT_START) + idx,
+                    e
+                );
+            }
+        }
+        // As macOS's RTBuddy for the AOP, which it does not power-manage: the AP's state only
+        // (0x201), the AOP's own untouched. Recorded before the echo: one that comes late still
+        // moves RTKit's AP state, which then refuses every endpoint message until resume's 0x20.
+        let mut guard = self.rtkit.lock();
+        let Some(rtk) = guard.as_mut().as_pin_mut() else {
+            return;
+        };
+        self.ap_asleep.store(true, Ordering::Relaxed);
+        if let Err(e) = rtk.set_ap_asleep(true) {
+            dev_err!(self.dev, "Failed to report the AP's sleep: {:?}\n", e);
+        }
+    }
+    fn resume(&self) {
+        // RTKit sends to an endpoint only once the AP state is 0x20 again
+        if self.ap_asleep.swap(false, Ordering::Relaxed) {
+            let mut guard = self.rtkit.lock();
+            if let Some(rtk) = guard.as_mut().as_pin_mut() {
+                if let Err(e) = rtk.set_ap_asleep(false) {
+                    dev_err!(self.dev, "Failed to report the AP awake: {:?}\n", e);
+                }
+            }
+        }
+        for idx in 0..self.endpoints.len() {
+            if let Err(e) = self.set_queue(idx, false) {
+                dev_err!(
+                    self.dev,
+                    "Failed to restart endpoint {:#x}'s queue: {:?}\n",
+                    usize::from(AFK_ENDPOINT_START) + idx,
+                    e
+                );
             }
         }
     }
@@ -1059,6 +1223,8 @@ impl platform::Driver for AopDriver {
     type Data<'bound> = AopDriver;
 
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
+    const HAS_SUSPEND: bool = true;
+    const HAS_RESUME: bool = true;
 
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
@@ -1088,6 +1254,26 @@ impl platform::Driver for AopDriver {
         data.start()?;
         let data = data as Arc<dyn AOP>;
         Ok(Self(data))
+    }
+
+    // The sensors, the AOP's children, have stopped their reports by now (the PM core suspends a
+    // device's children first). Errors are logged, not returned: the PM core would not resume a
+    // device whose suspend failed, though it resumes its children, whose calls would then meet
+    // stopped queues.
+    fn suspend<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        this.0.suspend();
+        Ok(())
+    }
+
+    fn resume<'bound>(
+        _pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        this.0.resume();
+        Ok(())
     }
 }
 
