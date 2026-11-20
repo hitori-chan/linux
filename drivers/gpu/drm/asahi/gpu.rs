@@ -414,6 +414,9 @@ pub(crate) trait GpuManager: Send + Sync {
     fn g15_poll(&self) -> Option<kernel::time::Jiffies>;
     /// Sets the G15 completion poller's kick, which submissions run.
     fn g15_set_kick(&self, kick: G15Kick);
+    /// Drops the G15 completion poller's kick: no kick queues the poller
+    /// after this returns.
+    fn g15_clear_kick(&self);
     /// Sets the G15 idle release's spell in ms (debugfs
     /// `asahi/g15_idle_release_ms`); 0 takes a dropped keep-awake
     /// reference again at once.
@@ -2070,6 +2073,12 @@ impl GpuManager for GpuManager::ver {
 
     fn g15_set_kick(&self, kick: G15Kick) {
         *self.g15.kick.lock() = Some(kick);
+    }
+
+    fn g15_clear_kick(&self) {
+        // Taken under the lock a kick runs under, dropped past it.
+        let kick = self.g15.kick.lock().take();
+        drop(kick);
     }
 
     fn g15_idle_release_set(&self, ms: u32) -> Result {
