@@ -7,6 +7,78 @@
 
 use super::*;
 
+/// [tr] The ray-query values a compute job takes in place of the plain
+/// ones (ray-tracing.md § The job), set at runtime through debugfs
+/// `asahi/g15_tr_scs`: `REG=VAL` pairs in hex for the registers below,
+/// `17e0=V` (an entry put first in the list), `ctx3c=V` (the context
+/// record's `+0x3C`) and `clblocks=N` (a new VM's compute pool, in blocks
+/// of 8192 pages, up to 8); `off` clears them all.
+const TR_SCS_REGS: [u32; 10] = [
+    0x1A088, 0x1A090, 0x1A058, 0x1A060, 0x1A0B8, 0x1A0C0, 0x101D0, 0xD478, 0x1A0E8, 0x107A0,
+];
+static TR_SCS_SET: AtomicU32 = AtomicU32::new(0);
+static TR_SCS_VALS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static TR_SCS_17E0: AtomicU64 = AtomicU64::new(0);
+static TR_SCS_CTX3C: AtomicU32 = AtomicU32::new(0);
+static TR_SCS_CLBLOCKS: AtomicU32 = AtomicU32::new(0);
+
+/// [tr] Parses a write to `asahi/g15_tr_scs`.
+pub(crate) fn g15_tr_scs_write(s: &str) -> Result {
+    let hex = |v: &str| u64::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|_| EINVAL);
+    let (mut set, mut vals) = (0u32, [0u64; 10]);
+    let (mut r17e0, mut ctx3c, mut clblocks) = (0u64, 0u64, 0u64);
+    for tok in s.split_ascii_whitespace() {
+        if tok == "off" {
+            continue;
+        }
+        let (k, v) = tok.split_once('=').ok_or(EINVAL)?;
+        let v = hex(v)?;
+        match k {
+            "17e0" => r17e0 = v,
+            "ctx3c" => ctx3c = v,
+            "clblocks" if v <= 8 => clblocks = v,
+            "clblocks" => return Err(EINVAL),
+            _ => {
+                let r = hex(k)? as u32;
+                let i = TR_SCS_REGS.iter().position(|&x| x == r).ok_or(EINVAL)?;
+                vals[i] = v;
+                set |= 1 << i;
+            }
+        }
+    }
+    TR_SCS_SET.store(0, Ordering::Relaxed);
+    for (a, v) in TR_SCS_VALS.iter().zip(vals) {
+        a.store(v, Ordering::Relaxed);
+    }
+    TR_SCS_17E0.store(r17e0, Ordering::Relaxed);
+    TR_SCS_CTX3C.store(ctx3c as u32, Ordering::Relaxed);
+    TR_SCS_CLBLOCKS.store(clblocks as u32, Ordering::Relaxed);
+    TR_SCS_SET.store(set, Ordering::Release);
+    Ok(())
+}
+
+/// [tr] Prints `asahi/g15_tr_scs`: the values in force, in the write's form.
+pub(crate) fn g15_tr_scs_show(f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+    let set = TR_SCS_SET.load(Ordering::Acquire);
+    for (i, r) in TR_SCS_REGS.iter().enumerate() {
+        if set & (1 << i) != 0 {
+            write!(f, "{r:x}={:x} ", TR_SCS_VALS[i].load(Ordering::Relaxed))?;
+        }
+    }
+    writeln!(
+        f,
+        "17e0={:x} ctx3c={:x} clblocks={:x}",
+        TR_SCS_17E0.load(Ordering::Relaxed),
+        TR_SCS_CTX3C.load(Ordering::Relaxed),
+        TR_SCS_CLBLOCKS.load(Ordering::Relaxed)
+    )
+}
+
+/// [tr] The compute pool's blocks for a new VM (0: the default).
+pub(crate) fn g15_tr_scs_clblocks() -> usize {
+    TR_SCS_CLBLOCKS.load(Ordering::Relaxed) as usize
+}
+
 /// A compute job's own buffers, a fresh set per job in flight.
 #[derive(Debug)]
 pub(crate) struct G15ClJob {
@@ -97,7 +169,7 @@ impl GpuManager::ver {
             (None, Some((va, end))) => (va & G15_GPU_VA_MASK, end & G15_GPU_VA_MASK),
             (None, None) => return Err(EINVAL),
         };
-        if 0x20 + (22 + extra.len()) * 12 > 0x720 {
+        if 0x20 + (23 + extra.len()) * 12 > 0x720 {
             return Err(EINVAL);
         }
         let js = job_state.gpu_va().get();
@@ -142,6 +214,17 @@ impl GpuManager::ver {
             (0xA599, 0x0000_0060_0040_0020),
             (0xD411, ((0x60 * 8) << 32) | (0x20 * 8)),
         ];
+        // [tr] The ray-query values, when set.
+        let tr_set = TR_SCS_SET.load(Ordering::Acquire);
+        for e in entries.iter_mut() {
+            for (i, r) in TR_SCS_REGS.iter().enumerate() {
+                if tr_set & (1 << i) != 0 && e.0 == r | 1 {
+                    e.1 = TR_SCS_VALS[i].load(Ordering::Relaxed);
+                }
+            }
+        }
+        let tr_17e0 = TR_SCS_17E0.load(Ordering::Relaxed);
+        let tr_ctx3c = TR_SCS_CTX3C.load(Ordering::Relaxed);
         let n_entries = variant_list(&mut entries, self.cfg.gpu_variant);
         // SAFETY: every write is one in-bounds field of the job's own
         // freshly allocated buffers or of the channel's.
@@ -150,7 +233,12 @@ impl GpuManager::ver {
             j.u32(0, 3); // +0x00 tag = CL
             j.u32(0x10, ctx); // +0x10 context ID
             j.u64(0x14, notifier_va); // +0x14 the notifier
-            let n = j.reglist(0x20, &entries[..n_entries]);
+            let n0 = if tr_17e0 != 0 {
+                j.reglist(0x20, &[(0x17E1, tr_17e0)])
+            } else {
+                0
+            };
+            let n = n0 + j.reglist(0x20 + n0 as usize * 12, &entries[..n_entries]);
             let count = n + j.reglist(0x20 + n as usize * 12, extra);
             j.u64(0x720, js + 0x20); // self-address
 
@@ -190,7 +278,7 @@ impl GpuManager::ver {
             s.u32(0x30, g15_soft_faults()); // +0x2C HW soft faults
             s.u32(0x38, 0); // +0x34 desc+0x48C
             s.u32(0x3C, 0); // +0x38 channel index
-            s.u32(0x40, 0); // +0x3C desc+0x460 != 0
+            s.u32(0x40, tr_ctx3c); // +0x3C desc+0x460 != 0 ([tr] 0 unless set)
             s.u64(0x44, js + 0x76C); // +0x40 jobState+0x76C
 
             // +0x158 the UMA group: the pool state, no grow (+0x160,

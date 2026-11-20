@@ -376,7 +376,12 @@ impl GpuManager::ver {
         let slot = (G15_UMA_POOLS..256u32).find(|s| !pools.iter().any(|e| e.uma.slot == *s))?;
         pools.reserve(1, GFP_KERNEL).ok()?;
         // One allocator lock at a time.
-        let mem = G15UmaMem::new(&mut vm.lock(), G15_UMA_QUEUE_BLOCKS);
+        // [tr] A larger compute pool for the ray-query replays.
+        let blocks = match super::compute::g15_tr_scs_clblocks() {
+            b if cl && b != 0 => b,
+            _ => G15_UMA_QUEUE_BLOCKS,
+        };
+        let mem = G15UmaMem::new(&mut vm.lock(), blocks);
         let made = mem
             .and_then(|mem| G15Uma::new(&mut self.alloc.lock(), mem, slot, cl))
             .and_then(|u| Ok(Arc::new(u, GFP_KERNEL)?));

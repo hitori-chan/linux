@@ -51,6 +51,8 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// debugfs `asahi/g15_poll_slow_ms`: the poller's slow tick
     /// (`gpu::G15_POLL_SLOW_MS`), read and set at runtime.
     _poll_slow: Pin<KBox<debugfs::File<()>>>,
+    /// [tr] debugfs `asahi/g15_tr_scs`: a compute job's ray-query values.
+    _tr_scs: Pin<KBox<debugfs::File<()>>>,
     _debugfs: debugfs::Dir,
     /// The GPU as a thermal cooling device, when it could register.
     _cooling: Option<crate::cooling::Cooling>,
@@ -448,6 +450,24 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let tr_scs = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_tr_scs",
+                Ok::<_, Error>(()),
+                &|(): &(), f| gpu::g15_tr_scs_show(f),
+                &|(): &(), r| {
+                    let mut buf = [0u8; 512];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    gpu::g15_tr_scs_write(core::str::from_utf8(&buf[..n]).map_err(|_| EINVAL)?)
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let cooling = match crate::cooling::Cooling::new(pdev.as_ref().as_raw(), gpu.clone()) {
             Ok(c) => Some(c),
             Err(e) => {
@@ -466,6 +486,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _perf: perf,
             _jobs: jobs,
             _poll_slow: poll_slow,
+            _tr_scs: tr_scs,
             _cooling: cooling,
             _debugfs: debugfs,
             _device: reg.device().into(),

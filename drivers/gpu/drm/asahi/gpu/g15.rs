@@ -53,7 +53,7 @@ use uma::*;
 pub(crate) use self::{
     channel::{G15After, G15ClChannel, G15Dead},
     completion::G15_POLL_SLOW_MS,
-    compute::G15ClJob,
+    compute::{g15_tr_scs_show, g15_tr_scs_write, G15ClJob},
     debug::{g15_fwdump, G15_FWDUMP_CRASH},
     perf::G15Hold,
     render::{G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
