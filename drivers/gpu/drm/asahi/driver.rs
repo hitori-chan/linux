@@ -61,6 +61,8 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     _poller: G15PollerStop,
     /// G15's interrupts 0 and 4, freed after the DRM device goes.
     _irqs: Pin<KBox<G15Irqs<'bound>>>,
+    /// The manager, for the system sleep callbacks.
+    gpu: Arc<dyn gpu::GpuManager>,
 }
 
 /// Holds a reference to the top-level `GpuManager` object.
@@ -282,6 +284,32 @@ impl platform::Driver for AsahiPlatformDriver {
     type IdInfo = &'static hw::HwConfig;
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
     type Data<'bound> = AsahiPlatformDriverData<'bound>;
+    const HAS_SUSPEND: bool = true;
+    const HAS_RESUME: bool = true;
+
+    // System sleep: the firmware's keep-awake reference dropped, so its coprocessor hibernates and
+    // the GPU's fabric node with it, as macOS's idle lets it; taken again before userspace thaws,
+    // so no submission meets a hibernated coprocessor that a doorbell would not wake. A failure is
+    // logged, not returned: an error would abort the sleep, or leave the device's state unknown.
+    fn suspend<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        if let Err(e) = this.gpu.set_awake(false) {
+            dev_warn!(pdev.as_ref(), "Suspend: keep-awake not dropped: {:?}\n", e);
+        }
+        Ok(())
+    }
+
+    fn resume<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        if let Err(e) = this.gpu.set_awake(true) {
+            dev_err!(pdev.as_ref(), "Resume: keep-awake not taken again: {:?}\n", e);
+        }
+        Ok(())
+    }
 
     /// Device probe function.
     fn probe<'bound>(
@@ -448,6 +476,8 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let sleep_gpu = gpu.clone();
+
         let cooling = match crate::cooling::Cooling::new(pdev.as_ref().as_raw(), gpu.clone()) {
             Ok(c) => Some(c),
             Err(e) => {
@@ -472,6 +502,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _reg: reg,
             _poller: stop,
             _irqs: irqs,
+            gpu: sleep_gpu,
         };
 
         Ok(driver)

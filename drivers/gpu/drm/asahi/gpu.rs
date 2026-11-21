@@ -416,6 +416,9 @@ pub(crate) trait GpuManager: Send + Sync {
     /// Drops the G15 completion poller's kick: no kick queues the poller
     /// after this returns.
     fn g15_clear_kick(&self);
+    /// Drops (false) or takes again (true) the keep-awake reference `g15_start` holds on the
+    /// firmware's coprocessor, across a system sleep.
+    fn set_awake(&self, awake: bool) -> Result;
     /// Sets the firmware's target for the GPU's power, in mW.
     fn ppm_target(&self, mw: u32);
     /// The GPU's energy since its firmware started, by the firmware's measure, in nJ.
@@ -2028,6 +2031,10 @@ impl GpuManager for GpuManager::ver {
         // Taken under the lock a kick runs under, dropped past it.
         let kick = self.g15.kick.lock().take();
         drop(kick);
+    }
+
+    fn set_awake(&self, awake: bool) -> Result {
+        self.g15_set_awake(awake)
     }
 
     fn ppm_target(&self, mw: u32) {

@@ -584,6 +584,21 @@ impl GpuManager::ver {
         }
     }
 
+    /// Drops or takes again the keep-awake reference [`Self::g15_start`] holds. Dropped, the
+    /// coprocessor's power thread hibernates it at the GPU's next idle, and with it the GPU's fabric
+    /// node (AFNC6), which otherwise keeps `AFI_AFC` powered through s2idle (100 % of a freeze's
+    /// window against 15 % dropped, #668; macOS's panel-off idle 13 %). The reference taken again is
+    /// a management message, which reaches a hibernated coprocessor where a doorbell does not.
+    pub(super) fn g15_set_awake(&self, awake: bool) -> Result {
+        let mut guard = self.rtkit.lock();
+        let rtk = guard.as_mut().as_pin_mut().ok_or(EIO)?;
+        if awake {
+            rtk.hold_awake()
+        } else {
+            rtk.release_awake()
+        }
+    }
+
     /// Starts the firmware: boots the coprocessor, starts the endpoints and
     /// holds it awake, since otherwise it hibernates at the GPU's first idle
     /// and no doorbell wakes it. Then sends MSG_INIT with the FMC header's
