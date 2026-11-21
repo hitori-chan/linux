@@ -4169,11 +4169,13 @@ static s32 brcmf_cfg80211_suspend(struct wiphy *wiphy,
 			 * in suspended state
 			 */
 			brcmf_link_down(vif, WLAN_REASON_UNSPECIFIED, true);
-			/* Make sure WPA_Supplicant receives all the event
-			 * generated due to DISASSOC call to the fw to keep
-			 * the state fw and WPA_Supplicant state consistent
+			/* No wait for the firmware's answer here: with no
+			 * WoWLAN cfg80211 has disconnected every interface
+			 * before calling us, and brcmf_pcie_pm_enter_D3()
+			 * handles the events that disconnect brings, the
+			 * deletes of the station's flowrings among them,
+			 * before the D3 inform.
 			 */
-			brcmf_delay(500);
 		}
 		/* Configure MPC */
 		brcmf_set_mpc(ifp, 1);
