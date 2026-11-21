@@ -1117,8 +1117,11 @@ EXPORT_SYMBOL_GPL(apple_rtkit_wake);
  * held, RTKit's power thread does not hibernate the co-processor at idle.
  * Traced on the G15 GPU firmware (its handler adds 1 for payload 0).
  */
+static struct apple_rtkit *tr_gpu_rtk; /* [tr] */
 int apple_rtkit_hold_awake(struct apple_rtkit *rtk)
 {
+	if (strstr(dev_name(rtk->dev), ".gpu")) /* [tr] */
+		tr_gpu_rtk = rtk; /* [tr] */
 	return apple_rtkit_management_send(rtk, 0xa, 0);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_hold_awake);
@@ -1184,6 +1187,24 @@ int apple_rtkit_ap_asleep_acked(struct apple_rtkit *rtk, bool asleep)
 	return rtk->ap_power_state == apple_rtkit_ap_asleep_state(asleep) ? 1 : -EINVAL;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_ap_asleep_acked);
+
+/* [tr] 0 drops the GPU's keep-awake reference, 1 takes one again */
+static int tr_gpu_awake_set(const char *val, const struct kernel_param *kp) /* [tr] */
+{
+	bool hold;
+	int ret = kstrtobool(val, &hold);
+
+	if (ret)
+		return ret;
+	if (!tr_gpu_rtk)
+		return -ENODEV;
+	ret = hold ? apple_rtkit_management_send(tr_gpu_rtk, 0xa, 0) :
+		     apple_rtkit_release_awake(tr_gpu_rtk);
+	dev_info(tr_gpu_rtk->dev, "[tr] keep-awake %s: %d\n", hold ? "taken" : "dropped", ret);
+	return ret;
+}
+static const struct kernel_param_ops tr_gpu_awake_ops = { .set = tr_gpu_awake_set }; /* [tr] */
+module_param_cb(tr_gpu_awake, &tr_gpu_awake_ops, NULL, 0200); /* [tr] */
 
 void apple_rtkit_free(struct apple_rtkit *rtk)
 {
