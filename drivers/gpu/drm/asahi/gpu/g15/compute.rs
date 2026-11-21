@@ -10,15 +10,18 @@ use super::*;
 /// [tr] The ray-query values a compute job takes in place of the plain
 /// ones (ray-tracing.md § The job), set at runtime through debugfs
 /// `asahi/g15_tr_scs`: `REG=VAL` pairs in hex for the registers below,
-/// `17e0=V` (an entry put first in the list), `ctx3c=V` (the context
-/// record's `+0x3C`) and `clblocks=N` (a new VM's compute pool, in blocks
-/// of 8192 pages, up to 8); `off` clears them all.
+/// `17e0=V` (an entry put first in the list), `1a040=V` (the ray unit's
+/// leaf stride, an entry put after it: 0, 27.x's firmware's init value, or
+/// 4, 14.8.3's), `ctx3c=V` (the context record's `+0x3C`) and `clblocks=N`
+/// (a new VM's compute pool, in blocks of 8192 pages, up to 8); `off`
+/// clears them all.
 const TR_SCS_REGS: [u32; 10] = [
     0x1A088, 0x1A090, 0x1A058, 0x1A060, 0x1A0B8, 0x1A0C0, 0x101D0, 0xD478, 0x1A0E8, 0x107A0,
 ];
 static TR_SCS_SET: AtomicU32 = AtomicU32::new(0);
 static TR_SCS_VALS: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
 static TR_SCS_17E0: AtomicU64 = AtomicU64::new(0);
+static TR_SCS_1A040: AtomicU64 = AtomicU64::new(u64::MAX); // MAX: not set
 static TR_SCS_CTX3C: AtomicU32 = AtomicU32::new(0);
 static TR_SCS_CLBLOCKS: AtomicU32 = AtomicU32::new(0);
 
@@ -27,6 +30,7 @@ pub(crate) fn g15_tr_scs_write(s: &str) -> Result {
     let hex = |v: &str| u64::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|_| EINVAL);
     let (mut set, mut vals) = (0u32, [0u64; 10]);
     let (mut r17e0, mut ctx3c, mut clblocks) = (0u64, 0u64, 0u64);
+    let mut r1a040 = u64::MAX;
     for tok in s.split_ascii_whitespace() {
         if tok == "off" {
             continue;
@@ -35,6 +39,9 @@ pub(crate) fn g15_tr_scs_write(s: &str) -> Result {
         let v = hex(v)?;
         match k {
             "17e0" => r17e0 = v,
+            // 27.x's firmware writes 0 at init, 14.8.3's 4: only those
+            "1a040" if v == 0 || v == 4 => r1a040 = v,
+            "1a040" => return Err(EINVAL),
             "ctx3c" => ctx3c = v,
             "clblocks" if v <= 8 => clblocks = v,
             "clblocks" => return Err(EINVAL),
@@ -51,6 +58,7 @@ pub(crate) fn g15_tr_scs_write(s: &str) -> Result {
         a.store(v, Ordering::Relaxed);
     }
     TR_SCS_17E0.store(r17e0, Ordering::Relaxed);
+    TR_SCS_1A040.store(r1a040, Ordering::Relaxed);
     TR_SCS_CTX3C.store(ctx3c as u32, Ordering::Relaxed);
     TR_SCS_CLBLOCKS.store(clblocks as u32, Ordering::Relaxed);
     TR_SCS_SET.store(set, Ordering::Release);
@@ -64,6 +72,10 @@ pub(crate) fn g15_tr_scs_show(f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt
         if set & (1 << i) != 0 {
             write!(f, "{r:x}={:x} ", TR_SCS_VALS[i].load(Ordering::Relaxed))?;
         }
+    }
+    let v = TR_SCS_1A040.load(Ordering::Relaxed);
+    if v != u64::MAX {
+        write!(f, "1a040={v:x} ")?;
     }
     writeln!(
         f,
@@ -169,7 +181,7 @@ impl GpuManager::ver {
             (None, Some((va, end))) => (va & G15_GPU_VA_MASK, end & G15_GPU_VA_MASK),
             (None, None) => return Err(EINVAL),
         };
-        if 0x20 + (23 + extra.len()) * 12 > 0x720 {
+        if 0x20 + (24 + extra.len()) * 12 > 0x720 {
             return Err(EINVAL);
         }
         let js = job_state.gpu_va().get();
@@ -224,6 +236,7 @@ impl GpuManager::ver {
             }
         }
         let tr_17e0 = TR_SCS_17E0.load(Ordering::Relaxed);
+        let tr_1a040 = TR_SCS_1A040.load(Ordering::Relaxed);
         let tr_ctx3c = TR_SCS_CTX3C.load(Ordering::Relaxed);
         let n_entries = variant_list(&mut entries, self.cfg.gpu_variant);
         // SAFETY: every write is one in-bounds field of the job's own
@@ -233,11 +246,13 @@ impl GpuManager::ver {
             j.u32(0, 3); // +0x00 tag = CL
             j.u32(0x10, ctx); // +0x10 context ID
             j.u64(0x14, notifier_va); // +0x14 the notifier
-            let n0 = if tr_17e0 != 0 {
-                j.reglist(0x20, &[(0x17E1, tr_17e0)])
-            } else {
-                0
-            };
+            let mut n0 = 0;
+            if tr_17e0 != 0 {
+                n0 += j.reglist(0x20, &[(0x17E1, tr_17e0)]);
+            }
+            if tr_1a040 != u64::MAX {
+                n0 += j.reglist(0x20 + n0 as usize * 12, &[(0x1A041, tr_1a040)]);
+            }
             let n = n0 + j.reglist(0x20 + n0 as usize * 12, &entries[..n_entries]);
             let count = n + j.reglist(0x20 + n as usize * 12, extra);
             j.u64(0x720, js + 0x20); // self-address
