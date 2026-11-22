@@ -2022,6 +2022,35 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	 * colorimetry), EDR or idle-cache change, which reach every layer.
 	 * dcp_hol_cursor 0 keeps every plane of the commit in the swap.
 	 */
+	/* [tr] the gate's inputs and each plane's comparison, once a second */
+	if (dcp_hol_cursor) {
+		static DEFINE_RATELIMIT_STATE(tr_rs, HZ, 1);
+
+		if (__ratelimit(&tr_rs)) {
+			dev_info(dcp->dev,
+				 "[tr] hol gate: cleared %d modeset %d color %d h %u edr %u idle %d/%d conn %d\n",
+				 dcp->surfaces_cleared, drm_atomic_crtc_needs_modeset(crtc_state),
+				 crtc_state->color_mgmt_changed, h, dcp->brightness.edr,
+				 READ_ONCE(dcp->idle_cache.fw_state), dcp->idle_cache.request,
+				 dcp->connector ? !!drm_atomic_get_new_connector_state(commit, &dcp->connector->base) : -1);
+			for_each_oldnew_plane_in_state(commit, plane, old_state, new_state, plane_idx) {
+				struct apple_plane_state *o = to_apple_plane_state(old_state);
+				struct apple_plane_state *n = to_apple_plane_state(new_state);
+
+				if (old_state->crtc != crtc && new_state->crtc != crtc)
+					continue;
+				dev_info(dcp->dev,
+					 "[tr] hol plane %u: fb %d vis %d/%d crtc %d iova %d src %d dst %d surf %d\n",
+					 to_apple_plane(plane)->iomfb_surf,
+					 new_state->fb && new_state->fb == old_state->fb,
+					 old_state->visible, new_state->visible,
+					 new_state->crtc == old_state->crtc, n->iova == o->iova,
+					 !memcmp(&n->src_rect, &o->src_rect, sizeof(n->src_rect)),
+					 !memcmp(&n->dst_rect, &o->dst_rect, sizeof(n->dst_rect)),
+					 !memcmp(&n->surf, &o->surf, sizeof(n->surf)));
+			}
+		}
+	}
 	if (dcp_hol_cursor && dcp->surfaces_cleared &&
 	    !drm_atomic_crtc_needs_modeset(crtc_state) &&
 	    !crtc_state->color_mgmt_changed && h == dcp->brightness.edr &&
