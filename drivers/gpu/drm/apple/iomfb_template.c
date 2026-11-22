@@ -139,8 +139,22 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 	 * SwapCompleteData +0x21 (payload +0x26): a type-8 swap whose buffer
 	 * the DCP did not keep; macOS releases its idle surface on it.
 	 */
-	if (resp->swap_id == dcp->idle_cache.swap_id && resp->swap_info[0x19])
+	if (resp->swap_id == dcp->idle_cache.swap_id && resp->data.idle_not_kept)
 		WRITE_ONCE(dcp->idle_cache.held, false);
+
+	/*
+	 * Fast-update swaps shown in this frame: their completion rides here
+	 * instead of a D581. The flip below completes the pending commit.
+	 */
+	if (resp->data.hol_valid) {
+		u32 i;
+
+		for (i = 0; i < min_t(u32, resp->data.hol_count, 4); i++)
+			trace_iomfb_swap_complete_hol(dcp, resp->data.hol_swap_id[i],
+						      false,
+						      resp->data.hol_layer,
+						      true);
+	}
 #endif
 
 	dcp_drm_crtc_page_flip(dcp, now);
@@ -149,6 +163,34 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 		drm_crtc_add_crc_entry(&dcp->crtc->base, true, resp->swap_id, &crc32);
 	}
 }
+
+#if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
+/*
+ * D581: a fast-update swap (struct dcp_swap.head_of_line) was shown (update)
+ * or dropped (complete). One the DCP took never goes in flight: this, or its
+ * ID in a normal swap's SwapCompleteData when both shared a frame, is its
+ * swap complete.
+ */
+static void dcpep_cb_swap_complete_hol(struct apple_dcp *dcp,
+				       struct dcp_swap_complete_hol *resp)
+{
+	ktime_t now = ktime_get();
+
+	trace_iomfb_swap_complete_hol(dcp, resp->swap_id, resp->complete,
+				      resp->layer, resp->update);
+	dcp->last_swap_id = resp->swap_id;
+	/* a dropped one was not on glass: the frame grid stays the last one's */
+	if (resp->update)
+		WRITE_ONCE(dcp->last_present, now);
+
+	dcp_drm_crtc_page_flip(dcp, now);
+	if (dcp->crc_enabled) {
+		u32 crc32 = 0;
+
+		drm_crtc_add_crc_entry(&dcp->crtc->base, true, resp->swap_id, &crc32);
+	}
+}
+#endif
 
 #if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
 /* D117: 1 buffer kept, 2 programmed, 4 replaying, 6 retry, 7/8 ended, 0 none */
@@ -1324,6 +1366,8 @@ TRAMPOLINE_OUT(trampoline_create_backlight_service, dcpep_cb_create_backlight_se
 TRAMPOLINE_IN(trampoline_set_idle_caching_state, dcpep_cb_set_idle_caching_state,
 	      struct dcp_set_idle_caching_state_req);
 TRAMPOLINE_VOID(trampoline_idle_surface_release, dcpep_cb_idle_surface_release);
+TRAMPOLINE_IN(trampoline_swap_complete_hol, dcpep_cb_swap_complete_hol,
+	      struct dcp_swap_complete_hol);
 #endif
 
 /*
@@ -1369,7 +1413,14 @@ static void dcp_swap_started(struct apple_dcp *dcp, void *data, void *cookie)
 		dcp->idle_cache.swap_id = resp->swap_id;
 #endif
 
-	trace_iomfb_swap_submit(dcp, resp->swap_id);
+#if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
+	trace_iomfb_swap_submit(dcp, resp->swap_id,
+				DCP_FW_UNION(dcp->swap).swap.swap_enabled,
+				DCP_FW_UNION(dcp->swap).swap.head_of_line);
+#else
+	trace_iomfb_swap_submit(dcp, resp->swap_id,
+				DCP_FW_UNION(dcp->swap).swap.swap_enabled, false);
+#endif
 	dcp_swap_submit(dcp, false, &DCP_FW_UNION(dcp->swap), dcp_swapped, NULL);
 }
 
@@ -1905,6 +1956,23 @@ static void dcp_curves_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
 	do_swap(dcp, NULL, NULL);
 }
 
+#if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
+/* The plane shows what the last swap gave its layer */
+static bool dcp_plane_same(struct drm_plane_state *old_state,
+			   struct drm_plane_state *new_state)
+{
+	struct apple_plane_state *o = to_apple_plane_state(old_state);
+	struct apple_plane_state *n = to_apple_plane_state(new_state);
+
+	return new_state->fb && new_state->fb == old_state->fb &&
+	       new_state->visible && old_state->visible &&
+	       new_state->crtc == old_state->crtc && n->iova == o->iova &&
+	       !memcmp(&n->src_rect, &o->src_rect, sizeof(n->src_rect)) &&
+	       !memcmp(&n->dst_rect, &o->dst_rect, sizeof(n->dst_rect)) &&
+	       !memcmp(&n->surf, &o->surf, sizeof(n->surf));
+}
+#endif
+
 void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 {
 	struct drm_plane *plane;
@@ -1918,6 +1986,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
 	/* B, the SDR brightness (16.16 nits), and H in HDR mode (0 in SDR) */
 	u32 b = 0, h = 0;
+	/* the layers the commit leaves as they are, kept out of the swap */
+	u32 same = 0;
+	struct apple_plane_state *cursor_old = NULL, *cursor_new = NULL;
+	u32 cursor_l = 0;
 #endif
 
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
@@ -1937,6 +2009,38 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->surf2_null[l] = true;
 	req->unkU32Ptr_null = true;
 	req->unkU32out_null = true;
+#endif
+
+#if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
+	/*
+	 * A plane the commit leaves as it is stays out of swap_enabled, when
+	 * another plane changes: the DCP keeps a layer the swap does not name
+	 * on glass (UPPipeDCP_H13P::program_swap's layer crossbar takes its
+	 * surface from the pipe's own state, rda t603xdcp_1483 0x1dc8a4).
+	 * Aquamarine commits the primary with each cursor move. Not after a
+	 * modeset or the first clear, nor with a colour, connector (HDR,
+	 * colorimetry), EDR or idle-cache change, which reach every layer.
+	 * dcp_hol_cursor 0 keeps every plane of the commit in the swap.
+	 */
+	if (dcp_hol_cursor && dcp->surfaces_cleared &&
+	    !drm_atomic_crtc_needs_modeset(crtc_state) &&
+	    !crtc_state->color_mgmt_changed && h == dcp->brightness.edr &&
+	    !READ_ONCE(dcp->idle_cache.fw_state) && !dcp->idle_cache.request &&
+	    (!dcp->connector ||
+	     !drm_atomic_get_new_connector_state(commit, &dcp->connector->base))) {
+		bool changed = false;
+
+		for_each_oldnew_plane_in_state(commit, plane, old_state, new_state, plane_idx) {
+			if (old_state->crtc != crtc && new_state->crtc != crtc)
+				continue;
+			if (dcp_plane_same(old_state, new_state))
+				same |= BIT(to_apple_plane(plane)->iomfb_surf);
+			else
+				changed = true;
+		}
+		if (!changed)
+			same = 0;
+	}
 #endif
 
 	/*
@@ -1968,6 +2072,18 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			continue;
 
 		l = apl_plane->iomfb_surf;
+#if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
+		if (plane->type == DRM_PLANE_TYPE_CURSOR) {
+			cursor_old = to_apple_plane_state(old_state);
+			cursor_new = apple_state;
+			cursor_l = l;
+		}
+		/* on glass as it is */
+		if (same & BIT(l)) {
+			has_surface = 1;
+			continue;
+		}
+#endif
 		req->swap.swap_enabled |= BIT(l);
 
 		if (old_state->fb && new_state->fb != old_state->fb) {
@@ -2114,6 +2230,34 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 		dcp->brightness.update = false;
 	}
+
+#if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
+	/*
+	 * Only the cursor moved: a fast update, as macOS moves its cursor
+	 * (IOMobileFramebufferSwapSetLayer flag 0x40). The DCP writes the
+	 * layer's source size, destination, address and stride at the next
+	 * frame and nothing else of the swap: its ring has no source origin,
+	 * which the full swap writes to a register of its own (rda
+	 * t603xdcp_1483 sub_15AB88), so the origin must stay. It takes a layer
+	 * 0, 1 or 3 on glass whose source and destination sizes are unchanged,
+	 * in run mode 4, and gives anything else a normal swap (sub_1E6570,
+	 * 0x1df9a0).
+	 */
+	if (dcp_hol_cursor && dcp->connector_type == DRM_MODE_CONNECTOR_eDP &&
+	    cursor_new && cursor_l != 2 &&
+	    req->swap.swap_enabled == BIT(cursor_l) &&
+	    cursor_old->base.fb && cursor_old->base.visible &&
+	    cursor_new->base.fb && cursor_new->base.visible &&
+	    !memcmp(&cursor_old->src_rect, &cursor_new->src_rect,
+		    sizeof(cursor_new->src_rect)) &&
+	    cursor_old->dst_rect.w == cursor_new->dst_rect.w &&
+	    cursor_old->dst_rect.h == cursor_new->dst_rect.h &&
+	    !req->swap.bl_update && !req->swap.edr_update &&
+	    !crtc_state->color_mgmt_changed &&
+	    !drm_atomic_crtc_needs_modeset(crtc_state) &&
+	    !memcmp(dcp->icc.want, dcp->icc.sent, sizeof(dcp->icc.want)))
+		req->swap.head_of_line = 1;
+#endif
 
 	if (crtc_state->color_mgmt_changed) {
 		struct iomfb_set_matrix_req mat = {

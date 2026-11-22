@@ -73,6 +73,10 @@ unsigned int idle_cache_ms;
 module_param(idle_cache_ms, uint, 0644);
 MODULE_PARM_DESC(idle_cache_ms, "Hand the internal panel's DCP an idle-cache (replay) buffer after this many ms without a swap (default 0: off)");
 
+bool dcp_hol_cursor = true;
+module_param(dcp_hol_cursor, bool, 0644);
+MODULE_PARM_DESC(dcp_hol_cursor, "Leave the planes a commit does not change out of the swap, and move the cursor plane with the DCP's fast update (a head-of-line swap, as macOS does) when nothing else changes, its size and source origin included (default on; 0: every plane in every swap, as before)");
+
 bool panel_srgb;
 module_param(panel_srgb, bool, 0644);
 MODULE_PARM_DESC(panel_srgb, "Show RGB surfaces on the internal panel as sRGB, which DCP converts to the panel's gamut (default: the panel's native gamut)");

@@ -387,6 +387,40 @@ struct dcp_swap_complete_intent_gated {
 	u32 height;
 } __packed;
 
+/*
+ * D581 swap_complete_head_of_line (14.7): a fast-update swap's completion,
+ * update when its frame was shown, complete when the DCP dropped it (rda
+ * t603xdcp_1483 UPPipeDCP_H13P__frame_done_idle 0x1eb9e4, sub_1EA730
+ * 0x1ea77c; the kext's D581_callback__ 0xfffffe000ac1d20c)
+ */
+struct dcp_swap_complete_hol {
+	u32 swap_id;
+	u8 complete;
+	u32 layer;
+	u8 update;
+	u8 padding[2];
+} __packed;
+
+static_assert(sizeof(struct dcp_swap_complete_hol) == 0xc);
+
+/*
+ * SwapCompleteData, D589's payload +5 (14.7): the fast-update swaps shown in
+ * this swap's frame, then the idle-cache flag (rda t603xdcp_1483
+ * UnifiedPipeline__swap_complete 0x1393d8 builds it; the kext's
+ * swap_complete_ap_gated 0xfffffe000abf95d0 completes the swaps)
+ */
+struct dcp_swap_complete_data {
+	u32 hol_swap_id[4];
+	u32 hol_layer;
+	u32 hol_count;
+	u8 hol_valid;
+	u8 unk_19[8];
+	/* a type-8 swap whose buffer the DCP did not keep */
+	u8 idle_not_kept;
+} __packed;
+
+static_assert(sizeof(struct dcp_swap_complete_data) == 0x22);
+
 struct dcp_read_edt_data_req {
 	char key[0x40];
 	u32 count;

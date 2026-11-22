@@ -46,6 +46,11 @@ static_assert(offsetof(struct dcp_swap_v14_7_0, swap_type) == 0x17c);
 /* UPPipeDCP_H13P's per-swap EDR update (rda t603xdcp_1483 0x17db94) */
 static_assert(offsetof(struct dcp_swap_v14_7_0, edr_update) == 0x359);
 static_assert(offsetof(struct dcp_swap_v14_7_0, edr_factor) == 0x374);
+/* A407 +0x34f, the DCP swap's +0x555 (rda t603xdcp_1483 0x134724) */
+static_assert(offsetof(struct dcp_swap_v14_7_0, head_of_line) == 0x34f);
+/* D589: SwapCompleteData at +5, its idle-cache flag at +0x26 (rda t603xdcp_1483 0x13f998) */
+static_assert(offsetof(struct dc_swap_complete_resp_v14_7_0, data) == 5);
+static_assert(offsetof(struct dc_swap_complete_resp_v14_7_0, data.idle_not_kept) == 0x26);
 
 static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[0] = trampoline_true, /* did_boot_signal */
@@ -107,6 +112,7 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[578] = trampoline_true, /* idle_fence_create(IdleCachingState): must be true */
 	[579] = trampoline_nop, /* idle_fence_complete */
 	[580] = trampoline_idle_surface_release,
+	[581] = trampoline_swap_complete_hol,
 	//[582] = trampoline_create_dfb_surface, /* create_default_fb_surface */
 	[582] = trampoline_true,
 	[584] = trampoline_nop, /* IOMobileFramebufferAP::clear_default_surface */

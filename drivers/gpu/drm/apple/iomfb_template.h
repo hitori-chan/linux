@@ -61,7 +61,15 @@ struct DCP_FW_NAME(dcp_swap) {
 	 * (rda t603xdcp_1483 IOMobileFramebuffer__swap_submit_dcp 0x1346A4)
 	 */
 	u8 pres_relative;
-	u8 unk_339[0x1b];
+	u8 unk_339[0x16];
+	/*
+	 * A407 +0x34f: a fast update (head of line). The DCP writes the one
+	 * layer's position, size and address at the next frame, without the
+	 * swap pipeline, and completes it with D581 (rda t603xdcp_1483
+	 * 0x134724, UnifiedPipeline__swap_begin_gated 0x194a2c, sub_1E6570)
+	 */
+	u8 head_of_line;
+	u8 unk_350[0x4];
 #endif
 #if DCP_FW_VER < DCP_FW_VERSION(14, 7, 0)
 	u32 unk_2e0;
@@ -207,11 +215,16 @@ struct DCP_FW_NAME(dcp_swap_submit_resp) {
 struct DCP_FW_NAME(dc_swap_complete_resp) {
 	u32 swap_id;
 	u8 unkbool;
+#if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
+	struct dcp_swap_complete_data data;
+	u8 swap_info[0x6ab];
+#else
 	u64 swap_data;
 #if DCP_FW_VER < DCP_FW_VERSION(13, 2, 0)
 	u8 swap_info[0x6c4];
 #else
 	u8 swap_info[0x6c5];
+#endif
 #endif
 	u32 unkint;
 	u8 swap_info_null;

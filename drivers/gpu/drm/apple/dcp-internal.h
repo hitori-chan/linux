@@ -322,6 +322,7 @@ bool dcp_has_panel(struct apple_dcp *dcp);
 int dcp_keep_awake(struct apple_dcp *dcp, bool hold);
 
 extern bool panel_srgb;
+extern bool dcp_hol_cursor;
 extern unsigned int idle_cache_ms;
 extern unsigned int present_grid;
 extern int present_lead_us;

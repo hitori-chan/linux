@@ -248,19 +248,53 @@ TRACE_EVENT(iomfb_push,
 		      __entry->offset, __entry->depth));
 
 TRACE_EVENT(iomfb_swap_submit,
-	    TP_PROTO(struct apple_dcp *dcp, u32 swap_id),
-	    TP_ARGS(dcp, swap_id),
+	    TP_PROTO(struct apple_dcp *dcp, u32 swap_id, u32 swap_enabled,
+		     bool head_of_line),
+	    TP_ARGS(dcp, swap_id, swap_enabled, head_of_line),
 	    TP_STRUCT__entry(
 			     __field(u64, dcp)
 			     __field(u32, swap_id)
+			     __field(u32, swap_enabled)
+			     __field(bool, head_of_line)
 	    ),
 	    TP_fast_assign(
 			   __entry->dcp = (u64)dcp;
 			   __entry->swap_id = swap_id;
+			   __entry->swap_enabled = swap_enabled;
+			   __entry->head_of_line = head_of_line;
 	    ),
-	    TP_printk("dcp=%llx, swap_id=%d",
+	    TP_printk("dcp=%llx, swap_id=%d, swap_enabled=0x%x, head_of_line=%d",
 		      __entry->dcp,
-		      __entry->swap_id)
+		      __entry->swap_id,
+		      __entry->swap_enabled,
+		      __entry->head_of_line)
+);
+
+/* D581: a fast-update swap's completion */
+TRACE_EVENT(iomfb_swap_complete_hol,
+	    TP_PROTO(struct apple_dcp *dcp, u32 swap_id, bool complete,
+		     u32 layer, bool update),
+	    TP_ARGS(dcp, swap_id, complete, layer, update),
+	    TP_STRUCT__entry(
+			     __field(u64, dcp)
+			     __field(u32, swap_id)
+			     __field(u32, layer)
+			     __field(bool, complete)
+			     __field(bool, update)
+	    ),
+	    TP_fast_assign(
+			   __entry->dcp = (u64)dcp;
+			   __entry->swap_id = swap_id;
+			   __entry->layer = layer;
+			   __entry->complete = complete;
+			   __entry->update = update;
+	    ),
+	    TP_printk("dcp=%llx, swap_id=%d, complete=%d, layer=%u, update=%d",
+		      __entry->dcp,
+		      __entry->swap_id,
+		      __entry->complete,
+		      __entry->layer,
+		      __entry->update)
 );
 
 TRACE_EVENT(iomfb_swap_complete,
