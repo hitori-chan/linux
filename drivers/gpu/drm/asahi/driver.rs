@@ -178,6 +178,8 @@ impl platform::Driver for AsahiPlatformDriver {
             .property_read_array_vec(c"apple,firmware-compat", 3)?
             .required_by(pdev.as_ref())?;
 
+        dev_info!(pdev.as_ref(), "Firmware compat {:?}\n", &compat[..]);
+
         let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
 
         let gpu = match (cfg.gpu_gen, cfg.gpu_variant, compat.as_slice()) {
