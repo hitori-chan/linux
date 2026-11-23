@@ -68,8 +68,11 @@ pub(crate) const G15_UMA_POOLS: u32 = 3;
 pub(crate) struct G15UmaMem {
     /// The blocks of 8192 pages of 4 KiB, GPU read-write.
     blocks: KVec<fw::types::GpuArray<u8>>,
-    /// The page list: a ring of `G15_UMA_CAPACITY` u64 page addresses.
+    /// The page list: a ring of `cap` u64 page addresses.
     pages: fw::types::GpuArray<u8>,
+    /// The page list's capacity: `G15_UMA_CAPACITY`, or for a pool with
+    /// more pages (a ray query's) their count rounded up to a power of two.
+    cap: usize,
     /// The backup range list (eight 8-byte entries per block), for a pool
     /// reset.
     backup: fw::types::GpuArray<u8>,
@@ -85,9 +88,13 @@ impl G15UmaMem {
                 GFP_KERNEL,
             )?;
         }
+        let cap = (blocks * G15_UMA_BLOCK_PAGES)
+            .next_power_of_two()
+            .max(G15_UMA_CAPACITY);
         Ok(G15UmaMem {
             blocks: mem,
-            pages: a.array_empty_tagged::<u8>(G15_UMA_CAPACITY * 8, b"UMAL")?,
+            pages: a.array_empty_tagged::<u8>(cap * 8, b"UMAL")?,
+            cap,
             backup: a.array_empty_tagged::<u8>(blocks * 0x40, b"UMAB")?,
         })
     }
@@ -106,7 +113,7 @@ impl G15UmaMem {
             let base = blk.gpu_va().get() & G15_GPU_VA_MASK;
             for j in 0..G15_UMA_BLOCK_PAGES {
                 // SAFETY: entry k * 8192 + j < the pool's pages <=
-                // G15_UMA_CAPACITY, within the page list.
+                // the list's capacity, within the page list.
                 unsafe {
                     l.add(k * G15_UMA_BLOCK_PAGES + j)
                         .write_volatile(base + (j as u64) * 0x1000)
@@ -131,8 +138,13 @@ pub(super) const G15_UMA_QUEUE_BLOCKS: usize = 4;
 /// (r146).
 pub(super) const G15_UMA_MAX_POOLS: usize = 32;
 pub(super) const G15_UMA_BLOCK_PAGES: usize = 8192;
-/// The page list's capacity, above any pool's pages.
+/// The page list's capacity, above any pool's pages but a ray query's
+/// (`G15UmaMem::cap`).
 pub(super) const G15_UMA_CAPACITY: usize = 0x10000;
+/// A ray query's pool at most: a render pass's two stages' SCS and stacks on
+/// every core, beside Metal's least pool (16 blocks, 512 MiB). macOS's page
+/// list holds 0x200000 entries (uma.md, the page list).
+pub(super) const G15_UMA_RQ_MAX_PAGES: usize = 0x20000;
 /// The GPU's view of a VA: its low 43 bits (bit 42 selects the kernel half).
 pub(super) const G15_GPU_VA_MASK: u64 = 0x7FF_FFFF_FFFF;
 
@@ -236,6 +248,11 @@ unsafe fn r64(p: *const u8) -> u64 {
 }
 
 impl G15Uma {
+    /// The pool's blocks of `G15_UMA_BLOCK_PAGES` pages.
+    pub(crate) fn blocks(&self) -> usize {
+        self.mem.blocks.len()
+    }
+
     /// Sets up a pool at descriptor-table `slot` over `mem`, its state,
     /// submit count and metrics in the kernel's allocators. `shared`: a
     /// client's compute pool, which its compute channels share.
@@ -272,13 +289,11 @@ impl G15Uma {
             s.cast::<u64>().write_volatile(u64::from(slot) + 1); // +0x00 pool ID
             s.add(0x08).cast::<u32>().write_volatile(slot); // +0x08 table slot
             s.add(0x14).cast::<u64>().write_unaligned(pages_gva); // page list
-            s.add(0x1C)
-                .cast::<u32>()
-                .write_volatile(G15_UMA_CAPACITY as u32);
+            s.add(0x1C).cast::<u32>().write_volatile(mem.cap as u32);
             s.add(0x20).cast::<u32>().write_volatile(0); // head
             s.add(0x24)
                 .cast::<u32>()
-                .write_volatile((n % G15_UMA_CAPACITY) as u32); // tail
+                .write_volatile((n % mem.cap) as u32); // tail
             s.add(0x2C).cast::<u32>().write_volatile(n as u32); // free pages
             s.add(lay.backup).cast::<u64>().write_unaligned(backup_gva); // backup list
             s.add(lay.backup_n)
@@ -337,7 +352,7 @@ impl G15Uma {
             s.add(0x20).cast::<u32>().write_volatile(0); // head
             s.add(0x24)
                 .cast::<u32>()
-                .write_volatile((n % G15_UMA_CAPACITY) as u32); // tail
+                .write_volatile((n % self.mem.cap) as u32); // tail
             s.add(0x28).cast::<u32>().write_volatile(0); // flag
             s.add(0x2C).cast::<u32>().write_volatile(n as u32); // free pages
             s.add(lay.reset).cast::<u32>().write_volatile(0); // no reset pending
@@ -480,7 +495,9 @@ pub(super) struct G15UmaEntry {
 #[versions(AGX)]
 impl GpuManager::ver {
     /// A queue's render pool, which its TA and 3D jobs share, in its VM
-    /// (`vm`, the VM's allocator), or with `cl` its compute pool. With
+    /// (`vm`, the VM's allocator), or with `cl` its compute pool, of
+    /// `blocks` blocks at least (0: `G15_UMA_QUEUE_BLOCKS`; a ray query's
+    /// SCS needs more, `G15ClRq::pool_blocks`). With
     /// `asahi.g15_uma_pools=1` the queue gets its own render pool; with 2
     /// the queues of a VM share one, as macOS gives each client a render
     /// pool apart from its compute one. A VM's compute queues share its
@@ -499,7 +516,9 @@ impl GpuManager::ver {
         &self,
         vm: &Arc<Mutex<alloc::DefaultAllocator>>,
         cl: bool,
+        blocks: usize,
     ) -> Option<Arc<G15Uma>> {
+        let blocks = blocks.max(G15_UMA_QUEUE_BLOCKS);
         let mode = match crate::module_parameters::g15_uma_pools.value() {
             m if cl && m != 0 => 2,
             m => m,
@@ -512,7 +531,7 @@ impl GpuManager::ver {
         if mode == 2 {
             if let Some(e) = pools
                 .iter_mut()
-                .find(|e| Arc::ptr_eq(&e.vm, vm) && e.cl == cl)
+                .find(|e| Arc::ptr_eq(&e.vm, vm) && e.cl == cl && e.uma.blocks() >= blocks)
             {
                 e.users += 1;
                 e.gone = None;
@@ -560,7 +579,7 @@ impl GpuManager::ver {
             .store((slot - G15_UMA_POOLS + 1) % n, Ordering::Relaxed);
         pools.reserve(1, GFP_KERNEL).ok()?;
         // One allocator lock at a time.
-        let mem = G15UmaMem::new(&mut vm.lock(), G15_UMA_QUEUE_BLOCKS);
+        let mem = G15UmaMem::new(&mut vm.lock(), blocks);
         let uma_lay = &G15_UMA_V27_2;
         let made = mem
             .and_then(|mem| G15Uma::new(&mut self.alloc.lock(), mem, slot, cl, uma_lay))

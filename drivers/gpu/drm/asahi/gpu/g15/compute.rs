@@ -7,6 +7,171 @@
 
 use super::*;
 
+/// Metal's least compute pool on this chip, in pages of 4 KiB, before a
+/// ray query's SCS and driver stacks (uma.md, Sizes).
+const G15_UMA_CL_MIN_PAGES: usize = 14952;
+
+/// The largest thread-private stack a program declares, in bytes a thread: a
+/// specTPR's 12-bit word count less its 4 (Mesa's `AGX_ESL_MAX_STACK_B`).
+pub(crate) const G15_RQ_MAX_THREAD_STACK: u32 = ((1 << 12) - 1 - 4) * 4;
+
+/// The simdgroups a core Metal sizes a pass's pool for (`0x60`,
+/// `SpillInfoGen3::checkSpillParamsForCompute`, `AGXMetalG15X_M1_273`
+/// `0x24de13238`: 96 over a threadgroup's simdgroups, its threadgroups).
+const G15_RQ_SIMDGROUPS_A_CORE: usize = 96;
+
+/// The data master a ray-unit state is for. Each has its own copy of the
+/// unit's registers, which the 27.2 kext's list builders write from its
+/// descriptors: `AGXCLChannelG15::generateRegisterList` (`AGXG15C_273`
+/// `0xfffffe0008bcab80`), `AGXTAChannelG15::generateRegisterList`
+/// (`0xfffffe0008bcdf34`, from the TA descriptor's `+0x13B8`...`+0x140C`) and
+/// `AGX3DChannelG15::generateRegisterListFor3D` (`0xfffffe0008bc52a4`, from
+/// the 3D descriptor's `+0xA20`...`+0xA74`) (isa/ray-tracing-job.md).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum G15RqStage {
+    /// A compute job.
+    Cl,
+    /// A render pass's vertex stage, its TA job.
+    Ta,
+    /// A render pass's fragment stage, its 3D job.
+    D3,
+}
+
+impl G15RqStage {
+    /// The stage's list headers, in the order of [`G15ClRq::apply`]'s
+    /// values: the driver table, its size, the window, its last page, the
+    /// default entry's two words, P | K << 16, E, the depth and the cliques.
+    const fn regs(self) -> [u32; 10] {
+        match self {
+            G15RqStage::Cl => [
+                0x1A089, 0x1A091, 0x1A059, 0x1A061, 0x1A0B9, 0x1A0C1, 0x101D1, 0xD479, 0x1A0E9,
+                0x107A1,
+            ],
+            G15RqStage::Ta => [
+                0x1A099, 0x1A0A1, 0x1A069, 0x1A071, 0x1A0C9, 0x1A0D1, 0x101C9, 0xD471, 0x1A0F1,
+                0x10799,
+            ],
+            G15RqStage::D3 => [
+                0x1A0A9, 0x1A0B1, 0x1A079, 0x1A081, 0x1A0D9, 0x1A0E1, 0x101C1, 0xD469, 0x1A0F9,
+                0x10791,
+            ],
+        }
+    }
+}
+
+/// A job's ray-unit state (`DRM_ASAHI_COMPUTE_RAY_QUERY`, or a render
+/// stage's `DRM_ASAHI_RENDER_RAY_QUERY_VERTEX` or `_FRAGMENT`), checked by
+/// the submit path: the values the 27.2 kext's list builders
+/// ([`G15RqStage`]) write from their descriptors, which
+/// `AGXCommandQueue::processComputeSetup` (`0xfffffe0008b7d938`) and
+/// `processRenderSetup` (`0xfffffe0008b81650`, with
+/// `AGXHardwareKernelCommandUtil::copy3DCommonPassthroughData`
+/// `0xfffffe0008bd5a20`) fill from the command (isa/ray-tracing-job.md;
+/// register-lists.md).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct G15ClRq {
+    /// The driver table, its size, the window and its last page, the
+    /// default entry's two words: compute's `0x1A088`, `0x1A090`, `0x1A058`,
+    /// `0x1A060`, `0x1A0B8`, `0x1A0C0`.
+    pub(crate) regs: [u64; 6],
+    /// The SCS's pages per core (`0x101D0` bits 15:0).
+    pub(crate) scs_pages: u32,
+    /// The SCS's list pages per core (`0x101D0` bits 20:16).
+    pub(crate) scs_list_pages: u32,
+    /// The driver programs' stack and spill pages per core (`0xD478`).
+    pub(crate) stack_pages: u32,
+    /// The cliques of 32 rays (`0x107A0` bits 23:16).
+    pub(crate) cliques: u32,
+    /// The traversal depth (`0x1A0E8`).
+    pub(crate) depth: u32,
+    /// The largest thread-private stack of the programs that issue the
+    /// walk, in bytes a thread (0: not counted).
+    pub(crate) thread_stack: u32,
+}
+
+/// The pool's blocks for `pages` pages of ray-unit state and `stacks` pages
+/// of the programs' own stacks: Metal's least compute pool plus both
+/// (`SpillInfoGen3::allocateUSCSpillBuffer`, `AGXMetalG15X_M1_273`
+/// `0x24de13bb4`, which adds a stage's `(P + K + E)` times its cores to the
+/// pass's request, whose ideal `checkSpillParamsForCompute` `0x24de13238`
+/// sized for the stacks). None when the state alone is past
+/// `G15_UMA_RQ_MAX_PAGES`; the stacks are clamped to it.
+pub(crate) fn g15_rq_pool_blocks(pages: usize, stacks: usize) -> Option<usize> {
+    let max = G15_UMA_RQ_MAX_PAGES / G15_UMA_BLOCK_PAGES;
+    let blocks = (G15_UMA_CL_MIN_PAGES + pages)
+        .div_ceil(G15_UMA_BLOCK_PAGES)
+        .max(G15_UMA_QUEUE_BLOCKS);
+    (blocks <= max).then(|| {
+        (G15_UMA_CL_MIN_PAGES + pages + stacks)
+            .div_ceil(G15_UMA_BLOCK_PAGES)
+            .clamp(blocks, max)
+    })
+}
+
+impl G15ClRq {
+    /// The pages this state takes on `cores` cores: every core's SCS, list
+    /// and stack pages.
+    pub(crate) fn pages(&self, cores: u32) -> usize {
+        let per_core =
+            self.scs_pages as usize + self.scs_list_pages as usize + self.stack_pages as usize;
+        per_core * cores as usize
+    }
+
+    /// The pages the programs' own stacks take on `cores` cores, as Metal
+    /// sizes a pass's ideal pool: a simdgroup's `(32 · stack + 0x17FF) >>
+    /// 12` pages (`checkSpillParamsForCompute`'s `v19`, its stack term) for
+    /// each of a core's 96 simdgroups. None for a 0 stack.
+    pub(crate) fn stack_pages(&self, cores: u32) -> usize {
+        if self.thread_stack == 0 {
+            return 0;
+        }
+        let per_simdgroup = (32 * self.thread_stack as usize + 0x17FF) >> 12;
+        per_simdgroup * G15_RQ_SIMDGROUPS_A_CORE * cores as usize
+    }
+
+    /// The compute pool's blocks a job with this state needs on `cores`
+    /// cores (`g15_rq_pool_blocks`).
+    pub(crate) fn pool_blocks(&self, cores: u32) -> Option<usize> {
+        g15_rq_pool_blocks(self.pages(cores), self.stack_pages(cores))
+    }
+
+    /// Puts the state in `stage`'s register list (the plain job's 0 and
+    /// default values replaced), as the kext's list builders do: the
+    /// cliques' word takes bit 24 with an SCS and keeps its plain bits 2 and
+    /// 9 (the fragment stage's `0xFF0200`: `(v | 1 << 24) & 0x1000204 |
+    /// cliques << 16`, `generateRegisterListFor3D`).
+    pub(crate) fn apply(&self, stage: G15RqStage, entries: &mut [(u32, u64)]) {
+        let r = stage.regs();
+        let values = [
+            self.regs[0],
+            self.regs[1],
+            self.regs[2],
+            self.regs[3],
+            self.regs[4],
+            self.regs[5],
+            u64::from(self.scs_pages) | u64::from(self.scs_list_pages) << 16,
+            u64::from(self.stack_pages),
+            u64::from(self.depth),
+        ];
+        for e in entries.iter_mut() {
+            if let Some(i) = r.iter().position(|h| *h == e.0) {
+                e.1 = match values.get(i) {
+                    Some(v) => *v,
+                    None => e.1 & 0x204 | u64::from(self.cliques) << 16 | 1 << 24,
+                };
+            }
+        }
+    }
+}
+
+/// Whether the GPU takes `DRM_ASAHI_COMPUTE_RAY_QUERY`: G15 under macOS
+/// 27's firmware, which sets the ray unit's leaf stride (`0x1A040`) to 0
+/// at its init, eight table entries a variant (isa/ray-tracing.md). 14.8.3's
+/// sets 4, a table layout the uAPI does not describe.
+pub(crate) fn g15_ray_query(cfg: &hw::DynConfig) -> bool {
+    cfg.id.gpu_gen == hw::GpuGen::G15 && cfg.firmware_version.first().is_some_and(|v| *v >= 27)
+}
+
 /// A compute job's own buffers, a fresh set per job in flight.
 #[derive(Debug)]
 pub(crate) struct G15ClJob {
@@ -49,8 +214,9 @@ impl GpuManager::ver {
     /// holding one terminate block), `ctx` the context ID, `extra` more register list
     /// entries, `ts` the user timestamps (start, end): kernel VAs of slots in
     /// the client's timestamp buffers, 0 for none, `join` the previous
-    /// job's notifier if the job shares it, and `uma` its VM's compute pool
-    /// (None: the device's).
+    /// job's notifier if the job shares it, `uma` its VM's compute pool
+    /// (None: the device's), and `rq` its ray-unit state, which the submit
+    /// path checked and sized `uma` for.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn g15_cl_job_new(
         &self,
@@ -61,6 +227,7 @@ impl GpuManager::ver {
         ts: (u64, u64),
         join: Option<Arc<G15Notifier>>,
         uma: Option<Arc<G15Uma>>,
+        rq: Option<&G15ClRq>,
     ) -> Result<G15ClJob> {
         let uma = match uma {
             Some(u) => u,
@@ -99,7 +266,7 @@ impl GpuManager::ver {
             (None, Some((va, end))) => (va & G15_GPU_VA_MASK, end & G15_GPU_VA_MASK),
             (None, None) => return Err(EINVAL),
         };
-        if 0x20 + (22 + extra.len()) * 12 > 0x720 {
+        if 0x20 + (23 + extra.len()) * 12 > 0x720 {
             return Err(EINVAL);
         }
         let js = job_state.gpu_va().get();
@@ -155,6 +322,9 @@ impl GpuManager::ver {
             (0xA599, 0x0000_0060_0040_0020),
             (0xD411, ((0x60 * 8) << 32) | (0x20 * 8)),
         ];
+        if let Some(rq) = rq {
+            rq.apply(G15RqStage::Cl, &mut entries);
+        }
         let n_entries = variant_list(&mut entries, self.cfg.gpu_variant);
         // SAFETY: every write is one in-bounds field of the job's own
         // freshly allocated buffers or of the channel's.
@@ -163,7 +333,14 @@ impl GpuManager::ver {
             j.u32(0, 3); // +0x00 tag = CL
             j.u32(o.ctx, ctx); // the context ID
             j.u64(c.ntf, notifier_va); // the notifier
-            let n = j.reglist(0x20, &entries[..n_entries]);
+
+            // With a ray query, `0x17E0` = 1 first, as the kext's list
+            // has it with an SCS.
+            let n0 = match rq {
+                Some(_) => j.reglist(0x20, &[(0x17E1, 1)]),
+                None => 0,
+            };
+            let n = n0 + j.reglist(0x20 + n0 as usize * 12, &entries[..n_entries]);
             let count = n + j.reglist(0x20 + n as usize * 12, extra);
             j.u64(0x720, js + 0x20); // self-address
 
@@ -222,7 +399,7 @@ impl GpuManager::ver {
             s.u32(0x30, g15_soft_faults()); // +0x2C HW soft faults
             s.u32(0x38, 0); // +0x34 desc+0x48C
             s.u32(0x3C, 0); // +0x38 channel index
-            s.u32(0x40, 0); // +0x3C desc+0x460 != 0
+            s.u32(0x40, u32::from(rq.is_some())); // +0x3C desc+0x460 != 0: an SCS
             s.u64(0x44, js + 0x76C); // +0x40 jobState+0x76C
 
             // +0x158 the UMA group: the pool state, no grow (+0x160,
