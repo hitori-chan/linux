@@ -110,7 +110,7 @@ impl G15UmaMem {
 pub(crate) const G15_UMA_DEVICE_BLOCKS: usize = 5;
 /// A queue's render pool (`asahi.g15_uma_pools`) and a VM's compute pool:
 /// 128 MiB, the low end of the shared pools macOS gives each client (its
-/// compute pool for a stack-free kernel 128 to 160 MiB, uma-sizes.md).
+/// compute pool for a stack-free kernel 128 to 160 MiB, uma.md, Sizes).
 pub(super) const G15_UMA_QUEUE_BLOCKS: usize = 4;
 /// The render and compute pools held at once, those of gone queues included (4 GiB),
 /// before a new VM waits for a gone queue's pool to go: a pool per queue
