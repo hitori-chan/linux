@@ -220,6 +220,29 @@ enum drm_asahi_feature {
 	 * (task) programs pass a payload to mesh programs hangs the GPU.
 	 */
 	DRM_ASAHI_FEATURE_MESH_PAYLOAD = (1UL) << 1,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_RAY_QUERY: A compute command may set
+	 * DRM_ASAHI_COMPUTE_RAY_QUERY (G15 under macOS 27's firmware, whose ray
+	 * unit indexes the driver table with eight leaf slots a variant).
+	 */
+	DRM_ASAHI_FEATURE_RAY_QUERY = (1UL) << 2,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_RENDER_RAY_QUERY: A render command may set
+	 * DRM_ASAHI_RENDER_RAY_QUERY_VERTEX and
+	 * DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT (with
+	 * DRM_ASAHI_FEATURE_RAY_QUERY).
+	 */
+	DRM_ASAHI_FEATURE_RENDER_RAY_QUERY = (1UL) << 3,
+
+	/**
+	 * @DRM_ASAHI_FEATURE_RAY_QUERY_STACK: struct
+	 * drm_asahi_cmd_compute_ray_query's @thread_stack may be set (with
+	 * DRM_ASAHI_FEATURE_RAY_QUERY): the kernel sizes the pool for the
+	 * programs' thread-private stacks too.
+	 */
+	DRM_ASAHI_FEATURE_RAY_QUERY_STACK = (1UL) << 4,
 };
 
 /**
@@ -836,6 +859,23 @@ enum drm_asahi_render_flags {
 	DRM_ASAHI_RENDER_OVERLAP_VERTEX = (1U << 6),
 
 	/**
+	 * @DRM_ASAHI_RENDER_RAY_QUERY_VERTEX: The render's vertex stage issues
+	 * ray queries on the ray unit: its struct drm_asahi_cmd_compute_ray_query
+	 * follows struct drm_asahi_cmd_render_g15, and the header's size covers
+	 * it. Only with DRM_ASAHI_FEATURE_RENDER_RAY_QUERY: a kernel without it
+	 * skips the state and runs the stage without the unit.
+	 */
+	DRM_ASAHI_RENDER_RAY_QUERY_VERTEX = (1U << 7),
+
+	/**
+	 * @DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT: The render's fragment stage
+	 * issues ray queries on the ray unit: its struct
+	 * drm_asahi_cmd_compute_ray_query follows, after the vertex stage's if
+	 * that is there too. Only with DRM_ASAHI_FEATURE_RENDER_RAY_QUERY.
+	 */
+	DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT = (1U << 8),
+
+	/**
 	 * @DRM_ASAHI_RENDER_DBIAS_IS_INT: Use integer depth bias formula.
 	 *
 	 * Graphics specifications contain two alternate formulas for depth
@@ -1167,6 +1207,14 @@ struct drm_asahi_cmd_render {
  * and the pointers inside it (PPP updates) are written as VA - 64 GiB, the
  * render targets a PBE writes are relative to 1 TiB, and the VM's kernel
  * range must reach into [64 GiB, 576 GiB) (the parameter buffer's blocks).
+ *
+ * A stage that issues ray queries on the ray unit
+ * (DRM_ASAHI_RENDER_RAY_QUERY_VERTEX, DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT)
+ * has its state after this struct, a struct drm_asahi_cmd_compute_ray_query
+ * each, the vertex stage's first, checked as a compute command's. The
+ * stages' SCS and driver stacks come from the queue's render pool, which
+ * holds both stages' on every core: a pass whose stages need more than the
+ * pool can hold is refused (EINVAL).
  */
 struct drm_asahi_cmd_render_g15 {
 	/** @bg: Background program: the binding word, the entry program's VA */
@@ -1206,6 +1254,15 @@ enum drm_asahi_compute_flags {
 	 * it ignore it on G15.
 	 */
 	DRM_ASAHI_COMPUTE_WAIT_STORES = (1U << 1),
+
+	/**
+	 * @DRM_ASAHI_COMPUTE_RAY_QUERY: The command's programs issue ray
+	 * queries on the ray unit: a struct drm_asahi_cmd_compute_ray_query
+	 * follows the command, and the header's size covers both. Only with
+	 * DRM_ASAHI_FEATURE_RAY_QUERY: a kernel without it takes the extension
+	 * for the next command.
+	 */
+	DRM_ASAHI_COMPUTE_RAY_QUERY = (1U << 2),
 };
 
 /**
@@ -1243,6 +1300,78 @@ struct drm_asahi_cmd_compute {
 
 	/** @ts: Timestamps for the compute command */
 	struct drm_asahi_timestamps ts;
+};
+
+/**
+ * struct drm_asahi_cmd_compute_ray_query - A command's ray-unit state
+ *
+ * Follows struct drm_asahi_cmd_compute when its flags have
+ * DRM_ASAHI_COMPUTE_RAY_QUERY (G15), and struct drm_asahi_cmd_render_g15
+ * once for each render stage DRM_ASAHI_RENDER_RAY_QUERY_VERTEX and
+ * DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT name (a render stage's per-core SCS
+ * and stacks come from the queue's render pool). These are the values macOS's driver
+ * passes in its compute command, in its order. The ray unit takes its
+ * per-ray storage (SCS) and the driver programs' stacks from the queue's
+ * compute pool, per GPU core: the kernel sizes the pool from @scs_pages,
+ * @scs_list_pages and @stack_pages, and for the programs' own stacks from
+ * @thread_stack, which share the pool. It refuses a command whose values it does
+ * not take (EINVAL) or whose pool it cannot make (ENOMEM). Every address is a
+ * VA in the queue's VM, outside its kernel range.
+ */
+struct drm_asahi_cmd_compute_ray_query {
+	/**
+	 * @table: The driver table, 16 KiB aligned: 16-byte entries, each an
+	 * entry program's VA (with bits 63:48 of its own) and a flags word,
+	 * indexed by the leaf kind, the query's variant and the leaf's slot.
+	 */
+	__u64 table;
+
+	/** @table_size: The table's size in bytes, a multiple of 16, at most 0x3800. */
+	__u64 table_size;
+
+	/**
+	 * @window: The start of the range the driver's tables live in, 16 KiB
+	 * aligned (macOS: its per-process range for intersection function
+	 * tables, whose start holds the driver table).
+	 */
+	__u64 window;
+
+	/** @window_last_page: The window's last 16 KiB page, counted from @window. */
+	__u64 window_last_page;
+
+	/**
+	 * @default_entry: The table entry the unit takes where the table's
+	 * is empty: a program's VA and a flags word, as @table's entries.
+	 */
+	__u64 default_entry[2];
+
+	/**
+	 * @scs_pages: The SCS's 4 KiB pages per core: the end of its layout
+	 * rounded up, plus one. 1 to 7936.
+	 */
+	__u32 scs_pages;
+
+	/** @scs_list_pages: (@scs_pages + 255) / 256. */
+	__u32 scs_list_pages;
+
+	/** @stack_pages: The driver programs' stack and spill pages per core. */
+	__u32 stack_pages;
+
+	/** @cliques: The SCS layout's cliques of 32 rays, 1 to 96. */
+	__u32 cliques;
+
+	/** @depth: The traversal depth: a multiple of 8, at least 8. */
+	__u32 depth;
+
+	/**
+	 * @thread_stack: The largest thread-private stack, in bytes a thread,
+	 * of the programs of the command (or of the render stage) that issue
+	 * the unit's walk, at most 16364 (a specTPR's 4091 words less its 4).
+	 * The kernel adds to the pool every core's 96 simdgroups' pages of it,
+	 * clamped to the largest ray-query pool. 0 adds none. MBZ without
+	 * DRM_ASAHI_FEATURE_RAY_QUERY_STACK.
+	 */
+	__u32 thread_stack;
 };
 
 /**
