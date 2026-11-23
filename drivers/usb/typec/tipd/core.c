@@ -2191,6 +2191,7 @@ static const struct tipd_data tipd_sn201202x_data = {
 	.reset = cd321x_reset,
 	.switch_power_state = cd321x_switch_power_state,
 	.connect = cd321x_connect,
+	.no_mode_control = true,
 };
 
 const struct tipd_data *tipd_hw_variants[] = {
