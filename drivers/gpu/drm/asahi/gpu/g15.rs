@@ -60,7 +60,9 @@ use uma::*;
 pub(crate) use self::{
     channel::{G15After, G15ClChannel, G15Dead},
     completion::{G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS},
-    compute::G15ClJob,
+    compute::{
+        g15_ray_query, g15_rq_pool_blocks, G15ClJob, G15ClRq, G15RqStage, G15_RQ_MAX_THREAD_STACK,
+    },
     perf::G15Hold,
     render::{G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
     rt::G15Rt,
