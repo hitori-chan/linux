@@ -47,10 +47,16 @@ static inline bool mm_mremap_fixed_keeps_slice(const struct vm_area_struct *vma,
  * @old_addr: Source address being remapped
  * @mremap_flags: MREMAP_* flags (e.g. MREMAP_FIXED, MREMAP_DONTUNMAP)
  *
- * In a 4KB process, mremap() moves the PTEs as they are, so each one still
- * maps the slice that the old address used. Later faults, COW, migration
- * and sibling lookaround compute the slice from the new address
- * (vma_slice_offset()), so the new range must start at the same slice of
+ * In a 4KB process, mremap() splits placement between mappings backed by
+ * @file (including shared anonymous memory, which uses a shmem file) and
+ * anonymous memory without a file. A mapping with @file records its slice in
+ * vm_slice_off and goes directly to __get_unmapped_area(), which places
+ * nonfixed moves at the slice of @pgoff as it does for mmap().
+ *
+ * Anonymous memory without @file has no stored slice. mremap() moves its
+ * PTEs as they are, and later faults, COW, migration and sibling
+ * lookaround compute the slice from the virtual address via
+ * vma_slice_offset(). Its new range must therefore start at the same slice of
  * a 16KB-aligned window as @old_addr.
  *
  * Without MREMAP_FIXED, ask __get_unmapped_area() for an area of
@@ -77,14 +83,16 @@ static inline bool mm_mremap_fixed_keeps_slice(const struct vm_area_struct *vma,
  *
  * An MREMAP_FIXED @addr goes to __get_unmapped_area() unchanged.
  * check_prep_vma() rejects cross-slice anonymous moves before unmapping the
- * destination. File and object mappings retain their source slice instead.
+ * destination.
+ *
+ * Return: Target virtual address on success, or an error value.
  */
 static inline unsigned long mm_mremap_get_unmapped_area(struct file *file,
 		unsigned long addr, unsigned long len, unsigned long pgoff,
 		unsigned long map_flags, unsigned long old_addr,
 		unsigned long mremap_flags)
 {
-	if (mm_is_p3s_4k(current->mm)) {
+	if (!file && mm_is_p3s_4k(current->mm)) {
 		unsigned int slice =
 			(old_addr >> PAGE_SHIFT_4KB) & P3S_SLICE_MASK;
 
