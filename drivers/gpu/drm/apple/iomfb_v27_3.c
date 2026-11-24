@@ -32,6 +32,7 @@ static const struct dcp_method_entry dcp_methods[dcpep_num_methods] = {
 	IOMFB_METHOD("A463", dcpep_set_digital_out_mode),
 	IOMFB_METHOD("A473", iomfbep_set_matrix),
 	IOMFB_METHOD("A477", iomfbep_get_color_remap_mode),
+	IOMFB_METHOD("A491", dcpep_set_block_dcp),
 	IOMFB_METHOD("A500", dcpep_set_parameter_dcp),
 	IOMFB_METHOD("A504", dcpep_create_default_fb),
 	IOMFB_METHOD("A508", dcpep_enable_disable_video_power_savings),

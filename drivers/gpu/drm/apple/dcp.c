@@ -26,6 +26,7 @@
 #include <linux/usb/typec_mux.h>
 #include <linux/workqueue.h>
 
+#include <drm/drm_atomic.h>
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
@@ -1226,6 +1227,8 @@ static void dcp_comp_unbind(struct device *dev, struct device *main, void *data)
 	}
 	if (dcp->vblank_wq.func)
 		cancel_work_sync(&dcp->vblank_wq);
+
+	dcp_prc_free(dcp);
 
 	if (dcp->clk) {
 		devm_clk_put(dev, dcp->clk);

@@ -73,6 +73,10 @@ DCP_THUNK_INOUT(dcp_set_digital_out_mode, dcpep_set_digital_out_mode,
 		struct dcp_set_digital_out_mode_req, u32);
 
 DCP_THUNK_INOUT(dcp_set_display_device, dcpep_set_display_device, u32, u32);
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+DCP_THUNK_INOUT(dcp_set_block_dcp, dcpep_set_block_dcp,
+		struct dcp_set_block_dcp_req, u32);
+#endif
 
 DCP_THUNK_OUT(dcp_set_display_refresh_properties,
 	      dcpep_set_display_refresh_properties, u32);
@@ -927,11 +931,43 @@ static void dcp_on_set_power_state(struct apple_dcp *dcp, void *out, void *cooki
 	dcp_set_power_state(dcp, false, &req, dcp_on_final, cookie);
 }
 
+static void dcp_on_display_device(struct apple_dcp *dcp, void *cookie)
+{
+	u32 handle = dcp->main_display ? 0 : 2;
+
+	dcp_set_display_device(dcp, false, &handle, dcp_on_set_power_state,
+			       cookie);
+}
+
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+/*
+ * The panel's PRC blocks go before the display powers on: the M3 reads the
+ * durations table at its power-up (UPPipeDCP_H13P::program_M3_SW_regs).
+ */
+static void dcp_on_prc_block(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	struct dcp_set_block_dcp_req *req;
+	u32 status = *(u32 *)out;
+
+	/* a refusal ends the sends, but for 27.2's panel data blocks */
+	if (status)
+		dcp_prc_abort(dcp, status);
+	req = dcp_prc_next(dcp);
+	if (req) {
+		dcp_set_block_dcp(dcp, false, req, dcp_on_prc_block, cookie);
+		return;
+	}
+	dcp_on_display_device(dcp, cookie);
+}
+#endif
+
 void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 {
 	struct dcp_wait_cookie *cookie;
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+	struct dcp_set_block_dcp_req *req;
+#endif
 	int ret;
-	u32 handle = dcp->main_display ? 0 : 2;
 	dev_info(dcp->dev, "dcp_poweron() starting\n");
 
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
@@ -943,8 +979,14 @@ void DCP_FW_NAME(iomfb_poweron)(struct apple_dcp *dcp)
 	/* increase refcount to ensure the receiver has a reference */
 	kref_get(&cookie->refcount);
 
-	dcp_set_display_device(dcp, false, &handle, dcp_on_set_power_state,
-			       cookie);
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+	/* NULL also when the last block's reply never came */
+	req = dcp_prc_pending(dcp) ? dcp_prc_next(dcp) : NULL;
+	if (req)
+		dcp_set_block_dcp(dcp, false, req, dcp_on_prc_block, cookie);
+	else
+#endif
+		dcp_on_display_device(dcp, cookie);
 	ret = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(10000));
 
 	if (ret == 0) {
