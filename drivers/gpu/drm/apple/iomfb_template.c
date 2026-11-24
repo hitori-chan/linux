@@ -2066,6 +2066,9 @@ static void dcp_curves_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
 	if (i) {
 		loc = (i - 1) / DCP_MAX_PLANES;
 		l = (i - 1) % DCP_MAX_PLANES;
+		dev_info(dcp->dev, "[tr] icc row %u layer %u key %#x (was %#x) yuv_csc %u bt1886 %d: %#x\n",
+			 loc, l, dcp->icc.want[loc][l], dcp->icc.sent[loc][l],
+			 yuv_csc, yuv_bt1886, *(u32 *)out);
 		if (*(u32 *)out) {
 			dev_warn(dcp->dev, "layer %u: %s %u %#x refused: %#x\n",
 				 l, loc == DCP_ICC_MATRIX ? "matrix" : "curve",
