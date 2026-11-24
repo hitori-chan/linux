@@ -24,8 +24,9 @@
  *
  * The zone has two constraints on the one 100 ms window: long_term, the
  * user's, and low_power, which the platform profile sets in Low Power mode.
- * The limit is the smaller. The loop runs only while one is under the
- * maximum, and does not wake a cluster that idles.
+ * The limit is the smaller. The loop samples every 12 ms, as macOS's (the
+ * ADT's thermal-interval-ms), only while one is under the maximum, and does
+ * not wake a cluster that idles.
  */
 
 #include <linux/cleanup.h>
@@ -49,8 +50,8 @@
 #include <linux/soc/apple/package.h>
 #include <linux/workqueue.h>
 
-#define APKG_PERIOD_MS	100
-#define APKG_WINDOW_US	(APKG_PERIOD_MS * 1000)
+/* the limit's horizon, which macOS's names call 100 ms */
+#define APKG_WINDOW_US	100000
 #define APKG_MAX_MW	152000		/* pkg-lowpeak-max-power, 16.16 */
 #define APKG_MIN_MW	5000
 /* a cluster idle at two samples running is read at least this often */
@@ -85,6 +86,20 @@ MODULE_PARM_DESC(cpu_split, "The CPU's share of the level, in percent (macOS: 45
 static unsigned int gpu_split = 45;
 module_param(gpu_split, uint, 0644);
 MODULE_PARM_DESC(gpu_split, "The GPU's share of the level, in percent (macOS: 45)");
+/*
+ * The sample period: the ADT's thermal-interval-ms, 12 ms here, which the
+ * gains (per 10 ms) and the input filters (60 and 15 ms) fit; taken as
+ * samplePowerAndThermals's period (inferred). The law scales by the time
+ * between samples, but at 100 ms the CPU leg's loop gain passes 1.
+ */
+static unsigned int period_ms = 12;
+module_param(period_ms, uint, 0644);
+MODULE_PARM_DESC(period_ms, "The sample period in ms, 4 to 1000 (macOS: 12)");
+
+static unsigned long apkg_period(void)
+{
+	return msecs_to_jiffies(clamp(READ_ONCE(period_ms), 4U, 1000U));
+}
 
 struct apple_package_actor {
 	struct list_head node;
@@ -354,7 +369,7 @@ static void apkg_work_fn(struct work_struct *work)
 	apkg.at = now;
 	apkg_sample(now, dt_us);
 	apkg_control(min(dt_us, (s64)USEC_PER_SEC));
-	queue_delayed_work(system_unbound_wq, &apkg.work, msecs_to_jiffies(APKG_PERIOD_MS));
+	queue_delayed_work(system_unbound_wq, &apkg.work, apkg_period());
 }
 
 /* Starts or stops the loop as the limits, the switch and the actors ask; under the lock */
@@ -378,7 +393,7 @@ static void apkg_update(void)
 	}
 	apkg.fresh = true;
 	apkg.at = now;
-	queue_delayed_work(system_unbound_wq, &apkg.work, msecs_to_jiffies(APKG_PERIOD_MS));
+	queue_delayed_work(system_unbound_wq, &apkg.work, apkg_period());
 }
 
 static struct apple_package_actor *apkg_add(const struct apple_package_actor_ops *ops, void *data)
