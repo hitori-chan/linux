@@ -113,6 +113,9 @@ struct apple_dcp_hw_data {
 };
 
 /* TODO: move IOMFB members to its own struct */
+struct drm_gem_dma_object;
+struct dcp_prc;
+
 struct apple_dcp {
 	struct device *dev;
 	struct platform_device *piodma;
@@ -228,6 +231,10 @@ struct apple_dcp {
 	struct list_head swapped_out_fbs;
 
 	struct dcp_brightness brightness;
+
+	/* the internal panel's PRC calibration, sent at power-on (adcl.c) */
+	struct dcp_prc *prc;
+
 	/* Workqueue for updating the initial brightness */
 	struct work_struct bl_register_wq;
 	struct mutex bl_register_mutex;
@@ -281,6 +288,12 @@ int dcp_backlight_register(struct apple_dcp *dcp);
 int dcp_backlight_update(struct apple_dcp *dcp);
 bool dcp_has_panel(struct apple_dcp *dcp);
 int dcp_keep_awake(struct apple_dcp *dcp, bool hold);
+
+struct dcp_set_block_dcp_req;
+bool dcp_prc_pending(struct apple_dcp *dcp);
+struct dcp_set_block_dcp_req *dcp_prc_next(struct apple_dcp *dcp);
+void dcp_prc_abort(struct apple_dcp *dcp, u32 status);
+void dcp_prc_free(struct apple_dcp *dcp);
 
 #define DCP_AUDIO_MAX_CHANS 15
 
