@@ -14,7 +14,7 @@
  * its firmware as the PPM target (gPPMSetBudgetFunctionKey,
  * AGXArmFirmware::setPPMControllerTarget), which the firmware holds by a loop
  * of its own. The gains and filters are the ADT's pkg-lowpeak-limiter-* and
- * cpu-avg-limiter-*, 8.24 fixed point per W, the integral gains per 10 ms.
+ * cpu-lowpeak-limiter-*, 8.24 fixed point per W, the integral gains per 10 ms.
  *
  * The measure here is the CPU clusters' energy accumulators, which CLPC's
  * sampleACC reads too, and the GPU firmware's energy counter. CLPC also adds
@@ -62,10 +62,14 @@
 #define PKG_KP		100663
 #define PKG_KI		23488
 #define PKG_TC_US	60000
-/* cpu-avg-limiter-kp, -ki, -input-tc */
-#define CPU_KP		201327
-#define CPU_KI		46976
-#define CPU_TC_US	30000
+/*
+ * cpu-lowpeak-limiter-kp, -ki, -input-tc: CPULimiter's second PI, which the
+ * 100 ms share feeds as the package's 100 ms loop takes the lowpeak tunables
+ * (inferred: the target's writer is not traced; cpu-avg-limiter-* is the other)
+ */
+#define CPU_KP		16442
+#define CPU_KI		81369
+#define CPU_TC_US	15000
 
 enum { APKG_LONG_TERM, APKG_LOW_POWER, APKG_NR_CONSTRAINTS };
 
