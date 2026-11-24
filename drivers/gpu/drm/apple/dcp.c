@@ -73,6 +73,14 @@ unsigned int idle_cache_ms;
 module_param(idle_cache_ms, uint, 0644);
 MODULE_PARM_DESC(idle_cache_ms, "Hand the internal panel's DCP an idle-cache (replay) buffer after this many ms without a swap (default 0: off)");
 
+unsigned int yuv_csc;
+module_param(yuv_csc, uint, 0644);
+MODULE_PARM_DESC(yuv_csc, "The internal panel's YUV layers' colour from the host, as macOS sends every layer's: 0 the DCP's own from the surface's tags, 1 a host decode curve (sRGB's, or BT.1886's with yuv_bt1886), 2 the curve and the matrix from the layer's primaries to XYZ D50 (default 0; a layer that got a curve or a matrix gets one for every surface after it until the DCP restarts)");
+
+bool yuv_bt1886;
+module_param(yuv_bt1886, bool, 0644);
+MODULE_PARM_DESC(yuv_bt1886, "Decode the internal panel's YUV layers with BT.1886's 2.4 power, as a compositor that renders bt1886-tagged video as BT.1886 does, instead of sRGB's curve (default off)");
+
 bool panel_srgb;
 module_param(panel_srgb, bool, 0644);
 MODULE_PARM_DESC(panel_srgb, "Show RGB surfaces on the internal panel as sRGB, which DCP converts to the panel's gamut (default: the panel's native gamut)");
