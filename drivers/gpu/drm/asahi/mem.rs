@@ -33,6 +33,9 @@ pub(crate) fn tlbi_all() {
 /// GPU is an outer-shareable observer, as the `os` TLBIs here say, so `oshst`.
 #[inline(always)]
 fn tlbi_pre() {
+    if crate::regs::tr::REGS_OFF.load(core::sync::atomic::Ordering::Relaxed) {
+        crate::regs::tr::inc(&crate::regs::tr::TLBI);
+    }
     // SAFETY: a barrier.
     unsafe { asm!("dsb oshst", options(nostack, preserves_flags)) };
 }

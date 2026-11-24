@@ -81,6 +81,13 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     _sleep_mode: Pin<KBox<debugfs::File<SleepKnob>>>,
     /// The GPU, for the system sleep callbacks.
     gpu: Arc<dyn gpu::GpuManager>,
+    /// [tr] debugfs `asahi/tr_sleep_rvbar` (`TR_RVBAR`).
+    _tr_rvbar: Pin<KBox<debugfs::File<()>>>,
+    /// [tr] debugfs `asahi/tr_asc_state`: the ASC's words, RVBAR included,
+    /// read once at each read of the file.
+    _tr_asc: Pin<KBox<debugfs::File<()>>>,
+    /// [tr] debugfs `asahi/tr_rings`: each command ring's home and words.
+    _tr_rings: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
     _debugfs: debugfs::Dir,
     /// The GPU as a thermal cooling device, when it could register.
     _cooling: Option<crate::cooling::Cooling>,
@@ -138,6 +145,10 @@ impl kernel::irq::ThreadedHandler for G15Irq {
         kernel::irq::IrqReturn::Handled
     }
 }
+
+/// [tr] debugfs `asahi/tr_sleep_rvbar`: the sleep's trace reads the gfx-asc's
+/// RVBAR and its idle word (+0x8000, macOS's `_isIdle`) too.
+static TR_RVBAR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// debugfs `asahi/g15_sleep_mode`'s data: mode 1 takes the device off the
 /// wakeup path, so genpd powers its domains off at system sleep, the power
@@ -587,6 +598,49 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let tr_rvbar = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"tr_sleep_rvbar",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    writeln!(f, "{}", u32::from(TR_RVBAR.load(core::sync::atomic::Ordering::Relaxed)))
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 4];
+                    let n = r.len().min(buf.len());
+                    r.read_slice(&mut buf[..n])?;
+                    let on = match core::str::from_utf8(&buf[..n]).map_err(|_| EINVAL)?.trim() {
+                        "0" => false,
+                        "1" => true,
+                        _ => return Err(EINVAL),
+                    };
+                    TR_RVBAR.store(on, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
+        let tr_asc = KBox::pin_init(
+            debugfs.read_callback_file(c"tr_asc_state", Ok::<_, Error>(()), &|(): &(), f| {
+                let (ctl, st, idle, rvbar) = regs::Resources::tr_asc_state(true);
+                writeln!(
+                    f,
+                    "CPU_CONTROL {ctl:#x} CPU_STATUS {st:#x} IDLE {idle:#x} RVBAR {rvbar:#x}"
+                )
+            }),
+            GFP_KERNEL,
+        )?;
+
+        let tr_rings = KBox::pin_init(
+            debugfs.read_callback_file(
+                c"tr_rings",
+                Ok::<_, Error>(gpu.clone()),
+                &|gpu: &Arc<dyn gpu::GpuManager>, f| gpu.tr_rings_show(f),
+            ),
+            GFP_KERNEL,
+        )?;
+
         let cooling = match crate::cooling::Cooling::new(pdev.as_ref().as_raw(), gpu.clone()) {
             Ok(c) => Some(c),
             Err(e) => {
@@ -610,6 +664,9 @@ impl platform::Driver for AsahiPlatformDriver {
             _poll_slow: poll_slow,
             _sleep_mode: sleep_mode_file,
             gpu: sleep_gpu,
+            _tr_rvbar: tr_rvbar,
+            _tr_asc: tr_asc,
+            _tr_rings: tr_rings,
             _cooling: cooling,
             _debugfs: debugfs,
             _device: reg.device().into(),
@@ -648,9 +705,22 @@ impl platform::Driver for AsahiPlatformDriver {
             );
             return Ok(());
         }
+        let tr = |when: &str| {
+            let extra = TR_RVBAR.load(core::sync::atomic::Ordering::Relaxed);
+            let (ctl, st, idle, rvbar) = regs::Resources::tr_asc_state(extra);
+            dev_info!(
+                dev.as_ref(),
+                "[tr] sleep {when}: CPU_CONTROL {ctl:#x} CPU_STATUS {st:#x} IDLE {idle:#x} RVBAR {rvbar:#x}\n"
+            );
+        };
+        tr("entry");
         // AppleA7IOP::stopCPU polls 10 ms for the idle.
-        this.gpu
-            .sleep_enter(&|| regs::Resources::stop_cpu(dev, 50))
+        this.gpu.sleep_enter(&|| {
+            tr("acked, rx stopped");
+            let r = regs::Resources::stop_cpu(dev, 50);
+            tr("stopped");
+            r
+        })
     }
 
     /// Starts the firmware again if `suspend` put it to sleep.
@@ -658,6 +728,19 @@ impl platform::Driver for AsahiPlatformDriver {
         dev: &'bound platform::Device<Core<'_>>,
         this: Pin<&Self::Data<'bound>>,
     ) -> Result {
-        this.gpu.sleep_wake(&|| regs::Resources::start_cpu(dev))
+        let tr = |when: &str| {
+            let extra = TR_RVBAR.load(core::sync::atomic::Ordering::Relaxed);
+            let (ctl, st, idle, rvbar) = regs::Resources::tr_asc_state(extra);
+            dev_info!(
+                dev.as_ref(),
+                "[tr] wake {when}: CPU_CONTROL {ctl:#x} CPU_STATUS {st:#x} IDLE {idle:#x} RVBAR {rvbar:#x}\n"
+            );
+        };
+        this.gpu.sleep_wake(&|| {
+            tr("before RUN");
+            let r = regs::Resources::start_cpu(dev);
+            tr("after RUN");
+            r
+        })
     }
 }

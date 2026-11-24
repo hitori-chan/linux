@@ -99,6 +99,7 @@ impl GpuManager::ver {
                 }
                 self.g15.running.fetch_sub(1, Ordering::Release);
             }
+            crate::regs::tr::inc(&crate::regs::tr::GATE);
             let mut g = self.g15.sleep_lock.lock();
             while self.g15.asleep.load(Ordering::Acquire) {
                 // Called from the scheduler's workers, which take no signals.
@@ -136,6 +137,39 @@ impl GpuManager::ver {
     fn g15_scratch_back(&self, write: bool) -> usize {
         let _scan = self.g15.ring_stall.lock();
         self.g15.scratch.back(write)
+    }
+
+    /// [tr] Each command ring's home (the scratch or the RAM ring area, or
+    /// the scratch's DRAM copy during a sleep) and its write, read and CFI
+    /// words: debugfs `asahi/tr_rings`, one line a ring.
+    pub(crate) fn g15_tr_rings_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        for k in 0..fw::g15::RINGS {
+            let home = match self.g15.scratch.ring(k) {
+                None => "ram",
+                Some(p) if self.g15.scratch.sram_and_copy().is_some_and(|(s, _)| s == p) => "scratch",
+                Some(_) => "copy",
+            };
+            let base = self.g15_ring_base(k);
+            let wp = base.wrapping_add(k * fw::g15::RING_STRIDE);
+            let rp = base.wrapping_add(fw::g15::RING_REGION2_OFF + 16 * k);
+            self.g15_ring_clean(k, wp.cast_const(), 4);
+            self.g15_ring_clean(k, rp.cast_const(), 16);
+            // SAFETY: in-bounds u32 reads of the 128 KiB ring region.
+            let (w, r, c) = unsafe {
+                (
+                    (wp as *const u32).read_volatile(),
+                    (rp as *const u32).read_volatile(),
+                    (rp.wrapping_add(8) as *const u32).read_volatile(),
+                )
+            };
+            writeln!(
+                f,
+                "ring {k} row {} class {} {home} write {w} read {r} cfi {c}",
+                k % fw::g15::ROWS,
+                ["ta", "3d", "cl"][k / fw::g15::ROWS]
+            )?;
+        }
+        Ok(())
     }
 
     // Nothing left for the firmware: no run in progress, no job pending or
@@ -180,6 +214,7 @@ impl GpuManager::ver {
             }
             return Ok(());
         }
+        crate::regs::tr::take();
         self.g15.asleep.store(true, Ordering::Relaxed);
         fence(Ordering::SeqCst);
 
@@ -189,6 +224,7 @@ impl GpuManager::ver {
         // first idle, or past the sleep with their doorbell refused.
         let start = Instant::<Monotonic>::now();
         let mut quiet = false;
+        let mut quiet_ms = 0;
         loop {
             if self.g15_sleep_idle() {
                 if quiet {
@@ -199,6 +235,7 @@ impl GpuManager::ver {
                 let _next = self.g15.ctl_next.lock();
                 self.g15.ctl_quiet.store(true, Ordering::Relaxed);
                 quiet = true;
+                quiet_ms = start.elapsed().as_millis();
                 continue;
             }
             if self.is_crashed() || start.elapsed().as_millis() >= IDLE_WAIT_MS {
@@ -213,11 +250,24 @@ impl GpuManager::ver {
             fsleep(Delta::from_millis(5));
         }
 
+        let idle_ms = start.elapsed().as_millis();
+        // The host's teardown still to come: pools of gone queues (each
+        // holds its address space until its reap), dead channels, releases.
+        let (_, _, gone, _) = self.g15_uma_held();
+        let dead = self.g15.dead_chans.lock().len();
+        let releasing = self.g15.releasing.lock().len();
+
         // The scratch's rings to DRAM before the firmware's sleep, as macOS's
         // power hook copies them before the IOP's: nothing writes them from
         // here on (the run gate holds the submits, the rings are consumed),
         // and the host reads the copy until the wake.
+        let t_save = Instant::<Monotonic>::now();
         let saved = self.g15_scratch_save();
+        dev_info!(
+            dev,
+            "[tr] G15 sleep: {saved} scratch ring words copied to DRAM in {} us\n",
+            t_save.elapsed().as_micros_ceil()
+        );
 
         // Sent under the lock, its ack looked for without it: RTKit handles
         // the ack in order with the endpoints' messages, whose handler may
@@ -263,6 +313,12 @@ impl GpuManager::ver {
             }
         }
 
+        dev_info!(
+            dev,
+            "[tr] G15 sleep: idle after {quiet_ms} ms, quiet and idle after {idle_ms} ms, 0x201 acked after {} ms; to come: gone pools {gone}, dead channels {dead}, releases {releasing}\n",
+            start.elapsed().as_millis()
+        );
+        let t_rx = Instant::<Monotonic>::now();
         // The mailbox off and the messages already received handled, as
         // `stopCPU` turns the outbox and the mailbox interrupts off first.
         // Not under the RTKit lock: the handlers run on the queue this waits
@@ -275,6 +331,11 @@ impl GpuManager::ver {
             // only with the manager, which `self` borrows; no lock is held.
             unsafe { rx.stop() };
         }
+        dev_info!(
+            dev,
+            "[tr] G15 sleep: rx stopped without the RTKit lock in {} ms\n",
+            t_rx.elapsed().as_millis()
+        );
         let (status, idle) = match stop_cpu() {
             Ok(r) => r,
             Err(e) => {
@@ -342,12 +403,29 @@ impl GpuManager::ver {
         if let Some(guard) = self.dev.registration_guard() {
             guard.registration_data_with(|d| {
                 Self::g15_setup_mmu(&self.dev, &d.resources, &self.uat);
-                d.resources.g15_regs_on();
+                let ttba = d.resources.g15_regs_on();
+                let [n, fault, tlbi, ctl, rel, gate] = crate::regs::tr::take();
+                dev_info!(
+                    dev,
+                    "[tr] G15 wake: TTBA invalidations deferred {n} (contexts {ttba:#x}, replayed), fault reads refused {fault}, UAT TLBIs while closed {tlbi}; held: device-control sends {ctl}, release passes {rel}, runs at the gate {gate}\n"
+                );
             });
         }
         // The scratch's rings back before the core runs: its resume reads
         // them and writes its own read and CFI words back from DRAM.
+        if let Some((n, d, nz, z, first)) = self.g15.scratch.tr_cmp(false) {
+            dev_info!(
+                dev,
+                "[tr] G15 wake: the scratch after the power cycle: {d} of {n} ring words differ from the sleep's copy ({nz} non-zero in the copy, {z} zero now; first {first:x?})\n"
+            );
+        }
+        let t_back = Instant::<Monotonic>::now();
         let restored = self.g15_scratch_back(true);
+        dev_info!(
+            dev,
+            "[tr] G15 wake: {restored} scratch ring words written back in {} us\n",
+            t_back.elapsed().as_micros_ceil()
+        );
 
         let t0 = Instant::<Monotonic>::now();
         let r = (|| -> Result<bool> {
@@ -397,6 +475,14 @@ impl GpuManager::ver {
 
         self.g15.fw_asleep.store(false, Ordering::Release);
         let ms = t0.elapsed().as_millis();
+        if r.is_ok() {
+            if let Some((n, d, _, _, first)) = self.g15.scratch.tr_cmp(true) {
+                dev_info!(
+                    dev,
+                    "[tr] G15 awake: the rings' read and CFI words: {d} of {n} differ from the sleep's copy (first {first:x?})\n"
+                );
+            }
+        }
         match &r {
             Ok(hello) => dev_info!(
                 dev,

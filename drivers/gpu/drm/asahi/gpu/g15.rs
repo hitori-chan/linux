@@ -413,6 +413,38 @@ impl G15Scratch {
     }
 }
 
+/// [tr] `G15Scratch::tr_cmp`'s counts: the words compared, those that differ,
+/// those non-zero in the copy, those zero in the SRAM, and the first
+/// difference (offset, copy, SRAM).
+type TrCmp = (usize, usize, usize, usize, Option<(usize, u64, u64)>);
+
+impl G15Scratch {
+    /// [tr] The SRAM's words against the copy's over the rings' spans (with
+    /// `region2`, their read and CFI words alone), as `TrCmp`. None with no
+    /// ring here.
+    pub(super) fn tr_cmp(&self, region2: bool) -> Option<TrCmp> {
+        let (sram, copy) = self.sram_and_copy()?;
+        let (mut n, mut d, mut nz, mut z, mut first) = (0, 0, 0, 0, None);
+        for (off, len) in Self::spans(self.rows.load(Ordering::Relaxed)) {
+            if region2 && off < fw::g15::RING_REGION2_OFF {
+                continue;
+            }
+            for i in (off..off + len).step_by(8) {
+                // SAFETY: as in `save`.
+                let (c, v) = unsafe { (copy.add(i / 8).read_volatile(), sram.add(i).cast::<u64>().read_volatile()) };
+                n += 1;
+                nz += usize::from(c != 0);
+                z += usize::from(v == 0);
+                if c != v {
+                    d += 1;
+                    first.get_or_insert((i, c, v));
+                }
+            }
+        }
+        Some((n, d, nz, z, first))
+    }
+}
+
 impl Drop for G15Scratch {
     fn drop(&mut self) {
         let p = *self.sram.get_mut();

@@ -771,6 +771,9 @@ impl GpuManager::ver {
         // ring together or not at all.
         let mut rel = self.g15.releasing.lock();
         let quiet = self.g15.ctl_quiet.load(Ordering::Relaxed);
+        if quiet && rel.iter().any(|(_, e)| e.is_none()) {
+            crate::regs::tr::inc(&crate::regs::tr::REL);
+        }
         let mut i = 0;
         while i < rel.len() {
             let (d, end) = &mut rel[i];
@@ -1240,6 +1243,7 @@ impl GpuManager::ver {
             .cast_const();
         let mut next = self.g15.ctl_next.lock();
         if self.g15.ctl_quiet.load(Ordering::Relaxed) {
+            crate::regs::tr::inc(&crate::regs::tr::CTL);
             return Err(EBUSY);
         }
         crate::mem::dc_civac(rp, 4);

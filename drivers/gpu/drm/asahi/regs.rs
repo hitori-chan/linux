@@ -172,6 +172,29 @@ struct G15LiveId {
     cs_mask: u32,
 }
 
+/// [tr] What the registers' gate and the sleep held, counted from the
+/// sleep's entry to the wake's line: the TTBA
+/// invalidations deferred, the fault reads refused, the UAT TLBIs issued,
+/// the device-control sends and release passes held, the runs held at the
+/// gate.
+pub(crate) mod tr {
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    pub(crate) static REGS_OFF: AtomicBool = AtomicBool::new(false);
+    pub(crate) static TTBA: AtomicU32 = AtomicU32::new(0);
+    pub(crate) static FAULT: AtomicU32 = AtomicU32::new(0);
+    pub(crate) static TLBI: AtomicU32 = AtomicU32::new(0);
+    pub(crate) static CTL: AtomicU32 = AtomicU32::new(0);
+    pub(crate) static REL: AtomicU32 = AtomicU32::new(0);
+    pub(crate) static GATE: AtomicU32 = AtomicU32::new(0);
+    pub(crate) fn inc(c: &AtomicU32) {
+        c.fetch_add(1, Ordering::Relaxed);
+    }
+    /// The counts, each set back to 0.
+    pub(crate) fn take() -> [u32; 6] {
+        [&TTBA, &FAULT, &TLBI, &CTL, &REL, &GATE].map(|c| c.swap(0, Ordering::Relaxed))
+    }
+}
+
 /// G15: the registers' gate across a system sleep (`Resources::g15_regs_off`).
 #[derive(Default)]
 struct G15RegsGate {
@@ -221,6 +244,7 @@ impl Resources<'_> {
     /// write-locks, `accel+0x12070`).
     pub(crate) fn g15_regs_off(&self) {
         self.g15_gate.lock().off = true;
+        tr::REGS_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// G15: opens the registers at the wake, with the domain on again and
@@ -235,6 +259,7 @@ impl Resources<'_> {
             }
         }
         g.off = false;
+        tr::REGS_OFF.store(false, core::sync::atomic::Ordering::Relaxed);
         ttba
     }
 
@@ -256,6 +281,11 @@ impl Resources<'_> {
         let mut g = self.g15_gate.lock();
         if g.off {
             g.ttba |= 1 << ctx;
+            tr::inc(&tr::TTBA);
+            dev_info!(
+                self.dev.as_ref(),
+                "[tr] G15: the TTBA invalidation of context {ctx} waits for the wake\n"
+            );
             return;
         }
         self.sgx.as_view().write32(ctx << 8, G15_TTBA_INVAL);
@@ -342,6 +372,48 @@ impl Resources<'_> {
         let ctl = r.read32(0x44);
         r.write32(ctl & !BIT5, 0x44);
         Ok((status, status & CPU_STATUS_IDLE != 0))
+    }
+
+    /// [tr] The gfx-asc's CPU_CONTROL and CPU_STATUS and, with `extra`
+    /// (debugfs `asahi/tr_sleep_rvbar`, or the `asahi/tr_asc_state` read),
+    /// the word macOS's idle check reads (+0x8000, bits 1:0:
+    /// `AppleASCWrapV6::_isIdle` `0xfffffe0008c0e2c0`; the S2R program polls
+    /// its bit 1) and its RVBAR (the wrapper's `reg[1]` + 0, CPU
+    /// `0x4_0a05_0000`, bit 0 the lock: `_isIORVBARLocked`
+    /// `0xfffffe0008c0e0b0`; the S2R program writes `0x7600_0001`), for the
+    /// sleep's trace: whether the restart finds them as iBoot left them, the
+    /// domain's power cycle in between. Read only with GFX powered; never
+    /// written. Each page mapped for the read and unmapped (`u32::MAX` /
+    /// `u64::MAX` if it cannot be).
+    pub(crate) fn tr_asc_state(extra: bool) -> (u32, u32, u32, u64) {
+        // SAFETY: device mappings of the gfx-asc's own pages, as the S2R
+        // program and macOS's wrapper access them, read once and unmapped.
+        unsafe {
+            let rd32 = |pa: u64, off: usize| -> u32 {
+                let p = kernel::bindings::ioremap_np(pa, 0x4000);
+                if p.is_null() {
+                    return u32::MAX;
+                }
+                let v = kernel::bindings::readl(p.cast_const().byte_add(off));
+                kernel::bindings::iounmap(p);
+                v
+            };
+            let ctl = rd32(0x4_0a40_0000, 0x44);
+            let st = rd32(0x4_0a40_0000, 0x48);
+            if !extra {
+                return (ctl, st, 0, 0);
+            }
+            let idle = rd32(0x4_0a40_8000, 0);
+            let p = kernel::bindings::ioremap_np(0x4_0a05_0000, 0x4000);
+            let rvbar = if p.is_null() {
+                u64::MAX
+            } else {
+                let v = kernel::bindings::readq(p.cast_const());
+                kernel::bindings::iounmap(p);
+                v
+            };
+            (ctl, st, idle, rvbar)
+        }
     }
 
     /// The G15 ID from the DT, where it has one (t6034): `apple,id-version`
@@ -589,6 +661,7 @@ impl Resources<'_> {
         let (fault_info, fault_addr) = {
             let gate = self.g15_gate.lock();
             if gate.off {
+                tr::inc(&tr::FAULT);
                 return None;
             }
             let fault_info = if g14x {

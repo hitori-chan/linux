@@ -424,6 +424,9 @@ pub(crate) trait GpuManager: Send + Sync {
     fn jobs_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
     /// Prints the hardware counters' session (debugfs `asahi/perfctr`).
     fn perfctr_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
+    /// [tr] Prints each command ring's home and words (debugfs
+    /// `asahi/tr_rings`).
+    fn tr_rings_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
     /// Starts or stops the hardware counters' session: `start [period=N]
     /// [src=SRC] COUNTER...` or `stop` (debugfs `asahi/perfctr`).
     fn perfctr_cmd(&self, cmd: &str) -> Result;
@@ -2097,6 +2100,10 @@ impl GpuManager for GpuManager::ver {
 
     fn perfctr_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         self.g15_perfctr_show(f)
+    }
+
+    fn tr_rings_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        self.g15_tr_rings_show(f)
     }
 
     fn perfctr_cmd(&self, cmd: &str) -> Result {
