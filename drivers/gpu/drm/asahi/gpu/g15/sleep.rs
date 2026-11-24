@@ -86,6 +86,7 @@ impl GpuManager::ver {
                 }
                 self.g15.running.fetch_sub(1, Ordering::Release);
             }
+            crate::regs::tr::inc(&crate::regs::tr::GATE);
             let mut g = self.g15.sleep_lock.lock();
             while self.g15.asleep.load(Ordering::Acquire) {
                 // Called from the scheduler's workers, which take no signals.
@@ -147,6 +148,7 @@ impl GpuManager::ver {
             }
             return Ok(());
         }
+        crate::regs::tr::take();
         self.g15.asleep.store(true, Ordering::Relaxed);
         fence(Ordering::SeqCst);
 
@@ -156,6 +158,7 @@ impl GpuManager::ver {
         // first idle, or past the sleep with their doorbell refused.
         let start = Instant::<Monotonic>::now();
         let mut quiet = false;
+        let mut quiet_ms = 0;
         loop {
             if self.g15_sleep_idle() {
                 if quiet {
@@ -166,6 +169,7 @@ impl GpuManager::ver {
                 let _next = self.g15.ctl_next.lock();
                 self.g15.ctl_quiet.store(true, Ordering::Relaxed);
                 quiet = true;
+                quiet_ms = start.elapsed().as_millis();
                 continue;
             }
             if self.is_crashed() || start.elapsed().as_millis() >= IDLE_WAIT_MS {
@@ -180,6 +184,12 @@ impl GpuManager::ver {
             fsleep(Delta::from_millis(5));
         }
 
+        let idle_ms = start.elapsed().as_millis();
+        // The host's teardown still to come: pools of gone queues (each
+        // holds its address space until its reap), dead channels, releases.
+        let (_, _, gone, _) = self.g15_uma_held();
+        let dead = self.g15.dead_chans.lock().len();
+        let releasing = self.g15.releasing.lock().len();
         // Sent under the lock, its ack looked for without it: RTKit handles
         // the ack in order with the endpoints' messages, whose handler may
         // wait for that lock.
@@ -221,6 +231,12 @@ impl GpuManager::ver {
             }
         }
 
+        dev_info!(
+            dev,
+            "[tr] G15 sleep: idle after {quiet_ms} ms, quiet and idle after {idle_ms} ms, 0x201 acked after {} ms; to come: gone pools {gone}, dead channels {dead}, releases {releasing}\n",
+            start.elapsed().as_millis()
+        );
+        let t_rx = Instant::<Monotonic>::now();
         // The mailbox off and the messages already received handled, as
         // `stopCPU` turns the outbox and the mailbox interrupts off first.
         // Not under the RTKit lock: the handlers run on the queue this waits
@@ -233,6 +249,11 @@ impl GpuManager::ver {
             // only with the manager, which `self` borrows; no lock is held.
             unsafe { rx.stop() };
         }
+        dev_info!(
+            dev,
+            "[tr] G15 sleep: rx stopped without the RTKit lock in {} ms\n",
+            t_rx.elapsed().as_millis()
+        );
         let (status, idle) = match stop_cpu() {
             Ok(r) => r,
             Err(e) => {
@@ -296,7 +317,12 @@ impl GpuManager::ver {
         if let Some(guard) = self.dev.registration_guard() {
             guard.registration_data_with(|d| {
                 Self::g15_setup_mmu(&self.dev, &d.resources, &self.uat);
-                d.resources.g15_regs_on();
+                let ttba = d.resources.g15_regs_on();
+                let [n, fault, tlbi, ctl, rel, gate] = crate::regs::tr::take();
+                dev_info!(
+                    dev,
+                    "[tr] G15 wake: TTBA invalidations deferred {n} (contexts {ttba:#x}, replayed), fault reads refused {fault}, UAT TLBIs while closed {tlbi}; held: device-control sends {ctl}, release passes {rel}, runs at the gate {gate}\n"
+                );
             });
         }
 

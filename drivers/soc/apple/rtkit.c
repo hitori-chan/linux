@@ -738,6 +738,10 @@ static void apple_rtkit_rx_work(struct work_struct *work)
 		 * endpoints' first message, on this ordered queue: past it, a
 		 * request is a new one, or a crash's.
 		 */
+		if (rtk->warm_restart)
+			dev_info(rtk->dev,
+				 "[tr] RTKit: the first endpoint message after the restart: ep 0x%02x msg 0x%llx\n",
+				 rtk_work->ep, rtk_work->msg);
 		rtk->warm_restart = false;
 		if (rtk->ops->recv_message)
 			rtk->ops->recv_message(rtk->cookie, rtk_work->ep,
