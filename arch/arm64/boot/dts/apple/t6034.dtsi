@@ -230,4 +230,6 @@
 &smc {
 	/* macOS's Low Power Mode ceiling: ADT /arm-io/pmgr/clpc cpu-low-power-frequency-max, 2616 MHz */
 	apple,low-power-cpu-frequency-max = <2616000>;
+	/* and its package limit: ADT /arm-io/pmgr/clpc pkg-lpm-power-target, 23 W */
+	apple,low-power-package-power-max = <23000000>;
 };
