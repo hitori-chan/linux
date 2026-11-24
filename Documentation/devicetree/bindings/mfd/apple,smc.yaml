@@ -49,6 +49,14 @@ properties:
       Power, which the SMC's low-power profile applies (the ADT's
       /arm-io/pmgr/clpc cpu-low-power-frequency-max, there in MHz).
 
+  apple,low-power-package-power-max:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      The package's power limit in uW in the power mode macOS calls Low
+      Power, which the SMC's low-power profile applies to the SoC's package
+      power limit (the ADT's /arm-io/pmgr/clpc pkg-lpm-power-target, there
+      in W as 8.24 fixed point).
+
   gpio:
     $ref: /schemas/gpio/apple,smc-gpio.yaml
 

@@ -8,6 +8,9 @@
  * One device a cluster: reg 0 the CPM's accumulators (+0, +8) and their enable (+0x80), reg 1 + N core N's (MPIDR
  * Aff0) accumulators (+0 the core, +8 its SRAM); apple,cpufreq the cluster's cpufreq node, whose CPUs it counts.
  * The words are read on one of the cluster's CPUs, so the cluster is powered while they are.
+ *
+ * Each cluster is also an actor of the package power limit (drivers/powercap/apple_package.c), which sums its
+ * energy, as macOS's CLPC sums these accumulators, and limits the cluster's policy.
  */
 
 #include <linux/bits.h>
@@ -19,6 +22,7 @@
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/smp.h>
+#include <linux/soc/apple/package.h>
 
 #define CPM_CORE	0x0
 #define CPM_SRAM	0x8
@@ -58,6 +62,28 @@ static void ace_enable_on_cluster(void *arg)
 
 	if ((w & CPM_ENABLE_BITS) != CPM_ENABLE_BITS)
 		writeq_relaxed(w | CPM_ENABLE_BITS, a->cpm + CPM_ENABLE);
+}
+
+/* The cluster's energy in uJ, for the package power limit */
+static int ace_pkg_energy_uj(void *data, u64 *uj)
+{
+	struct ace_read r = { .a = data };
+	int ret;
+
+	ret = smp_call_function_any(&r.a->cpus, ace_read_on_cluster, &r, 1);
+	if (ret)
+		return ret;
+	*uj = div_u64(r.sum, 1000000 / PJ_PER_COUNT);
+	return 0;
+}
+
+static const struct apple_package_actor_ops ace_pkg_ops = {
+	.energy_uj = ace_pkg_energy_uj,
+};
+
+static void ace_pkg_remove(void *actor)
+{
+	apple_package_remove(actor);
 }
 
 static umode_t ace_is_visible(const void *data, enum hwmon_sensor_types type, u32 attr, int channel)
@@ -108,7 +134,9 @@ static const struct hwmon_chip_info ace_chip = {
 static int ace_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct apple_package_actor *actor;
 	struct device_node *freq;
+	struct device *hwmon;
 	struct ace *a;
 	int cpu, ncores = 0;
 
@@ -155,7 +183,16 @@ static int ace_probe(struct platform_device *pdev)
 	if (smp_call_function_any(&a->cpus, ace_enable_on_cluster, a, 1))
 		return dev_err_probe(dev, -ENODEV, "no online CPU in the cluster\n");
 
-	return PTR_ERR_OR_ZERO(devm_hwmon_device_register_with_info(dev, "apple_cpu_energy", a, &ace_chip, NULL));
+	hwmon = devm_hwmon_device_register_with_info(dev, "apple_cpu_energy", a, &ace_chip, NULL);
+	if (IS_ERR(hwmon))
+		return PTR_ERR(hwmon);
+
+	actor = apple_package_add_cpu(&a->cpus, &ace_pkg_ops, a);
+	if (IS_ERR(actor)) {
+		dev_warn(dev, "not in the package power limit: %pe\n", actor);
+		return 0;
+	}
+	return actor ? devm_add_action_or_reset(dev, ace_pkg_remove, actor) : 0;
 }
 
 /* the enable may not survive the cluster's power-down in a sleep (not traced): set it again */

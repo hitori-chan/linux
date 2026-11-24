@@ -12,8 +12,12 @@
  * and the fans run faster for a cooler case. Low Power sets the SMC's package
  * budget (xLPM, 23 W on the M3 Max) but holds nothing by itself: on macOS CLPC
  * enforces it, capping each CPU cluster at the ADT's
- * cpu-low-power-frequency-max. Here that cap is a cpufreq maximum on every
- * policy, from the SMC node's apple,low-power-cpu-frequency-max.
+ * cpu-low-power-frequency-max, and holding the package's power under the
+ * ADT's pkg-lpm-power-target with its 100 ms package limiter. Here the cap is a
+ * cpufreq maximum on every policy, from the SMC node's
+ * apple,low-power-cpu-frequency-max, and the package's limit the low_power
+ * constraint of the apple-package powercap zone, from its
+ * apple,low-power-package-power-max.
  */
 
 #include <linux/bits.h>
@@ -27,6 +31,7 @@
 #include <linux/platform_profile.h>
 #include <linux/pm_qos.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/package.h>
 
 #define ZETM_SENSORS	29
 #define ZETM_LOW_POWER	0x12
@@ -50,6 +55,8 @@ struct macsmc_profile {
 	/* Low Power's CPU ceiling (kHz; 0: none), and its request per policy */
 	u32 lpm_khz;
 	struct freq_qos_request *qos;
+	/* Low Power's package limit (uW; 0: none) */
+	u32 lpm_uw;
 };
 
 /* Macs on which macOS offers High Power */
@@ -103,6 +110,13 @@ static void macsmc_profile_cap(struct macsmc_profile *mp, bool on)
 	}
 }
 
+/* Low Power's package limit, or none */
+static void macsmc_profile_pkg(struct macsmc_profile *mp, bool on)
+{
+	if (mp->lpm_uw)
+		apple_package_set_profile_limit(on ? mp->lpm_uw : 0);
+}
+
 static int macsmc_profile_choices(void *drvdata, unsigned long *choices)
 {
 	set_bit(PLATFORM_PROFILE_LOW_POWER, choices);
@@ -138,6 +152,7 @@ static int macsmc_profile_set(struct device *dev,
 		return ret;
 
 	macsmc_profile_cap(mp, profile == PLATFORM_PROFILE_LOW_POWER);
+	macsmc_profile_pkg(mp, profile == PLATFORM_PROFILE_LOW_POWER);
 	mp->profile = profile;
 	return 0;
 }
@@ -183,6 +198,10 @@ static int macsmc_profile_probe(struct platform_device *pdev)
 		if (!mp->qos)
 			return -ENOMEM;
 	}
+	if (dev->parent->of_node)
+		of_property_read_u32(dev->parent->of_node,
+				     "apple,low-power-package-power-max",
+				     &mp->lpm_uw);
 
 	/* A known start: Automatic, whatever the last system left */
 	mp->profile = PLATFORM_PROFILE_BALANCED;
@@ -204,6 +223,7 @@ static void macsmc_profile_shutdown(struct platform_device *pdev)
 	if (mp->profile != PLATFORM_PROFILE_BALANCED &&
 	    !macsmc_profile_send(mp, PLATFORM_PROFILE_BALANCED)) {
 		macsmc_profile_cap(mp, false);
+		macsmc_profile_pkg(mp, false);
 		mp->profile = PLATFORM_PROFILE_BALANCED;
 	}
 }
@@ -214,8 +234,10 @@ static void macsmc_profile_remove(struct platform_device *pdev)
 
 	guard(mutex)(&mp->lock);
 	macsmc_profile_cap(mp, false);
+	macsmc_profile_pkg(mp, false);
 	/* platform_profile (devm) outlives remove: a later set caps nothing */
 	mp->lpm_khz = 0;
+	mp->lpm_uw = 0;
 }
 
 static struct platform_driver macsmc_profile_driver = {

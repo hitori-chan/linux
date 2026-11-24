@@ -10,9 +10,14 @@
 //! The firmware's measure covers only part of what the GPU costs: the memory path, the fabric and
 //! the regulators are outside it. The governor weighs the GPU against the CPU, so it gets the
 //! cost: the system's power per watt of the firmware's measure across a target sweep.
+//!
+//! The GPU is also an actor of the package power limit (`drivers/powercap/apple_package.c`), which
+//! sums its energy and gives it a target of its own, by the firmware's measure, as macOS's CLPC
+//! hands the GPU its share of the package (`gPPMSetBudgetFunctionKey`). The firmware gets the
+//! smaller of the two targets.
 
 use crate::gpu;
-use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use kernel::{
     bindings,
     error::from_err_ptr,
@@ -36,6 +41,8 @@ struct Inner {
     /// State 0's power: no limit, the firmware's default target.
     max_mw: u32,
     state: AtomicUsize,
+    /// The package limit's target in mW, `u32::MAX` for none.
+    pkg_mw: AtomicU32,
     energy_nj: AtomicU64,
     at_ns: AtomicU64,
 }
@@ -46,6 +53,16 @@ impl Inner {
             0 => self.max_mw,
             s => TOP_MW - (s.min(MAX_STATE) as u32 - 1) * STEP_MW,
         }
+    }
+
+    /// Sends the firmware the smaller of the cooling state's target and the package limit's.
+    ///
+    /// Each writer stores its own value first, so the last to send reads both latest values; a
+    /// send that races another is corrected by the package limit's next period.
+    fn apply(&self) {
+        let state = self.state.load(Ordering::Relaxed);
+        let mw = self.state_mw(state).min(self.pkg_mw.load(Ordering::Relaxed));
+        self.gpu.ppm_target(mw);
     }
 
     /// The smallest state whose target fits `mw`.
@@ -114,7 +131,7 @@ unsafe extern "C" fn set_cur_state(
     // SAFETY: The thermal core passes its device.
     let i = unsafe { inner(cdev) };
     if i.state.swap(state, Ordering::Relaxed) != state {
-        i.gpu.ppm_target(i.state_mw(state));
+        i.apply();
     }
     0
 }
@@ -168,6 +185,35 @@ unsafe extern "C" fn power2state(
     0
 }
 
+/// # Safety
+///
+/// Called by the package limit with the `Inner` [`Cooling::new`] registered and a valid pointer.
+#[cfg(CONFIG_APPLE_PACKAGE_LIMIT)]
+unsafe extern "C" fn pkg_energy_uj(data: *mut core::ffi::c_void, uj: *mut u64) -> c_int {
+    // SAFETY: `data` is the `Inner` that outlives the actor.
+    let i = unsafe { &*(data as *const Inner) };
+    // SAFETY: The limit passes a valid pointer.
+    unsafe { *uj = i.gpu.energy_nj() / 1000 };
+    0
+}
+
+/// # Safety
+///
+/// Called by the package limit with the `Inner` [`Cooling::new`] registered.
+#[cfg(CONFIG_APPLE_PACKAGE_LIMIT)]
+unsafe extern "C" fn pkg_set_target_mw(data: *mut core::ffi::c_void, mw: u32) {
+    // SAFETY: `data` is the `Inner` that outlives the actor.
+    let i = unsafe { &*(data as *const Inner) };
+    i.pkg_mw.store(mw, Ordering::Relaxed);
+    i.apply();
+}
+
+#[cfg(CONFIG_APPLE_PACKAGE_LIMIT)]
+static PKG_OPS: bindings::apple_package_actor_ops = bindings::apple_package_actor_ops {
+    energy_uj: Some(pkg_energy_uj),
+    set_target_mw: Some(pkg_set_target_mw),
+};
+
 static OPS: bindings::thermal_cooling_device_ops = bindings::thermal_cooling_device_ops {
     get_max_state: Some(get_max_state),
     get_cur_state: Some(get_cur_state),
@@ -180,6 +226,9 @@ static OPS: bindings::thermal_cooling_device_ops = bindings::thermal_cooling_dev
 /// The registered cooling device, for the driver's life.
 pub(crate) struct Cooling {
     cdev: *mut bindings::thermal_cooling_device,
+    /// The package limit's actor, or null.
+    #[cfg(CONFIG_APPLE_PACKAGE_LIMIT)]
+    pkg: *mut bindings::apple_package_actor,
     _inner: KBox<Inner>,
 }
 
@@ -200,6 +249,7 @@ impl Cooling {
                 gpu,
                 max_mw,
                 state: AtomicUsize::new(0),
+                pkg_mw: AtomicU32::new(u32::MAX),
             },
             GFP_KERNEL,
         )?;
@@ -214,8 +264,26 @@ impl Cooling {
                 &OPS,
             )
         })?;
+        #[cfg(CONFIG_APPLE_PACKAGE_LIMIT)]
+        let pkg = {
+            // SAFETY: `PKG_OPS` is static, and `inner` outlives the actor: `Cooling::drop` removes
+            // it before `inner` is freed.
+            let p = unsafe {
+                bindings::apple_package_add_gpu(
+                    max_mw,
+                    &PKG_OPS,
+                    core::ptr::from_ref::<Inner>(&inner).cast_mut().cast(),
+                )
+            };
+            from_err_ptr(p).unwrap_or_else(|e| {
+                pr_warn!("asahi: not in the package power limit: {:?}\n", e);
+                core::ptr::null_mut()
+            })
+        };
         Ok(Self {
             cdev,
+            #[cfg(CONFIG_APPLE_PACKAGE_LIMIT)]
+            pkg,
             _inner: inner,
         })
     }
@@ -223,6 +291,12 @@ impl Cooling {
 
 impl Drop for Cooling {
     fn drop(&mut self) {
+        #[cfg(CONFIG_APPLE_PACKAGE_LIMIT)]
+        {
+            // SAFETY: `pkg` was added in `new` (or is null) and is removed once; no callback runs
+            // after this returns.
+            unsafe { bindings::apple_package_remove(self.pkg) };
+        }
         // SAFETY: `cdev` was registered in `new` and is unregistered once.
         unsafe { bindings::thermal_cooling_device_unregister(self.cdev) };
     }
