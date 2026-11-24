@@ -66,6 +66,9 @@ void iomfb_recv_msg(struct apple_dcp *dcp, u64 message);
 int systemep_init(struct apple_dcp *dcp);
 int dptxep_init(struct apple_dcp *dcp);
 int ibootep_init(struct apple_dcp *dcp);
+int dcpexpertep_init(struct apple_dcp *dcp);
+int dcpexpert_set_data(struct apple_dcp *dcp, const char *key,
+		       const void *data, size_t len, u32 *retcode);
 int dpavservep_init(struct apple_dcp *dcp);
 int avep_init(struct apple_dcp *dcp);
 

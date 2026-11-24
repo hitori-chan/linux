@@ -285,6 +285,10 @@ struct apple_dcp {
 	struct completion systemep_done;
 
 	struct apple_dcp_afkep *ibootep;
+	/* 27.2's dcpexpert endpoint and its service, for DCPExpert's properties */
+	struct apple_dcp_afkep *dcpexpertep;
+	struct apple_epic_service *dcpexpert_service;
+	struct completion dcpexpert_ready;
 	struct apple_dcp_afkep *dcpavservep;
 	struct dcpavserv dcpavserv;
 
@@ -345,6 +349,7 @@ bool dcp_prc_pending(struct apple_dcp *dcp);
 struct dcp_set_block_dcp_req *dcp_prc_next(struct apple_dcp *dcp);
 void dcp_prc_abort(struct apple_dcp *dcp, u32 status);
 void dcp_prc_free(struct apple_dcp *dcp);
+void dcp_prc_cancel(struct apple_dcp *dcp);
 
 #define DCP_AUDIO_MAX_CHANS 15
 

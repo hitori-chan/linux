@@ -321,6 +321,9 @@ static void dcp_recv_msg(void *cookie, u8 endpoint, u64 message)
 	case DISP0_ENDPOINT:
 		afk_receive_message(dcp->ibootep, message);
 		return;
+	case DCP_EXPERT_ENDPOINT:
+		afk_receive_message(dcp->dcpexpertep, message);
+		return;
 	case DPAVSERV_ENDPOINT:
 		afk_receive_message(dcp->dcpavservep, message);
 		return;
@@ -598,6 +601,14 @@ int dcp_start(struct platform_device *pdev)
 	ret = systemep_init(dcp);
 	if (ret)
 		dev_warn(dcp->dev, "Failed to start system endpoint: %d\n", ret);
+
+	/* 27.2 takes the panel's display data only as a DCPExpert property */
+	if (dcp->fw_compat >= DCP_FIRMWARE_V_27_2 && dcp_has_panel(dcp)) {
+		ret = dcpexpertep_init(dcp);
+		if (ret)
+			dev_warn(dcp->dev, "Failed to start dcpexpert endpoint: %d\n",
+				 ret);
+	}
 
 	if (unstable_edid && !dcp_has_panel(dcp)) {
 		ret = dpavservep_init(dcp);
@@ -1315,6 +1326,13 @@ static void dcp_comp_unbind(struct device *dev, struct device *main, void *data)
 	if (dcp->ibootep) {
 		afk_shutdown(dcp->ibootep);
 		dcp->ibootep = NULL;
+	}
+
+	dcp_prc_cancel(dcp);
+	if (dcp->dcpexpertep) {
+		afk_shutdown(dcp->dcpexpertep);
+		dcp->dcpexpertep = NULL;
+		dcp->dcpexpert_service = NULL;
 	}
 
 	if (dcp->systemep) {

@@ -24,8 +24,9 @@
  * blocks. 27.2's firmware takes no container: its block 0x61 is a 4-byte
  * get-only one and the container's moved to 0x62, whose setter only logs
  * "Set User Cal Data is not longer available" (rda t603xdcp_272 0x2A632C).
- * There the files are not sent: the blocks their parser makes would have to
- * come from Linux.
+ * Its parser still runs on DCPExpert's property "display-data-adcl" when the
+ * property is set (dcpexpertep.c). There Linux merges the files' blocks
+ * behind one header and sets that property once the PRC blocks are sent.
  */
 
 #include <linux/dma-mapping.h>
@@ -33,7 +34,9 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
+#include "dcp.h"
 #include "dcp-internal.h"
 #include "iomfb.h"
 
@@ -41,6 +44,9 @@
 MODULE_FIRMWARE(ADCL_FIRMWARE);
 
 #define ADCL_MAGIC	0x4144434c	/* "LCDA" */
+/* the container version whose header is 9 words; any other has 3 */
+#define ADCL_V5		0x50000
+#define ADCL_V3		0x30000
 #define ADCL_TAG_PRC	0x20505243	/* " PRC" */
 #define ADCL_PRC_V2	0x20000
 
@@ -170,6 +176,12 @@ struct dcp_prc {
 	/* the panel data, loaded at the power-on; the next one to send */
 	struct panel_data_buf data[ARRAY_SIZE(panel_data_fw)];
 	u32 next_data, n_data;
+	/* 27.2: the files' blocks behind one header, set as a DCPExpert property */
+	struct apple_dcp *dcp;
+	void *merged;
+	size_t merged_len;
+	bool merged_queued;
+	struct work_struct merged_work;
 	struct dcp_set_block_dcp_req req;
 	struct dcp_prc_entry entries[];
 };
@@ -289,6 +301,108 @@ bad:
 	return NULL;
 }
 
+/* The length of a container's header, or 0 if fw is not a whole one */
+static size_t panel_data_header(const struct firmware *fw)
+{
+	size_t len, hdr;
+
+	if (fw->size < 12 || fw->size > PANEL_DATA_MAX ||
+	    get_unaligned_le32(fw->data) != ADCL_MAGIC)
+		return 0;
+	len = (size_t)get_unaligned_le32(fw->data + 8) * 4;
+	hdr = get_unaligned_le32(fw->data + 4) == ADCL_V5 ? 36 : 12;
+	if (len < hdr || len > fw->size)
+		return 0;
+	return hdr;
+}
+
+/*
+ * 27.2: the blocks of each panel data file present and chosen, in order,
+ * behind one 3-word header: one container for the firmware's parser, which
+ * walks the top-level blocks whatever they are (rda t603xdcp_272 0x1A2580)
+ */
+static void panel_data_merge(struct apple_dcp *dcp, struct dcp_prc *prc)
+{
+	const struct firmware *fw[ARRAY_SIZE(panel_data_fw)] = {};
+	size_t hdr[ARRAY_SIZE(panel_data_fw)] = {};
+	size_t len = 12, pos;
+	u32 i, n = 0;
+	u8 *p;
+
+	for (i = 0; i < ARRAY_SIZE(panel_data_fw); i++) {
+		if (!(panel_data & BIT(i)) ||
+		    firmware_request_nowarn(&fw[i], panel_data_fw[i], dcp->dev))
+			continue;
+		hdr[i] = panel_data_header(fw[i]);
+		if (!hdr[i]) {
+			dev_warn(dcp->dev, "panel data: %s is not an LCDA container\n",
+				 panel_data_fw[i]);
+			release_firmware(fw[i]);
+			fw[i] = NULL;
+			continue;
+		}
+		len += get_unaligned_le32(fw[i]->data + 8) * 4 - hdr[i];
+		n++;
+	}
+	if (!n)
+		return;
+	if (len > PANEL_DATA_MAX) {
+		dev_warn(dcp->dev, "panel data: %zu bytes merged, past %#x\n",
+			 len, PANEL_DATA_MAX);
+		goto out;
+	}
+
+	p = kvmalloc(len, GFP_KERNEL);
+	if (!p)
+		goto out;
+	put_unaligned_le32(ADCL_MAGIC, p);
+	put_unaligned_le32(ADCL_V3, p + 4);
+	put_unaligned_le32(len / 4, p + 8);
+	pos = 12;
+	for (i = 0; i < ARRAY_SIZE(panel_data_fw); i++) {
+		size_t blocks;
+
+		if (!fw[i])
+			continue;
+		blocks = get_unaligned_le32(fw[i]->data + 8) * 4 - hdr[i];
+		memcpy(p + pos, fw[i]->data + hdr[i], blocks);
+		pos += blocks;
+	}
+	prc->merged = p;
+	prc->merged_len = len;
+	prc->n_data = n;
+out:
+	for (i = 0; i < ARRAY_SIZE(panel_data_fw); i++)
+		release_firmware(fw[i]);
+}
+
+/* 27.2: sets DCPExpert's display-data-adcl to the merged files, then frees them */
+static void panel_data_send_merged(struct work_struct *work)
+{
+	struct dcp_prc *prc = container_of(work, struct dcp_prc, merged_work);
+	struct apple_dcp *dcp = prc->dcp;
+	u32 retcode = 0;
+	int ret;
+
+	if (!dcp->dcpexpertep ||
+	    !wait_for_completion_timeout(&dcp->dcpexpert_ready,
+					 msecs_to_jiffies(5000))) {
+		dev_warn(dcp->dev, "panel data: not sent: no dcpexpert service\n");
+		goto out;
+	}
+	ret = dcpexpert_set_data(dcp, "display-data-adcl", prc->merged,
+				 prc->merged_len, &retcode);
+	if (ret || retcode)
+		dev_warn(dcp->dev, "panel data: display-data-adcl failed: %d %#x\n",
+			 ret, retcode);
+	else
+		dev_info(dcp->dev, "panel data: %u files sent as display-data-adcl, %zu bytes\n",
+			 prc->n_data, prc->merged_len);
+out:
+	kvfree(prc->merged);
+	prc->merged = NULL;
+}
+
 /*
  * True if the PRC blocks are still to be sent: loads the blob at the first
  * power-on that finds it, as the root file system may come up after the DCP.
@@ -299,16 +413,18 @@ static void panel_data_load(struct apple_dcp *dcp, struct dcp_prc *prc)
 	const struct firmware *fw;
 	u32 i;
 
+	if (!dcp_blocks(dcp)->panel_data) {
+		panel_data_merge(dcp, prc);
+		return;
+	}
+
 	for (i = 0; i < ARRAY_SIZE(panel_data_fw); i++) {
 		struct panel_data_buf *b = &prc->data[i];
 
 		if (!(panel_data & BIT(i)) ||
 		    firmware_request_nowarn(&fw, panel_data_fw[i], dcp->dev))
 			continue;
-		if (!dcp_blocks(dcp)->panel_data) {
-			dev_warn(dcp->dev, "panel data: %s not sent: this DCP firmware takes no container\n",
-				 panel_data_fw[i]);
-		} else if (fw->size < 12 || fw->size > PANEL_DATA_MAX ||
+		if (fw->size < 12 || fw->size > PANEL_DATA_MAX ||
 		    get_unaligned_le32(fw->data) != ADCL_MAGIC) {
 			dev_warn(dcp->dev, "panel data: %s is not an LCDA container\n",
 				 panel_data_fw[i]);
@@ -362,6 +478,8 @@ bool dcp_prc_pending(struct apple_dcp *dcp)
 			return false;
 		dcp->prc->next = 1;
 	}
+	dcp->prc->dcp = dcp;
+	INIT_WORK(&dcp->prc->merged_work, panel_data_send_merged);
 	panel_data_load(dcp, dcp->prc);
 	dcp->prc->done = dcp->prc->next > dcp->prc->n_entries && !dcp->prc->n_data;
 	return !dcp->prc->done;
@@ -373,6 +491,16 @@ static struct dcp_set_block_dcp_req *panel_data_next(struct apple_dcp *dcp,
 {
 	struct dcp_set_block_dcp_req *req = &prc->req;
 	struct panel_data_desc *desc = (struct panel_data_desc *)req->data;
+
+	if (!dcp_blocks(dcp)->panel_data) {
+		/* the DCP is up: its pipe's parser exists */
+		if (prc->merged && !prc->merged_queued) {
+			prc->merged_queued = true;
+			schedule_work(&prc->merged_work);
+		}
+		prc->done = true;
+		return NULL;
+	}
 
 	while (prc->next_data < ARRAY_SIZE(panel_data_fw) &&
 	       !prc->data[prc->next_data].buf)
@@ -454,10 +582,19 @@ void dcp_prc_abort(struct apple_dcp *dcp, u32 status)
 	prc->done = true;
 }
 
+/* Waits out the panel data's send: before the dcpexpert endpoint goes */
+void dcp_prc_cancel(struct apple_dcp *dcp)
+{
+	if (dcp->prc)
+		cancel_work_sync(&dcp->prc->merged_work);
+}
+
 void dcp_prc_free(struct apple_dcp *dcp)
 {
 	if (!dcp->prc)
 		return;
+	cancel_work_sync(&dcp->prc->merged_work);
+	kvfree(dcp->prc->merged);
 	panel_data_release(dcp, dcp->prc);
 	release_firmware(dcp->prc->fw);
 	kfree(dcp->prc);
