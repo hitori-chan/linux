@@ -225,6 +225,8 @@ impl QueueJob::ver {
             Some(Ok(gpu)) => gpu,
             _ => return Err(EIO),
         };
+        // A run that meets a system sleep waits for the wake.
+        let _sleep_gate = gpu.g15_run_gate();
         // The submission counts in the PB table's submit-in-progress word.
         // 14.8.3: until its job is freed, past its completion. 27.2: only
         // until its last command is rung, a held-back run's included, as on

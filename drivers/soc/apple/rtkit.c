@@ -314,6 +314,21 @@ static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 	u64 reply;
 	int err;
 
+	/*
+	 * A co-processor restarted from its state in DRAM keeps the buffers it
+	 * was given (macOS frees them only for a power state past 2:
+	 * RTBuddyEndpoint::powerStatePreservesMemory, RTBuddy_272
+	 * 0xfffffe000b795084); one that asks again gets the same.
+	 */
+	if (rtk->warm_restart && buffer->size) {
+		dev_warn(rtk->dev,
+			 "RTKit: ep 0x%02x asked again for its buffer after a restart\n",
+			 ep);
+		if (buffer->is_mapped)
+			return 0;
+		goto send_reply;
+	}
+
 	/* The different size vs. IOVA shifts look odd but are indeed correct this way */
 	if (ep == APPLE_RTKIT_EP_OSLOG) {
 		buffer->size = FIELD_GET(APPLE_RTKIT_OSLOG_SIZE, msg);
@@ -348,6 +363,7 @@ static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 		}
 	}
 
+send_reply:
 	if (!buffer->is_mapped) {
 		/* oslog uses different fields and needs a shifted IOVA instead of size */
 		if (ep == APPLE_RTKIT_EP_OSLOG) {
@@ -512,7 +528,7 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 		return;
 	}
 
-	if (!rtk->crashlog_buffer.size) {
+	if (!rtk->crashlog_buffer.size || rtk->warm_restart) {
 		apple_rtkit_common_rx_get_buffer(rtk, &rtk->crashlog_buffer,
 						 APPLE_RTKIT_EP_CRASHLOG, msg);
 		return;
@@ -566,6 +582,7 @@ static void apple_rtkit_syslog_rx_init(struct apple_rtkit *rtk, u64 msg)
 	rtk->syslog_n_entries = FIELD_GET(APPLE_RTKIT_SYSLOG_N_ENTRIES, msg);
 	rtk->syslog_msg_size = FIELD_GET(APPLE_RTKIT_SYSLOG_MSG_SIZE, msg);
 
+	kfree(rtk->syslog_msg_buffer);
 	rtk->syslog_msg_buffer = kzalloc(rtk->syslog_msg_size, GFP_KERNEL);
 
 	dev_dbg(rtk->dev,
@@ -708,6 +725,12 @@ static void apple_rtkit_rx_work(struct work_struct *work)
 		apple_rtkit_oslog_rx(rtk, rtk_work->msg);
 		break;
 	case APPLE_RTKIT_APP_ENDPOINT_START ... 0xff:
+		/*
+		 * A restarted co-processor's buffer requests come before its
+		 * endpoints' first message, on this ordered queue: past it, a
+		 * request is a new one, or a crash's.
+		 */
+		rtk->warm_restart = false;
 		if (rtk->ops->recv_message)
 			rtk->ops->recv_message(rtk->cookie, rtk_work->ep,
 					       rtk_work->msg);
@@ -1133,6 +1156,77 @@ int apple_rtkit_wake(struct apple_rtkit *rtk)
 	return apple_rtkit_boot(rtk);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_wake);
+
+/*
+ * RTBuddy's managed sleep (RTBuddy::_performPowerStateChangeGated, RTBuddy_272
+ * 0xfffffe000b78cab4): SetIOPPower 0x201 alone, the AP's power state left as
+ * it is, then the ack. The co-processor's RTKit saves the core's context in
+ * DRAM (the GPU's: __arm_arch_hibernate_uat, its resume flag 0xCAFE4B0B) and
+ * acks before its last wfi.
+ */
+int apple_rtkit_send_iop_sleep(struct apple_rtkit *rtk)
+{
+	u64 msg = FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, APPLE_RTKIT_PWR_STATE_IDLE);
+
+	reinit_completion(&rtk->iop_pwr_ack_completion);
+	return apple_rtkit_management_send(rtk, APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE,
+					   msg);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_send_iop_sleep);
+
+/*
+ * RTBuddy takes an ack whose low byte is 1 or 2 as asleep with the state kept
+ * (RTBuddyManagementEndpoint::_handlePowerAck, RTBuddy_272 0xfffffe000b7a0640).
+ */
+int apple_rtkit_iop_sleep_acked(struct apple_rtkit *rtk)
+{
+	u8 state;
+	int ret;
+
+	ret = apple_rtkit_poll(rtk);
+	if (ret < 0)
+		return ret;
+	if (!completion_done(&rtk->iop_pwr_ack_completion))
+		return 0;
+	state = rtk->iop_power_state & 0xff;
+	if (state == 1 || state == 2)
+		return 1;
+	dev_err(rtk->dev, "RTKit: IOP sleep acked with state 0x%x\n",
+		rtk->iop_power_state);
+	return -EINVAL;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_iop_sleep_acked);
+
+/*
+ * The CPU stopped: the mailbox stops (its block may lose power), and the boot's
+ * handshake is waited for again, the buffers kept.
+ */
+void apple_rtkit_iop_slept(struct apple_rtkit *rtk)
+{
+	apple_mbox_stop(rtk->mbox);
+	flush_workqueue(rtk->wq);
+
+	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
+	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
+
+	reinit_completion(&rtk->epmap_completion);
+	reinit_completion(&rtk->iop_pwr_ack_completion);
+	reinit_completion(&rtk->ap_pwr_ack_completion);
+	rtk->boot_result = 0;
+	rtk->warm_restart = true;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_iop_slept);
+
+/*
+ * Before the CPU starts again: the mailbox back, so its hello is seen. The
+ * restarted RTKit sends the hello, the endpoint map and its ack to on by
+ * itself, which apple_rtkit_boot() waits for.
+ */
+int apple_rtkit_iop_resuming(struct apple_rtkit *rtk)
+{
+	return apple_mbox_start(rtk->mbox);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_iop_resuming);
 
 /*
  * Take one RTKit keep-awake reference on the co-processor: management type

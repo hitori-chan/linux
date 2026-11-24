@@ -41,6 +41,8 @@ struct apple_rtkit {
 	bool crashed;
 	bool sync_syslog_ack;
 	bool keep_awake;
+	/* from apple_rtkit_iop_slept() to the first application endpoint's message */
+	bool warm_restart;
 
 	DECLARE_BITMAP(endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 

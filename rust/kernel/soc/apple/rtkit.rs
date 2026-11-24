@@ -296,6 +296,36 @@ impl<T: Operations> RtKit<T> {
         Ok(ret > 0)
     }
 
+    /// Sends the co-processor's sleep with its state kept (IOP power state 0x201, as macOS's
+    /// RTBuddy for a co-processor it power-manages), its ack not waited for:
+    /// [`RtKit::iop_sleep_acked`] looks for it, as [`RtKit::send_ap_asleep`]'s.
+    pub fn send_iop_sleep(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_send_iop_sleep(self.rtk) })
+    }
+
+    /// Whether the ack of [`RtKit::send_iop_sleep`] came with a sleeping state, the mailbox
+    /// polled first; `EINVAL` when it came with another.
+    pub fn iop_sleep_acked(self: Pin<&mut Self>) -> Result<bool> {
+        // SAFETY: `rtk` is valid per the type invariant.
+        let ret = unsafe { bindings::apple_rtkit_iop_sleep_acked(self.rtk) };
+        to_result(ret)?;
+        Ok(ret > 0)
+    }
+
+    /// The co-processor's CPU stopped after its sleep: the mailbox stops and the next
+    /// [`RtKit::boot`] waits for the restarted RTKit's handshake; its buffers stay.
+    pub fn iop_slept(self: Pin<&mut Self>) {
+        // SAFETY: `rtk` is valid per the type invariant.
+        unsafe { bindings::apple_rtkit_iop_slept(self.rtk) }
+    }
+
+    /// Before the co-processor's CPU starts again after [`RtKit::iop_slept`]: the mailbox back.
+    pub fn iop_resuming(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_iop_resuming(self.rtk) })
+    }
+
     /// Waits for the RTKit coprocessor to finish booting.
     pub fn boot(self: Pin<&mut Self>) -> Result {
         // SAFETY: `rtk` is valid per the type invariant.
