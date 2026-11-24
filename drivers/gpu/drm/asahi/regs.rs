@@ -258,6 +258,37 @@ impl Resources<'_> {
         Ok(())
     }
 
+    /// Stops the ASC coprocessor CPU after its RTKit acked a sleep, as macOS
+    /// 27.2's `AppleA7IOP::stopCPU` (`0xfffffe0008c11e50`): waits up to
+    /// `wait_ms` for the core's idle, then clears RUN (bit 4) and, in a
+    /// second write, bit 5 (`AppleASCWrapV6::_runCPU(false)`,
+    /// `0xfffffe0008c0e364`). macOS reads its idle in the wrapper; here it
+    /// is CPU_STATUS (+0x48) bit 5, which read 0x2c with the core in its
+    /// hibernate (spec power.md). Returns CPU_STATUS and whether the core
+    /// idled; RUN is cleared either way, as a core that acked runs no more
+    /// work.
+    pub(crate) fn stop_cpu(pdev: &platform::Device<Core<'_>>, wait_ms: u32) -> Result<(u32, bool)> {
+        const CPU_STATUS: usize = 0x48;
+        const CPU_STATUS_IDLE: u32 = 1 << 5;
+        const RUN: u32 = 1 << 4;
+        const BIT5: u32 = 1 << 5;
+        let asc_req = pdev.io_request_by_name(c_str!("asc")).ok_or(EINVAL)?;
+        let asc_mmio = asc_req.iomap_sized::<ASC_CTL_SIZE>()?;
+        let r = asc_mmio.as_view().relaxed();
+        let mut status = r.read32(CPU_STATUS);
+        let mut waited = 0;
+        while status & CPU_STATUS_IDLE == 0 && waited < wait_ms {
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
+            waited += 1;
+            status = r.read32(CPU_STATUS);
+        }
+        let ctl = r.read32(0x44);
+        r.write32(ctl & !RUN, 0x44);
+        let ctl = r.read32(0x44);
+        r.write32(ctl & !BIT5, 0x44);
+        Ok((status, status & CPU_STATUS_IDLE != 0))
+    }
+
     /// The G15 ID from the DT, where it has one (t6034): `apple,id-version`
     /// and `apple,id-counts-1` hold the register values, and
     /// `apple,core-mask` the per-core enable mask (u32 cells, low word

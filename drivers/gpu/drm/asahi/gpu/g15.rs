@@ -44,6 +44,7 @@ mod recovery;
 mod render;
 mod rt;
 mod selftest;
+mod sleep;
 mod ta;
 mod uma;
 
@@ -65,6 +66,7 @@ pub(crate) use self::{
     perf::G15Hold,
     render::{G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
     rt::G15Rt,
+    sleep::G15_SLEEP_MODE,
     uma::{G15Uma, G15UmaMem, G15_UMA_DEVICE_BLOCKS, G15_UMA_POOLS, G15_UMA_V27_2},
 };
 
@@ -128,6 +130,18 @@ pub(crate) struct G15State {
     resumes: Mutex<u64>,
     #[pin]
     resume_cv: CondVar,
+    /// A system sleep closed submission (`g15_run_gate`): set from
+    /// `g15_sleep_enter` until the wake or a refused sleep.
+    asleep: AtomicBool,
+    /// Runs past `g15_run_gate` and not yet back.
+    running: AtomicU32,
+    /// The firmware is asleep and its CPU stopped, for the wake to restart.
+    fw_asleep: AtomicBool,
+    /// Taken around `sleep_cv`'s waits and its signal.
+    #[pin]
+    sleep_lock: Mutex<()>,
+    #[pin]
+    sleep_cv: CondVar,
     /// Channel stamp indices in use (bit i: index i).
     stamp_ids: Arc<Mutex<u128>>,
     /// The firmware stamp words, mapped firmware-cached as macOS's firmware
@@ -319,6 +333,11 @@ impl G15State {
             irq_lines: [const { fw_rings::G15IrqLine::new() }; 2],
             resumes <- new_mutex!(0, "g15_resumes"),
             resume_cv <- kernel::new_condvar!("g15_resume_cv"),
+            asleep: AtomicBool::new(false),
+            running: AtomicU32::new(0),
+            fw_asleep: AtomicBool::new(false),
+            sleep_lock <- new_mutex!((), "g15_sleep_lock"),
+            sleep_cv <- kernel::new_condvar!("g15_sleep_cv"),
             stamp_ids: Arc::pin_init(new_mutex!(1u128, "g15_stamp_ids"), GFP_KERNEL)?,
             fw_words,
             fw_words_next: AtomicU32::new(0),
