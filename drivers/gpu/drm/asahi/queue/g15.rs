@@ -236,6 +236,7 @@ impl QueueJob::ver {
         } else {
             Some(gpu::G15Hold::Behind)
         };
+        let rung = hold.is_none();
         if let Some(h) = hold {
             gpu.g15_held(h);
             list.runs.push(run, GFP_KERNEL)?;
@@ -246,6 +247,12 @@ impl QueueJob::ver {
                     GFP_KERNEL,
                 )?)?;
             }
+        }
+        // [tr] With every command rung, the submit-in-progress count goes
+        // down now, as the kext's `didSubmitCommands` lowers it, rather than
+        // when the job is freed. A run held back keeps it to the end.
+        if rung && gpu::g15_tr_pass(gpu::G15_TR_PASS_SIP) {
+            job.op_guard = None;
         }
         job.did_run = true;
         gpu.g15_ran(t.elapsed());

@@ -24,6 +24,24 @@ use super::*;
 /// while the interrupt completes most jobs.
 pub(crate) static G15_POLL_SLOW_MS: AtomicU32 = AtomicU32::new(0);
 
+/// [tr] The pass-cost arms (debugfs `asahi/tr_pass`, a bit mask, 0 by
+/// default). Bit 0: the PB table's submit-in-progress count brackets the
+/// ring writes of a run only, as the kext's `updateSubmitInProgress` brackets
+/// `processSegmentKernelCommand` to `didSubmitCommands`, in place of the
+/// job's whole life. Bit 1: a TA or 3D job with no user timestamps gets no
+/// type-3 records, as the kext's render command flag (+0x250 bit 0 →
+/// descriptor +0x1010) leaves them out; its GPU times then go unrecorded.
+pub(crate) static G15_TR_PASS: AtomicU32 = AtomicU32::new(0);
+
+/// [tr] `G15_TR_PASS` bits.
+pub(crate) const G15_TR_PASS_SIP: u32 = 1;
+pub(crate) const G15_TR_PASS_NOTS: u32 = 2;
+
+/// [tr] Whether `G15_TR_PASS` has `bit`.
+pub(crate) fn g15_tr_pass(bit: u32) -> bool {
+    G15_TR_PASS.load(Ordering::Relaxed) & bit != 0
+}
+
 /// How long after a pass's firmware stamp its TA's host stamp word may stay
 /// behind before the pass's buffers go anyway.
 const G15_TA_HOST_MS: i64 = 1000;

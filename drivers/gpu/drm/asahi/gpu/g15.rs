@@ -55,7 +55,7 @@ use uma::*;
 
 pub(crate) use self::{
     channel::{G15After, G15ClChannel, G15Dead},
-    completion::G15_POLL_SLOW_MS,
+    completion::{g15_tr_pass, G15_POLL_SLOW_MS, G15_TR_PASS, G15_TR_PASS_NOTS, G15_TR_PASS_SIP},
     compute::G15ClJob,
     debug::{g15_fwdump, G15_FWDUMP_CRASH},
     perf::G15Hold,

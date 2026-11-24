@@ -271,8 +271,17 @@ impl GpuManager::ver {
             if let Some(a) = st.ctx_stamp_index {
                 s.u32(p(a), ch.stamp_index);
             }
+            // [tr] Without user timestamps and with `asahi/tr_pass` bit 1, no
+            // type-3 records: the WFI takes the first one's place and the rest
+            // follow it.
+            let nots = !user_ts && g15_tr_pass(G15_TR_PASS_NOTS);
+            let (wfi, fin, term) = if nots {
+                (st.ts1, st.ts1 + 4, st.ts1 + 4 + (st.term - st.fin))
+            } else {
+                (st.wfi, st.fin, st.term)
+            };
             // Type 3: the TA timestamps, around the WFI (`TS_REC`).
-            for (off, first) in [(st.ts1, true), (st.ts2, false)] {
+            for (off, first) in [(st.ts1, true), (st.ts2, false)].into_iter().filter(|_| !nots) {
                 // The first points at the start twice, the second at the end.
                 let end = if first { c.gpu_start } else { c.gpu_start + 8 };
                 s.u32(off, if first { 0x8000_0003 } else { 3 });
@@ -287,10 +296,10 @@ impl GpuManager::ver {
                 }
                 s.id(off + TS_REC::ver.job_id, id, wide);
             }
-            s.u32(st.wfi, 1); // WFI
+            s.u32(wfi, 1); // WFI
 
             // Type 6: the TA finish record (0x8C bytes; 27.2: 0x94).
-            let f = st.fin;
+            let f = fin;
             s.u32(f, 6);
             s.u64(f + 0x04, scene);
             s.u64(f + 0x0C, info);
@@ -306,7 +315,7 @@ impl GpuManager::ver {
             // A stopped job rewinds to the stream's start, its context record.
             s.u32(f + st.fin_rewind, 0u32.wrapping_sub(f as u32));
             s.u64(f + st.fin_word, js + o.fin_word as u64);
-            s.u32(st.term, 0x4000_0002); // terminator
+            s.u32(term, 0x4000_0002); // terminator
 
             let r = W(pre.raw_ptr());
             if pm == G15Pm::Grow {
