@@ -139,9 +139,9 @@ impl kernel::irq::ThreadedHandler for G15Irq {
     }
 }
 
-/// debugfs `asahi/g15_sleep_mode`'s data: mode 2 takes the device off the
-/// wakeup path, so genpd powers its domains off at system sleep; the other
-/// modes put it back on.
+/// debugfs `asahi/g15_sleep_mode`'s data: mode 1 takes the device off the
+/// wakeup path, so genpd powers its domains off at system sleep, the power
+/// cycle that restarts the firmware's CPU; mode 0 puts it back on.
 struct SleepKnob {
     dev: ARef<kernel::device::Device>,
     off_wakeup_path: core::sync::atomic::AtomicBool,
@@ -153,13 +153,13 @@ struct SleepKnob {
 impl SleepKnob {
     fn set(&self, mode: u32) -> Result {
         use core::sync::atomic::Ordering::Relaxed;
-        if mode > 2 {
+        if mode > 1 {
             return Err(EINVAL);
         }
         if mode != 0 && !self.fw272 {
             return Err(EOPNOTSUPP);
         }
-        let off = mode == 2;
+        let off = mode == 1;
         if self.off_wakeup_path.swap(off, Relaxed) != off {
             // SAFETY: `dev` is a valid device for the knob's lifetime.
             unsafe {
@@ -386,16 +386,16 @@ impl platform::Driver for AsahiPlatformDriver {
         // genpd powers off the domains of every device left suspended at system
         // sleep, but those on the wakeup path; the firmware runs on through it
         // and does not survive losing power (an abort at PC 0). It idles the
-        // GPU's power itself. Only `asahi.g15_sleep_mode` 2, which puts the
+        // GPU's power itself. Only `asahi.g15_sleep_mode` 1, which puts the
         // firmware to sleep first, takes the device off that path.
         let fw272 = compat.as_slice() == [27, 2, 0];
         let sleep_mode = crate::module_parameters::g15_sleep_mode.value();
-        let sleep_mode = if sleep_mode > 2 || !fw272 { 0 } else { sleep_mode };
+        let sleep_mode = if sleep_mode > 1 || !fw272 { 0 } else { sleep_mode };
         gpu::G15_SLEEP_MODE.store(sleep_mode, core::sync::atomic::Ordering::Relaxed);
         // SAFETY: `pdev` is a valid, bound device for the whole call.
         unsafe {
             kernel::bindings::device_set_wakeup_capable(pdev.as_ref().as_raw(), true);
-            if sleep_mode != 2 {
+            if sleep_mode != 1 {
                 kernel::error::to_result(kernel::bindings::device_wakeup_enable(
                     pdev.as_ref().as_raw(),
                 ))?;
@@ -558,7 +558,7 @@ impl platform::Driver for AsahiPlatformDriver {
 
         let sleep_knob = SleepKnob {
             dev: pdev.as_ref().into(),
-            off_wakeup_path: core::sync::atomic::AtomicBool::new(sleep_mode == 2),
+            off_wakeup_path: core::sync::atomic::AtomicBool::new(sleep_mode == 1),
             fw272,
         };
         let sleep_mode_file = KBox::pin_init(
@@ -624,13 +624,28 @@ impl platform::Driver for AsahiPlatformDriver {
     const HAS_SUSPEND: bool = true;
     const HAS_RESUME: bool = true;
 
-    /// With `asahi.g15_sleep_mode` 1 or 2, the firmware sleeps and its CPU
-    /// stops (`GpuManager::sleep_enter`); with 0, nothing, as before.
+    /// With `asahi.g15_sleep_mode` 1, the firmware sleeps and its CPU stops
+    /// (`GpuManager::sleep_enter`), and genpd's power-off at `suspend_noirq`
+    /// is what restarts it at the wake; with 0, nothing, as before. Only for
+    /// a suspend: hibernation's freeze runs this too, and its thaw has no
+    /// power cycle.
     fn suspend<'bound>(
         dev: &'bound platform::Device<Core<'_>>,
         this: Pin<&Self::Data<'bound>>,
     ) -> Result {
         if gpu::G15_SLEEP_MODE.load(core::sync::atomic::Ordering::Relaxed) == 0 {
+            return Ok(());
+        }
+        // Clearing RUN does not reset the coprocessor's CPU, which parks in
+        // a `wfi` loop after its sleep's ack: only its domain's power cycle
+        // restarts it, and genpd keeps the domain on for a device on the
+        // wakeup path (its sysfs `power/wakeup` set again since the knob).
+        // SAFETY: `dev` is a valid, bound device for the whole call.
+        if unsafe { kernel::bindings::device_may_wakeup(dev.as_ref().as_raw()) } {
+            dev_warn!(
+                dev.as_ref(),
+                "G15: the firmware runs through this sleep: the GPU is on the wakeup path, its domain stays on\n"
+            );
             return Ok(());
         }
         // AppleA7IOP::stopCPU polls 10 ms for the idle.

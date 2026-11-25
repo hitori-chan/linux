@@ -439,7 +439,7 @@ pub(crate) trait GpuManager: Send + Sync {
     /// Register an unused context as garbage
     fn free_context(&self, data: KBox<fw::types::GpuObject<fw::workqueue::GpuContextData>>);
     /// G15 on 27.2: puts the firmware to sleep for a system sleep
-    /// (`asahi.g15_sleep_mode` 1 or 2), `stop_cpu` stopping the
+    /// (`asahi.g15_sleep_mode` 1), `stop_cpu` stopping the
     /// coprocessor's CPU. An error refuses the sleep.
     fn sleep_enter(&self, stop_cpu: &dyn Fn() -> Result<(u32, bool)>) -> Result;
     /// Starts the firmware again after `sleep_enter`, `start_cpu` setting

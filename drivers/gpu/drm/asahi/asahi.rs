@@ -64,7 +64,7 @@ kernel::module_platform_driver! {
         g15_sleep_mode: u32 {
             default: 0,
             // permissions: 0,
-            description: "G15, 27.2: the firmware through a system sleep: runs through it (0), sleeps and restarts from its state in DRAM, the GPU's power domain kept (1), or the domain off too, as macOS (2); debugfs asahi/g15_sleep_mode sets it at runtime",
+            description: "G15, 27.2: the firmware through a system sleep: runs through it (0), or sleeps, its CPU stopped and the GPU's power domain off, and restarts from its state in DRAM, as macOS (1); debugfs asahi/g15_sleep_mode sets it at runtime",
         },
         g15_fw_nc: u32 {
             default: 0,

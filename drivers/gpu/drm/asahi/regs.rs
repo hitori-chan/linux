@@ -262,11 +262,14 @@ impl Resources<'_> {
     /// 27.2's `AppleA7IOP::stopCPU` (`0xfffffe0008c11e50`): waits up to
     /// `wait_ms` for the core's idle, then clears RUN (bit 4) and, in a
     /// second write, bit 5 (`AppleASCWrapV6::_runCPU(false)`,
-    /// `0xfffffe0008c0e364`). macOS reads its idle in the wrapper; here it
-    /// is CPU_STATUS (+0x48) bit 5, which read 0x2c with the core in its
-    /// hibernate (spec power.md). Returns CPU_STATUS and whether the core
-    /// idled; RUN is cleared either way, as a core that acked runs no more
-    /// work.
+    /// `0xfffffe0008c0e364`). macOS reads its idle at the wrapper's +0x8000
+    /// bits 1:0 (`_isIdle` `0xfffffe0008c0e2c0`; the gfx-asc has no
+    /// `idle-ctrl-check`), in the mailbox's block, which this driver does not
+    /// map; here it is CPU_STATUS (+0x48) bit 5, which read 0x2c in the IOP's
+    /// idle hibernate (spec power.md) and 0x2d after the sleep's ack. Returns
+    /// CPU_STATUS and whether the core idled; RUN is cleared either way, as a
+    /// core that acked runs no more work. Clearing RUN does not reset the
+    /// core: only its domain's power cycle restarts it.
     pub(crate) fn stop_cpu(pdev: &platform::Device<Core<'_>>, wait_ms: u32) -> Result<(u32, bool)> {
         const CPU_STATUS: usize = 0x48;
         const CPU_STATUS_IDLE: u32 = 1 << 5;

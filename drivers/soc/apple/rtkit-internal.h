@@ -43,6 +43,8 @@ struct apple_rtkit {
 	bool keep_awake;
 	/* from apple_rtkit_iop_slept() to the first application endpoint's message */
 	bool warm_restart;
+	/* a hello since apple_rtkit_iop_slept(): the restart replays the handshake */
+	bool warm_hello;
 
 	DECLARE_BITMAP(endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 
