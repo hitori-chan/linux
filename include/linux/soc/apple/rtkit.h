@@ -162,8 +162,8 @@ int apple_rtkit_ap_asleep_acked(struct apple_rtkit *rtk, bool asleep);
  * (it waits for them), the client's stop of the CPU, apple_rtkit_iop_slept().
  * The CPU restarts only from a reset (its domain's power cycle): before it,
  * apple_rtkit_iop_resuming(), then apple_rtkit_iop_resumed() until it is
- * back (1 in place, 2 through a hello: the client starts its endpoints and
- * the AP's power state again). The buffers the co-processor was given stay
+ * back (1 in place, 2 through a hello: the client starts its endpoints again,
+ * never the AP's power state, which the co-processor keeps). The buffers the co-processor was given stay
  * its own: one it asks for again before its endpoints' first message gets
  * the same.
  */
