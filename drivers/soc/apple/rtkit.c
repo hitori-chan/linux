@@ -162,6 +162,8 @@ static void apple_rtkit_management_rx_hello(struct apple_rtkit *rtk, u64 msg)
 	dev_info(rtk->dev, "RTKit: Initializing (protocol version %d)\n",
 		 want_ver);
 	rtk->version = want_ver;
+	if (rtk->warm_restart)
+		rtk->warm_hello = true;
 
 	reply = FIELD_PREP(APPLE_RTKIT_MGMT_HELLO_MINVER, want_ver);
 	reply |= FIELD_PREP(APPLE_RTKIT_MGMT_HELLO_MAXVER, want_ver);
@@ -528,7 +530,12 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 		return;
 	}
 
-	if (!rtk->crashlog_buffer.size || rtk->warm_restart) {
+	/*
+	 * After a restart that replayed the handshake, a type 1 may be the
+	 * buffer asked for again; with no hello it is a crash, the resume's.
+	 */
+	if (!rtk->crashlog_buffer.size ||
+	    (rtk->warm_restart && rtk->warm_hello)) {
 		apple_rtkit_common_rx_get_buffer(rtk, &rtk->crashlog_buffer,
 						 APPLE_RTKIT_EP_CRASHLOG, msg);
 		return;
@@ -1198,35 +1205,74 @@ int apple_rtkit_iop_sleep_acked(struct apple_rtkit *rtk)
 EXPORT_SYMBOL_GPL(apple_rtkit_iop_sleep_acked);
 
 /*
- * The CPU stopped: the mailbox stops (its block may lose power), and the boot's
- * handshake is waited for again, the buffers kept.
+ * The mailbox stopped and every message already received handled: its handlers
+ * (the client's recv_message among them) run on rtk->wq, which this waits for,
+ * so it is called without any lock those handlers take, the client's own
+ * included. After a sleep's ack the co-processor sends nothing more, as macOS's
+ * AppleA7IOP::stopCPU turns the mailbox off before the CPU's stop.
  */
-void apple_rtkit_iop_slept(struct apple_rtkit *rtk)
+void apple_rtkit_rx_stop(struct apple_rtkit *rtk)
 {
 	apple_mbox_stop(rtk->mbox);
 	flush_workqueue(rtk->wq);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_rx_stop);
 
-	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
-	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
+/*
+ * The CPU stopped, after apple_rtkit_rx_stop(): the power acks and the
+ * handshake are waited for again. The buffers and the endpoint map stay: the
+ * co-processor resumes with its state from DRAM, and a hello, if its restart
+ * sends one, maps them again.
+ */
+void apple_rtkit_iop_slept(struct apple_rtkit *rtk)
+{
+	WARN_ON_ONCE(rtk->mbox->active);
 
 	reinit_completion(&rtk->epmap_completion);
 	reinit_completion(&rtk->iop_pwr_ack_completion);
 	reinit_completion(&rtk->ap_pwr_ack_completion);
 	rtk->boot_result = 0;
 	rtk->warm_restart = true;
+	rtk->warm_hello = false;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_iop_slept);
 
-/*
- * Before the CPU starts again: the mailbox back, so its hello is seen. The
- * restarted RTKit sends the hello, the endpoint map and its ack to on by
- * itself, which apple_rtkit_boot() waits for.
- */
+/* Before the CPU starts again: the mailbox back, so the restart is seen. */
 int apple_rtkit_iop_resuming(struct apple_rtkit *rtk)
 {
 	return apple_mbox_start(rtk->mbox);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_iop_resuming);
+
+/*
+ * Whether the restarted co-processor is back, as RTBuddy's _iopValidate
+ * (RTBuddy_272 0xfffffe000b78d984) waits for it: its ack to on (0x20). A
+ * hello on the way (RTBuddy answers one in any restart) must have finished its
+ * endpoint map too. Returns 0 while waiting, 1 back in place, 2 back through
+ * a hello (the client starts its endpoints and the AP's state again), or an
+ * error: a failed handshake, or an ack with another state.
+ */
+int apple_rtkit_iop_resumed(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	ret = apple_rtkit_poll(rtk);
+	if (ret < 0)
+		return ret;
+	if (rtk->boot_result)
+		return rtk->boot_result;
+	if (!completion_done(&rtk->iop_pwr_ack_completion))
+		return 0;
+	if ((rtk->iop_power_state & 0xff) != APPLE_RTKIT_PWR_STATE_ON) {
+		dev_err(rtk->dev, "RTKit: IOP back with state 0x%x\n",
+			rtk->iop_power_state);
+		return -EINVAL;
+	}
+	if (rtk->warm_hello && !completion_done(&rtk->epmap_completion))
+		return 0;
+	return rtk->warm_hello ? 2 : 1;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_iop_resumed);
 
 /*
  * Take one RTKit keep-awake reference on the co-processor: management type

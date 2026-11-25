@@ -9,24 +9,33 @@
 //! `0xfffffe0008b34e60`) closes submission (`powerTransitionStart` takes the
 //! submission lock for writing), RTBuddy sends SetIOPPower 0x201 and waits
 //! for the ack, the IOP's RTKit saves its context in DRAM and acks, and
-//! `AppleA7IOP::stopCPU` waits for the core's idle, clears RUN and drops the
-//! gfx-asc's power gate. The wake sets RUN on the image in DRAM: the
-//! firmware's entry finds its resume flag (0xCAFE4B0B) and resumes, says
-//! hello, takes the endpoint map and acks on. No init message, no initdata
-//! rewritten.
+//! `AppleA7IOP::stopCPU` turns the mailbox off, waits for the core's idle,
+//! clears RUN and drops the gfx-asc's power gate. The wake powers it on and
+//! sets RUN: the firmware's entry finds its resume flag (0xCAFE4B0B) and
+//! resumes, and RTBuddy waits for its ack to on (`_iopValidate`), answering
+//! a hello if one comes. No init message, no initdata rewritten.
 //!
-//! Here `g15_sleep_enter` closes `start_op`, waits for the GPU's idle, sends
-//! 0x201 and stops the CPU; in mode 2 the device is off the wakeup path
-//! (debugfs `asahi/g15_sleep_mode`), so genpd then takes the GPU's PMP
-//! request and GFX off at `suspend_noirq`. `g15_sleep_wake` starts it again.
+//! The firmware's sleep (`armfw_g15c_272` `sub_FFFFFC000004EAE8`) acks, then
+//! parks in `__rtk_arch_dead_loop` (`0xfffffc000000298c`: `wfi`, branch back):
+//! its in-place retention `wfi` is taken only for state 8 with
+//! `__rtk_power+0x64` = 2, and the transition callback `sub_37D10` sets it to
+//! 1 on 0x21 → 8. So only a reset restarts the core, and clearing and setting
+//! RUN is not one (build 1, #740: CPU_STATUS 0x2d before and after RUN,
+//! nothing from the firmware in 1 s): the restart is the domain's power cycle.
+//!
+//! Here `g15_sleep_enter` closes the run gate, waits for the GPU's idle,
+//! sends 0x201, stops the mailbox and the CPU; with mode 1 the device is off
+//! the wakeup path (debugfs `asahi/g15_sleep_mode`), so genpd then takes the
+//! GPU's PMP request and GFX off at `suspend_noirq` and back on at
+//! `resume_noirq`. `g15_sleep_wake` starts the CPU again.
 
 use super::*;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
 use kernel::time::{delay::fsleep, Delta};
 
 /// `asahi.g15_sleep_mode` at runtime (debugfs `asahi/g15_sleep_mode`): 0 the
-/// firmware runs through a system sleep, 1 it sleeps with the GPU's power
-/// domain kept on, 2 the domain goes off too.
+/// firmware runs through a system sleep, 1 it sleeps and the GPU's power
+/// domain goes off.
 pub(crate) static G15_SLEEP_MODE: AtomicU32 = AtomicU32::new(0);
 
 /// A run counted in by `g15_run_gate`, counted out when dropped.
@@ -43,6 +52,9 @@ const IDLE_WAIT_MS: i64 = 3000;
 /// How long the firmware gets to acknowledge SetIOPPower 0x201 (RTBuddy's
 /// default `timeout` is 20 s; RTKit's own waits are 1 s).
 const ACK_WAIT_MS: i64 = 1000;
+/// How long the restarted firmware gets to ack on (RTBuddy's `_iopValidate`
+/// waits the nub's `timeout`, 20 s by default).
+const WAKE_WAIT_MS: i64 = 2000;
 
 #[versions(AGX)]
 impl GpuManager::ver {
@@ -174,6 +186,18 @@ impl GpuManager::ver {
             }
         }
 
+        // The mailbox off and the messages already received handled, as
+        // `stopCPU` turns the outbox and the mailbox interrupts off first.
+        // Not under the RTKit lock: the handlers run on the queue this waits
+        // for, and the ring drain there takes `g15_drain_lock`, `g15_pending`
+        // and a channel lock, which a run holds while it rings under that
+        // lock (`g15_bell`).
+        let rx = self.rtkit.lock().as_ref().map(|rtk| rtk.rx_side());
+        if let Some(rx) = rx {
+            // SAFETY: the manager's RTKit is set once at its init and dropped
+            // only with the manager, which `self` borrows; no lock is held.
+            unsafe { rx.stop() };
+        }
         let (status, idle) = match stop_cpu() {
             Ok(r) => r,
             Err(e) => {
@@ -228,35 +252,59 @@ impl GpuManager::ver {
             guard.registration_data_with(|d| Self::g15_setup_mmu(&self.dev, &d.resources, &self.uat));
         }
 
-        let r = (|| -> Result {
+        let t0 = Instant::<Monotonic>::now();
+        let r = (|| -> Result<bool> {
             {
                 let mut guard = self.rtkit.lock();
                 let rtk = guard.as_mut().as_pin_mut().ok_or(EIO)?;
                 rtk.iop_resuming()?;
             }
             start_cpu()?;
+            // RTBuddy's `_iopValidate`: the ack to on, a hello answered on
+            // the way. Polled with the lock dropped between tries.
+            let hello = loop {
+                let back = {
+                    let mut guard = self.rtkit.lock();
+                    guard.as_mut().as_pin_mut().ok_or(EIO)?.iop_resumed()?
+                };
+                match back {
+                    Some(hello) => break hello,
+                    None if t0.elapsed().as_millis() < WAKE_WAIT_MS => {
+                        fsleep(Delta::from_millis(1));
+                    }
+                    None => return Err(ETIME),
+                }
+            };
             let mut guard = self.rtkit.lock();
             let mut rtk = guard.as_mut().as_pin_mut().ok_or(EIO)?;
-            rtk.as_mut().boot()?;
-            // RTBuddy replays its endpoints to a restarted IOP
-            // (`_buildRollCall`).
-            rtk.as_mut().start_endpoint(EP_FIRMWARE)?;
-            rtk.as_mut().start_endpoint(EP_DOORBELL)?;
+            if hello {
+                // A restart that said hello mapped its endpoints again: as
+                // at boot, the AP's state, then the endpoints, which
+                // RTBuddy's `_buildRollCall` replays.
+                rtk.as_mut().set_ap_asleep(false)?;
+                rtk.as_mut().start_endpoint(EP_FIRMWARE)?;
+                rtk.as_mut().start_endpoint(EP_DOORBELL)?;
+            }
             // The keep-awake count is the firmware's own, in DRAM: its one
             // writer, the CAS in `sub_FFFFFC000004EBA4`, is not on the resume
             // path. One more reference costs nothing; one missing would let
             // the IOP hibernate at its first idle, past any doorbell.
             rtk.as_mut().hold_awake()?;
-            Ok(())
+            Ok(hello)
         })();
 
         self.g15.fw_asleep.store(false, Ordering::Release);
+        let ms = t0.elapsed().as_millis();
         match &r {
-            Ok(()) => dev_info!(dev, "G15: firmware awake\n"),
+            Ok(hello) => dev_info!(
+                dev,
+                "G15: firmware awake ({}, {ms} ms)\n",
+                if *hello { "through a hello" } else { "in place" }
+            ),
             Err(e) => {
                 dev_err!(
                     dev,
-                    "G15: the firmware did not come back from the sleep: {e:?}; GPU marked crashed\n"
+                    "G15: the firmware did not come back from the sleep: {e:?} after {ms} ms; GPU marked crashed\n"
                 );
                 self.crashed.store(true, Ordering::Relaxed);
                 self.event_manager.fail_all(workqueue::WorkError::NoDevice);
@@ -264,6 +312,6 @@ impl GpuManager::ver {
         }
         self.g15_sleep_open();
         self.g15_kick(true);
-        r
+        r.map(|_| ())
     }
 }

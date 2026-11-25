@@ -157,17 +157,22 @@ int apple_rtkit_ap_asleep_acked(struct apple_rtkit *rtk, bool asleep);
  * A co-processor the AP power-manages put to sleep and restarted as macOS's
  * RTBuddy does it, its state kept in DRAM: IOP power state 0x201 alone, sent
  * under the client's lock and its ack looked for with the lock dropped (1
- * once acked with a sleeping state, 0 while not, a negative error); once the
- * client has stopped the CPU, apple_rtkit_iop_slept(); before it starts the
- * CPU again apple_rtkit_iop_resuming(), then apple_rtkit_boot() and the
- * client's endpoints started again. The buffers the co-processor was given
- * stay its own: one it asks for again before its endpoints' first message
- * gets the same.
+ * once acked with a sleeping state, 0 while not, a negative error); then
+ * apple_rtkit_rx_stop() without any lock the client's endpoint handlers take
+ * (it waits for them), the client's stop of the CPU, apple_rtkit_iop_slept().
+ * The CPU restarts only from a reset (its domain's power cycle): before it,
+ * apple_rtkit_iop_resuming(), then apple_rtkit_iop_resumed() until it is
+ * back (1 in place, 2 through a hello: the client starts its endpoints and
+ * the AP's power state again). The buffers the co-processor was given stay
+ * its own: one it asks for again before its endpoints' first message gets
+ * the same.
  */
 int apple_rtkit_send_iop_sleep(struct apple_rtkit *rtk);
 int apple_rtkit_iop_sleep_acked(struct apple_rtkit *rtk);
+void apple_rtkit_rx_stop(struct apple_rtkit *rtk);
 void apple_rtkit_iop_slept(struct apple_rtkit *rtk);
 int apple_rtkit_iop_resuming(struct apple_rtkit *rtk);
+int apple_rtkit_iop_resumed(struct apple_rtkit *rtk);
 
 /*
  * Shutdown the co-processor
