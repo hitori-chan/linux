@@ -13,7 +13,8 @@
 //! clears RUN and drops the gfx-asc's power gate. The wake powers it on and
 //! sets RUN: the firmware's entry finds its resume flag (0xCAFE4B0B) and
 //! resumes, and RTBuddy waits for its ack to on (`_iopValidate`), answering
-//! a hello if one comes. No init message, no initdata rewritten.
+//! a hello if one comes. No init message, no initdata rewritten, no AP power
+//! state sent (the firmware keeps its own and aborts on a repeat).
 //!
 //! The firmware's sleep (`armfw_g15c_272` `sub_FFFFFC000004EAE8`) acks, then
 //! parks in `__rtk_arch_dead_loop` (`0xfffffc000000298c`: `wfi`, branch back):
@@ -278,10 +279,15 @@ impl GpuManager::ver {
             let mut guard = self.rtkit.lock();
             let mut rtk = guard.as_mut().as_pin_mut().ok_or(EIO)?;
             if hello {
-                // A restart that said hello mapped its endpoints again: as
-                // at boot, the AP's state, then the endpoints, which
-                // RTBuddy's `_buildRollCall` replays.
-                rtk.as_mut().set_ap_asleep(false)?;
+                // A restart that said hello mapped its endpoints again:
+                // they start again, as RTBuddy's `_buildRollCall` replays
+                // them (a no-op for an endpoint whose kept state is
+                // started). Not the AP's power state: the firmware kept it,
+                // and a SetAPPower that repeats it aborts the firmware
+                // ("Invalid AP power", `sub_FFFFFC000004BCB4`), build 2's
+                // ETIME. Nor the init message: macOS sends it once, from
+                // `AGXFirmwareKextRTBuddy::enableEndpoints` at the
+                // endpoint's first match.
                 rtk.as_mut().start_endpoint(EP_FIRMWARE)?;
                 rtk.as_mut().start_endpoint(EP_DOORBELL)?;
             }

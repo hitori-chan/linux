@@ -335,7 +335,8 @@ impl<T: Operations> RtKit<T> {
 
     /// Whether the restarted co-processor acked on, the mailbox polled first: `None` while
     /// not yet, `Some(false)` back in place, `Some(true)` back through a hello, whose
-    /// endpoint map is done (its endpoints and the AP's power state are to start again).
+    /// endpoint map is done (its endpoints are to start again; the AP's power state is the
+    /// co-processor's own, kept, and must not be sent again).
     pub fn iop_resumed(self: Pin<&mut Self>) -> Result<Option<bool>> {
         // SAFETY: `rtk` is valid per the type invariant.
         let ret = unsafe { bindings::apple_rtkit_iop_resumed(self.rtk) };

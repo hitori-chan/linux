@@ -531,11 +531,12 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 	}
 
 	/*
-	 * After a restart that replayed the handshake, a type 1 may be the
-	 * buffer asked for again; with no hello it is a crash, the resume's.
+	 * A restart from DRAM keeps the endpoints' states, so starting the
+	 * crashlog endpoint again announces nothing (the GPU's RTKit calls an
+	 * endpoint's state callback only on a change: armfw_g15c_272
+	 * 0xfffffc0000045c94): a type 1 once the buffer is known is a crash.
 	 */
-	if (!rtk->crashlog_buffer.size ||
-	    (rtk->warm_restart && rtk->warm_hello)) {
+	if (!rtk->crashlog_buffer.size) {
 		apple_rtkit_common_rx_get_buffer(rtk, &rtk->crashlog_buffer,
 						 APPLE_RTKIT_EP_CRASHLOG, msg);
 		return;
@@ -1249,8 +1250,11 @@ EXPORT_SYMBOL_GPL(apple_rtkit_iop_resuming);
  * (RTBuddy_272 0xfffffe000b78d984) waits for it: its ack to on (0x20). A
  * hello on the way (RTBuddy answers one in any restart) must have finished its
  * endpoint map too. Returns 0 while waiting, 1 back in place, 2 back through
- * a hello (the client starts its endpoints and the AP's state again), or an
- * error: a failed handshake, or an ack with another state.
+ * a hello (the client starts its endpoints again), or an error: a failed
+ * handshake, or an ack with another state. The AP's power state is not sent
+ * again: the co-processor keeps it in DRAM, and the GPU's RTKit aborts on a
+ * SetAPPower that repeats its state ("Invalid AP power", armfw_g15c_272
+ * 0xfffffc000004bcb4).
  */
 int apple_rtkit_iop_resumed(struct apple_rtkit *rtk)
 {
