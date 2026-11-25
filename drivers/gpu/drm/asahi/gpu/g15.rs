@@ -137,6 +137,11 @@ pub(crate) struct G15State {
     running: AtomicU32,
     /// The firmware is asleep and its CPU stopped, for the wake to restart.
     fw_asleep: AtomicBool,
+    /// A sleep found the firmware idle: no device-control command goes into
+    /// the ring until the wake or a refused sleep (`g15_ctl_send`, the
+    /// release pass of `g15_reclaim_dead`). Set under `releasing` and
+    /// `ctl_next`, so a pass or a send in progress ends before it.
+    ctl_quiet: AtomicBool,
     /// Taken around `sleep_cv`'s waits and its signal.
     #[pin]
     sleep_lock: Mutex<()>,
@@ -336,6 +341,7 @@ impl G15State {
             asleep: AtomicBool::new(false),
             running: AtomicU32::new(0),
             fw_asleep: AtomicBool::new(false),
+            ctl_quiet: AtomicBool::new(false),
             sleep_lock <- new_mutex!((), "g15_sleep_lock"),
             sleep_cv <- kernel::new_condvar!("g15_sleep_cv"),
             stamp_ids: Arc::pin_init(new_mutex!(1u128, "g15_stamp_ids"), GFP_KERNEL)?,
