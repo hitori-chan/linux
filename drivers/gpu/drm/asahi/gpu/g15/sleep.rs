@@ -24,11 +24,23 @@
 //! RUN is not one (build 1, #740: CPU_STATUS 0x2d before and after RUN,
 //! nothing from the firmware in 1 s): the restart is the domain's power cycle.
 //!
+//! The firmware's own GPU callback for 0x21 → 8 (`sub_FFFFFC0000037DC8`)
+//! sets event bit 0x4000000 and wakes its waiters, aborts with "GPU is
+//! Powered On while we are about to Power down Fender" if a GPU-on word is
+//! still set, sets 0x8000000, then polls the MCW's idle
+//! (`AGFHALMCWWaitForIdle`) before it acks: the GPU's own quiescing is the
+//! firmware's (that the events take the GPU down is inferred).
+//!
 //! Here `g15_sleep_enter` closes the run gate, waits for the GPU's idle,
-//! sends 0x201, stops the mailbox and the CPU; with mode 1 the device is off
-//! the wakeup path (debugfs `asahi/g15_sleep_mode`), so genpd then takes the
-//! GPU's PMP request and GFX off at `suspend_noirq` and back on at
-//! `resume_noirq`. `g15_sleep_wake` starts the CPU again.
+//! closes the control ring and waits again, sends 0x201, stops the mailbox
+//! and the CPU, and closes the registers (`Resources::g15_regs_off`); with
+//! mode 1 the device is off the wakeup path (debugfs
+//! `asahi/g15_sleep_mode`), so genpd then takes the GPU's PMP request and
+//! GFX off at `suspend_noirq` and back on at `resume_noirq`. The host keeps
+//! working meanwhile: its workers drop dead processes' address spaces, whose
+//! TTBA invalidation is a register write (build 3, #744: an SError with a
+//! vktri loop into the sleep, I). `g15_sleep_wake` opens the registers, the
+//! invalidations that waited written, and starts the CPU again.
 
 use super::*;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
@@ -85,8 +97,10 @@ impl GpuManager::ver {
         }
     }
 
-    /// Opens submission again after a sleep or a refused one.
+    /// Opens submission and the control ring again after a sleep or a
+    /// refused one.
     fn g15_sleep_open(&self) {
+        self.g15.ctl_quiet.store(false, Ordering::Release);
         self.g15.asleep.store(false, Ordering::Release);
         let _g = self.g15.sleep_lock.lock();
         self.g15.sleep_cv.notify_all();
@@ -127,13 +141,33 @@ impl GpuManager::ver {
     fn g15_sleep_enter_272(&self, stop_cpu: &dyn Fn() -> Result<(u32, bool)>) -> Result {
         let dev = self.dev.as_ref();
         if self.is_crashed() {
+            // Nothing to put to sleep, but the domain goes off all the same.
+            if let Some(guard) = self.dev.registration_guard() {
+                guard.registration_data_with(|d| d.resources.g15_regs_off());
+            }
             return Ok(());
         }
         self.g15.asleep.store(true, Ordering::Relaxed);
         fence(Ordering::SeqCst);
 
+        // Idle, then the control ring closed, then idle again: the gate
+        // holds runs only, and the host's own commands (a dead channel's
+        // release, a cache flush) would otherwise reach the ring past the
+        // first idle, or past the sleep with their doorbell refused.
         let start = Instant::<Monotonic>::now();
-        while !self.g15_sleep_idle() {
+        let mut quiet = false;
+        loop {
+            if self.g15_sleep_idle() {
+                if quiet {
+                    break;
+                }
+                // A release pass or a send in progress ends first.
+                let _rel = self.g15.releasing.lock();
+                let _next = self.g15.ctl_next.lock();
+                self.g15.ctl_quiet.store(true, Ordering::Relaxed);
+                quiet = true;
+                continue;
+            }
             if self.is_crashed() || start.elapsed().as_millis() >= IDLE_WAIT_MS {
                 dev_err!(
                     dev,
@@ -227,6 +261,10 @@ impl GpuManager::ver {
             }
         }
         self.g15.fw_asleep.store(true, Ordering::Release);
+        // Last: genpd may power the domain off from `suspend_noirq` on.
+        if let Some(guard) = self.dev.registration_guard() {
+            guard.registration_data_with(|d| d.resources.g15_regs_off());
+        }
         dev_info!(
             dev,
             "G15: firmware asleep (mode {}, CPU_STATUS {status:#x})\n",
@@ -241,6 +279,10 @@ impl GpuManager::ver {
     /// fail instead of waiting.
     pub(crate) fn g15_sleep_wake(&self, start_cpu: &dyn Fn() -> Result) -> Result {
         if !self.g15.fw_asleep.load(Ordering::Acquire) {
+            // A crashed firmware's sleep closed the registers alone.
+            if let Some(guard) = self.dev.registration_guard() {
+                guard.registration_data_with(|d| d.resources.g15_regs_on());
+            }
             return Ok(());
         }
         let dev = self.dev.as_ref();
@@ -249,8 +291,13 @@ impl GpuManager::ver {
         // program it again on a wake (its `setupMMUConfig` runs from
         // `AGXSecureMonitor::init`), so it is checked, and programmed only if
         // its gate reads 0, as at probe.
+        // Then the registers open, the TTBA invalidations that waited
+        // written, before the core runs.
         if let Some(guard) = self.dev.registration_guard() {
-            guard.registration_data_with(|d| Self::g15_setup_mmu(&self.dev, &d.resources, &self.uat));
+            guard.registration_data_with(|d| {
+                Self::g15_setup_mmu(&self.dev, &d.resources, &self.uat);
+                d.resources.g15_regs_on();
+            });
         }
 
         let t0 = Instant::<Monotonic>::now();
