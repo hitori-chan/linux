@@ -24,6 +24,7 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/usb/typec_altmode.h>
 #include <linux/usb/typec_dp.h>
 #include <linux/usb/typec_mux.h>
@@ -1875,6 +1876,41 @@ static void dcp_platform_shutdown(struct platform_device *pdev)
 	destroy_piodma_device(dcp);
 }
 
+/*
+ * Suspend to RAM, experimental (SLEEP.md): stop the DCP as macOS's RTBuddy sleeps it, SetIOPPower(0x201)
+ * alone, its ack, then the CPU's RUN off (DCP.md, "macOS sleeps it from the AP"); the boot CPU's last step
+ * then powers the display's domains off (apple_s2ram flag 256). The display does not come back yet.
+ */
+static bool s2r_stop;
+module_param(s2r_stop, bool, 0644);
+MODULE_PARM_DESC(s2r_stop, "[WIP] suspend to RAM stops the DCP (IOP 0x201, RUN off); its display does not come back");
+
+#if defined(CONFIG_ARM64) && defined(CONFIG_SUSPEND) && defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_KEXEC_CORE)
+extern bool apple_s2ram_disp_stopped;
+#define DCP_S2R 1
+#endif
+
+static int dcp_platform_suspend_late(struct device *dev)
+{
+#ifdef DCP_S2R
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	u32 cpu_ctrl;
+	int ret;
+
+	if (!s2r_stop || pm_suspend_target_state != PM_SUSPEND_MEM || !dcp->rtk || dcp->crashed ||
+	    dcp->connector_type != DRM_MODE_CONNECTOR_eDP)
+		return 0;
+	ret = apple_rtkit_iop_sleep(dcp->rtk);
+	cpu_ctrl = readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	if (!ret)
+		writel(cpu_ctrl & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN,
+		       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	WRITE_ONCE(apple_s2ram_disp_stopped, !ret);
+	dev_info(dev, "s2r: IOP 0x201: %d, CPU_CONTROL %#x%s\n", ret, cpu_ctrl, ret ? "" : ", RUN off");
+#endif
+	return 0;
+}
+
 static int dcp_platform_suspend(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -1923,6 +1959,7 @@ static int dcp_platform_resume(struct device *dev)
 static const struct dev_pm_ops dcp_platform_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(dcp_platform_suspend, dcp_platform_resume)
 	RUNTIME_PM_OPS(dcp_runtime_suspend, dcp_runtime_resume, NULL)
+	LATE_SYSTEM_SLEEP_PM_OPS(dcp_platform_suspend_late, NULL)
 };
 
 

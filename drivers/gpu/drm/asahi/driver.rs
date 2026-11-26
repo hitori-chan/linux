@@ -90,7 +90,12 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     _poller: G15PollerStop,
     /// G15's interrupts 0 and 4, freed after the DRM device goes.
     _irqs: Pin<KBox<G15Irqs<'bound>>>,
+    /// [tr] Suspend to RAM's rung B3: the GPU, for its firmware's stop in the late suspend.
+    s2r_gpu: Arc<dyn gpu::GpuManager>,
 }
+
+/// [tr] apple_s2ram's flag for rung B3 (arch/arm64/kernel/smp_spin_table.c).
+const S2RAM_GPU_STOP: u32 = 4194304;
 
 /// Holds a reference to the top-level `GpuManager` object.
 #[pin_data]
@@ -311,6 +316,37 @@ impl platform::Driver for AsahiPlatformDriver {
     type IdInfo = &'static hw::HwConfig;
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
     type Data<'bound> = AsahiPlatformDriverData<'bound>;
+
+    /*
+     * [tr] Suspend to RAM's rung B3 (apple_s2ram flag 4194304, s2r-entry.md): macOS stops the GPU first. The
+     * firmware slept (SetIOPPower 0x201), its mailbox's receive enable off, its CPU stopped as macOS's
+     * stopCPU; the boot core's last step then runs quiesceHW's row 7. Nothing restarts it: the GPU is lost
+     * until a reboot.
+     */
+    const HAS_SLEEP_LATE: bool = true;
+
+    fn suspend_late<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        // SAFETY: a plain read of the kernel's flags.
+        if unsafe { bindings::apple_s2ram_mem_flags() } & S2RAM_GPU_STOP == 0 {
+            return Ok(());
+        }
+        let r = this.s2r_gpu.s2r_stop();
+        let cpu = r.as_ref().ok().map(|_| regs::Resources::stop_cpu(pdev));
+        if matches!(cpu, Some(Ok(_))) {
+            // SAFETY: a flag the boot core's last step reads.
+            unsafe { bindings::apple_s2ram_gpu_stopped(true) };
+        }
+        dev_info!(
+            pdev.as_ref(),
+            "s2r: the firmware's 0x201: {:x?}, its CPU stopped: {:x?}\n",
+            r,
+            cpu
+        );
+        Ok(())
+    }
 
     /// Device probe function.
     fn probe<'bound>(
@@ -546,6 +582,7 @@ impl platform::Driver for AsahiPlatformDriver {
             }
         };
 
+        let s2r_gpu = gpu.clone();
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
 
         // SAFETY: `reg` is stored in `AsahiPlatformDriverData` and dropped when the driver is
@@ -565,6 +602,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _reg: reg,
             _poller: stop,
             _irqs: irqs,
+            s2r_gpu,
         };
 
         Ok(driver)

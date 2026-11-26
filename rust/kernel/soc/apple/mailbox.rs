@@ -85,6 +85,13 @@ impl<T: MailCallback> Mailbox<T> {
         // SAFETY: Calling the c function, `mbox` is a valid pointer
         to_result(unsafe { bindings::apple_mbox_send(self.mbox, msg, atomic) })
     }
+
+    /// Turns the receive (I2A) FIFO's enable off, as macOS's `stopCPU` does before it masks the interrupts; a new
+    /// mailbox's start turns it on again. Returns the I2A control word read before the write.
+    pub fn recv_disable(&self) -> u32 {
+        // SAFETY: Calling the c function, `mbox` is a valid pointer
+        unsafe { bindings::apple_mbox_recv_disable(self.mbox) }
+    }
 }
 
 impl<T: MailCallback> Drop for Mailbox<T> {
