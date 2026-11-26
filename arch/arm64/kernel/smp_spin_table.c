@@ -624,8 +624,9 @@ static unsigned long apple_s2ram_wdt_rate;
  * ran), 3 +0x4008 bit 24 set (the first acknowledge), 4 +0x44 bit 2 set, 5 the marker past 4 (any value but 0
  * and 4), 6 the marker at 4 (the master's engine ran), 7 always 1. Written as the PMU's boot stage (SPMI target
  * 0xb, 0xf801, an extended write as spmi-apple-controller.c sends it, polled), which LLB copies to 0xf803 at the
- * next boot; then WD1 fires at once, as apple_wdt's restart does. If the boot core's last step does not reach the
- * secondaries (late_go) within 20 s of its start, the byte is instead the step it reached (bit 7 clear).
+ * next boot; then WD1 fires at once, as apple_wdt's restart does. Not parked, it reports as soon as it sees bit 4
+ * (the engine past its first wait, which may go on to power off what WD1 needs). If the boot core's last step does
+ * not reach the secondaries (late_go) within 20 s of its start, the byte is instead the step it reached (bit 7 clear).
  */
 static const u64 apple_s2ram_obs_pa[] = {
 	0x292800030, 0x292800098, 0x2a02d0114, 0x2a02d0120, 0x2a02d0044, 0x2a05c4008,
@@ -700,6 +701,9 @@ static bool apple_s2ram_observe(unsigned int cpu)
 		if (m == 4)
 			v |= BIT(6);
 		if ((apple_s2ram & S2RAM_OBS_PARK) && (v & BIT(2)))
+			break;
+		/* not parked: AON +0x44 bit 2 seen (the AON engine past its first wait) is reported at once, WD1 then */
+		if (!(apple_s2ram & S2RAM_OBS_PARK) && (v & BIT(4)))
 			break;
 	}
 report:
@@ -1371,6 +1375,9 @@ static int apple_s2ram_begin(suspend_state_t state)
 		apple_s2ram_apwd_set = true;
 		if (!(apple_s2ram_dbg & 2))
 			apple_s2ram_deadline_arm();
+		pr_info("apple_s2ram: [tr] the SMC's AP watchdog configuration %#x -> %#x, the engines' word %#x, AON +0x44 %#x\n",
+			apple_s2ram_apwd_was, readl(apple_s2ram_apwd), readl(apple_s2ram_apwd + APPLE_S2RAM_APWD_MSG),
+			apple_s2ram_obsm[4] ? readl(apple_s2ram_obsm[4]) : ~0U);
 	}
 	return 0;
 }
@@ -1396,6 +1403,11 @@ static int apple_s2ram_enter(suspend_state_t state)
 {
 	int ret = cpu_suspend(0, apple_s2ram_down);
 	unsigned int i;
+
+	if (apple_s2ram_apwd_set)
+		pr_info("apple_s2ram: [tr] after the WFIs: the SMC's AP watchdog configuration %#x, the engines' word %#x, AON +0x44 %#x\n",
+			readl(apple_s2ram_apwd), readl(apple_s2ram_apwd + APPLE_S2RAM_APWD_MSG),
+			apple_s2ram_obsm[4] ? readl(apple_s2ram_obsm[4]) : ~0U);
 
 	if (apple_s2ram_clk_set) {
 		apple_s2ram_clk_restore();
@@ -1506,10 +1518,14 @@ static void apple_s2ram_end(void)
 	apple_s2ram_mark(0x7f);
 	/* disableWatchdog's order: the deadline, then the configuration (->finish is skipped when a suspend fails) */
 	if (apple_s2ram_apwd_set) {
+		u32 v = readl(apple_s2ram_apwd);
+
 		if (apple_s2ram_dl && !(apple_s2ram_dbg & 2))
 			writel(0, apple_s2ram_dl);
-		writel((readl(apple_s2ram_apwd) & ~0xffU) | (apple_s2ram_apwd_was & 0xff), apple_s2ram_apwd);
+		writel((v & ~0xffU) | (apple_s2ram_apwd_was & 0xff), apple_s2ram_apwd);
 		apple_s2ram_apwd_set = false;
+		pr_info("apple_s2ram: [tr] the SMC's AP watchdog configuration %#x -> %#x back, the engines' word %#x\n",
+			v, readl(apple_s2ram_apwd), readl(apple_s2ram_apwd + APPLE_S2RAM_APWD_MSG));
 	}
 	apple_s2ram_entering = false;
 }
@@ -1702,6 +1718,9 @@ static int __init apple_s2ram_init(void)
 	}
 	apple_s2ram_dl = ioremap_np(APPLE_S2RAM_DEADLINE_PA, 4);
 	apple_s2ram_apwd = ioremap_np(APPLE_S2RAM_APWD_PA, APPLE_S2RAM_APWD_MSG + 4);
+	if (apple_s2ram_apwd)
+		pr_info("apple_s2ram: [tr] the SMC's AP watchdog configuration at boot %#x, the engines' word %#x\n",
+			readl(apple_s2ram_apwd), readl(apple_s2ram_apwd + APPLE_S2RAM_APWD_MSG));
 	apple_s2ram_s2rt = ioremap_np(APPLE_S2RAM_S2RT_PA, 4);
 	apple_s2ram_mpmgr = ioremap_np(APPLE_S2RAM_MPMGR_PA, 0x404);
 	/* [tr] the observer's reads and the SPMI controller (the flags are set per entry, so always) */
