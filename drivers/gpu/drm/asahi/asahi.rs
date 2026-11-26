@@ -106,5 +106,10 @@ kernel::module_platform_driver! {
             // permissions: 0,
             description: "G15: with a value, drop the firmware's keep-awake reference once nothing has been pending for this many ms, so its coprocessor hibernates as macOS's does at idle, and take it again before the next message (default 2000; 0: held from boot; debugfs asahi/g15_idle_release_ms sets it at runtime)",
         },
+        perfctr: bool {
+            default: false,
+            // permissions: 0,
+            description: "G15: the hardware performance counters' test path: the job streams' perf markers and range words, the firmware's perf area and debugfs asahi/perfctr (off: none of it)",
+        },
     },
 }
