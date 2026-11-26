@@ -58,7 +58,7 @@ use rt::*;
 use uma::*;
 
 pub(crate) use self::{
-    channel::{G15After, G15ClChannel, G15Dead},
+    channel::{G15After, G15ClChannel, G15Dead, G15Prio},
     completion::{G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS},
     compute::{
         g15_ray_query, g15_rq_pool_blocks, G15ClJob, G15ClRq, G15RqStage, G15_RQ_MAX_THREAD_STACK,
@@ -195,7 +195,7 @@ pub(crate) struct G15State {
     /// has not consumed, how often it was rung again since without the
     /// firmware's read index moving, and that index.
     #[pin]
-    ring_stall: Mutex<[RingStall; 3]>,
+    ring_stall: Mutex<[RingStall; fw::g15::RINGS]>,
     /// Compute channels of destroyed queues, for reuse: the firmware's job
     /// table keeps a channel's job-slot object, so a channel is freed only
     /// after a release (`asahi.g15_chan_release`, `g15_chans_retire`).
@@ -306,7 +306,7 @@ impl G15State {
             kick <- new_mutex!(None, "g15_kick"),
             deferred <- new_mutex!(KVec::new(), "g15_deferred"),
             deferred_out: AtomicUsize::new(0),
-            ring_stall <- new_mutex!([(None, 0, None); 3], "g15_ring_stall"),
+            ring_stall <- new_mutex!([(None, 0, None); fw::g15::RINGS], "g15_ring_stall"),
             free_chans <- new_mutex!(KVec::new(), "g15_free_chans"),
             dead_chans <- new_mutex!(KVec::new(), "g15_dead_chans"),
             releasing <- new_mutex!(KVec::new(), "g15_releasing"),
@@ -823,13 +823,17 @@ impl GpuManager::ver {
         None
     }
 
-    /// Rings class `class`'s doorbell for entries already published. Their
+    /// Rings class `class`'s doorbell on row `row` for entries already
+    /// published. Their
     /// jobs count as submitted either way, as the firmware may already read
     /// their buffers: a lost ring leaves the entries to the class's next
     /// doorbell or the stall check's host stop.
-    pub(super) fn g15_bell(&self, class: u64) {
-        if let Err(e) = self.g15_send(EP_DOORBELL, MSG_TX_DOORBELL | fw::g15::bell(class)) {
-            dev_err!(self.dev.as_ref(), "G15: doorbell {class} failed: {e:?}\n");
+    pub(super) fn g15_bell(&self, row: usize, class: u64) {
+        if let Err(e) = self.g15_send(EP_DOORBELL, MSG_TX_DOORBELL | fw::g15::bell(row, class)) {
+            dev_err!(
+                self.dev.as_ref(),
+                "G15: doorbell {row}.{class} failed: {e:?}\n"
+            );
         }
     }
 
