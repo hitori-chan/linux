@@ -145,6 +145,16 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  * 67108864 [tr] iBoot's halt on the PMU (pmu-sleep.md §2): 0x2810 = 1 on chapel_main (SPMI target 0xb) as the
  *      boot core's last step begins, after the SMC's slps (macsmc.s2r_handshake 32) and pm_setting's bit 1
  *      cleared (the caller's, over the PMU's nvmem). macOS does neither; it may cut the power: attended only
+ * 134217728 the SMC's reconfig watchdog on from ->begin, as macOS keeps it from boot on: the ADT wdt's reg[3]
+ *      (0x2_a02c_000c, "the AP watchdog configuration"), its low byte 4 (AppleARMWatchdogTimer 27.2
+ *      _writeApWatchdogConfiguration 0xfffffe0008d06c80, from enableAPWatchdog 0xfffffe0008d06778: 4 with
+ *      wdt-version 2 and reconfig-wdog-support, this SoC's; neither halt-on-expiration nor AWL off), with the
+ *      deadline armed after it; ->end clears the deadline and puts the byte back as ->begin found it (0 under
+ *      Linux), as disableWatchdog (0xfffffe0008d06f4c) clears it.
+ *      Every program of the reconfig engines opens with iBoot's op 0xb1, which arms the engine's WD2 for 60 s and
+ *      writes 0xA03 to the word at reg[3] + 0x10 with the SMC's doorbell, and closes with op 0xb2 (1 there, WD2
+ *      off) (iBoot 27.2 sub_10071B060DC, sub_10071B061A0); iBoot's own halt sets the same bit before its
+ *      power-down (0x10071ad576c)
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
@@ -174,6 +184,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_OBSERVER	BIT(24)
 #define S2RAM_OBS_PARK	BIT(25)
 #define S2RAM_PMU_HALT	BIT(26)
+#define S2RAM_APWD	BIT(27)
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
@@ -400,6 +411,12 @@ static u64 *apple_boot_release;
 static unsigned int apple_s2ram_deadline = 60;
 core_param(apple_s2ram_deadline, apple_s2ram_deadline, uint, 0644);
 static void __iomem *apple_s2ram_dl;
+/* The SMC's AP watchdog configuration, the ADT wdt's reg[3] (flag 134217728); +0x10 the engines' word to the SMC */
+#define APPLE_S2RAM_APWD_PA	0x2a02c000cULL
+#define APPLE_S2RAM_APWD_MSG	0x10
+static void __iomem *apple_s2ram_apwd;
+static u32 apple_s2ram_apwd_was;
+static bool apple_s2ram_apwd_set;
 /* macOS's AppleT6031PMGR::startS2RTimer: the AON master-mini PMGR + 0x4000 = 1 */
 #define APPLE_S2RAM_S2RT_PA	0x2a05c4000ULL
 static void __iomem *apple_s2ram_s2rt;
@@ -1154,10 +1171,12 @@ static int apple_s2ram_down(unsigned long unused)
 	u64 end;
 	bool own = !(apple_s2ram & S2RAM_BOOT_AWAKE);
 
-	/* The way back: m1n1's reset path jumps here with the MMU off */
-	*apple_boot_release = __pa_symbol(cpu_resume);
-	dcache_clean_inval_poc((unsigned long)apple_boot_release,
-			       (unsigned long)(apple_boot_release + 1));
+	/* The way back: m1n1's reset path jumps here with the MMU off (none from the package's m1n1: a cold boot) */
+	if (apple_boot_release) {
+		*apple_boot_release = __pa_symbol(cpu_resume);
+		dcache_clean_inval_poc((unsigned long)apple_boot_release,
+				       (unsigned long)(apple_boot_release + 1));
+	}
 	if (apple_s2ram_wdt)
 		writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
 	if ((apple_s2ram & S2RAM_WD_OFF) && apple_s2ram_wdt && apple_s2ram_dl) {
@@ -1269,9 +1288,11 @@ static int apple_s2ram_down(unsigned long unused)
 		write_sysreg_s(c6, SYS_IMP_APL_S3_5_C15_C6_2);
 		isb();
 	}
-	*apple_boot_release = 0;
-	dcache_clean_inval_poc((unsigned long)apple_boot_release,
-			       (unsigned long)(apple_boot_release + 1));
+	if (apple_boot_release) {
+		*apple_boot_release = 0;
+		dcache_clean_inval_poc((unsigned long)apple_boot_release,
+				       (unsigned long)(apple_boot_release + 1));
+	}
 
 	return -EBUSY;
 }
@@ -1328,6 +1349,17 @@ static int apple_s2ram_valid(suspend_state_t state)
 static int apple_s2ram_begin(suspend_state_t state)
 {
 	apple_s2ram_entering = state == PM_SUSPEND_MEM;
+	/*
+	 * macOS's SMC watchdog as enableAPWatchdog leaves it, before any device's suspend tells the SMC of the sleep
+	 * (macsmc's slpw, WKTP, slpa): the configuration, then the deadline. ->prepare re-arms the deadline.
+	 */
+	if (apple_s2ram_entering && (apple_s2ram & S2RAM_APWD) && apple_s2ram_apwd) {
+		apple_s2ram_apwd_was = readl(apple_s2ram_apwd);
+		writel((apple_s2ram_apwd_was & ~0xffU) | 4, apple_s2ram_apwd);
+		apple_s2ram_apwd_set = true;
+		if (!(apple_s2ram_dbg & 2))
+			apple_s2ram_deadline_arm();
+	}
 	return 0;
 }
 
@@ -1437,6 +1469,13 @@ static void apple_s2ram_end(void)
 	/* [tr] every device resumed: 0x7f, not the kernel's 0x30 (macsmc-reboot's at probe), so a reset after the resume
 	 * tells itself apart from one before any mark */
 	apple_s2ram_mark(0x7f);
+	/* disableWatchdog's order: the deadline, then the configuration (->finish is skipped when a suspend fails) */
+	if (apple_s2ram_apwd_set) {
+		if (apple_s2ram_dl && !(apple_s2ram_dbg & 2))
+			writel(0, apple_s2ram_dl);
+		writel((readl(apple_s2ram_apwd) & ~0xffU) | (apple_s2ram_apwd_was & 0xff), apple_s2ram_apwd);
+		apple_s2ram_apwd_set = false;
+	}
 	apple_s2ram_entering = false;
 }
 
@@ -1591,13 +1630,12 @@ static int __init apple_s2ram_init(void)
 	if (dn)
 		of_property_read_u64(dn, "cpu-release-addr", &addr);
 	of_node_put(dn);
-	if (!addr) {
-		pr_info("apple_s2ram: no release address for the boot CPU (m1n1)\n");
-		return 0;
+	/* The package's m1n1 gives the boot CPU none: deep is still offered, and a wake is a cold boot */
+	if (addr) {
+		apple_boot_release = memremap(addr, sizeof(u64), MEMREMAP_WB);
+		if (!apple_boot_release)
+			return -ENOMEM;
 	}
-	apple_boot_release = memremap(addr, sizeof(u64), MEMREMAP_WB);
-	if (!apple_boot_release)
-		return -ENOMEM;
 
 	for_each_possible_cpu(cpu) {
 		u64 start = 0;
@@ -1628,6 +1666,7 @@ static int __init apple_s2ram_init(void)
 		return 0;
 	}
 	apple_s2ram_dl = ioremap_np(APPLE_S2RAM_DEADLINE_PA, 4);
+	apple_s2ram_apwd = ioremap_np(APPLE_S2RAM_APWD_PA, APPLE_S2RAM_APWD_MSG + 4);
 	apple_s2ram_s2rt = ioremap_np(APPLE_S2RAM_S2RT_PA, 4);
 	apple_s2ram_mpmgr = ioremap_np(APPLE_S2RAM_MPMGR_PA, 0x404);
 	/* [tr] the observer's reads and the SPMI controller (the flags are set per entry, so always) */
@@ -1671,8 +1710,9 @@ static int __init apple_s2ram_init(void)
 	}
 
 	suspend_set_ops(&apple_s2ram_ops);
-	pr_info("apple_s2ram: deep offered, flags %#x, the boot CPU's release address %#llx, start block %s, watchdog %u s, deadline %u s%s\n",
-		apple_s2ram, addr, apple_cpu_start ? "mapped" : "absent", apple_s2ram_wdt_s,
+	pr_info("apple_s2ram: deep offered, flags %#x, the boot CPU's release address %#llx%s, start block %s, watchdog %u s, deadline %u s%s\n",
+		apple_s2ram, addr, addr ? "" : " (none: a wake is a cold boot)",
+		apple_cpu_start ? "mapped" : "absent", apple_s2ram_wdt_s,
 		apple_s2ram_deadline, apple_s2ram_dl ? "" : " (unmapped)");
 
 	return 0;
