@@ -262,6 +262,27 @@ impl<T: Operations> RtKit<T> {
         to_result(unsafe { bindings::apple_rtkit_wake(self.rtk) })
     }
 
+    /// Sleeps the coprocessor as macOS's RTBuddy does before it stops its CPU: SetIOPPower(0x201)
+    /// alone, waiting for the ack.
+    pub fn iop_sleep(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_iop_sleep(self.rtk) })
+    }
+
+    /// Wakes a coprocessor slept by [`Self::iop_sleep`] with its CPU left running: SetIOPPower
+    /// 0x220, acked with ON, as macOS's `wakeQuiesced` does.
+    pub fn iop_wake(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_iop_wake(self.rtk) })
+    }
+
+    /// The mailbox's receive enable off after [`Self::iop_sleep`] and on before [`Self::iop_wake`],
+    /// as RTBuddy's stopCPU and startCPUWithOptions do. Returns the I2A control word before.
+    pub fn mbox_recv(self: Pin<&mut Self>, on: bool) -> u32 {
+        // SAFETY: `rtk` is valid per the type invariant.
+        unsafe { bindings::apple_rtkit_mbox_recv(self.rtk, on) }
+    }
+
     /// Takes one RTKit keep-awake reference on the co-processor.
     pub fn hold_awake(self: Pin<&mut Self>) -> Result {
         // SAFETY: `rtk` is valid per the type invariant.
