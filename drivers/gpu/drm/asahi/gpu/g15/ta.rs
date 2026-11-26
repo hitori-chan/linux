@@ -170,6 +170,20 @@ impl GpuManager::ver {
         ];
         if let Some(rq) = &cmd.rq_ta {
             rq.apply(G15RqStage::Ta, &mut entries);
+            // [tr] the boot's first 32 ray-query TA jobs, the state the
+            // job takes and the pool it runs on
+            static TR_RQ: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            let n = TR_RQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if n < 32 {
+                dev_info!(
+                    self.dev.as_ref(),
+                    "[tr] G15 TA ray query {}: ctx {} pool {} blocks state {:x?}\n",
+                    n,
+                    ctx,
+                    uma.blocks(),
+                    rq
+                );
+            }
         }
         let n_entries = variant_list(&mut entries, self.cfg.gpu_variant);
         // The mesh payload buffer, in a pass with a payload as macOS's
