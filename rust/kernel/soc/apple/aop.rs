@@ -57,6 +57,8 @@ pub trait AOP: Send + Sync {
     fn suspend(&self);
     /// Internal method: restarts the queues `suspend` stopped, before the children resume
     fn resume(&self);
+    /// Tells the AOP the AP sleeps (SetAPPower 0x201) or is back (0x20).
+    fn set_ap_asleep(&self, asleep: bool) -> Result;
 }
 
 /// Converts a text representation of a FourCC to u32

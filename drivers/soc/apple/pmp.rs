@@ -464,11 +464,115 @@ kernel::of_device_table!(
     [(of::DeviceId::new(c"apple,t6000-pmp-v2"), ())]
 );
 
+/// [tr] Flag 2097152 (s2r-entry.md rung B2): the PMP's CPU control as macOS's `_runCPU` (deep-sleep-272.md §1).
+/// Off: RUN (bit 4) cleared, read again, then bit 5 cleared; on: RUN set. The words before, between and
+/// after.
+fn asc_run(pdev: &platform::Device<Core<'_>>, on: bool) -> Result<(u32, u32, u32)> {
+    let asc_req = pdev.io_request_by_name(c"asc").ok_or(EINVAL)?;
+    let asc_mmio = asc_req.iomap_sized::<ASC_MMIO_SIZE>()?;
+    let asc = asc_mmio.as_view().relaxed();
+    let a = asc.read32(ASC_CPU_CONTROL_OFFSET);
+    if on {
+        asc.write32(a | ASC_CPU_RUN, ASC_CPU_CONTROL_OFFSET);
+        return Ok((a, asc.read32(ASC_CPU_CONTROL_OFFSET), 0));
+    }
+    asc.write32(a & !ASC_CPU_RUN, ASC_CPU_CONTROL_OFFSET);
+    let b = asc.read32(ASC_CPU_CONTROL_OFFSET);
+    asc.write32(b & !ASC_CPU_BIT5, ASC_CPU_CONTROL_OFFSET);
+    Ok((a, b, asc.read32(ASC_CPU_CONTROL_OFFSET)))
+}
+
+const ASC_CPU_CONTROL_OFFSET: usize = 0x44;
+const ASC_CPU_RUN: u32 = 0x10;
+const ASC_CPU_BIT5: u32 = 0x20;
+const S2RAM_PMP_STOP: u32 = 2097152;
+
 impl platform::Driver for PmpDriver {
     type IdInfo = ();
     type Data<'bound> = PmpDriver;
 
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
+
+    /*
+     * Suspend to RAM, experimental (SLEEP.md, apple_s2ram flag 512): macOS's PMP driver sleeps
+     * the PMP (SetIOPPower 0x201, its ack) before the SMC's slpa; the wake reloads its text only.
+     * Its CPU's RUN stays set, and nothing restarts it yet.
+     */
+    const HAS_SLEEP_LATE: bool = true;
+
+    fn suspend_late<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        // SAFETY: a plain read of the kernel's flags.
+        if unsafe { bindings::apple_s2ram_mem_flags() } & 512 == 0 {
+            return Ok(());
+        }
+        // Flag 16384: the mailbox's receive enable off after the ack, as RTBuddy's stopCPU.
+        // SAFETY: a plain read of the kernel's flags.
+        let edge = unsafe { bindings::apple_s2ram_mem_flags() } & 16384 != 0;
+        let (r, ctl) = {
+            let mut guard = this.0.rtkit.lock();
+            let mut rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
+            let r = rtk.as_mut().iop_sleep();
+            // SAFETY: [tr] breadcrumbs in the PMU's boot stage (0x41-0x42 the sleep, 0x48-0x4a the wake).
+            unsafe { bindings::apple_s2ram_mark(0x41) };
+            let ctl = (edge && r.is_ok()).then(|| rtk.mbox_recv(false));
+            // SAFETY: [tr] a breadcrumb.
+            unsafe { bindings::apple_s2ram_mark(0x42) };
+            (r, ctl)
+        };
+        dev_info!(
+            pdev.as_ref(),
+            "s2r: IOP 0x201: {:?}, I2A control before off {:x?}\n",
+            r,
+            ctl
+        );
+        // SAFETY: a plain read of the kernel's flags.
+        if r.is_ok() && unsafe { bindings::apple_s2ram_mem_flags() } & S2RAM_PMP_STOP != 0 {
+            let w = asc_run(pdev, false);
+            dev_info!(pdev.as_ref(), "s2r: the PMP's CPU stopped: {:x?}\n", w);
+        }
+        r
+    }
+
+    fn resume_early<'bound>(
+        pdev: &'bound platform::Device<Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        // SAFETY: a plain read of the kernel's flags.
+        if unsafe { bindings::apple_s2ram_mem_flags() } & 512 == 0 {
+            return Ok(());
+        }
+        // SAFETY: a plain read of the kernel's flags.
+        let edge = unsafe { bindings::apple_s2ram_mem_flags() } & 16384 != 0;
+        let (r, ctl) = {
+            let mut guard = this.0.rtkit.lock();
+            let mut rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
+            // SAFETY: [tr] a breadcrumb.
+            unsafe { bindings::apple_s2ram_mark(0x48) };
+            // SAFETY: a plain read of the kernel's flags.
+            if unsafe { bindings::apple_s2ram_mem_flags() } & S2RAM_PMP_STOP != 0 {
+                let w = asc_run(pdev, true);
+                dev_info!(pdev.as_ref(), "s2r: the PMP's CPU run again: {:x?}\n", w);
+            }
+            // on again before 0x220, as startCPUWithOptions
+            let ctl = edge.then(|| rtk.as_mut().mbox_recv(true));
+            // SAFETY: [tr] a breadcrumb.
+            unsafe { bindings::apple_s2ram_mark(0x49) };
+            let r = rtk.iop_wake();
+            // SAFETY: [tr] a breadcrumb.
+            unsafe { bindings::apple_s2ram_mark(0x4a) };
+            (r, ctl)
+        };
+        dev_info!(
+            pdev.as_ref(),
+            "s2r: IOP 0x220: {:?}, I2A control before on {:x?}\n",
+            r,
+            ctl
+        );
+        Ok(())
+    }
 
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
