@@ -162,6 +162,16 @@ int apple_rtkit_release_awake(struct apple_rtkit *rtk);
  * again; the co-processor itself keeps running.
  */
 int apple_rtkit_set_ap_asleep(struct apple_rtkit *rtk, bool asleep);
+int apple_rtkit_iop_sleep(struct apple_rtkit *rtk);
+int apple_rtkit_iop_wake(struct apple_rtkit *rtk);
+u32 apple_rtkit_mbox_recv(struct apple_rtkit *rtk, bool on);
+
+/* arch/arm64/kernel/smp_spin_table.c: apple_s2ram's flags during a suspend to RAM, else 0 */
+unsigned int apple_s2ram_mem_flags(void);
+/* drm/asahi: the GPU's firmware and CPU stopped in its late suspend (flag 4194304); row 7 may run */
+void apple_s2ram_gpu_stopped(bool stopped);
+extern void (*apple_s2ram_mark_fn)(u8 stage);
+void apple_s2ram_mark(u8 stage);
 
 /*
  * apple_rtkit_set_ap_asleep() in two halves, for a client that sends under a

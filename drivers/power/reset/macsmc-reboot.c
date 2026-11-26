@@ -12,6 +12,8 @@
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/rtkit.h>
+#include <linux/suspend.h>
 
 struct macsmc_reboot_nvmem {
 	struct nvmem_cell *shutdown_flag;
@@ -33,6 +35,7 @@ enum boot_stage {
 	BOOT_STAGE_SHUTDOWN		= 0x00, /* Clean shutdown */
 	BOOT_STAGE_IBOOT_DONE		= 0x2f, /* Last stage of bootloader */
 	BOOT_STAGE_KERNEL_STARTED	= 0x30, /* Normal OS booting */
+	BOOT_STAGE_SLEEP		= 0x50, /* Suspended to RAM (macOS's watchdog kext, Sleep) */
 };
 
 struct macsmc_reboot {
@@ -212,6 +215,14 @@ static void macsmc_power_init_error_counts(struct macsmc_reboot *reboot)
 			dev_err(reboot->dev, "Failed to reset %s\n", names[i]);
 }
 
+/* [tr] s2ram's marks: the boot stage written at a step, read back as 0xf803 after a silent reset */
+static struct macsmc_reboot *macsmc_reboot_tr;
+
+static void macsmc_reboot_tr_mark(u8 stage)
+{
+	nvmem_cell_set_u8(macsmc_reboot_tr->nvm.boot_stage, stage);
+}
+
 static int macsmc_reboot_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
@@ -261,6 +272,12 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 	/* Display and clear the boot chain's error record */
 	macsmc_power_init_error_counts(reboot);
 
+	/* [tr] s2ram's marks in the boot stage */
+	if (reboot->nvm.boot_stage) {
+		macsmc_reboot_tr = reboot;
+		WRITE_ONCE(apple_s2ram_mark_fn, macsmc_reboot_tr_mark);
+	}
+
 	reboot->reboot_notify.notifier_call = macsmc_reboot_notify;
 
 	ret = devm_register_sys_off_handler(&pdev->dev, SYS_OFF_MODE_POWER_OFF_PREPARE,
@@ -293,6 +310,31 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/* A suspend to RAM sets the boot stage as macOS does, before the SMC is told; the wake puts it back */
+static int macsmc_reboot_suspend_late(struct device *dev)
+{
+	struct macsmc_reboot *reboot = dev_get_drvdata(dev);
+
+	if (pm_suspend_target_state == PM_SUSPEND_MEM && (apple_smc_s2r_handshake & BIT(4)) && reboot->nvm.boot_stage &&
+	    nvmem_cell_set_u8(reboot->nvm.boot_stage, BOOT_STAGE_SLEEP) < 0)
+		dev_err(dev, "Failed to write boot_stage\n");
+	return 0;
+}
+
+static int macsmc_reboot_resume_early(struct device *dev)
+{
+	struct macsmc_reboot *reboot = dev_get_drvdata(dev);
+
+	if (pm_suspend_target_state == PM_SUSPEND_MEM && (apple_smc_s2r_handshake & BIT(4)) && reboot->nvm.boot_stage &&
+	    nvmem_cell_set_u8(reboot->nvm.boot_stage, BOOT_STAGE_KERNEL_STARTED) < 0)
+		dev_err(dev, "Failed to write boot_stage\n");
+	return 0;
+}
+
+static const struct dev_pm_ops macsmc_reboot_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(macsmc_reboot_suspend_late, macsmc_reboot_resume_early)
+};
+
 static const struct of_device_id macsmc_reboot_of_table[] = {
 	{ .compatible = "apple,smc-reboot", },
 	{}
@@ -303,6 +345,7 @@ static struct platform_driver macsmc_reboot_driver = {
 	.driver = {
 		.name = "macsmc-reboot",
 		.of_match_table = macsmc_reboot_of_table,
+		.pm = pm_sleep_ptr(&macsmc_reboot_pm_ops),
 	},
 	.probe = macsmc_reboot_probe,
 };
