@@ -594,7 +594,8 @@ impl Queue::ver {
             // `priority` counts down from REALTIME (`queue_create`).
             g15_prio: gpu::G15Prio::from_uapi(
                 uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME.saturating_sub(priority),
-            ),
+            )
+            .tr_latch(), // [tr]
             g15_rd: None,
             g15_uma: None,
             g15_cl_uma: None,

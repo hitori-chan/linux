@@ -60,7 +60,17 @@ pub(crate) enum G15Prio {
     /// `DRM_ASAHI_PRIORITY_REALTIME`: `MTLGPUPriorityRealTime` (5), which
     /// IOGPU gives only an entitled process (`set_priority_and_background`).
     Realtime,
+    /// [tr] MEDIUM as before: stage 2 at QoS 0 (mask 0xFFFFFFFF00000000,
+    /// sub-level 0) on row 1, which a MEDIUM queue takes while
+    /// `asahi/tr_prio`'s knob is 1 (`G15_TR_MEDIUM_OLD`, the default).
+    MediumOld,
 }
+
+/// [tr] New MEDIUM queues take the form and row they had before
+/// (`G15Prio::MediumOld`): 1, the default, or Metal's Normal at QoS 2 on
+/// row 2: 0. Written through `asahi/tr_prio`; a queue keeps what it took.
+pub(crate) static G15_TR_MEDIUM_OLD: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
 
 impl G15Prio {
     /// The priority of a `drm_asahi_priority` value, checked by the ioctl.
@@ -85,6 +95,17 @@ impl G15Prio {
             G15Prio::High => (0, 0xFFFF_FFFF_FFFF_0000, 1, 1),
             G15Prio::Medium => (2, 0xFFFF_0000_0000_0000, 0, 2),
             G15Prio::Low => (3, 0, 0, 0),
+            G15Prio::MediumOld => (2, 0xFFFF_FFFF_0000_0000, 0, 0),
+        }
+    }
+
+    /// [tr] The priority a new queue takes: MEDIUM's old form while the
+    /// knob is set.
+    pub(crate) fn tr_latch(self) -> G15Prio {
+        if self == G15Prio::Medium && G15_TR_MEDIUM_OLD.load(Ordering::Relaxed) {
+            G15Prio::MediumOld
+        } else {
+            self
         }
     }
 
@@ -100,7 +121,11 @@ impl G15Prio {
     /// firmware's per-row checks (a row walk's end, a doorbell on a lower
     /// row mid-walk: `sub_391C8`) read the counts of the stage they serve.
     pub(crate) const fn row(self) -> usize {
-        self.form().0 as usize
+        match self {
+            // [tr] the row every job took before
+            G15Prio::MediumOld => 1,
+            _ => self.form().0 as usize,
+        }
     }
 }
 
@@ -110,10 +135,12 @@ impl G15Prio {
 /// sub-level is 0; 8 unwritten, 9 retired, the poison 0xABCDABC0), the last
 /// written entry's low word, and the form read back from the state every
 /// 64th job (+0x30, +0x34, +0x38, +0x40, +0x44).
-static TR_JOBS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
-static TR_ENT: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
-static TR_ENT_LAST: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
-static TR_FORM: [[AtomicU64; 5]; 4] = [const { [const { AtomicU64::new(0) }; 5] }; 4];
+static TR_JOBS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+static TR_ENT: [AtomicU64; 50] = [const { AtomicU64::new(0) }; 50];
+static TR_ENT_LAST: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
+static TR_FORM: [[AtomicU64; 5]; 5] = [const { [const { AtomicU64::new(0) }; 5] }; 5];
+/// [tr] Per priority, the jobs submitted on each ring row.
+static TR_ROWS: [[AtomicU64; 4]; 5] = [const { [const { AtomicU64::new(0) }; 4] }; 5];
 
 pub(crate) struct G15ClChannel {
     /// The 0x24C0-byte state object (`_AGFIChannelState`, set up as
@@ -743,6 +770,7 @@ impl GpuManager::ver {
     /// priority; every 64th, reads the form back from the state.
     pub(super) fn g15_tr_prio_job(ch: &G15ClChannel) {
         let p = ch.prio as usize;
+        TR_ROWS[p][ch.prio.row()].fetch_add(1, Ordering::Relaxed);
         if TR_JOBS[p].fetch_add(1, Ordering::Relaxed) % 64 != 0 {
             return;
         }
@@ -800,7 +828,15 @@ impl GpuManager::ver {
         &self,
         f: &mut kernel::fmt::Formatter<'_>,
     ) -> kernel::fmt::Result {
-        for (p, name) in ["low", "medium", "high", "realtime"].iter().enumerate() {
+        writeln!(
+            f,
+            "medium_old {}",
+            u32::from(G15_TR_MEDIUM_OLD.load(Ordering::Relaxed))
+        )?;
+        for (p, name) in ["low", "medium", "high", "realtime", "medium0"]
+            .iter()
+            .enumerate()
+        {
             write!(f, "{name} jobs {} ent", TR_JOBS[p].load(Ordering::Relaxed))?;
             for k in 0..10 {
                 write!(f, " {}", TR_ENT[10 * p + k].load(Ordering::Relaxed))?;
@@ -812,6 +848,10 @@ impl GpuManager::ver {
             )?;
             for w in TR_FORM[p].iter() {
                 write!(f, " {:#x}", w.load(Ordering::Relaxed))?;
+            }
+            write!(f, " rows")?;
+            for r in TR_ROWS[p].iter() {
+                write!(f, " {}", r.load(Ordering::Relaxed))?;
             }
             writeln!(f)?;
         }

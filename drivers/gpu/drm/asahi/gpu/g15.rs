@@ -54,7 +54,7 @@ use rt::*;
 use uma::*;
 
 pub(crate) use self::{
-    channel::{G15After, G15ClChannel, G15Dead, G15Prio},
+    channel::{G15After, G15ClChannel, G15Dead, G15Prio, G15_TR_MEDIUM_OLD},
     completion::G15_POLL_SLOW_MS,
     compute::G15ClJob,
     debug::{g15_fwdump, G15_FWDUMP_CRASH},

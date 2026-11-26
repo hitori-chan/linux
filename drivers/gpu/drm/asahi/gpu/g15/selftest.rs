@@ -88,10 +88,12 @@ impl GpuManager::ver {
         const JOBS: u32 = 2;
         const WAIT_MS: u32 = 5000;
         const RING_MS: u32 = 500;
-        const ROW: usize = G15Prio::Medium.row();
-        const CL_RING: usize = fw::g15::ring(ROW, 2);
+        // [tr] MEDIUM's form and row as asahi/tr_prio's knob gives them.
+        let prio = G15Prio::Medium.tr_latch();
+        let row = prio.row();
+        let cl_ring = fw::g15::ring(row, 2);
         let dev = self.dev.as_ref();
-        let mut ch = match self.g15_cl_channel_new(true, G15Prio::Medium) {
+        let mut ch = match self.g15_cl_channel_new(true, prio) {
             Ok(ch) => ch,
             Err(e) => {
                 dev_err!(dev, "G15 compute self-test: channel alloc {e:?}\n");
@@ -101,7 +103,7 @@ impl GpuManager::ver {
         let ring = self.initdata.ring_area.raw_ptr();
         // SAFETY: an in-bounds u32 read of the ring area.
         let read_index = || unsafe {
-            (ring.add(fw::g15::RING_REGION2_OFF + 16 * CL_RING) as *const u32).read_volatile()
+            (ring.add(fw::g15::RING_REGION2_OFF + 16 * cl_ring) as *const u32).read_volatile()
         };
         let mut jobs = KVec::new();
         for _ in 0..JOBS {
@@ -143,7 +145,7 @@ impl GpuManager::ver {
                 if waited % RING_MS == 0 {
                     // Again, for a doorbell lost in the power-down.
                     if let Err(e) =
-                        self.g15_send(EP_DOORBELL, MSG_TX_DOORBELL | fw::g15::bell(ROW, 2))
+                        self.g15_send(EP_DOORBELL, MSG_TX_DOORBELL | fw::g15::bell(row, 2))
                     {
                         dev_err!(dev, "G15 compute self-test: doorbell refused ({e:?})\n");
                         break;

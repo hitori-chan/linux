@@ -430,10 +430,26 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
         let tr_prio = KBox::pin_init(
-            debugfs.read_callback_file(
+            debugfs.read_write_callback_file(
                 c"tr_prio",
                 Ok::<_, Error>(gpu.clone()),
                 &|gpu: &Arc<dyn gpu::GpuManager>, f| gpu.tr_prio_show(f),
+                // 1: new MEDIUM queues take the old form and row; 0: Metal's.
+                &|_: &Arc<dyn gpu::GpuManager>, r| {
+                    let mut buf = [0u8; 4];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    gpu::G15_TR_MEDIUM_OLD.store(v != 0, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
             ),
             GFP_KERNEL,
         )?;
