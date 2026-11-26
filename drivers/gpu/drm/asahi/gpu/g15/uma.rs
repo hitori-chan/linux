@@ -490,6 +490,8 @@ pub(super) struct G15UmaEntry {
     gone: Option<Instant<Monotonic>>,
     /// The VM's compute pool, apart from its render pool.
     cl: bool,
+    /// The queues' priority class (`G15Prio::uma_class`).
+    class: u8,
 }
 
 #[versions(AGX)]
@@ -502,8 +504,14 @@ impl GpuManager::ver {
     /// the queues of a VM share one, as macOS gives each client a render
     /// pool apart from its compute one. A VM's compute queues share its
     /// compute pool, marked shared (`G15Uma::new`), as macOS's
-    /// (`AGXUMASharedPoolContainer`). With 0, or no memory or slot left,
-    /// None: its jobs take the device's pools.
+    /// (`AGXUMASharedPoolContainer`). Either is shared only among queues of
+    /// one priority class (`class`, `G15Prio::uma_class`), as macOS keys
+    /// its shared pools by class: the firmware holds a fresh kick on a shared
+    /// compute pool until the kicks it stored are picked again, and a
+    /// REALTIME job, which stores every other running slot at its
+    /// registration and marks them, would wait on a pool whose stored kick
+    /// is never picked while it waits (hangs.md). With 0, or no memory or
+    /// slot left, None: its jobs take the device's pools.
     ///
     /// No other client's jobs may share the pool: the device's 3D pool lists
     /// pages twice under load, and two jobs handed one page share their
@@ -516,6 +524,7 @@ impl GpuManager::ver {
         &self,
         vm: &Arc<Mutex<alloc::DefaultAllocator>>,
         cl: bool,
+        class: u8,
         blocks: usize,
     ) -> Option<Arc<G15Uma>> {
         let blocks = blocks.max(G15_UMA_QUEUE_BLOCKS);
@@ -529,10 +538,9 @@ impl GpuManager::ver {
         let mut pools = self.g15.uma_pools.lock();
         Self::g15_uma_sweep(&mut pools);
         if mode == 2 {
-            if let Some(e) = pools
-                .iter_mut()
-                .find(|e| Arc::ptr_eq(&e.vm, vm) && e.cl == cl && e.uma.blocks() >= blocks)
-            {
+            if let Some(e) = pools.iter_mut().find(|e| {
+                Arc::ptr_eq(&e.vm, vm) && e.cl == cl && e.class == class && e.uma.blocks() >= blocks
+            }) {
                 e.users += 1;
                 e.gone = None;
                 return Some(e.uma.clone());
@@ -592,6 +600,7 @@ impl GpuManager::ver {
                     users: 1,
                     gone: None,
                     cl,
+                    class,
                 };
                 pools.push(e, GFP_KERNEL).ok()?;
                 Some(u)
