@@ -104,6 +104,17 @@ impl G15Prio {
     }
 }
 
+/// [tr] Per queue priority (`G15Prio as usize`): the jobs submitted, the
+/// live stamp-table entries sampled at every eighth completion by kind (0-7
+/// the entry's stage bits, `+0x10 >> 2 & 7`: 4 x stage, plus 4 when the
+/// sub-level is 0; 8 unwritten, 9 retired, the poison 0xABCDABC0), the last
+/// written entry's low word, and the form read back from the state every
+/// 64th job (+0x30, +0x34, +0x38, +0x40, +0x44).
+static TR_JOBS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static TR_ENT: [AtomicU64; 40] = [const { AtomicU64::new(0) }; 40];
+static TR_ENT_LAST: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static TR_FORM: [[AtomicU64; 5]; 4] = [const { [const { AtomicU64::new(0) }; 5] }; 4];
+
 pub(crate) struct G15ClChannel {
     /// The 0x24C0-byte state object (`_AGFIChannelState`, set up as
     /// `AGXChannel::resetChannelState` does), which a ring entry points to.
@@ -726,6 +737,85 @@ impl GpuManager::ver {
             #[ver(V >= V27_2)]
             c.u64(0x40, u64::from(flag));
         }
+    }
+
+    /// [tr] Counts a job (a compute job or a render pass) by its channel's
+    /// priority; every 64th, reads the form back from the state.
+    pub(super) fn g15_tr_prio_job(ch: &G15ClChannel) {
+        let p = ch.prio as usize;
+        if TR_JOBS[p].fetch_add(1, Ordering::Relaxed) % 64 != 0 {
+            return;
+        }
+        let at = ch.state.raw_ptr().wrapping_add(0x30);
+        crate::mem::dc_civac(at.cast_const(), 0x18);
+        for (k, off) in [0usize, 4, 8, 0x10, 0x14].iter().enumerate() {
+            // SAFETY: in-bounds reads of the channel's state block.
+            let v = unsafe {
+                if *off == 8 {
+                    at.wrapping_add(8).cast::<u64>().read_volatile()
+                } else {
+                    u64::from(at.wrapping_add(*off).cast::<u32>().read_volatile())
+                }
+            };
+            TR_FORM[p][k].store(v, Ordering::Relaxed);
+        }
+    }
+
+    /// [tr] At every eighth completion of a channel with jobs still
+    /// pending, reads up to 8 of their stamp-table entries' low words
+    /// (+0x10, written at registration by `sub_1E5EC`).
+    pub(super) fn g15_tr_prio_live(ch: &G15ClChannel, done: u32) {
+        let first = (done >> 8).wrapping_add(1);
+        if first % 8 != 1 {
+            return;
+        }
+        let pending = ch.submitted.wrapping_sub(first).wrapping_add(1);
+        if pending as i32 <= 0 {
+            return;
+        }
+        let p = ch.prio as usize;
+        for j in (0..pending.min(8)).map(|k| first.wrapping_add(k)) {
+            let e = ch
+                .stamp_table
+                .raw_ptr()
+                .wrapping_add(0x48 * (j & 0x7F) as usize + 0x10);
+            crate::mem::dc_civac(e.cast_const(), 4);
+            // SAFETY: an in-bounds u32 read of the 128 x 0x48-byte stamp table.
+            let lo = unsafe { e.cast::<u32>().read_volatile() };
+            let kind = match lo {
+                0 => 8,
+                0xABCD_ABC0 => 9,
+                v => ((v >> 2) & 7) as usize,
+            };
+            TR_ENT[10 * p + kind].fetch_add(1, Ordering::Relaxed);
+            if kind < 8 {
+                TR_ENT_LAST[p].store(lo, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// [tr] Prints, a line per priority (debugfs `asahi/tr_prio`): the jobs,
+    /// the live entries by kind, the last entry and the form read back.
+    pub(crate) fn g15_tr_prio_show(
+        &self,
+        f: &mut kernel::fmt::Formatter<'_>,
+    ) -> kernel::fmt::Result {
+        for (p, name) in ["low", "medium", "high", "realtime"].iter().enumerate() {
+            write!(f, "{name} jobs {} ent", TR_JOBS[p].load(Ordering::Relaxed))?;
+            for k in 0..10 {
+                write!(f, " {}", TR_ENT[10 * p + k].load(Ordering::Relaxed))?;
+            }
+            write!(
+                f,
+                " last {:#x} form",
+                TR_ENT_LAST[p].load(Ordering::Relaxed)
+            )?;
+            for w in TR_FORM[p].iter() {
+                write!(f, " {:#x}", w.load(Ordering::Relaxed))?;
+            }
+            writeln!(f)?;
+        }
+        Ok(())
     }
 
     /// Makes the current process the channel's owner.

@@ -48,6 +48,8 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     _perf: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
     /// debugfs `asahi/jobs`: the last retired jobs' times.
     _jobs: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
+    /// [tr] debugfs `asahi/tr_prio`: jobs and stamp entries by priority.
+    _tr_prio: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
     /// debugfs `asahi/g15_poll_slow_ms`: the poller's slow tick
     /// (`gpu::G15_POLL_SLOW_MS`), read and set at runtime.
     _poll_slow: Pin<KBox<debugfs::File<()>>>,
@@ -427,6 +429,14 @@ impl platform::Driver for AsahiPlatformDriver {
             ),
             GFP_KERNEL,
         )?;
+        let tr_prio = KBox::pin_init(
+            debugfs.read_callback_file(
+                c"tr_prio",
+                Ok::<_, Error>(gpu.clone()),
+                &|gpu: &Arc<dyn gpu::GpuManager>, f| gpu.tr_prio_show(f),
+            ),
+            GFP_KERNEL,
+        )?;
 
         let poll_slow = KBox::pin_init(
             debugfs.read_write_callback_file(
@@ -472,6 +482,7 @@ impl platform::Driver for AsahiPlatformDriver {
         let driver = AsahiPlatformDriverData {
             _perf: perf,
             _jobs: jobs,
+            _tr_prio: tr_prio,
             _poll_slow: poll_slow,
             _cooling: cooling,
             _debugfs: debugfs,

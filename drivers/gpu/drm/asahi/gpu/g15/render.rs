@@ -644,6 +644,7 @@ impl GpuManager::ver {
         self.g15_rd_publish(&[(d3_ring, n3), (ta_ring, nt)]);
         drop(rings);
         self.g15_bell(row, 0);
+        Self::g15_tr_prio_job(ta); // [tr]
         Ok((kicks, transit))
     }
 

@@ -429,6 +429,7 @@ impl GpuManager::ver {
             if p.stamp.wrapping_sub(ch.completed) as i32 > 0 {
                 ch.completed = p.stamp;
             }
+            Self::g15_tr_prio_live(&ch, p.stamp); // [tr]
         }
         (p.done)(p.error.take());
     }

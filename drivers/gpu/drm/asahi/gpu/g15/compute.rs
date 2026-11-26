@@ -410,6 +410,7 @@ impl GpuManager::ver {
         ch.submitted = job.n;
         ch.submitted_records = slot.wrapping_add(records);
         self.g15_bell(row, 2);
+        Self::g15_tr_prio_job(ch); // [tr]
         Ok(transit)
     }
 
