@@ -1232,6 +1232,20 @@ config SENSORS_APPLE_CPU_ENERGY
 	  This driver can also be built as a module. If so, the module will
 	  be called apple-cpu-energy.
 
+config SENSORS_APPLE_SOC_ENERGY
+	tristate "Apple M3 SoC block energy"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on 64BIT
+	default m if ARCH_APPLE
+	help
+	  The energy of Apple M3 (t6031, t6034) SoC blocks (the fabric's
+	  memory controller, DRAM, its controllers, the ISP, the video
+	  encoder, the scaler and the display controllers), from the SoC's
+	  digital power estimator, as hwmon energy inputs.
+
+	  This driver can also be built as a module. If so, the module will
+	  be called apple-soc-energy.
+
 config SENSORS_MACSMC_HWMON
 	tristate "Apple SMC (Apple Silicon)"
 	depends on MFD_MACSMC && OF

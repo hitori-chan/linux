@@ -198,6 +198,17 @@
 		};
 	};
 
+	/*
+	 * the SoC's digital power estimator: its blocks' energy counters (the
+	 * ADT's pmgr hw-dpe-reg) and enables; off until its driver has run
+	 * (dt-on compat=apple,t6031-soc-dpe)
+	 */
+	soc_dpe: power-monitor@290200000 {
+		compatible = "apple,t6031-soc-dpe";
+		reg = <0x2 0x90200000 0x0 0x8000>;
+		status = "disabled";
+	};
+
 	pmgr_dcp: power-management@2903d0000 {
 		reg = <0x2 0x903d0000 0x0 0x4000>;
 		reg-names = "dcp-fw-pmgr";

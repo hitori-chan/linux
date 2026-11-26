@@ -101,8 +101,9 @@ config APPLE_PACKAGE_LIMIT
 	default y if ARCH_APPLE
 	help
 	  macOS's 100 ms package power limiter for the MacBook Pro's M3 Max,
-	  as a powercap zone: a PI on the CPU clusters' and the GPU's measured
-	  power holds them under the zone's limit, the CPU through cpufreq
+	  as a powercap zone: a PI on the CPU clusters', the GPU's and the
+	  SoC blocks' measured power (macOS's measure) holds the CPU and the
+	  GPU under the zone's limit, the CPU through cpufreq
 	  maximums from the energy model, the GPU through its firmware's power
 	  target. The SMC's platform profile sets it in Low Power mode, as
 	  macOS does.
