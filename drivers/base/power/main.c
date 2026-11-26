@@ -37,6 +37,8 @@
 #include <linux/thermal.h>
 #include <linux/timer.h>
 #include <linux/nmi.h>
+#include <linux/debugfs.h>
+#include <linux/seq_file.h>
 
 #include "../base.h"
 #include "power.h"
@@ -1223,10 +1225,21 @@ static void async_resume(void *data, async_cookie_t cookie)
  * Execute the appropriate "resume" callback for all devices whose status
  * indicates that they are suspended.
  */
+#ifdef CONFIG_ARM64
+/* [tr] apple_s2ram's per-device marks (arch/arm64/kernel/smp_spin_table.c) */
+bool apple_s2ram_dev_trace(void);
+void apple_s2ram_dev_mark(unsigned int place);
+#else
+static inline bool apple_s2ram_dev_trace(void) { return false; }
+static inline void apple_s2ram_dev_mark(unsigned int place) { }
+#endif
+
 void dpm_resume(pm_message_t state)
 {
 	struct device *dev;
 	ktime_t starttime = ktime_get();
+	bool serial = apple_s2ram_dev_trace();
+	unsigned int place = 0;
 
 	trace_suspend_resume(TPS("dpm_resume"), state.event, true);
 
@@ -1241,7 +1254,7 @@ void dpm_resume(pm_message_t state)
 	 */
 	list_for_each_entry(dev, &dpm_suspended_list, power.entry) {
 		dpm_clear_async_state(dev);
-		if (dpm_root_device(dev))
+		if (!serial && dpm_root_device(dev))
 			dpm_async_with_cleanup(dev, async_resume);
 	}
 
@@ -1249,11 +1262,12 @@ void dpm_resume(pm_message_t state)
 		dev = to_device(dpm_suspended_list.next);
 		list_move_tail(&dev->power.entry, &dpm_prepared_list);
 
-		if (!dpm_async_fn(dev, async_resume)) {
+		if (serial || !dpm_async_fn(dev, async_resume)) {
 			get_device(dev);
 
 			mutex_unlock(&dpm_list_mtx);
 
+			apple_s2ram_dev_mark(place++);
 			device_resume(dev, state, false);
 
 			put_device(dev);
@@ -2440,3 +2454,26 @@ bool dev_pm_skip_suspend(struct device *dev)
 {
 	return dev_pm_smart_suspend(dev) && pm_runtime_status_suspended(dev);
 }
+
+#ifdef CONFIG_DEBUG_FS
+/* [tr] dpm_list's order, the normal resume's when it runs serially: one device a line, its place first */
+static int dpm_order_show(struct seq_file *s, void *unused)
+{
+	struct device *dev;
+	unsigned int place = 0;
+
+	mutex_lock(&dpm_list_mtx);
+	list_for_each_entry(dev, &dpm_list, power.entry)
+		seq_printf(s, "%u %s %s\n", place++, dev_driver_string(dev), dev_name(dev));
+	mutex_unlock(&dpm_list_mtx);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(dpm_order);
+
+static int __init dpm_order_init(void)
+{
+	debugfs_create_file("dpm_order", 0400, NULL, NULL, &dpm_order_fops);
+	return 0;
+}
+late_initcall(dpm_order_init);
+#endif

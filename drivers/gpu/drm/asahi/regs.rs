@@ -258,6 +258,19 @@ impl Resources<'_> {
         Ok(())
     }
 
+    /// [tr] Stop the ASC coprocessor CPU as macOS's `_runCPU(false)` (deep-sleep-272.md §1): RUN (bit 4)
+    /// cleared, read again, then bit 5 cleared. The words before, between and after.
+    pub(crate) fn stop_cpu(pdev: &platform::Device<Core<'_>>) -> Result<(u32, u32, u32)> {
+        let asc_req = pdev.io_request_by_name(c_str!("asc")).ok_or(EINVAL)?;
+        let asc_mmio = asc_req.iomap_sized::<ASC_CTL_SIZE>()?;
+        let asc = asc_mmio.as_view().relaxed();
+        let a = asc.read32(0x44);
+        asc.write32(a & !0x10, 0x44);
+        let b = asc.read32(0x44);
+        asc.write32(b & !0x20, 0x44);
+        Ok((a, b, asc.read32(0x44)))
+    }
+
     /// The G15 ID from the DT, where it has one (t6034): `apple,id-version`
     /// and `apple,id-counts-1` hold the register values, and
     /// `apple,core-mask` the per-core enable mask (u32 cells, low word

@@ -425,6 +425,10 @@ pub(crate) trait GpuManager: Send + Sync {
     fn energy_nj(&self) -> u64;
     /// Prints the performance counters (debugfs `asahi/perf`).
     fn perf_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
+    /// [tr] Suspend to RAM's rung B3 (apple_s2ram flag 4194304): the firmware slept as macOS's RTBuddy does
+    /// before it stops the CPU (SetIOPPower 0x201, its ack), then the mailbox's receive enable off. The
+    /// control word before that. The GPU is lost until a reboot.
+    fn s2r_stop(&self) -> Result<u32>;
     /// Prints the last retired jobs' times (debugfs `asahi/jobs`).
     fn jobs_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
     /// Prints the hardware counters' session (debugfs `asahi/perfctr`).
@@ -2091,6 +2095,13 @@ impl GpuManager for GpuManager::ver {
 
     fn perf_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         self.g15_perf_show(f)
+    }
+
+    fn s2r_stop(&self) -> Result<u32> {
+        let mut guard = self.rtkit.lock();
+        let mut rtk = guard.as_mut().as_pin_mut().ok_or(EIO)?;
+        rtk.as_mut().iop_sleep()?;
+        Ok(rtk.mbox_recv(false))
     }
 
     fn jobs_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {

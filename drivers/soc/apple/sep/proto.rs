@@ -953,7 +953,8 @@ pub(crate) static SBIO_ARMED: core::sync::atomic::AtomicBool =
 
 /// The only messages steps 2 and 3 may send: the registration (from probe, once), and the control endpoint's
 /// out-of-line size and address ops for hdcp, xarm and stac and the security-mode request. Nothing else
-/// reaches the mailbox (`SepData::send`): no boot or reset message (endpoint 0xFF), no reply to the SEP's
+/// reaches the mailbox (`SepData::send`): no boot or reset message (endpoint 0xFF; the system sleep's SLEEP and ROM
+/// resume are power_allowed's, through `SepData::send_power` only), no reply to the SEP's
 /// requests (xarm, nap), no message to an app's own endpoint. Step 3 adds hdcp's ops 0x27 and 0x28, stac's power-on,
 /// and replies on xarm's endpoint with the three statuses it answers with (`SepData::serve_xarm` sends them, each
 /// to a request the SEP made). Step 6 adds sks's size and address ops and the key store's three start-up requests
@@ -1072,4 +1073,60 @@ fn allowed_now(msg: &Message, f: Word) -> bool {
         ),
         _ => false,
     }
+}
+
+// --- The SEP's system sleep (sleep.rs), sent only through `SepData::send_power` and checked by power_allowed ---
+
+/// SLEEP's type for a system sleep (OP_SLEEP, sleep_request): 2 (3 when hibernating, 4 at shutdown and restart;
+/// `_sleepSEPAsync` 0xfffffe0009dace5c, `systemWillShutdown` 0xfffffe0009db40e8). Its reply's opcode is not checked:
+/// TAG_SLEEP routes it.
+pub(crate) const SLEEP_SYSTEM: u8 = 2;
+/// The SEP's own control ops that say its OS is active, after a boot or a resume: 0x0D, or 0x15 (`_cmsgAction`,
+/// `_callActiveAsync` 0xfffffe0009dc9b30 → `notifyOSActive` 0xfffffe0009db1378).
+pub(crate) const OP_OS_ACTIVE: u8 = 0x0d;
+pub(crate) const OP_OS_ACTIVE_2: u8 = 0x15;
+
+// the note's form, `0x0C << 16 | type << 24 | tag << 8`
+static_assert!(sleep_request(SLEEP_SYSTEM).raw() == 0x020c_0200);
+
+/// The boot ROM's resume after a sleep: endpoint 0xFF, each message tag 1, param and data 0
+/// (`AppleSEPBooter::bootSEP` with no firmware, 0xfffffe0009db82d0; the replies in `_bootAction` 0xfffffe0009db76a4).
+pub(crate) const ROM_TAG: u8 = 0x01;
+/// The ROM's status: the reply ROM_STATUS_REPLY ('f') carries it as a u16 in bytes 4-5.
+pub(crate) const ROM_STATUS: u8 = 0x02;
+/// BootTz0, the param the firmware type (0: none, a resume): the reply ROM_TZ0_ACCEPTED ('i').
+pub(crate) const ROM_BOOT_TZ0: u8 = 0x05;
+/// Resume from RAM, where a cold boot sends op 6 with the firmware's address: the reply ROM_RESUMED ('l'), after the
+/// timebase word.
+pub(crate) const ROM_RESUME: u8 = 0x08;
+pub(crate) const ROM_STATUS_REPLY: u8 = 0x66;
+pub(crate) const ROM_TZ0_ACCEPTED: u8 = 0x69;
+pub(crate) const ROM_RESUMED: u8 = 0x6c;
+/// The status macOS requires before BootTz0, and after it.
+pub(crate) const ROM_READY_TZ0: u16 = 1;
+pub(crate) const ROM_READY_RESUME: u16 = 2;
+/// The ROM's panic, op 0xFF: every word after it, any endpoint, is its report, `rom-panic-bytes` / 8 of them
+/// (`/arm-io/sep/iop-sep-nub` 0x1A8; `_doorbellAction` 0xfffffe0009daca90, `AppleSEPBooter::initForSEP`
+/// 0xfffffe0009db7508).
+pub(crate) const ROM_PANIC: u8 = 0xff;
+pub(crate) const ROM_PANIC_WORDS: u32 = 0x1a8 / 8;
+/// The timebase word after op 8. macOS posts `ml_get_abstime_offset()`'s 64 bits raw, keeping its own byte 0 as the
+/// endpoint (`_timebaseUpdate` 0xfffffe0009db7ccc; `_sendMessageGated`'s BFXIL at 0xfffffe0009daf684): XNU's offset
+/// between the counter and its absolute time. Linux reads the counter as it is, so 0: a guess, not verified.
+pub(crate) const TIMEBASE_WORD: u64 = 0;
+
+pub(crate) const fn rom_request(op: u8) -> Message {
+    Word::new(EP_BOOT, ROM_TAG, op, 0, 0).msg()
+}
+
+static_assert!(rom_request(ROM_STATUS).msg0 == 0x0002_01ff);
+static_assert!(rom_request(ROM_RESUME).msg0 == 0x0008_01ff);
+
+/// The only messages `SepData::send_power` posts, outside `allowed`: SLEEP type 2, the ROM's three requests and the
+/// timebase word.
+pub(crate) fn power_allowed(msg: &Message) -> bool {
+    msg.msg1 == 0
+        && (msg.msg0 == sleep_request(SLEEP_SYSTEM).raw()
+            || [ROM_STATUS, ROM_BOOT_TZ0, ROM_RESUME].iter().any(|&op| msg.msg0 == rom_request(op).msg0)
+            || msg.msg0 == TIMEBASE_WORD)
 }

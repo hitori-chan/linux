@@ -233,9 +233,9 @@ fn ready(data: &SepData) -> bool {
     data.bio_ready.load(Relaxed) && !data.closing.load(Relaxed)
 }
 
-/// Enrolments, matches and saves are open (stage 16).
+/// Enrolments, matches and saves are open (stage 16), and the SEP is awake (sleep.rs): none begins while it sleeps.
 fn ops_open(data: &SepData) -> bool {
-    data.stage >= 16 && ready(data)
+    data.stage >= 16 && ready(data) && data.sep_up()
 }
 
 /// The bring-up stopped short of the service, or the driver is going away: no operation runs.
@@ -1708,6 +1708,22 @@ fn delete(data: &SepData, user: UserPtr) -> Result<isize> {
         Some(Err(e)) => Err(e),
         None => Err(EIO),
     }
+}
+
+/// Before the SEP sleeps (SepData::sep_sleep, which holds `bio_op`): an enrolment or a match left open between CAPTUREs
+/// stopped as END stops it (an incomplete enrolment cancelled, a match ended, the sensor idle and off) and its
+/// credential closed, as macOS's `powerOffCompletionHandler` cancels one in progress and powers the sensor off (rda
+/// AppleMesaSEPDriver_272 0xfffffe0009aae474). Userspace's next CAPTURE or END then finds none (EINVAL). A save stays:
+/// the SEP keeps its RAM, and the next SAVE_NEXT goes on (not verified). Whether an operation was open.
+pub(crate) fn sleep_stop(data: &SepData, st: &mut OpState) -> bool {
+    let Some(op) = st.op.take() else {
+        return false;
+    };
+    stop(data, &op);
+    if let (Some(acm), true) = (op.acm, ready(data)) {
+        data.cred_close(&acm, op.uid);
+    }
+    true
 }
 
 /// What a closed file leaves: an open operation stopped as END stops it, a save dropped (what it did not confirm stays
