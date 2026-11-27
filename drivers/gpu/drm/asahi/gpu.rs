@@ -98,7 +98,7 @@ use g15::{
     G15_JOB_RECYCLE_KEEP, G15_UMA_DEVICE_BLOCKS, G15_UMA_V27_2,
 };
 pub(crate) use g15::{
-    g15_ray_query, g15_rq_pool_blocks, G15ClChannel, G15ClJob, G15ClRq, G15Hold, G15Prio,
+    g15_ray_query, g15_rq_pool_blocks, G15ClChannel, G15_RQ_MAX_THREAD_STACK, G15ClJob, G15ClRq, G15Hold, G15Prio,
     G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15Rt, G15SlcRange, G15Uma, G15_POLL_SLOW_MS,
     G15_SLC_RANGES, G15_UMA_POOLS,
 };
