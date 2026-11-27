@@ -107,7 +107,7 @@ pub(super) const fn ctl_asserts_272(cmd: u32) -> bool {
     )
 }
 
-/// The stamp barrier record, type 4 (fw272-jobs.md §4). Its job ID is a
+/// The stamp barrier record, type 4 (job-graph.md#the-stamp-barrier-on-272-0x40-b). Its job ID is a
 /// u64.
 pub(super) struct Barrier {
     /// The awaited stamp index, the job's own stamp, its ID, the host flag
@@ -815,7 +815,7 @@ pub(super) const STATS_272: [(u32, u32); 2] = [(0x13, 4), (0x1C, 0xF)];
 
 impl W {
     /// Stores a job ID, a u64 in the job states, the stream records and the
-    /// stamp barrier (fw272-jobs.md, summary).
+    /// stamp barrier (README.md#272s-interface).
     ///
     /// # Safety
     ///
