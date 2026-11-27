@@ -329,3 +329,40 @@
 		};
 	};
 };
+
+/* The HDMI port: dcpext0 enabled by m1n1 through its alias */
+/ {
+	aliases {
+		dcpext0 = &dcpext0;
+	};
+};
+
+&display {
+	iommus = <&disp0_dart 0 0x100 0x0 0x1 0x0>,
+		 <&dispext1_dart 0 0x100 0x0 0x1 0x0>,
+		 <&dispext0_dart 0 0x100 0x0 0x1 0x0>;
+};
+
+&dispext0_dart {
+	status = "okay";
+};
+
+&dcpext0_dart {
+	status = "okay";
+};
+
+&dcpext0_mbox {
+	status = "okay";
+};
+
+&pmp_report_dispext0 {
+	status = "okay";
+};
+
+&atcphy3 {
+	status = "okay";
+};
+
+&atcphy3_xbar {
+	status = "okay";
+};
