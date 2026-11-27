@@ -459,6 +459,16 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 		goto out_unlock;
 	}
 
+	/* the pipe to the PHY before the link: the crossbar's power is held only while selected */
+	if (dcp->xbar && !dcp->xbar_selected) {
+		ret = mux_control_select(dcp->xbar, dcp->xbar_index);
+		if (ret) {
+			dev_warn(dcp->dev, "dcp_dptx_connect: crossbar not selected: %d\n", ret);
+			goto out_unlock;
+		}
+		dcp->xbar_selected = true;
+	}
+
 	reinit_completion(&dcp->dptxport[port].linkcfg_completion);
 	dcp->dptxport[port].atcphy = dcp->phy;
 	dptxport_connect(dcp->dptxport[port].service, 0, dcp->dptx_phy, dcp->dptx_die);
@@ -509,6 +519,10 @@ static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 	if (dcp->dptxport[port].enabled && dcp->dptxport[port].connected) {
 		dptxport_release_display(dcp->dptxport[port].service);
 		dcp->dptxport[port].connected = false;
+	}
+	if (dcp->xbar_selected) {
+		mux_control_deselect(dcp->xbar);
+		dcp->xbar_selected = false;
 	}
 	mutex_unlock(&dcp->hpd_mutex);
 
@@ -1305,6 +1319,11 @@ static void dcp_comp_unbind(struct device *dev, struct device *main, void *data)
 
 	typec_mux_put(dcp->typec_mux);
 
+	if (dcp->xbar_selected) {
+		mux_control_deselect(dcp->xbar);
+		dcp->xbar_selected = false;
+	}
+
 	if (dcp->avep) {
 		av_service_disconnect(dcp);
 		afk_shutdown(dcp->avep);
@@ -1482,14 +1501,17 @@ static int dcp_platform_probe(struct platform_device *pdev)
 				destroy_piodma_device(dcp);
 				return dev_err_probe(dev, PTR_ERR(dcp->xbar), "Failed to get dp-xbar\n");
 			}
-			ret = mux_control_select(dcp->xbar, mux_index);
-			if (ret)
-				dev_warn(dev, "mux_control_select failed: %d\n", ret);
+			dcp->xbar_index = mux_index;
+		}
 
-			/*
-			 * Switch atcphy to DP-only. should move to a Macbook Pro
-			 * 14-/16-inch specific DP-to-HDMI drm_bridge.
-			 */
+		/*
+		 * Switch atcphy to DP-only for an HDMI port, whose PHY carries
+		 * nothing else. should move to a Macbook Pro 14-/16-inch
+		 * specific DP-to-HDMI drm_bridge. A USB-C port's mode is its
+		 * Type-C controller's.
+		 */
+		if (of_property_match_string(dev->of_node, "apple,connector-type",
+					     "HDMI-A") >= 0) {
 			dcp->typec_mux = fwnode_typec_mux_get(dev_fwnode(dcp->dev));
 			if (!IS_ERR_OR_NULL(dcp->typec_mux)) {
 				struct typec_altmode alt = {
