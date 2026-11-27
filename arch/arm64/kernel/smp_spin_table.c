@@ -110,7 +110,9 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  * 2048 macOS's AP wake mask and every AIC line masked in the boot CPU's last step, both restored after
  * 4096 the memory cache off in the boot CPU's last step, its ways waited for, as macOS's Quiesce 89000; on after
  * 8192 the SEP slept in its late suspend (SLEEP type 2, its mailbox's receive enable off as macOS's stopCPU,
- *      its PS waited to 0), the ROM's resume in its early resume
+ *      its PS waited to 0), its DART let go in its suspend before (the DART's suspend saves it, the system's resume
+ *      leaves it), and in its resume the DART taken back (restored), then the ROM's resume, as macOS's SEP manager
+ *      orders its mappers around SLEEP and bootSEP
  * 16384 with 512, the PMP's mailbox receive enable off after the 0x201 ack and on before 0x220 (RTBuddy's
  *      stopCPU and startCPUWithOptions)
  * 32768 with 8192, the SEP's wake touches its mailbox even when ps_sep reads it power-gated (otherwise the SEP
@@ -733,6 +735,16 @@ static void apple_s2ram_wdt_arm(void)
 	writel(APPLE_WDT_CTRL_RESET_EN, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
 }
 
+/* WD1 counting again from 0 with prepare's bite time, its saved state kept for ->end's restore */
+static void apple_s2ram_wdt_rearm(void)
+{
+	if (!apple_s2ram_wdt)
+		return;
+	writel_relaxed(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
+	writel_relaxed(min_t(u64, (u64)apple_s2ram_wdt_rate * apple_s2ram_wdt_s, U32_MAX),
+		       apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
+	writel(APPLE_WDT_CTRL_RESET_EN, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
+}
 static void apple_s2ram_wdt_restore(void)
 {
 	if (!apple_s2ram_wdt)
@@ -1180,7 +1192,7 @@ static int apple_s2ram_down(unsigned long unused)
 	if (apple_s2ram_wdt)
 		writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
 	if ((apple_s2ram & S2RAM_WD_OFF) && apple_s2ram_wdt && apple_s2ram_dl) {
-		/* ->finish puts WD1 back as prepare found it */
+		/* ->finish counts WD1 again and ->end puts it back as prepare found it */
 		writel(div_u64(read_sysreg(cntvct_el0), read_sysreg(cntfrq_el0)) + 10, apple_s2ram_dl);
 		writel(0, apple_s2ram_wdt + APPLE_WDT_WD0_CTRL);
 		writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
@@ -1363,6 +1375,9 @@ static int apple_s2ram_begin(suspend_state_t state)
 	return 0;
 }
 
+/* ->prepare armed the ways back; ->end, once every device resumed, disarms them (the SEP's wake runs there) */
+static bool apple_s2ram_ways;
+
 /* The ways back, before any secondary goes down */
 static int apple_s2ram_prepare(void)
 {
@@ -1371,6 +1386,7 @@ static int apple_s2ram_prepare(void)
 		apple_s2ram_wdt_arm();
 	if (!(apple_s2ram_dbg & 2))
 		apple_s2ram_deadline_arm();
+	apple_s2ram_ways = true;
 	apple_s2ram_ps_read(0);
 	pr_info("apple_s2ram: prepared (dbg %#x)\n", apple_s2ram_dbg);
 	return 0;
@@ -1455,17 +1471,36 @@ static int apple_s2ram_enter(suspend_state_t state)
 	return ret;
 }
 
-static void apple_s2ram_finish(void)
+/*
+ * The ways back stay armed through the devices' resume, to ->end: the SEP takes its DART back and runs the ROM's
+ * resume there (flag 8192), after ->finish, and a wait that never ends there would otherwise hang the Mac.
+ */
+static void apple_s2ram_ways_off(void)
 {
+	if (!apple_s2ram_ways)
+		return;
 	if (apple_s2ram_dl && !(apple_s2ram_dbg & 2))
 		writel(0, apple_s2ram_dl);
 	if (!(apple_s2ram_dbg & 1))
 		apple_s2ram_wdt_restore();
+	apple_s2ram_ways = false;
+}
+
+static void apple_s2ram_finish(void)
+{
+	/* a full count of each for the devices' resume: the last step may have left the deadline 10 s out and WD1 off */
+	if (apple_s2ram_ways) {
+		if (!(apple_s2ram_dbg & 1))
+			apple_s2ram_wdt_rearm();
+		if (!(apple_s2ram_dbg & 2))
+			apple_s2ram_deadline_arm();
+	}
 	pr_info("apple_s2ram: finished (dbg %#x)\n", apple_s2ram_dbg);
 }
 
 static void apple_s2ram_end(void)
 {
+	apple_s2ram_ways_off();
 	/* [tr] every device resumed: 0x7f, not the kernel's 0x30 (macsmc-reboot's at probe), so a reset after the resume
 	 * tells itself apart from one before any mark */
 	apple_s2ram_mark(0x7f);
