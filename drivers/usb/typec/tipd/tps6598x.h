@@ -394,6 +394,10 @@ struct cd321x {
 	struct cd321x_status update_status;
 	struct delayed_work update_work;
 	struct usb_pd_identity cur_partner_identity;
+
+	/* the DisplayPort connector the port's hot-plug goes to, and its level */
+	struct fwnode_handle *connector_fwnode;
+	bool dp_hpd;
 };
 
 struct sn201202x {
