@@ -164,3 +164,52 @@
 		};
 	};
 };
+
+/*
+ * USB-C Left Back: dcpext1 through atcphy0's crossbar in DisplayPort alt
+ * mode, its port 0 as macOS's state 2 ((dispext << 1) | port); the port's
+ * hot-plug comes from its Type-C controller. Disabled: m1n1 reserves the
+ * firmware of, and enables, each dcpext the aliases name, and the alias
+ * comes with the DARTs', the mailbox's and the PMP report's enables.
+ */
+&typec0 {
+	displayport = <&dcpext1>;
+};
+
+&dcpext1 {
+	apple,connector-type = "DP";
+	apple,dptx-phy = <0>;
+	phys = <&atcphy0 PHY_TYPE_DP>;
+	phy-names = "dp-phy";
+	mux-controls = <&atcphy0_xbar 0>;
+	mux-control-names = "dp-xbar";
+	mux-index = <2>;
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@1 {
+			reg = <1>;
+
+			dcpext1_dpout: endpoint {
+				remote-endpoint = <&atcphy0_dp>;
+			};
+		};
+	};
+};
+
+&atcphy0 {
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@2 {
+			reg = <2>;
+
+			atcphy0_dp: endpoint {
+				remote-endpoint = <&dcpext1_dpout>;
+			};
+		};
+	};
+};
