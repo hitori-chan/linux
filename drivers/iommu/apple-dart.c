@@ -1739,21 +1739,35 @@ static bool apple_dart_tr_is_sep(struct apple_dart *dart)
 	return res && res->start == APPLE_DART_TR_SEP_DART;
 }
 
+/*
+ * [tr] build 39: the SEP takes its DART back through the device link, so this DART's resume can run as the runtime
+ * resume of an irq-safe device, interrupts off: then no mapping (mapped once, from a system-sleep call) and no mark
+ * (the PMU's nvmem write sleeps); the SEP marks the take-back itself (0x5e before, 0x5f after).
+ */
+static void __iomem *apple_dart_tr_ps;
+
+static void apple_dart_tr_mark(struct apple_dart *dart, u8 stage)
+{
+	if (apple_dart_tr_is_sep(dart) && !irqs_disabled())
+		apple_s2ram_mark(stage);
+}
+
 static bool apple_dart_tr_sep_gated(struct apple_dart *dart, const char *when)
 {
-	void __iomem *ps;
+	bool atomic = irqs_disabled();
 	u32 v;
 
 	if (!apple_dart_tr_is_sep(dart))
 		return false;
-	apple_s2ram_mark(*when == 's' ? 0x51 : 0x58);
-	ps = ioremap_np(APPLE_DART_TR_PS_SEP, 4);
-	if (!ps)
+	apple_dart_tr_mark(dart, *when == 's' ? 0x51 : 0x58);
+	if (!apple_dart_tr_ps && !atomic)
+		apple_dart_tr_ps = ioremap_np(APPLE_DART_TR_PS_SEP, 4);
+	if (!apple_dart_tr_ps)
 		return false;
-	v = readl(ps);
-	iounmap(ps);
-	apple_s2ram_mark(0x60 | ((v >> 4) & 0xf));
-	dev_info(dart->dev, "[tr] %s: ps_sep %#010x (actual %u, auto %u)%s\n", when, v, (v >> 4) & 0xf,
+	v = readl(apple_dart_tr_ps);
+	apple_dart_tr_mark(dart, 0x60 | ((v >> 4) & 0xf));
+	dev_info(dart->dev, "[tr] %s%s: ps_sep %#010x (actual %u, auto %u)%s\n", when,
+		 atomic ? " (runtime: the SEP's take-back)" : " (system sleep)", v, (v >> 4) & 0xf,
 		 (v >> 24) & 0xf, (v >> 4) & 0xf ? "" : ": off (auto-gated: an access powers it)");
 	return !((v >> 4) & 0xf);
 }
@@ -1772,7 +1786,7 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 
 	if (apple_dart_tr_is_sep(dart)) {
 		apple_dart_tr_sep_gated(dart, "suspend");
-		apple_s2ram_mark(0x52);
+		apple_dart_tr_mark(dart, 0x52);
 	}
 
 	for (sid = 0; sid < dart->num_streams; sid++) {
@@ -1781,8 +1795,7 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 			dart->save_ttbr[sid][idx] =
 				readl(dart->regs + DART_TTBR(dart, sid, idx));
 	}
-	if (apple_dart_tr_is_sep(dart))
-		apple_s2ram_mark(0x53);
+	apple_dart_tr_mark(dart, 0x53);
 
 	return 0;
 }
@@ -1832,7 +1845,7 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	}
 	if (apple_dart_tr_is_sep(dart)) {
 		apple_dart_tr_sep_gated(dart, "resume");
-		apple_s2ram_mark(0x59);
+		apple_dart_tr_mark(dart, 0x59);
 	}
 
 	ret = apple_dart_hw_reset(dart);
@@ -1847,8 +1860,9 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 			       dart->regs + DART_TTBR(dart, sid, idx));
 		writel(dart->save_tcr[sid], dart->regs + DART_TCR(dart, sid));
 	}
+	apple_dart_tr_mark(dart, 0x5a);
 	if (apple_dart_tr_is_sep(dart))
-		apple_s2ram_mark(0x5a);
+		dev_info(dev, "[tr] resume: reset and restored\n");
 
 	return 0;
 }
