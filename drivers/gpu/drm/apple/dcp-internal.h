@@ -305,6 +305,9 @@ struct apple_dcp {
 	/* these fields are output port specific */
 	struct phy *phy;
 	struct mux_control *xbar;
+	/* the crossbar's state for this DCP, selected while a sink is connected */
+	u32 xbar_index;
+	bool xbar_selected;
 	struct typec_mux *typec_mux;
 
 	struct gpio_desc *hdmi_hpd;
