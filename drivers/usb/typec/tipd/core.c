@@ -6,6 +6,8 @@
  * Author: Heikki Krogerus <heikki.krogerus@linux.intel.com>
  */
 
+#include <drm/drm_connector.h>
+
 #include <linux/i2c.h>
 #include <linux/acpi.h>
 #include <linux/gpio/consumer.h>
@@ -45,6 +47,7 @@
 #define TPS_REG_POWER_STATUS		0x3f
 #define TPS_REG_PD_STATUS		0x40
 #define TPS_REG_RX_IDENTITY_SOP		0x48
+#define TPS_REG_DATA_CTRL		0x50
 #define TPS_REG_CF_VID_STATUS		0x5e
 #define TPS_REG_DP_SID_STATUS		0x58
 #define TPS_REG_INTEL_VID_STATUS	0x59
@@ -843,6 +846,34 @@ static void cd321x_typec_update_mode(struct tps6598x *tps, struct cd321x_status 
 	cd321x->state.data = NULL;
 }
 
+/*
+ * A DisplayPort sink's hot-plug: its level when it changes, as macOS's
+ * AppleTCController::sendDpStatusUpdates sends it (rda AppleHPM_272
+ * 0xfffffe000983f56c), and an IRQ_HPD as a connect while connected, which
+ * the connector takes as the sink's interrupt. macOS then clears the IRQ
+ * with 0x2000 into register 0x50 (AppleTCController::clearDpIRQ,
+ * 0xfffffe000983f854).
+ */
+static void cd321x_dp_hpd_event(struct cd321x *cd321x, bool connected)
+{
+	if (!IS_ENABLED(CONFIG_DRM) || !cd321x->connector_fwnode)
+		return;
+
+	drm_connector_oob_hotplug_event(cd321x->connector_fwnode,
+					connected ? connector_status_connected :
+						    connector_status_disconnected);
+}
+
+static void cd321x_dp_clear_irq(struct cd321x *cd321x)
+{
+	u32 val = 0x2000;
+	int ret;
+
+	ret = tps6598x_block_write(&cd321x->tps, TPS_REG_DATA_CTRL, &val, sizeof(val));
+	if (ret)
+		dev_warn(cd321x->tps.dev, "failed to clear the DP IRQ: %d\n", ret);
+}
+
 static void cd321x_update_work(struct work_struct *work)
 {
 	struct cd321x *cd321x = container_of(to_delayed_work(work),
@@ -861,6 +892,9 @@ static void cd321x_update_work(struct work_struct *work)
 
 	bool usb_connection = st.data_status &
 			      (TPS_DATA_STATUS_USB2_CONNECTION | TPS_DATA_STATUS_USB3_CONNECTION);
+	bool dp_hpd = new_connected && (st.data_status & TPS_DATA_STATUS_DP_CONNECTION) &&
+		      (st.data_status & CD321X_DATA_STATUS_HPD_LEVEL);
+	bool dp_irq = dp_hpd && (st.data_status & CD321X_DATA_STATUS_HPD_IRQ);
 
 	enum usb_role old_role = usb_role_switch_get_role(tps->role_sw);
 	enum usb_role new_role = USB_ROLE_NONE;
@@ -890,6 +924,12 @@ static void cd321x_update_work(struct work_struct *work)
 	if (old_role != USB_ROLE_NONE &&
 	    (new_role != old_role || partner_changed || was_disconnected))
 		usb_role_switch_set_role(tps->role_sw, USB_ROLE_NONE);
+
+	/* the sink goes before the PHY leaves DisplayPort */
+	if (cd321x->dp_hpd && (!dp_hpd || partner_changed || was_disconnected)) {
+		cd321x->dp_hpd = false;
+		cd321x_dp_hpd_event(cd321x, false);
+	}
 
 	/*
 	 * Also deactivate any altmodes and switch to SAFE_STATE if there was an
@@ -948,6 +988,14 @@ static void cd321x_update_work(struct work_struct *work)
 
 	/* Update the TypeC MUX/PHY state */
 	cd321x_typec_update_mode(tps, &st);
+
+	/* the sink comes once the PHY is in DisplayPort */
+	if (dp_hpd && (!cd321x->dp_hpd || dp_irq)) {
+		cd321x->dp_hpd = true;
+		cd321x_dp_hpd_event(cd321x, true);
+	}
+	if (dp_irq)
+		cd321x_dp_clear_irq(cd321x);
 
 	/* Launch the USB role switch */
 	usb_role_switch_set_role(tps->role_sw, new_role);
@@ -1426,6 +1474,14 @@ cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 		goto err_unregister_altmodes;
 	}
 
+	/* the DisplayPort connector (a DCP's) this port's sink hot-plugs */
+	if (fwnode_property_present(fwnode, "displayport")) {
+		struct fwnode_handle *connector = fwnode_find_reference(fwnode, "displayport", 0);
+
+		if (!IS_ERR(connector))
+			cd321x->connector_fwnode = connector;
+	}
+
 	cd321x->state.alt = NULL;
 	cd321x->state.mode = TYPEC_STATE_SAFE;
 	cd321x->state.data = NULL;
@@ -1457,6 +1513,8 @@ cd321x_unregister_port(struct tps6598x *tps)
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 
 	cd321x_unregister_partner_altmodes(cd321x);
+	fwnode_handle_put(cd321x->connector_fwnode);
+	cd321x->connector_fwnode = NULL;
 	typec_mux_put(cd321x->mux);
 	cd321x->mux = NULL;
 	typec_unregister_altmode(cd321x->port_altmode_dp);
@@ -1887,6 +1945,10 @@ static void cd321x_remove(struct tps6598x *tps)
 	 * a PHY that was already off.
 	 */
 	usb_role_switch_set_role(tps->role_sw, USB_ROLE_NONE);
+	if (cd321x->dp_hpd) {
+		cd321x->dp_hpd = false;
+		cd321x_dp_hpd_event(cd321x, false);
+	}
 	cd321x_deactivate_altmodes(cd321x);
 	cd321x->state.alt = NULL;
 	cd321x->state.mode = TYPEC_STATE_SAFE;
