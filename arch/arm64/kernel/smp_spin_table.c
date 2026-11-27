@@ -157,6 +157,8 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  *      writes 0xA03 to the word at reg[3] + 0x10 with the SMC's doorbell, and closes with op 0xb2 (1 there, WD2
  *      off) (iBoot 27.2 sub_10071B060DC, sub_10071B061A0); iBoot's own halt sets the same bit before its
  *      power-down (0x10071ad576c)
+ * 268435456 [tr] with 8192, build 39's control: the SEP keeps its DART through the sleep (the system's resume
+ *      restores it) and runs the ROM's resume in its early resume, the order before build 39
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
