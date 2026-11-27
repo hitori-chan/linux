@@ -495,12 +495,19 @@ static void msr_fill_frame(struct msr_ctx *ctx, struct msr_frame *f)
 	};
 }
 
+/* the scaler's first format, which a new context and a format it lacks take */
+static u32 msr_default_fourcc(const struct msr_hw *hw)
+{
+	struct v4l2_fmtdesc d = { .index = 0 };
+
+	return hw->enum_format(&d) ? 0 : d.pixelformat;
+}
+
 static void msr_fill_pixfmt(struct msr_ctx *ctx,
 			    struct v4l2_pix_format_mplane *pix_fmt)
 {
 	const struct msr_hw *hw = ctx->msr->hw;
-	const struct v4l2_format_info *info =
-		v4l2_format_info(pix_fmt->pixelformat);
+	const struct v4l2_format_info *info;
 	struct v4l2_frmsize_stepwise frmsize = {
 		.min_width = hw->min_width,
 		.max_width = hw->max_width,
@@ -509,6 +516,11 @@ static void msr_fill_pixfmt(struct msr_ctx *ctx,
 		.step_width = 1,
 		.step_height = 1,
 	};
+
+	/* try_fmt replaces a format the scaler lacks with one it has */
+	if (!hw->map_format(ctx, pix_fmt))
+		pix_fmt->pixelformat = msr_default_fourcc(hw);
+	info = v4l2_format_info(pix_fmt->pixelformat);
 
 	if (v4l2_is_format_yuv(info)) {
 		frmsize.step_width = 2;
@@ -546,6 +558,8 @@ static int msr_open(struct file *file)
 	/* Set default formats */
 	ctx->src = (struct msr_frame){ .type = MSR_SRC, };
 	ctx->dst = (struct msr_frame){ .type = MSR_DST, };
+	ctx->src.pix.pixelformat = msr_default_fourcc(msr->hw);
+	ctx->dst.pix.pixelformat = ctx->src.pix.pixelformat;
 
 	ctx->src.fmt = msr->hw->map_format(ctx, &ctx->src.pix);
 	v4l2_fill_pixfmt_mp_aligned(&ctx->src.pix, ctx->src.pix.pixelformat,
