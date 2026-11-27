@@ -10,6 +10,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iommu.h>
+#include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/kconfig.h>
 #include <linux/kernel.h>
@@ -18,6 +19,7 @@
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/of_platform.h>
+#include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/string.h>
@@ -46,6 +48,19 @@
 
 #define APPLE_DCP_COPROC_CPU_CONTROL	 0x44
 #define APPLE_DCP_COPROC_CPU_CONTROL_RUN BIT(4)
+#define APPLE_DCP_COPROC_CPU_STATUS	 0x48
+/*
+ * macOS's stop clears this bit after RUN and never sets it
+ * (AppleASCWrapV6::_runCPU 0xfffffe0008c0e364); its meaning is not known
+ */
+#define APPLE_DCP_COPROC_CPU_CONTROL_BIT5 BIT(5)
+/*
+ * The wrapper's idle status, in the mailbox's window: macOS stops the CPU once
+ * one of its two low bits is set (AppleASCWrapV6::_isIdle 0xfffffe0008c0e2c0)
+ */
+#define APPLE_DCP_ASC_IDLE_STATUS	 0x8000
+#define APPLE_DCP_ASC_IDLE_MASK		 GENMASK(1, 0)
+#define APPLE_DCP_ASC_IDLE_TIMEOUT_US	 10000
 
 #define DCP_BOOT_TIMEOUT msecs_to_jiffies(1000)
 
@@ -91,7 +106,9 @@ int dcp_keep_awake(struct apple_dcp *dcp, bool hold)
 	int ret = 0;
 
 	mutex_lock(&dcp->awake_lock);
-	if (dcp->awake_released == hold) {
+	if (READ_ONCE(dcp->asleep))
+		ret = -EAGAIN;
+	else if (dcp->awake_released == hold) {
 		ret = hold ? apple_rtkit_hold_awake(dcp->rtk) :
 			     apple_rtkit_release_awake(dcp->rtk);
 		if (!ret)
@@ -112,6 +129,26 @@ static void dcp_nap_work(struct work_struct *work)
 	ret = dcp_keep_awake(dcp, false);
 	if (ret)
 		dev_warn(dcp->dev, "keep-awake reference not dropped: %d\n", ret);
+}
+
+static unsigned int sleep_after_ms = 5000;
+module_param(sleep_after_ms, uint, 0444);
+MODULE_PARM_DESC(sleep_after_ms, "An external DCP's sleep (its RTKit at 0x201, its domains off) this many ms after its last sink or CRTC is gone, once power/control is auto (default 5000)");
+
+/*
+ * An external DCP's runtime PM reference: held across each use of the
+ * firmware outside its start (a connected sink, an enabled CRTC). A no-op
+ * on a DCP that never sleeps.
+ */
+static int dcp_pm_get(struct apple_dcp *dcp)
+{
+	return dcp->rpm ? pm_runtime_resume_and_get(dcp->dev) : 0;
+}
+
+static void dcp_pm_put(struct apple_dcp *dcp)
+{
+	if (dcp->rpm)
+		pm_runtime_put_autosuspend(dcp->dev);
 }
 
 bool force_vrr;
@@ -398,6 +435,11 @@ static struct apple_rtkit_ops rtkit_ops = {
 
 void dcp_send_message(struct apple_dcp *dcp, u8 endpoint, u64 message)
 {
+	/* asleep, its mailbox is unpowered: a message here is a missing reference */
+	if (dev_WARN_ONCE(dcp->dev, READ_ONCE(dcp->asleep),
+			  "message to a sleeping DCP: ep 0x%02x 0x%llx\n", endpoint, message))
+		return;
+
 	trace_dcp_send_msg(dcp, endpoint, message);
 	apple_rtkit_send_message(dcp->rtk, endpoint, message, NULL,
 				 true);
@@ -459,11 +501,19 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 		goto out_unlock;
 	}
 
+	/* awake while connected: dropped at the disconnect */
+	ret = dcp_pm_get(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "dcp_dptx_connect: DCP not woken: %d\n", ret);
+		goto out_unlock;
+	}
+
 	/* the pipe to the PHY before the link: the crossbar's power is held only while selected */
 	if (dcp->xbar && !dcp->xbar_selected) {
 		ret = mux_control_select(dcp->xbar, dcp->xbar_index);
 		if (ret) {
 			dev_warn(dcp->dev, "dcp_dptx_connect: crossbar not selected: %d\n", ret);
+			dcp_pm_put(dcp);
 			goto out_unlock;
 		}
 		dcp->xbar_selected = true;
@@ -519,10 +569,11 @@ static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 	if (dcp->dptxport[port].enabled && dcp->dptxport[port].connected) {
 		dptxport_release_display(dcp->dptxport[port].service);
 		dcp->dptxport[port].connected = false;
-	}
-	if (dcp->xbar_selected) {
-		mux_control_deselect(dcp->xbar);
-		dcp->xbar_selected = false;
+		if (dcp->xbar_selected) {
+			mux_control_deselect(dcp->xbar);
+			dcp->xbar_selected = false;
+		}
+		dcp_pm_put(dcp);
 	}
 	mutex_unlock(&dcp->hpd_mutex);
 
@@ -722,6 +773,16 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 	return 0;
 }
 
+/* the start's reference, once the firmware is up: the DCP may sleep from here */
+static void dcp_pm_put_start(struct apple_dcp *dcp)
+{
+	if (!dcp->pm_start_held)
+		return;
+	dcp->pm_start_held = false;
+	pm_runtime_mark_last_busy(dcp->dev);
+	dcp_pm_put(dcp);
+}
+
 int dcp_wait_ready(struct platform_device *pdev, u64 timeout)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -729,8 +790,11 @@ int dcp_wait_ready(struct platform_device *pdev, u64 timeout)
 
 	if (dcp->crashed)
 		return -ENODEV;
-	if (dcp->active)
-		return dcp_enable_dp2hdmi_hpd(dcp);
+	if (dcp->active) {
+		ret = dcp_enable_dp2hdmi_hpd(dcp);
+		dcp_pm_put_start(dcp);
+		return ret;
+	}
 	if (timeout <= 0)
 		return -ETIMEDOUT;
 
@@ -741,8 +805,10 @@ int dcp_wait_ready(struct platform_device *pdev, u64 timeout)
 	if (dcp->crashed)
 		return -ENODEV;
 
-	if (dcp->active)
+	if (dcp->active) {
 		dcp_enable_dp2hdmi_hpd(dcp);
+		dcp_pm_put_start(dcp);
+	}
 
 	return dcp->active ? 0 : -ETIMEDOUT;
 }
@@ -771,6 +837,15 @@ static void __maybe_unused dcp_sleep(struct apple_dcp *dcp)
 void dcp_poweron(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	/* awake while the CRTC is on: dropped at its power-off */
+	if (dcp->rpm && !dcp->pm_crtc_held) {
+		if (dcp_pm_get(dcp)) {
+			dev_err(dcp->dev, "dcp_poweron: DCP not woken\n");
+			return;
+		}
+		dcp->pm_crtc_held = true;
+	}
 
 	if (dcp->hdmi_hpd) {
 		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
@@ -806,6 +881,12 @@ void dcp_poweroff(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
+	/* a CRTC never powered on may still be powered off: awake for it */
+	if (dcp_pm_get(dcp)) {
+		dev_err(dcp->dev, "dcp_poweroff: DCP not woken\n");
+		return;
+	}
+
 	if (dcp->avep)
 		av_service_disconnect(dcp);
 
@@ -817,6 +898,12 @@ void dcp_poweroff(struct platform_device *pdev)
 			disconnected_hpd_event(dcp->connector);
 			dcp_dptx_disconnect(dcp, 0);
 		}
+	}
+
+	dcp_pm_put(dcp);
+	if (dcp->pm_crtc_held) {
+		dcp->pm_crtc_held = false;
+		dcp_pm_put(dcp);
 	}
 }
 
@@ -1309,6 +1396,10 @@ static void dcp_comp_unbind(struct device *dev, struct device *main, void *data)
 	if (!dcp)
 		return;
 
+	/* the shutdown below talks to the firmware: awake for good */
+	if (dcp->rpm)
+		pm_runtime_get_sync(dev);
+
 	/* the shutdown below with the firmware held up, as before the nap */
 	cancel_delayed_work_sync(&dcp->nap_work);
 	if (dcp->rtk && !dcp->crashed)
@@ -1382,6 +1473,168 @@ static const struct component_ops dcp_comp_ops = {
 	.bind	= dcp_comp_bind,
 	.unbind	= dcp_comp_unbind,
 };
+
+/*
+ * An external DCP sleeps while nothing uses it, as macOS's AppleDCPExpert
+ * goes to its state 0 once its last assertion goes (rda AppleDCP_272
+ * _setPowerAssertionGated 0xfffffe00093603f8, _changeDCPPowerStateInternal
+ * 0xfffffe000935db48): the RTKit at 0x201, the CPU stopped once idle
+ * (AppleA7IOP_272 stopCPU 0xfffffe0008c11e50), then its domains off, the
+ * PMP's report, DISPEXTn_FE and DISPEXTn_CPU. Its use wakes it: the domains
+ * on, the mailbox up, the CPU run, and the firmware, resuming on the context
+ * it saved at 0x201, acks 0x20 by itself.
+ */
+static int dcp_runtime_suspend(struct device *dev)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	u32 cpu_ctrl, idle;
+	int ret;
+
+	if (dcp->crashed || IS_ERR_OR_NULL(dcp->rtk))
+		return -EBUSY;
+
+	cancel_delayed_work_sync(&dcp->nap_work);
+
+	mutex_lock(&dcp->awake_lock);
+	WRITE_ONCE(dcp->asleep, true);
+	mutex_unlock(&dcp->awake_lock);
+
+	ret = apple_rtkit_sleep(dcp->rtk);
+	if (ret) {
+		dev_err(dev, "RTKit sleep failed: %d\n", ret);
+		WRITE_ONCE(dcp->asleep, false);
+		return -EBUSY;
+	}
+
+	/* the firmware parks right after its ack: macOS waits 10 ms at most */
+	ret = readl_poll_timeout(dcp->asc_idle, idle,
+				 idle & APPLE_DCP_ASC_IDLE_MASK, 1000,
+				 APPLE_DCP_ASC_IDLE_TIMEOUT_US);
+	if (ret) {
+		/* macOS panics here: the CPU and its domains stay on */
+		dev_err(dev, "not idle 10 ms after 0x201 (0x%x): kept on\n", idle);
+		dcp->crashed = true;
+		return -EBUSY;
+	}
+
+	cpu_ctrl = readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	writel_relaxed(cpu_ctrl & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN,
+		       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	cpu_ctrl = readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	writel_relaxed(cpu_ctrl & ~APPLE_DCP_COPROC_CPU_CONTROL_BIT5,
+		       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+
+	pm_runtime_put(dcp->pipe_dart);
+	dev_info(dev, "asleep: RTKit 0x201, CPU stopped (idle 0x%x)\n", idle);
+	return 0;
+}
+
+static int dcp_runtime_resume(struct device *dev)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	u32 cpu_ctrl;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(dcp->pipe_dart);
+	if (ret)
+		return ret;
+
+	/* the mailbox before RUN, as macOS's startCPUWithOptions has it */
+	ret = apple_rtkit_prepare_resume(dcp->rtk);
+	if (ret) {
+		dev_err(dev, "RTKit not ready for the wake: %d\n", ret);
+		pm_runtime_put(dcp->pipe_dart);
+		return ret;
+	}
+
+	cpu_ctrl = readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	writel_relaxed(cpu_ctrl | APPLE_DCP_COPROC_CPU_CONTROL_RUN,
+		       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+
+	ret = apple_rtkit_resume(dcp->rtk);
+	if (ret) {
+		/* nothing talks to it again: its state is unknown */
+		dev_err(dev, "RTKit wake failed: %d, CPU_STATUS 0x%x\n", ret,
+			readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_STATUS));
+		dcp->crashed = true;
+		pm_runtime_put(dcp->pipe_dart);
+		return ret;
+	}
+	WRITE_ONCE(dcp->asleep, false);
+	dev_info(dev, "awake: RTKit 0x20 acked\n");
+
+	/* a sleep before the nap's time left the boot's keep-awake held */
+	if (!dcp->awake_released && nap_after_s &&
+	    of_property_read_bool(dev->of_node, "apple,rtkit-keep-awake"))
+		schedule_delayed_work(&dcp->nap_work, secs_to_jiffies(nap_after_s));
+
+	return 0;
+}
+
+/*
+ * Runtime PM for a DCP that sleeps. The pipe's DART (piodma's) is held while
+ * awake: the piodma device never runs, and the reference its IOMMU link took
+ * would hold the DART, and DISPEXTn_CPU, on for good. The start holds the DCP
+ * awake until the firmware is up. Until a warm wake is proven on hardware the
+ * DCP stays awake unless power/control is set to auto.
+ */
+static void dcp_put_device(void *dev)
+{
+	put_device(dev);
+}
+
+static int dcp_init_sleep(struct apple_dcp *dcp)
+{
+	struct device *dev = dcp->dev;
+	struct device_node *np __free(device_node) =
+		of_parse_phandle(dcp->piodma->dev.of_node, "iommus", 0);
+	struct platform_device *dart;
+	struct resource *res;
+	int ret;
+
+	if (!np)
+		return dev_err_probe(dev, -ENODEV, "piodma has no DART\n");
+
+	/* a read of macOS's stop: in the mailbox's window, which that driver maps */
+	res = platform_get_resource_byname(to_platform_device(dev),
+					   IORESOURCE_MEM, "coproc");
+	if (!res)
+		return -EINVAL;
+	dcp->asc_idle = devm_ioremap(dev, res->start + APPLE_DCP_ASC_IDLE_STATUS, 4);
+	if (!dcp->asc_idle)
+		return -ENOMEM;
+
+	dart = of_find_device_by_node(np);
+	if (!dart)
+		return -EPROBE_DEFER;
+	dcp->pipe_dart = &dart->dev;
+	ret = devm_add_action_or_reset(dev, dcp_put_device, dcp->pipe_dart);
+	if (ret)
+		return ret;
+
+	ret = pm_runtime_resume_and_get(dcp->pipe_dart);
+	if (ret)
+		return ret;
+	pm_runtime_set_suspended(&dcp->piodma->dev);
+
+	pm_runtime_set_autosuspend_delay(dev, sleep_after_ms);
+	pm_runtime_use_autosuspend(dev);
+	ret = pm_runtime_set_active(dev);
+	if (ret)
+		goto err_dart;
+	pm_runtime_get_noresume(dev);
+	dcp->pm_start_held = true;
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		goto err_dart;
+	pm_runtime_forbid(dev);
+	dcp->rpm = true;
+	return 0;
+
+err_dart:
+	pm_runtime_put(dcp->pipe_dart);
+	return ret;
+}
 
 static int dcp_platform_probe(struct platform_device *pdev)
 {
@@ -1531,6 +1784,14 @@ static int dcp_platform_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (dcp->hw.sleeps) {
+		ret = dcp_init_sleep(dcp);
+		if (ret) {
+			destroy_piodma_device(dcp);
+			return ret;
+		}
+	}
+
 	return component_add(&pdev->dev, &dcp_comp_ops);
 }
 
@@ -1556,6 +1817,18 @@ static int dcp_platform_suspend(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
+	/*
+	 * asleep: its domains are off already, and nothing is connected. The
+	 * HDMI port's hot-plug waits for the resume: its handler wakes the DCP,
+	 * which runtime PM cannot do from suspend_late on.
+	 */
+	dcp->sys_asleep = dcp->rpm && pm_runtime_status_suspended(dev);
+	if (dcp->sys_asleep) {
+		if (dcp->hdmi_hpd_irq)
+			disable_irq(dcp->hdmi_hpd_irq);
+		return 0;
+	}
+
 	if (dcp->avep)
 		av_service_disconnect(dcp);
 
@@ -1578,6 +1851,17 @@ static int dcp_platform_resume(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
+	/*
+	 * the suspend's path, whatever woke the DCP since (a USB-C plug); a plug
+	 * while the IRQ was off comes now, from the pending edge
+	 */
+	if (dcp->sys_asleep) {
+		dcp->sys_asleep = false;
+		if (dcp->hdmi_hpd_irq)
+			enable_irq(dcp->hdmi_hpd_irq);
+		return 0;
+	}
+
 	if (dcp->hdmi_hpd_irq)
 		enable_irq(dcp->hdmi_hpd_irq);
 
@@ -1587,8 +1871,10 @@ static int dcp_platform_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(dcp_platform_pm_ops,
-				dcp_platform_suspend, dcp_platform_resume);
+static const struct dev_pm_ops dcp_platform_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(dcp_platform_suspend, dcp_platform_resume)
+	RUNTIME_PM_OPS(dcp_runtime_suspend, dcp_runtime_resume, NULL)
+};
 
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6020 = {
@@ -1609,6 +1895,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_dcpext = {
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
 	.num_dptx_ports = 2,
+	.sleeps = true,
 };
 
 static const struct of_device_id of_match[] = {
@@ -1628,7 +1915,7 @@ static struct platform_driver apple_platform_driver = {
 	.driver	= {
 		.name = "apple-dcp",
 		.of_match_table	= of_match,
-		.pm = pm_sleep_ptr(&dcp_platform_pm_ops),
+		.pm = pm_ptr(&dcp_platform_pm_ops),
 	},
 };
 
