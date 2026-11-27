@@ -1110,6 +1110,33 @@ int apple_rtkit_quiesce(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_quiesce);
 
+/*
+ * Put a co-processor the AP powers off to sleep, as macOS's RTBuddy does at
+ * AppleDCPExpert's state 0 (rda AppleDCP_272 _changeDCPPowerStateInternal
+ * 0xfffffe000935db48; RTBuddy_272 requestPowerState 0xfffffe000b79fe58, 0x201
+ * from its table at 0xfffffe0007d14860): the AP's state 0x201 and its echo,
+ * then the IOP's 0x201 and its ack. The firmware saves its context and parks;
+ * the mailbox stops, so the domain may power off once the caller has stopped
+ * the CPU. The buffers stay: apple_rtkit_wake() resumes on them.
+ */
+int apple_rtkit_sleep(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	ret = apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
+	if (ret)
+		return ret;
+
+	ret = apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
+	if (ret)
+		return ret;
+
+	apple_mbox_stop(rtk->mbox);
+	flush_workqueue(rtk->wq);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_sleep);
+
 int apple_rtkit_wake(struct apple_rtkit *rtk)
 {
 	u64 msg;
@@ -1117,6 +1144,11 @@ int apple_rtkit_wake(struct apple_rtkit *rtk)
 
 	if (apple_rtkit_is_running(rtk))
 		return -EINVAL;
+
+	/* after apple_rtkit_sleep(): a no-op on a running mailbox */
+	ret = apple_mbox_start(rtk->mbox);
+	if (ret)
+		return ret;
 
 	reinit_completion(&rtk->iop_pwr_ack_completion);
 
