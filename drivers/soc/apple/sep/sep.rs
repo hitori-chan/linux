@@ -1439,6 +1439,9 @@ struct SepData {
     service: Mutex<Option<Pin<KBox<bio::Service>>>>,
     /// The SEP's power in a system sleep (sleep.rs: PWR_AWAKE and on), read by `post` under the mailbox's lock.
     sep_power: core::sync::atomic::AtomicU32,
+    /// The SEP let its DART go for a system sleep (sleep.rs: dart_release, dart_take), as macOS sets its mappers
+    /// inactive before SLEEP and active again before the ROM's resume.
+    dart_released: Atomic<bool>,
 
     #[pin]
     rx_work: Work<SepData, 0>,
@@ -1690,6 +1693,7 @@ impl SepData {
                 capture_armed: Atomic::new(false),
                 service <- new_mutex!(None),
                 sep_power: core::sync::atomic::AtomicU32::new(sleep::PWR_AWAKE),
+                dart_released: Atomic::new(false),
                 rx_work <- new_work!("SepData::rx_work"),
                 bringup_work <- new_work!("SepData::bringup_work"),
                 fido_work <- new_work!("SepData::fido_work"),
@@ -7223,10 +7227,24 @@ impl platform::Driver for SepDriver {
         this.0.shutdown_sleep();
     }
 
-    // Suspend to RAM, experimental (SLEEP.md, apple_s2ram flag 8192): the SEP slept in the late suspend, as macOS's
-    // AppleSEPManager sends SLEEP before the AP sleeps, and the boot ROM's resume in the early resume (sleep.rs). Neither
-    // fails the suspend or the resume: an outcome is logged and kept for the wake.
+    // Suspend to RAM, experimental (SLEEP.md, apple_s2ram flag 8192), in macOS's order (AppleSEPManager_272
+    // `_sleepSEPAsync` 0xfffffe0009dacd9c, `_setPowerState` 0xfffffe0009db0a84): the SEP lets its DART go in the
+    // suspend, before the DART's own suspend saves it, as macOS sets the SEP's mappers inactive before SLEEP; SLEEP in
+    // the late suspend; in the resume, after the DART's (which then leaves it alone), the SEP takes its DART back and so
+    // restores it, then the boot ROM's resume, as macOS sets the mappers active again just before `bootSEP` (sleep.rs).
+    // None fails the suspend or the resume: an outcome is logged and kept for the wake.
+    const HAS_SUSPEND: bool = true;
+    const HAS_RESUME: bool = true;
     const HAS_SLEEP_LATE: bool = true;
+
+    fn suspend<'bound>(_pdev: &'bound platform::Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
+        // SAFETY: a plain read of the kernel's flags.
+        if unsafe { bindings::apple_s2ram_mem_flags() } & sleep::S2RAM_SEP == 0 {
+            return Ok(());
+        }
+        this.0.dart_release();
+        Ok(())
+    }
 
     fn suspend_late<'bound>(_pdev: &'bound platform::Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
         // SAFETY: a plain read of the kernel's flags.
@@ -7237,8 +7255,13 @@ impl platform::Driver for SepDriver {
         Ok(())
     }
 
-    fn resume_early<'bound>(_pdev: &'bound platform::Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
-        // only what sep_sleep put to sleep: it keeps the state, and the flags may be gone by now
+    fn resume_early<'bound>(_pdev: &'bound platform::Device<device::Core<'_>>, _this: Pin<&Self::Data<'bound>>) -> Result {
+        // the wake waits for the resume, after the DART's
+        Ok(())
+    }
+
+    fn resume<'bound>(_pdev: &'bound platform::Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
+        // only what dart_release and sep_sleep did: they keep the state, and the flags may be gone by now
         SepData::sep_wake(&this.0);
         Ok(())
     }
