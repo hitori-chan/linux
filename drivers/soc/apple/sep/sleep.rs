@@ -8,7 +8,17 @@
 // Experimental, behind `apple_s2ram` flag 8192 (SepDriver's suspend, late suspend and resume). dart_release,
 // sep_sleep and sep_wake take no PM context, so an s2idle path can call them too. Nothing here fails a suspend: an
 // outcome is logged and kept in `SepData::sep_power`, and every wait has its timeout. The MMIO: reads of ps_sep's
-// power-state word, and stopCPU's one write, the mailbox's I2A enable off (stop_cpu).
+// power-state word, stopCPU's one write, the mailbox's I2A enable off (stop_cpu), and the wake's one, ps_sep's
+// DEV_DISABLE cleared as macOS's platform wake clears it (ps_restore).
+//
+// The SEP's power at the wake, as macOS brings it back (rda PMGR_272 and AppleA7IOP_272): the SEP sets its own power
+// state word's DEV_DISABLE as it gates itself after SLEEP (#775: 0x1f0003ff at stopCPU, 0x1000070f at once after, no
+// AP write between), which keeps an access from powering it. macOS's platform wake clears that bit before any driver
+// wakes (`AppleT6031PMGR::restoreHW` 0xfffffe0009f874a8, gIOPlatformActiveActionKey); the SEP manager's startCPU then
+// votes the SEP's clock and power on, which leaves the word alone (the PMGR holds the SEP, flagged 8, at 0xF:
+// `ApplePMGR::_updateDeviceStatus` 0xfffffe0009bb4a50), sets the mapper active (the DART restored), starts the
+// mailbox, and starts no CPU (`cpu-ctrl-filtered`); then the ROM's resume. Nothing in the wake reloads the sepOS: the
+// ROM resumes it from RAM.
 //
 // The SEP's DART follows the SEP, as macOS orders it. AppleSEPManager sets the SEP's mappers inactive before SLEEP
 // (`_sleepSEPAsync` 0xfffffe0009dacd9c, `_setMapperState` 0xfffffe0009db2220, the mapper's "setActive"): with no
@@ -16,9 +26,10 @@
 // `_updateAvailability` 0xfffffe000a004688, `_powerDown` 0xfffffe000a005020, `_prepareForPowerDown`
 // 0xfffffe000a00396c: idle transactions waited for, the SPTM's save). The platform's wake restores only a DART still
 // powered (`IODART::callPlatformFunction` 0xfffffe000ac454a4 on gIOPlatformActiveActionKey, `reloadConfiguration`
-// 0xfffffe000a00630c), so not the SEP's: the SEP manager's wake from SEP_ASLEEP sets the mappers active after startCPU
-// and before `bootSEP`, and that restores it (`_powerUp` 0xfffffe000a004d9c, `_recoverFromPowerDown`
-// 0xfffffe000a00641c). `dart-sep` has no clock-gates or power-gates, so its power votes do nothing (AppleARMPlatform_272
+// 0xfffffe000a00630c), so not the SEP's: the SEP manager's wake from SEP_ASLEEP sets the mapper active in startCPU,
+// before the mailbox (rda AppleA7IOP_272 `startCPUWithOptions` 0xfffffe0008c11aec), and again before `bootSEP`, and
+// that restores it (`_powerUp` 0xfffffe000a004d9c, `_recoverFromPowerDown` 0xfffffe000a00641c). `dart-sep` has no
+// clock-gates or power-gates, so its power votes do nothing (AppleARMPlatform_272
 // `AppleARMIODevice::enableDeviceClock` 0xfffffe0008cb8628 refuses an index past its count): the DART is in the SEP's
 // power domain and the SEP manager sequences it. Here the IOMMU's device link to the DART (apple-dart.c,
 // DL_FLAG_PM_RUNTIME | DL_FLAG_RPM_ACTIVE) carries it: the SEP drops its runtime hold before the DART's suspend, which
@@ -63,6 +74,17 @@ const OS_ACTIVE_MS: u32 = 2000;
 /// ps_sep's power-state word, the CPU address of the PMGR's 0xc00 (t6031-pmgr.dtsi), the ADT's `power-gates` 0x161:
 /// bits 3:0 the target, 7:4 the actual state. In the PMGR, so readable whatever the SEP's power.
 const PS_SEP: u64 = 0x2_9228_0c00;
+/// ps_sep's DEV_DISABLE, which the SEP sets as it gates itself after SLEEP and macOS's platform wake clears
+/// (ps_restore), and bit 11, set while the disable holds: iBoot's halt waits for it set, macOS's restoreHW for it
+/// clear (smp_spin_table.c's flag 1048576). AUTO_ENABLE: an access powers the block (apple-pmgr-pwrstate's).
+const PS_DEV_DISABLE: u32 = 1 << 10;
+const PS_DISABLED: u32 = 1 << 11;
+const PS_AUTO_ENABLE: u32 = 1 << 28;
+/// macOS's wait for bit 11 after the clear: 0x2EE00 ticks of its timebase, then a panic
+/// (`ApplePMGR::waitPMGRSOCEastReg` 0xfffffe0009bc27cc, `waitReg32` 0xfffffe0009bc220c); a bound here, as
+/// apple_s2ram's own clear has it, polled every 10 us.
+const ENABLE_US: i64 = 10_000;
+const ENABLE_POLL_US: i64 = 10;
 
 /// The SEP's power, `SepData::sep_power`, and what may be sent in each (may_send).
 pub(crate) const PWR_AWAKE: u32 = 0;
@@ -127,6 +149,12 @@ impl PsSep {
         // SAFETY: the mapping is live until drop, 4 bytes, aligned.
         unsafe { bindings::readl(self.0.cast_const()) }
     }
+
+    /// Only ps_restore's write, the value macOS's restoreHW writes.
+    fn write(&self, v: u32) {
+        // SAFETY: the mapping is live until drop, 4 bytes, aligned.
+        unsafe { bindings::writel(v, self.0) }
+    }
 }
 
 impl Drop for PsSep {
@@ -148,6 +176,15 @@ const fn ps_actual(v: u32) -> u32 {
 /// `_setPSAutoMinLevel` writes 19:16), so a status: inferred.
 const fn ps_auto(v: u32) -> u32 {
     (v >> 24) & 0xf
+}
+
+/// Whether the SEP's block (its mailbox and DART) may be accessed: not disabled, its target on, and either on or
+/// auto-gated, where an access powers it. The idle SEP sits auto-gated (`0x1000030f`) and its DART's suspend read its
+/// registers there (#775); its mailbox runs so in daily use, the domain on 0.18 % of an idle minute (IDLE-SOC.md).
+const fn ps_reachable(v: u32) -> bool {
+    v & (PS_DEV_DISABLE | PS_DISABLED) == 0
+        && ps_target(v) == 0xf
+        && (ps_actual(v) == 0xf || v & PS_AUTO_ENABLE != 0)
 }
 
 /// pm_runtime.h, which the bindings do not include: the runtime status that a device link's suppliers follow.
@@ -490,11 +527,60 @@ impl SepData {
         }
     }
 
-    /// The SEP woken after sep_sleep, in the resume, after the DART's, as macOS's `_setPowerState` to state 2 from
-    /// SEP_ASLEEP: the IOP's `startCPU` (with `cpu-ctrl-filtered` the mailbox's interrupts and the outbox only, no CPU
-    /// start: rda AppleA7IOP `startCPUWithOptions` 0xfffffe0008eea0d4) as the mailbox started again; the boot
-    /// watchdog; the SEP's mappers active (dart_take); the ROM's resume (rom_resume); then the SEP's OS-active op opens
-    /// the endpoints (`_notifyOSActiveGated` 0xfffffe0009dafd6c). The endpoints need nothing sent:
+    /// macOS's platform wake for the SEP's power state, which runs before any driver wakes (rda PMGR_272
+    /// `AppleT6031PMGR::restoreHW` 0xfffffe0009f874a8, gIOPlatformActiveActionKey in `ApplePMGR::callPlatformFunction`
+    /// 0xfffffe0009ba1860; also from `ApplePMGR::start`): SOC East +0xC00, die 0, read, written back with DEV_DISABLE
+    /// (bit 10) clear, then bit 11 waited clear (`waitPMGRSOCEastReg(0xC00, 0x800, 0, 0x2EE00)`). macOS writes the word
+    /// at every wake; here only a word with DEV_DISABLE set is written, and the wait runs when either bit is set. The
+    /// word after, or None when bit 11 did not clear (macOS panics there).
+    fn ps_restore(&self, ps: &PsSep, v: u32) -> Option<u32> {
+        if v & (PS_DEV_DISABLE | PS_DISABLED) == 0 {
+            return Some(v);
+        }
+        if v & PS_DEV_DISABLE != 0 {
+            ps.write(v & !PS_DEV_DISABLE);
+        }
+        let start = time::Instant::<time::Monotonic>::now();
+        let mut now = ps.read();
+        while now & PS_DISABLED != 0 {
+            if start.elapsed().as_micros_ceil() >= ENABLE_US {
+                dev_err!(
+                    self.dev,
+                    "[sep2] s2r: wake: ps_sep {:#010x}: bit 11 still set {} us after DEV_DISABLE's clear (now {:#010x}; macOS panics)\n",
+                    v,
+                    ENABLE_US,
+                    now
+                );
+                return None;
+            }
+            time::delay::fsleep(time::Delta::from_micros(ENABLE_POLL_US));
+            now = ps.read();
+        }
+        dev_info!(
+            self.dev,
+            "[sep2] s2r: wake: DEV_DISABLE cleared as macOS's platform wake clears it: ps_sep {:#010x} -> {:#010x} after {} us (target {}, actual {}, auto {})\n",
+            v,
+            now,
+            start.elapsed().as_micros_ceil(),
+            ps_target(now),
+            ps_actual(now),
+            ps_auto(now)
+        );
+        Some(now)
+    }
+
+    /// The SEP woken after sep_sleep, in the resume, after the DART's, as macOS brings it back from SEP_ASLEEP:
+    /// 1. ps_sep's DEV_DISABLE cleared (ps_restore), as macOS's platform wake does before any driver: the SEP sets it
+    ///    as it gates itself after SLEEP. A block still disabled, or not on and not auto-gated (ps_reachable), is left
+    ///    alone: an access to it would hang;
+    /// 2. `_setPowerState` (0xfffffe0009db0a84) to state 2: the IOP's `startCPU` (rda AppleA7IOP_272
+    ///    `startCPUWithOptions` 0xfffffe0008c11aec): the clock and power votes (`_enablePower` 0xfffffe0008c11930,
+    ///    which leave ps_sep at 0xF), the mapper active first (`_setMapperActive` 0xfffffe0008c127c8: dart_take), then
+    ///    the mailbox (its interrupts and the outbox), and no CPU start (`cpu-ctrl-filtered` clears the run bit's write
+    ///    in `AppleA7IOP::start`; `AppleASCWrapV6::_runCPU` 0xfffffe0008c0e364); the boot watchdog; the ROM's resume
+    ///    (rom_resume); then the SEP's OS-active op opens the endpoints (`_notifyOSActiveGated` 0xfffffe0009dafd6c).
+    ///    Between them macOS clears bit 0 of GALF's `SEPD` flag, a woken-to-low-power mark, absent from our GALF
+    ///    (14.8.3's layout) and 0 at a full wake. The endpoints need nothing sent:
     /// `AppleSEPEndpoint::enable` (0xfffffe0009dc4e5c) registers the buffers again only when the manager's generation
     /// changed, which a wake from hibernation alone does; `sbio`, `sks ` and `scrd` enable theirs host-side. Here the
     /// sensor's state is the driver's own. Not slept: its DART taken back if it was let go. A failure leaves the SEP
@@ -515,7 +601,8 @@ impl SepData {
         this.sep_power.store(PWR_RESUMING, CR);
         // SAFETY: [tr] a breadcrumb.
         unsafe { bindings::apple_s2ram_mark(0x5b) };
-        let v = PsSep::map().map(|ps| ps.read());
+        let ps = PsSep::map();
+        let v = ps.as_ref().map(PsSep::read);
         if let Some(v) = v {
             // [tr] 0x20 | DEV_DISABLE (bit 10) << 3 | BUSY (bit 11) << 2 | (actual != 0) << 1 | AUTO_ENABLE (bit 28)
             let m = 0x20 | ((v >> 10) & 1) << 3 | ((v >> 11) & 1) << 2 | u32::from(ps_actual(v) != 0) << 1 | ((v >> 28) & 1);
@@ -530,16 +617,39 @@ impl SepData {
                 ps_auto(v)
             );
         }
-        // [tr] A SEP that gated itself after SLEEP and was not power-cycled (no S2R: the boot core stayed up) may
-        // leave its block's registers unpowered: build 16's 8225 reset about 10 s into such a wake, as a panic does
-        // (an SError, inferred). Unless apple_s2ram flag 32768, the mailbox is left alone and the SEP reported lost.
+        // 1. DEV_DISABLE cleared. A SEP block still disabled hangs an access: build 16's 8225 reset about 10 s into
+        // such a wake, as a panic does (an SError, inferred), and build 20's 40993 stopped at its mailbox.
+        let v = match (ps.as_ref(), v) {
+            (Some(ps), Some(v)) => this.ps_restore(ps, v),
+            _ => None,
+        };
+        drop(ps);
+        // [tr] apple_s2ram flag 32768 touches the block whatever ps_sep reads.
         // SAFETY: a plain read of the kernel's flags.
         let touch = unsafe { bindings::apple_s2ram_mem_flags() } & 32768 != 0;
-        if v.is_some_and(|v| ps_actual(v) == 0) && !touch {
+        if !v.is_some_and(ps_reachable) && !touch {
             // SAFETY: [tr] a breadcrumb.
             unsafe { bindings::apple_s2ram_mark(0x57) };
             this.sep_power.store(PWR_LOST, CR);
-            dev_err!(this.dev, "[sep2] s2r: wake: the SEP is power-gated: its mailbox and its DART left alone (flag 32768 touches them); Touch ID is unavailable until a reboot\n");
+            match v {
+                Some(v) => dev_err!(
+                    this.dev,
+                    "[sep2] s2r: wake: the SEP's block is not reachable, ps_sep {:#010x} (target {}, actual {}, auto-enable {}, DEV_DISABLE {}): its mailbox and its DART left alone (flag 32768 touches them); Touch ID is unavailable until a reboot\n",
+                    v,
+                    ps_target(v),
+                    ps_actual(v),
+                    (v >> 28) & 1,
+                    (v >> 10) & 1
+                ),
+                None => dev_err!(this.dev, "[sep2] s2r: wake: ps_sep unread or still disabled: the SEP's mailbox and its DART left alone (flag 32768 touches them); Touch ID is unavailable until a reboot\n"),
+            }
+            return;
+        }
+        // 2. startCPU's order: the mapper active first, so that the sepOS the ROM resumes finds its DART as it left it,
+        // then the mailbox
+        if !this.dart_take() {
+            this.sep_power.store(PWR_LOST, CR);
+            dev_err!(this.dev, "[sep2] s2r: the resume not tried without the DART: the SEP stays down, Touch ID is unavailable until a reboot\n");
             return;
         }
         {
@@ -555,12 +665,6 @@ impl SepData {
                     }
                 }
             }
-        }
-        // The mappers active before the ROM's resume, so that the sepOS it resumes finds its DART as it left it
-        if !this.dart_take() {
-            this.sep_power.store(PWR_LOST, CR);
-            dev_err!(this.dev, "[sep2] s2r: the resume not tried without the DART: the SEP stays down, Touch ID is unavailable until a reboot\n");
-            return;
         }
         // SAFETY: [tr] a breadcrumb.
         unsafe { bindings::apple_s2ram_mark(0x5c) };
