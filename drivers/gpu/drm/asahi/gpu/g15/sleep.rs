@@ -41,6 +41,19 @@
 //! TTBA invalidation is a register write (build 3, #744: an SError with a
 //! vktri loop into the sleep, I). `g15_sleep_wake` opens the registers, the
 //! invalidations that waited written, and starts the CPU again.
+//!
+//! The command rings in the Fender scratch SRAM (`asahi.g15_scratch_rows`)
+//! go through the sleep as macOS's: its power hook copies the scratch to
+//! DRAM and points its own ring pointers there before the IOP's sleep
+//! (`backupFenderScratchRAM`), and copies region 1 back before the IOP's
+//! power-on (`restoreFenderScratchRAM`); the firmware saves and restores
+//! region 2, its read and CFI words, itself. So the sleep, once idle and
+//! before 0x201, copies the rings' words to DRAM and points the host's ring
+//! paths at the copy (the poller reads every ring's indices at each tick,
+//! and the SRAM goes off with the domain); the wake writes them back before
+//! RUN (`G15Scratch::save`, `back`). Zeroing the rings at the wake instead
+//! would not do: the firmware's resume writes its read words back, so a
+//! ring's write word must come back with them.
 
 use super::*;
 use core::sync::atomic::{fence, AtomicU32, Ordering};
@@ -106,6 +119,25 @@ impl GpuManager::ver {
         self.g15.sleep_cv.notify_all();
     }
 
+    /// The scratch's rings saved to DRAM and the host pointed at the copy
+    /// (`G15Scratch::save`). The poller reads every ring's indices under
+    /// `ring_stall`, so none is reading the SRAM when the base moves; the
+    /// other ring paths are closed by then: the submits by the run gate and
+    /// the idle, the recovery's dump by the idle (no host stop), debugfs's
+    /// readers by the freezer. Returns the words copied.
+    fn g15_scratch_save(&self) -> usize {
+        let _scan = self.g15.ring_stall.lock();
+        self.g15.scratch.save()
+    }
+
+    /// The host pointed at the scratch again, its rings' words written back
+    /// first with `write` (`G15Scratch::back`), under `ring_stall` as
+    /// `g15_scratch_save`. Returns the words written.
+    fn g15_scratch_back(&self, write: bool) -> usize {
+        let _scan = self.g15.ring_stall.lock();
+        self.g15.scratch.back(write)
+    }
+
     // Nothing left for the firmware: no run in progress, no job pending or
     // staged, nothing held back, no host stop, every command ring and the
     // device-control ring consumed. Jobs still waiting for their fences in
@@ -142,6 +174,7 @@ impl GpuManager::ver {
         let dev = self.dev.as_ref();
         if self.is_crashed() {
             // Nothing to put to sleep, but the domain goes off all the same.
+            self.g15_scratch_save();
             if let Some(guard) = self.dev.registration_guard() {
                 guard.registration_data_with(|d| d.resources.g15_regs_off());
             }
@@ -180,6 +213,12 @@ impl GpuManager::ver {
             fsleep(Delta::from_millis(5));
         }
 
+        // The scratch's rings to DRAM before the firmware's sleep, as macOS's
+        // power hook copies them before the IOP's: nothing writes them from
+        // here on (the run gate holds the submits, the rings are consumed),
+        // and the host reads the copy until the wake.
+        let saved = self.g15_scratch_save();
+
         // Sent under the lock, its ack looked for without it: RTKit handles
         // the ack in order with the endpoints' messages, whose handler may
         // wait for that lock.
@@ -192,6 +231,8 @@ impl GpuManager::ver {
         };
         if let Err(e) = sent {
             dev_err!(dev, "G15: sleep refused: SetIOPPower 0x201 not sent: {e:?}\n");
+            // The domain stays on: the SRAM holds the rings.
+            self.g15_scratch_back(false);
             self.g15_sleep_open();
             return Err(EBUSY);
         }
@@ -215,6 +256,7 @@ impl GpuManager::ver {
                         dev,
                         "G15: sleep refused: SetIOPPower 0x201 not acked ({r:?}); the firmware is left as it is\n"
                     );
+                    self.g15_scratch_back(false);
                     self.g15_sleep_open();
                     return Err(EBUSY);
                 }
@@ -244,6 +286,7 @@ impl GpuManager::ver {
                 );
                 self.crashed.store(true, Ordering::Relaxed);
                 self.event_manager.fail_all(workqueue::WorkError::NoDevice);
+                self.g15_scratch_back(false);
                 self.g15_sleep_open();
                 return Err(EBUSY);
             }
@@ -267,8 +310,9 @@ impl GpuManager::ver {
         }
         dev_info!(
             dev,
-            "G15: firmware asleep (mode {}, CPU_STATUS {status:#x})\n",
-            G15_SLEEP_MODE.load(Ordering::Relaxed)
+            "G15: firmware asleep (mode {}, CPU_STATUS {status:#x}; {} scratch ring words in DRAM)\n",
+            G15_SLEEP_MODE.load(Ordering::Relaxed),
+            saved
         );
         Ok(())
     }
@@ -279,10 +323,12 @@ impl GpuManager::ver {
     /// fail instead of waiting.
     pub(crate) fn g15_sleep_wake(&self, start_cpu: &dyn Fn() -> Result) -> Result {
         if !self.g15.fw_asleep.load(Ordering::Acquire) {
-            // A crashed firmware's sleep closed the registers alone.
+            // A crashed firmware's sleep closed the registers and saved the
+            // scratch alone (both no-ops when they were not).
             if let Some(guard) = self.dev.registration_guard() {
                 guard.registration_data_with(|d| d.resources.g15_regs_on());
             }
+            self.g15_scratch_back(true);
             return Ok(());
         }
         let dev = self.dev.as_ref();
@@ -299,6 +345,9 @@ impl GpuManager::ver {
                 d.resources.g15_regs_on();
             });
         }
+        // The scratch's rings back before the core runs: its resume reads
+        // them and writes its own read and CFI words back from DRAM.
+        let restored = self.g15_scratch_back(true);
 
         let t0 = Instant::<Monotonic>::now();
         let r = (|| -> Result<bool> {
@@ -351,7 +400,7 @@ impl GpuManager::ver {
         match &r {
             Ok(hello) => dev_info!(
                 dev,
-                "G15: firmware awake ({}, {ms} ms)\n",
+                "G15: firmware awake ({}, {ms} ms; {restored} scratch ring words restored)\n",
                 if *hello { "through a hello" } else { "in place" }
             ),
             Err(e) => {
