@@ -231,3 +231,31 @@
 	/* macOS's Low Power Mode ceiling: ADT /arm-io/pmgr/clpc cpu-low-power-frequency-max, 2616 MHz */
 	apple,low-power-cpu-frequency-max = <2616000>;
 };
+
+/*
+ * The external DCPs as macOS's DISPEXTn-CPU-V (the ADT's virtual devices
+ * 0x19f-0x1a2, with DISPEXTn_CPU and DISPEXTn_FE for parents): through the
+ * PMP's report of DISPEXTn_FE (soc-devices 17-20, requested with an ack in
+ * macOS's boot sweep), whose parents are DISPEXTn_FE, then DISPEXTn_CPU. The
+ * DARTs and the mailbox keep DISPEXTn_CPU. The firmware naps once Linux drops
+ * the keep-awake its RTKit boot takes, as the internal DCP's.
+ */
+&dcpext0 {
+	power-domains = <&pmp_report_dispext0>;
+	apple,rtkit-keep-awake;
+};
+
+&dcpext1 {
+	power-domains = <&pmp_report_dispext1>;
+	apple,rtkit-keep-awake;
+};
+
+&dcpext2 {
+	power-domains = <&pmp_report_dispext2>;
+	apple,rtkit-keep-awake;
+};
+
+&dcpext3 {
+	power-domains = <&pmp_report_dispext3>;
+	apple,rtkit-keep-awake;
+};

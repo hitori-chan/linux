@@ -250,6 +250,46 @@
 			apple,always-on;
 		};
 
+		/* DISPEXT0-3 (PMGR DISPEXTn_FE, soc-devices 17-20, requested
+		 * with an ack in macOS's boot sweep): an external DCP's power,
+		 * with its enable
+		 */
+		pmp_report_dispext0: report@11 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x11>;
+			label = "pmp-dispext0";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_dispext0_fe>;
+			status = "disabled";
+		};
+
+		pmp_report_dispext1: report@12 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x12>;
+			label = "pmp-dispext1";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_dispext1_fe>;
+			status = "disabled";
+		};
+
+		pmp_report_dispext2: report@13 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x13>;
+			label = "pmp-dispext2";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_dispext2_fe>;
+			status = "disabled";
+		};
+
+		pmp_report_dispext3: report@14 {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0x14>;
+			label = "pmp-dispext3";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_dispext3_fe>;
+			status = "disabled";
+		};
+
 		/* The video encoders, requested while they run, as macOS does,
 		 * with the votes of macOS's virtual power gates (SOC-DEV-DVFS
 		 * 0x21b, 0x21c): states 1 SOC 1 (VENC-FAST), 2 SOC 2
