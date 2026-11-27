@@ -450,8 +450,14 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 		goto out_unlock;
 	}
 
-	if (dcp->dptxport[port].connected)
+	/* a connect while connected is the sink's IRQ_HPD */
+	if (dcp->dptxport[port].connected) {
+		ret = dptxport_interrupt_request(dcp->dptxport[port].service);
+		if (ret)
+			dev_warn(dcp->dev, "dcp_dptx_connect: port %d IRQ_HPD failed: %d\n",
+				 port, ret);
 		goto out_unlock;
+	}
 
 	reinit_completion(&dcp->dptxport[port].linkcfg_completion);
 	dcp->dptxport[port].atcphy = dcp->phy;
@@ -462,9 +468,9 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 	mutex_unlock(&dcp->hpd_mutex);
 	ret = wait_for_completion_timeout(&dcp->dptxport[port].linkcfg_completion,
 				    DPTX_CONNECT_TIMEOUT);
-	if (ret < 0)
-		dev_warn(dcp->dev, "dcp_dptx_connect: port %d link complete failed:%d\n",
-			 port, ret);
+	if (!ret)
+		dev_warn(dcp->dev, "dcp_dptx_connect: port %d link not configured in %u ms\n",
+			 port, jiffies_to_msecs(DPTX_CONNECT_TIMEOUT));
 	else
 		dev_dbg(dcp->dev, "dcp_dptx_connect: waited %d ms for link\n",
 			jiffies_to_msecs(DPTX_CONNECT_TIMEOUT - ret));
@@ -521,11 +527,14 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 
 	disconnected_hpd_event(dcp->connector);
 
+	/* nothing was sent to a port never connected: nothing to take back */
+	if (!dcp->dptxport[port].enabled || !dcp->dptxport[port].connected)
+		return 0;
+
 	if (dcp->avep)
 		av_service_disconnect(dcp);
 
-	if (dcp->dptxport[port].enabled)
-		dptxport_set_hpd(dcp->dptxport[port].service, false);
+	dptxport_set_hpd(dcp->dptxport[port].service, false);
 
 	return dcp_dptx_disconnect(dcp, port);
 }
