@@ -375,7 +375,14 @@ pub(crate) struct PBTableV27_2 {
     /// reset iterations +0xbc, the time filter +0xc1, the flags +0xd9…+0xe0
     /// (T offsets; zero as on 14.8.3, the dead zone's t6034 value not
     /// verified)
-    pub(crate) fw_util: [u8; 0x40],
+    pub(crate) fw_util: [u8; 8],
+    /// +0xb0 the transfer: the forced p-state × 100, 0 for none, which the
+    /// firmware takes at the power-control block's +0x5c8 doorbell as its
+    /// utilization controller's output (`overrideControllerValue("perf",
+    /// "transfer")`, 0xfffffe0008b7d558; `armfw_g15c_272`
+    /// `sub_FFFFFC0000013070`, T)
+    pub(crate) perf_transfer: AtomicU32,
+    pub(crate) fw_util_0xb4: [u8; 0x34],
     /// +0xe8/+0xec `updateDeadlineControllerOverride` (was +0xc8, T)
     pub(crate) deadline_override: [u32; 2],
     /// +0xf0…+0x7c7 the DPEPPT mirror of HwDataA +0x8bec… (was +0xd0, T)
@@ -1205,6 +1212,8 @@ at!(PBTableV27_2, override_controller, 0x94);
 at!(PBTableV27_2, chip_0x6bc, 0x98);
 at!(PBTableV27_2, zero_0xa0, 0xa0);
 at!(PBTableV27_2, fw_util, 0xa8);
+at!(PBTableV27_2, perf_transfer, 0xb0);
+at!(PBTableV27_2, fw_util_0xb4, 0xb4);
 at!(PBTableV27_2, deadline_override, 0xe8);
 at!(PBTableV27_2, dpeppt, 0xf0);
 at!(PBTableV27_2, idleoff, 0x7c8);

@@ -721,21 +721,29 @@ pub(super) const TA_RECORDS: usize = {
 };
 
 /// The power-control block's words the driver uses: the PPM target, its
-/// doorbell and the energy counter (fw272-hwdata.md §1.6).
+/// doorbell, the energy counter (fw272-hwdata.md §1.6), and the forced
+/// p-state's doorbell and low-water mark.
 pub(super) struct PwrCtl {
     pub(super) ppm_target: usize,
     pub(super) ppm_bell: usize,
     pub(super) energy: usize,
+    pub(super) pstate_bell: usize,
+    pub(super) pstate_low: usize,
 }
 
 #[versions(AGX)]
 pub(super) const PWR_CTL: PwrCtl = {
     // `setPPMControllerTarget` and `getGPUAccumulatedEnergy`
-    // (0xfffffe0008ba1d3c).
+    // (0xfffffe0008ba1d3c); the u8 doorbell `overrideControllerValue`
+    // (0xfffffe0008b7d558) sets and the unaligned u32 that
+    // `enableConsistentGPUPerfState` (0xfffffe0008b98540) seeds and the
+    // firmware lowers to each state it sets (14.8.3's +0x1d0/+0x1d1).
     let t = PwrCtl {
         ppm_target: 0x12C,
         ppm_bell: 0x128,
         energy: 0x5D0,
+        pstate_bell: 0x5C8,
+        pstate_low: 0x5C9,
     };
     t
 };

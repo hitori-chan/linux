@@ -416,6 +416,11 @@ pub(crate) trait GpuManager: Send + Sync {
     fn g15_clear_kick(&self);
     /// Sets the firmware's target for the GPU's power, in mW.
     fn ppm_target(&self, mw: u32);
+    /// Forces the GPU's p-state (× 100) as macOS's consistent-performance
+    /// levels do, or stops with 0 (debugfs `asahi/g15_pstate`).
+    fn force_pstate(&self, x100: u32) -> Result;
+    /// Prints the forced p-state (debugfs `asahi/g15_pstate`).
+    fn pstate_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
     /// The GPU's energy since its firmware started, by the firmware's measure, in nJ.
     fn energy_nj(&self) -> u64;
     /// Prints the performance counters (debugfs `asahi/perf`).
@@ -2074,6 +2079,14 @@ impl GpuManager for GpuManager::ver {
 
     fn ppm_target(&self, mw: u32) {
         self.g15_ppm_target(mw)
+    }
+
+    fn force_pstate(&self, x100: u32) -> Result {
+        self.g15_force_pstate(x100)
+    }
+
+    fn pstate_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        self.g15_pstate_show(f)
     }
 
     fn energy_nj(&self) -> u64 {

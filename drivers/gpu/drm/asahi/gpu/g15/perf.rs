@@ -546,6 +546,80 @@ impl GpuManager::ver {
         }
     }
 
+    /// macOS's three consistent-performance levels as p-states × 100
+    /// (`AGXArmFirmware::consistentPerfStateLevelToGPUPerfState`
+    /// 0xfffffe0008b988f8): the base state, the state halfway to the top
+    /// (rounded down), the top. t6034: 100, 400, 800.
+    pub(crate) fn g15_pstate_levels(&self) -> [u32; 3] {
+        let pw = &self.dyncfg.pwr;
+        let base = 100 * pw.perf_base_pstate;
+        let top = 100 * (pw.perf_states.len() as u32).saturating_sub(1);
+        [base, 100 * ((base + top) / 200), top]
+    }
+
+    /// As `AGXArmFirmware::enableConsistentGPUPerfState` (0xfffffe0008b98540)
+    /// through `overrideControllerValue("perf", "transfer")`: the p-state ×
+    /// 100 in the PB table's transfer word (+0xb0), then the u8 doorbell
+    /// power-control +0x5c8; when forcing, the low-water mark +0x5c9 seeded
+    /// with the state, which the firmware lowers to each state it sets. 0
+    /// stops. The firmware takes the word as its utilization controller's
+    /// demand at its next sample; every cap still applies after it
+    /// (`armfw_g15c_272` `sub_FFFFFC0000013070`). Only 0 and macOS's levels'
+    /// states are taken.
+    pub(crate) fn g15_force_pstate(&self, x100: u32) -> Result {
+        if x100 != 0 && !self.g15_pstate_levels().contains(&x100) {
+            return Err(EINVAL);
+        }
+        self.initdata.pb_table.with(|raw, _| {
+            raw.perf_transfer.store(x100, Ordering::Release);
+            // The firmware maps the PB table non-cacheable: the line goes to
+            // memory before the doorbell.
+            crate::mem::dc_civac(core::ptr::from_ref(&raw.perf_transfer).cast(), 4);
+        });
+        let p = self.initdata.pwr_ctl.raw_ptr().cast::<u8>();
+        // SAFETY: The power-control block (27.2: 0x6a0 bytes), mapped for the
+        // device's life; the doorbell and the four bytes after it are inside it.
+        unsafe {
+            core::sync::atomic::fence(Ordering::SeqCst);
+            p.add(PWR_CTL::ver.pstate_bell).write_volatile(1);
+            if x100 != 0 {
+                for (i, b) in (x100 / 100).to_le_bytes().iter().enumerate() {
+                    p.add(PWR_CTL::ver.pstate_low + i).write_volatile(*b);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The forced p-state as the PB table and the power-control block hold
+    /// it: the transfer word, the doorbell (the firmware clears it at its
+    /// next sample) and the low-water mark, then macOS's levels' states
+    /// (debugfs `asahi/g15_pstate`).
+    pub(crate) fn g15_pstate_show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let transfer = self
+            .initdata
+            .pb_table
+            .with(|raw, _| raw.perf_transfer.load(Ordering::Relaxed));
+        let p = self.initdata.pwr_ctl.raw_ptr().cast::<u8>();
+        // SAFETY: The power-control block as in `g15_force_pstate`.
+        let (bell, low) = unsafe {
+            let mut b = [0u8; 4];
+            for (i, v) in b.iter_mut().enumerate() {
+                *v = p.add(PWR_CTL::ver.pstate_low + i).read_volatile();
+            }
+            (
+                p.add(PWR_CTL::ver.pstate_bell).read_volatile(),
+                u32::from_le_bytes(b),
+            )
+        };
+        let l = self.g15_pstate_levels();
+        writeln!(
+            f,
+            "transfer {transfer} bell {bell} low {low} levels {} {} {}",
+            l[0], l[1], l[2]
+        )
+    }
+
     /// The firmware's energy counter, power-control block +0x1d8 (27.2:
     /// +0x5d0), in nJ.
     pub(crate) fn g15_energy_nj(&self) -> u64 {
