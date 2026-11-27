@@ -84,6 +84,16 @@
 		reg = <0x2 0x92290a1c 0 0x1000>;
 	};
 
+	/*
+	 * The pwrgate-regs of the ADT's pmgr reg 0 (group 1): DISPEXT0-3_CPU's
+	 * gates at 0, 7, 14 and 21 (the ADT's power-domains entries 49, 54, 59
+	 * and 64).
+	 */
+	DIE_NODE(pmgr_pwrgate1): syscon@292828ab4 {
+		compatible = "apple,t6031-pmgr-pwrgate", "syscon";
+		reg = <0x2 0x92828ab4 0 0x1000>;
+	};
+
 	DIE_NODE(pmgr1): power-management@292800000 {
 		compatible = "apple,t6031-pmgr", "apple,t8103-pmgr",
 			     "syscon", "simple-mfd";

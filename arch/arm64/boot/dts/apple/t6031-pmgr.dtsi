@@ -1750,6 +1750,9 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(dispext3_cpu);
 		power-domains = <&DIE_NODE(ps_dispext3_sys)>;
+		/* as DISP_CPU's: macOS's floor, and the gate's retention for the nap */
+		apple,min-state = <0>;
+		apple,pwrgate = <&DIE_NODE(pmgr_pwrgate1) 0xa80 2 1>;
 	};
 
 	DIE_NODE(ps_scodec_streaming): power-controller@490 {
@@ -1786,6 +1789,9 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(dispext0_cpu);
 		power-domains = <&DIE_NODE(ps_dispext0_sys)>;
+		/* as DISP_CPU's: macOS's floor, and the gate's retention for the nap */
+		apple,min-state = <0>;
+		apple,pwrgate = <&DIE_NODE(pmgr_pwrgate1) 0x0 2 1>;
 	};
 
 	DIE_NODE(ps_atc0_cio): power-controller@4b0 {
@@ -1876,6 +1882,9 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(dispext1_cpu);
 		power-domains = <&DIE_NODE(ps_dispext1_sys)>;
+		/* as DISP_CPU's: macOS's floor, and the gate's retention for the nap */
+		apple,min-state = <0>;
+		apple,pwrgate = <&DIE_NODE(pmgr_pwrgate1) 0x380 2 1>;
 	};
 
 	DIE_NODE(ps_dispext2_fe): power-controller@500 {
@@ -1894,6 +1903,9 @@
 		#reset-cells = <0>;
 		label = DIE_LABEL(dispext2_cpu);
 		power-domains = <&DIE_NODE(ps_dispext2_sys)>;
+		/* as DISP_CPU's: macOS's floor, and the gate's retention for the nap */
+		apple,min-state = <0>;
+		apple,pwrgate = <&DIE_NODE(pmgr_pwrgate1) 0x700 2 1>;
 	};
 
 	DIE_NODE(ps_venc0_pipe4): power-controller@538 {
