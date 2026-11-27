@@ -589,7 +589,7 @@ impl GpuManager::ver {
 
     // 27.2: maps the chip's 60 register windows into the MMIO range and
     // fills HwDataB's records, as the Arm `allocFirmwareData` and the base
-    // and Arm `initFirmwareData` do (fw272-windows.md). A window with a
+    // and Arm `initFirmwareData` do (mmio.md#the-window-table-on-272-60-entries). A window with a
     // base and a size is mapped unless its flag's bit 0 keeps it the
     // kext's, and record 41's never: a kind-1 window page-aligned, its
     // address adding the sub-page offset; a kind-n one (MCache) as one
