@@ -450,6 +450,7 @@ err:
 static const struct of_device_id apple_dcp_id_tbl[] = {
 	{ .compatible = "apple,dcp" },
 	{ .compatible = "apple,dcpext" },
+	{ .compatible = "apple,t6031-dcpext" },
 	{},
 };
 
@@ -467,6 +468,7 @@ static int apple_drm_init_dcp(struct device *dev)
 		if (!of_device_is_available(np))
 			continue;
 		dcp_ext = of_device_is_compatible(np, "apple,dcpext") ||
+			  of_device_is_compatible(np, "apple,t6031-dcpext") ||
 		          of_property_present(np, "phys");
 
 		dcp[num_dcp] = of_find_device_by_node(np);
