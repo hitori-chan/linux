@@ -123,6 +123,20 @@ int apple_rtkit_boot(struct apple_rtkit *rtk);
 int apple_rtkit_quiesce(struct apple_rtkit *rtk);
 
 /*
+ * Put the co-processor to sleep for a power-off of its domain: the AP's and
+ * the IOP's state 0x201, then the mailbox stopped.
+ */
+int apple_rtkit_sleep(struct apple_rtkit *rtk);
+
+/*
+ * Wake a co-processor put to sleep by apple_rtkit_sleep(), its domain powered
+ * on again: apple_rtkit_prepare_resume() before its CPU runs (the mailbox up),
+ * apple_rtkit_resume() after (the firmware's own 0x20 ack, then the AP's 0x20).
+ */
+int apple_rtkit_prepare_resume(struct apple_rtkit *rtk);
+int apple_rtkit_resume(struct apple_rtkit *rtk);
+
+/*
  * Wake the co-processor up from hibernation mode.
  */
 int apple_rtkit_wake(struct apple_rtkit *rtk);

@@ -1110,6 +1110,77 @@ int apple_rtkit_quiesce(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_quiesce);
 
+/*
+ * Put a co-processor the AP powers off to sleep, as macOS's RTBuddy does at
+ * AppleDCPExpert's state 0 (rda AppleDCP_272 _changeDCPPowerStateInternal
+ * 0xfffffe000935db48; RTBuddy_272 requestPowerState 0xfffffe000b79fe58, 0x201
+ * from its table at 0xfffffe0007d14860): the AP's state 0x201 and its echo,
+ * then the IOP's 0x201 and its ack. The firmware saves its context and parks;
+ * the mailbox stops, so the domain may power off once the caller has stopped
+ * the CPU. The buffers stay: apple_rtkit_prepare_resume() and
+ * apple_rtkit_resume() wake it on them.
+ */
+int apple_rtkit_sleep(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	ret = apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
+	if (ret)
+		return ret;
+
+	ret = apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
+	if (ret)
+		return ret;
+
+	apple_mbox_stop(rtk->mbox);
+	flush_workqueue(rtk->wq);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_sleep);
+
+/*
+ * The first half of the wake from apple_rtkit_sleep(), before the caller runs
+ * the CPU again: the IOP's power-state ack armed and the mailbox up, as
+ * macOS's RTBuddy has them before the CPU runs at its state 1 (RTBuddy_272
+ * _performPowerStateChangeGated 0xfffffe000b78cab4; AppleA7IOP_272
+ * startCPUWithOptions 0xfffffe0008c11aec: the power, the mapper, the
+ * mailboxes, then RUN).
+ */
+int apple_rtkit_prepare_resume(struct apple_rtkit *rtk)
+{
+	if (rtk->crashed)
+		return -EINVAL;
+	if ((rtk->iop_power_state & 0xff) == APPLE_RTKIT_PWR_STATE_ON)
+		return -EINVAL;
+
+	reinit_completion(&rtk->iop_pwr_ack_completion);
+	return apple_mbox_start(rtk->mbox);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_prepare_resume);
+
+/*
+ * The second half, once the CPU runs: the firmware resumes on the context it
+ * saved at 0x201 and acks the IOP's state 0x20 unasked. From a sleep macOS
+ * sends no 0x220 (only from the boot's quiesced state,
+ * RTBuddyManagementEndpoint::wakeQuiesced 0xfffffe000b7a0ac8); it waits for
+ * that ack (_iopValidate 0xfffffe000b78d984: status 8, which only
+ * _handlePowerAck 0xfffffe000b7a0640 sets, on 0x20), then sends the AP's 0x20.
+ * A firmware that booted cold instead says hello and acks nothing: -ETIME.
+ */
+int apple_rtkit_resume(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	ret = apple_rtkit_wait_for_completion(rtk, &rtk->iop_pwr_ack_completion);
+	if (ret)
+		return ret;
+	if ((rtk->iop_power_state & 0xff) != APPLE_RTKIT_PWR_STATE_ON)
+		return -EINVAL;
+
+	return apple_rtkit_set_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_ON);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_resume);
+
 int apple_rtkit_wake(struct apple_rtkit *rtk)
 {
 	u64 msg;
