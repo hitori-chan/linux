@@ -38,6 +38,9 @@ use kernel::{
 /// `apple_s2ram`'s flag for the SEP (arch/arm64/kernel/smp_spin_table.c): the DART let go in the suspend, SLEEP in the
 /// late suspend, the DART taken back and the ROM's resume in the resume.
 pub(crate) const S2RAM_SEP: u32 = 8192;
+/// [tr] build 39's control, with 8192: the order before it, the DART kept through the sleep (the system's resume
+/// restores it, in the normal phase) and the ROM's resume in the early resume.
+pub(crate) const S2RAM_SEP_TR_OLD: u32 = 268_435_456;
 
 /// How long the operations in flight may take to end before SLEEP, as `AppleSEPGenericTransfer::disable` waits for
 /// the transport's lock (rda AppleSEPGenericTransfer_272 0xfffffe0009d59064, 10 s).
@@ -200,6 +203,8 @@ impl SepData {
             return;
         }
         self.dart_released.store(true, Relaxed);
+        // SAFETY: [tr] a breadcrumb (0x50 the DART let go, 0x5e and 0x5f its take-back, 0x57 left, 0x2x ps_sep at the wake).
+        unsafe { bindings::apple_s2ram_mark(0x50) };
         dev_info!(self.dev, "[sep2] s2r: the DART let go before SLEEP: its suspend saves it and the system's resume leaves it\n");
     }
 
@@ -210,11 +215,15 @@ impl SepData {
         if !self.dart_released.load(Relaxed) {
             return true;
         }
+        // SAFETY: [tr] a breadcrumb: the DART's resume next (it marks nothing itself: interrupts off there).
+        unsafe { bindings::apple_s2ram_mark(0x5e) };
         let r = self.dart_status(rpm_ffi::RPM_ACTIVE);
         if r != 0 {
             dev_err!(self.dev, "[sep2] s2r: the DART did not come back ({})\n", r);
             return false;
         }
+        // SAFETY: [tr] a breadcrumb.
+        unsafe { bindings::apple_s2ram_mark(0x5f) };
         self.dart_released.store(false, Relaxed);
         dev_info!(self.dev, "[sep2] s2r: the DART taken back: restored\n");
         true
@@ -292,7 +301,7 @@ impl SepData {
             dev_info!(self.dev, "[sep2] s2r: Touch ID's service is not up (the bring-up running or stopped, or a lab stage): the SEP is not slept\n");
             return;
         }
-        if !self.dart_released.load(Relaxed) {
+        if !self.dart_released.load(Relaxed) && !self.tr_old_order.load(Relaxed) {
             dev_err!(self.dev, "[sep2] s2r: the SEP still holds its DART (not let go in the suspend): not slept\n");
             return;
         }
@@ -508,6 +517,10 @@ impl SepData {
         unsafe { bindings::apple_s2ram_mark(0x5b) };
         let v = PsSep::map().map(|ps| ps.read());
         if let Some(v) = v {
+            // [tr] 0x20 | DEV_DISABLE (bit 10) << 3 | BUSY (bit 11) << 2 | (actual != 0) << 1 | AUTO_ENABLE (bit 28)
+            let m = 0x20 | ((v >> 10) & 1) << 3 | ((v >> 11) & 1) << 2 | u32::from(ps_actual(v) != 0) << 1 | ((v >> 28) & 1);
+            // SAFETY: [tr] a breadcrumb.
+            unsafe { bindings::apple_s2ram_mark(m as u8) };
             dev_info!(
                 this.dev,
                 "[sep2] s2r: wake: ps_sep {:#010x} (target {}, actual {}, auto {})\n",
@@ -523,6 +536,8 @@ impl SepData {
         // SAFETY: a plain read of the kernel's flags.
         let touch = unsafe { bindings::apple_s2ram_mem_flags() } & 32768 != 0;
         if v.is_some_and(|v| ps_actual(v) == 0) && !touch {
+            // SAFETY: [tr] a breadcrumb.
+            unsafe { bindings::apple_s2ram_mark(0x57) };
             this.sep_power.store(PWR_LOST, CR);
             dev_err!(this.dev, "[sep2] s2r: wake: the SEP is power-gated: its mailbox and its DART left alone (flag 32768 touches them); Touch ID is unavailable until a reboot\n");
             return;
