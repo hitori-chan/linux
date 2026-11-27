@@ -131,6 +131,11 @@ static void dcp_nap_work(struct work_struct *work)
 		dev_warn(dcp->dev, "keep-awake reference not dropped: %d\n", ret);
 }
 
+static bool dp2hdmi_pwr_on_connect = true;
+module_param(dp2hdmi_pwr_on_connect, bool, 0444);
+MODULE_PARM_DESC(dp2hdmi_pwr_on_connect,
+		 "Power the DP-to-HDMI converter only while a DCP is routed to the HDMI port, as macOS does (default on; off: on from probe)");
+
 static unsigned int sleep_after_ms = 5000;
 module_param(sleep_after_ms, uint, 0444);
 MODULE_PARM_DESC(sleep_after_ms, "An external DCP's sleep (its RTKit at 0x201, its domains off) this many ms after its last sink or CRTC is gone, once power/control is auto (default 5000)");
@@ -508,6 +513,24 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 		goto out_unlock;
 	}
 
+	/*
+	 * macOS's order: the converter's power once a DCP is routed to the
+	 * port (AppleATCDPHDMIPort::connectTo 0xfffffe000940bebc,
+	 * setHDMIPCONEnabledInternal 0xfffffe000940a5e0)
+	 */
+	if (dp2hdmi_pwr_on_connect && dcp->dp2hdmi_pwren)
+		gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 1);
+
+	/* an HDMI port's PHY in DisplayPort mode (pin assignment C) while connected */
+	if (dcp->typec_mux && !dcp->dptxport[port].connected) {
+		struct typec_altmode alt = { .svid = USB_TYPEC_DP_SID };
+		struct typec_mux_state state = { .alt = &alt, .mode = TYPEC_DP_STATE_C };
+
+		ret = typec_mux_set(dcp->typec_mux, &state);
+		if (ret)
+			dev_warn(dcp->dev, "dcp_dptx_connect: PHY not in DP mode: %d\n", ret);
+	}
+
 	/* the pipe to the PHY before the link: the crossbar's power is held only while selected */
 	if (dcp->xbar && !dcp->xbar_selected) {
 		ret = mux_control_select(dcp->xbar, dcp->xbar_index);
@@ -573,6 +596,13 @@ static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 			mux_control_deselect(dcp->xbar);
 			dcp->xbar_selected = false;
 		}
+		if (dcp->typec_mux) {
+			struct typec_mux_state state = { .mode = TYPEC_STATE_SAFE };
+
+			typec_mux_set(dcp->typec_mux, &state);
+		}
+		if (dp2hdmi_pwr_on_connect && dcp->dp2hdmi_pwren)
+			gpiod_set_value_cansleep(dcp->dp2hdmi_pwren, 0);
 		dcp_pm_put(dcp);
 	}
 	mutex_unlock(&dcp->hpd_mutex);
@@ -604,27 +634,31 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
 	return dcp_dptx_disconnect(dcp, port);
 }
 
+/*
+ * The HDMI port's hot-plug, as macOS's AppleHDMIPortController takes it
+ * (interruptAction 0xfffffe000941824c): a rise counts once it has held for
+ * 100 ms, a fall at once. An unplug takes the port down as a USB-C unplug
+ * does: the DCP no longer holds the sink, the converter and the crossbar go.
+ */
 static irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 {
 	struct apple_dcp *dcp = data;
 	bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 
-	/* do nothing on disconnect and trust that dcp detects it itself.
-	 * Parallel disconnect HPDs result drm disabling the CRTC even when it
-	 * should not.
-	 * The interrupt should be changed to rising but for now the disconnect
-	 * IRQs might be helpful for debugging.
-	 */
+	if (connected) {
+		msleep(100);
+		connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+	}
 	dev_info(dcp->dev, "DP2HDMI HPD irq, connected:%d\n", connected);
 
 	if (connected) {
-		msleep(500);
-		connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-		dev_info(dcp->dev, "DP2HDMI HPD irq, 500ms debounce: connected:%d\n", connected);
-	}
-
-	if (connected)
 		dcp_dptx_connect(dcp, 0);
+	} else if (dcp->dptxport[0].connected) {
+		disconnected_hpd_event(dcp->connector);
+		if (dcp->avep)
+			av_service_disconnect(dcp);
+		dcp_dptx_disconnect(dcp, 0);
+	}
 
 	return IRQ_HANDLED;
 }
@@ -1743,7 +1777,15 @@ static int dcp_platform_probe(struct platform_device *pdev)
 		if (IS_ERR(dcp->hdmi_pwren))
 			return PTR_ERR(dcp->hdmi_pwren);
 
-		dcp->dp2hdmi_pwren = devm_gpiod_get_optional(dev, "dp2hdmi-pwren", GPIOD_OUT_HIGH);
+		/*
+		 * macOS's AppleHDMIPortController turns the port's +5 V on at
+		 * start (start 0xfffffe000940aaf0) and the converter only while
+		 * a DCP is routed to the port: the hot-plug pin needs the
+		 * former alone.
+		 */
+		dcp->dp2hdmi_pwren = devm_gpiod_get_optional(dev, "dp2hdmi-pwren",
+							     dp2hdmi_pwr_on_connect ?
+							     GPIOD_OUT_LOW : GPIOD_OUT_HIGH);
 		if (IS_ERR(dcp->dp2hdmi_pwren))
 			return PTR_ERR(dcp->dp2hdmi_pwren);
 
@@ -1765,18 +1807,9 @@ static int dcp_platform_probe(struct platform_device *pdev)
 		 */
 		if (of_property_match_string(dev->of_node, "apple,connector-type",
 					     "HDMI-A") >= 0) {
+			/* set at each connect, safe again at the disconnect */
 			dcp->typec_mux = fwnode_typec_mux_get(dev_fwnode(dcp->dev));
-			if (!IS_ERR_OR_NULL(dcp->typec_mux)) {
-				struct typec_altmode alt = {
-					.svid = USB_TYPEC_DP_SID,
-				};
-				struct typec_mux_state state = {
-					.alt = &alt,
-					.mode = TYPEC_DP_STATE_C,
-				};
-				int ret = typec_mux_set(dcp->typec_mux, &state);
-				dev_info(dev, "typec_mux_set() returned: %d\n", ret);
-			} else {
+			if (IS_ERR_OR_NULL(dcp->typec_mux)) {
 				dev_info(dev, "fwnode_typec_mux_get() returned: %ld\n",
 						IS_ERR(dcp->typec_mux) ? PTR_ERR(dcp->typec_mux) : 0);
 				dcp->typec_mux = NULL;
