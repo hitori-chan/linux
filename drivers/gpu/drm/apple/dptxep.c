@@ -137,6 +137,17 @@ int dptxport_release_display(struct apple_epic_service *service)
 	return afk_service_call(service, 0, 7, NULL, 0, 16, NULL, 0, 16);
 }
 
+/*
+ * The sink's IRQ_HPD: group 8, command 9 with a 16-byte zero payload, the
+ * size field the hot-plug message's (0x20) puts at 20 + 12 (rda
+ * AppleDCPDPTXProxy_272 interruptRequestOccurred 0xfffffe0009364d6c,
+ * hotPlugDetectChangeOccurred 0xfffffe0009364c40).
+ */
+int dptxport_interrupt_request(struct apple_epic_service *service)
+{
+	return afk_service_call(service, 8, 9, NULL, 0, 16, NULL, 0, 16);
+}
+
 int dptxport_set_hpd(struct apple_epic_service *service, bool hpd)
 {
 	struct dcpdptx_hotplug_cmd cmd, resp;
