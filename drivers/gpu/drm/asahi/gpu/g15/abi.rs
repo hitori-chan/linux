@@ -11,7 +11,7 @@
 //! payload's (the record's + 4), as the builders' `p()` takes them.
 //!
 //! Spec: channel.md, cl-job.md, render-job.md, stream.md, power.md (14.8.3);
-//! fw272-jobs.md, fw272-control.md, fw272-hwdata.md (27.2).
+//! README.md#272s-interface (27.2).
 
 #![allow(
     clippy::let_and_return,
@@ -20,7 +20,7 @@
 
 use super::*;
 
-/// The channel state and the job-slot object (fw272-jobs.md §1, §2).
+/// The channel state and the job-slot object (submission.md#the-channel-state-on-272-0x24c0-b, submission.md#the-job-slot-object-on-272-0x38-b).
 pub(super) struct Chan {
     /// The sub-level, the kick's pending row: 0.
     pub(super) sub_level: usize,
@@ -62,7 +62,7 @@ pub(super) const CHAN: Chan = {
 };
 
 /// Device control: the control ring's entries, the doorbell and the
-/// command numbers the driver sends (fw272-control.md §2).
+/// command numbers the driver sends (submission.md#device-control-on-272).
 pub(super) struct Ctl {
     /// An entry's size, in bytes and in u32 words.
     pub(super) entry: usize,
@@ -97,7 +97,7 @@ pub(super) const CTL: Ctl = {
 /// (`dcrCommandToPowerAssertion` 0xfffffe0007143684, 0x44 entries; the
 /// firmware's `byte_FFFFFC00000586C0`, 0x40, the same over 0..0x3F): the host
 /// bumps the counter channel table +0x18 points at for each
-/// (fw272-control.md §2.2). The firmware counts the ones it has consumed
+/// (submission.md#the-power-assertion-counter). The firmware counts the ones it has consumed
 /// (event page +0xEDC8) and, finding the two apart with the GPU off, powers
 /// it on before it runs the ring (`sub_FFFFFC00000035BC`, `sub_3732C`).
 pub(super) const fn ctl_asserts_272(cmd: u32) -> bool {
@@ -134,7 +134,7 @@ pub(super) const BARRIER: Barrier = {
     t
 };
 
-/// The notifier node (fw272-control.md §1).
+/// The notifier node (job-graph.md#the-notifier-on-272-0x100-b-0xc8-used).
 pub(super) struct Ntf {
     /// The node's allocation, and how much of it the firmware copies and
     /// cleans.
@@ -151,7 +151,7 @@ pub(super) const NTF: Ntf = {
     t
 };
 
-/// The timestamp record, type 3 (fw272-jobs.md §9.1). Its first fields
+/// The timestamp record, type 3 (stream.md#the-timestamp-record-on-272-0x4c-b). Its first fields
 /// (+0x04 the slot, +0x0C and +0x14 the start and end pointers, +0x1C the
 /// channel state, +0x24 the user pair, +0x2C the end slot) are the same in
 /// both.
@@ -214,7 +214,7 @@ pub(super) struct JobCommon {
     pub(super) metrics: usize,
 }
 
-/// The CL job state (fw272-jobs.md §6.1).
+/// The CL job state (cl-job.md#the-cl-job-state-on-272-0x8e0-b).
 pub(super) struct ClJs {
     pub(super) c: JobCommon,
     /// The context ID.
@@ -272,7 +272,7 @@ pub(super) const CL_JS: ClJs = {
     t
 };
 
-/// The CL stream (fw272-jobs.md §6.2): the context record's fields
+/// The CL stream (stream.md#the-cl-streams-records-on-272): the context record's fields
 /// (buffer offsets, its payload's + 4), the records' places, and the finish
 /// record's fields (from its start).
 pub(super) struct ClStrm {
@@ -352,7 +352,7 @@ pub(super) const CL_STRM: ClStrm = {
     t
 };
 
-/// The TA job state (fw272-jobs.md §7.1).
+/// The TA job state (render-job.md#the-ta-job-state-on-272-0x940-b).
 pub(super) struct TaJs {
     pub(super) c: JobCommon,
     /// The parameter buffer's ID, the word after it (0), the info, the
@@ -416,7 +416,7 @@ pub(super) const TA_JS: TaJs = {
     t
 };
 
-/// The TA stream (fw272-jobs.md §7.2): the context record's fields (its
+/// The TA stream (stream.md#the-ta-streams-records-on-272): the context record's fields (its
 /// payload's offsets), the records' places and the finish record's fields.
 pub(super) struct TaStrm {
     pub(super) slot: u32,
@@ -485,7 +485,7 @@ pub(super) const TA_STRM: TaStrm = {
     t
 };
 
-/// The 3D job state (fw272-jobs.md §8.1); +0x00…+0xB93 are the same in
+/// The 3D job state (render-job.md#the-3d-job-state-on-272-0xca0-b); +0x00…+0xB93 are the same in
 /// both.
 pub(super) struct D3Js {
     pub(super) c: JobCommon,
@@ -544,7 +544,7 @@ pub(super) const D3_JS: D3Js = {
     t
 };
 
-/// The 3D stream (fw272-jobs.md §8.2): the context record's fields (its
+/// The 3D stream (stream.md#the-3d-streams-records-on-272): the context record's fields (its
 /// payload's offsets), the records' places and the finish record's fields.
 pub(super) struct D3Strm {
     pub(super) slot: u32,
@@ -650,8 +650,8 @@ pub(super) const D3_STRM: D3Strm = {
     t
 };
 
-/// The event page's recovery block and progress words (fw272-hwdata.md
-/// §1.7).
+/// The event page's recovery block and progress words (see
+/// faults.md#the-event-page-on-272-0xede0-b).
 pub(super) struct EvPage {
     /// The job table and its entries (8 bytes each).
     pub(super) jobs: usize,
@@ -721,7 +721,7 @@ pub(super) const TA_RECORDS: usize = {
 };
 
 /// The power-control block's words the driver uses: the PPM target, its
-/// doorbell and the energy counter (fw272-hwdata.md §1.6).
+/// doorbell and the energy counter (power-block.md#the-power-control-block-on-272-0x6a0-b).
 pub(super) struct PwrCtl {
     pub(super) ppm_target: usize,
     pub(super) ppm_bell: usize,
@@ -741,7 +741,7 @@ pub(super) const PWR_CTL: PwrCtl = {
 };
 
 /// The firmware-to-host rings' record strides and the log's layout
-/// (fw272-control.md §3).
+/// (channel-table.md#the-firmware-to-host-rings-on-272-0x48-b-records).
 pub(super) struct FwRings {
     pub(super) event: usize,
     pub(super) trace: usize,
@@ -770,7 +770,7 @@ pub(super) const FW_RINGS: FwRings = {
 };
 
 /// The event types the driver handles beyond 1 (completion) and 4
-/// (recovery stop), which keep their numbers (fw272-control.md §3): a PB
+/// (recovery stop), which keep their numbers (channel-table.md#the-firmware-to-host-rings-on-272-0x48-b-records): a PB
 /// grow request, a channel error, a UMA pool short of pages and a UMA grow
 /// done.
 #[versions(AGX)]
@@ -798,7 +798,7 @@ pub(super) const EV_UMA_DONE: u32 = {
 };
 
 /// The process-exit event, which ends a kill command (device control 0x21,
-/// `g15_kill_queue`): 14.8.3's 0xD, 27.2's 0xC (fw272-control.md §3).
+/// `g15_kill_queue`): 14.8.3's 0xD, 27.2's 0xC (channel-table.md#the-firmware-to-host-rings-on-272-0x48-b-records).
 #[versions(AGX)]
 pub(super) const EV_PROC_EXIT: u32 = {
     let t = 0xC;
