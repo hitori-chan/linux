@@ -1442,6 +1442,8 @@ struct SepData {
     /// The SEP let its DART go for a system sleep (sleep.rs: dart_release, dart_take), as macOS sets its mappers
     /// inactive before SLEEP and active again before the ROM's resume.
     dart_released: Atomic<bool>,
+    /// [tr] build 39's control (sleep::S2RAM_SEP_TR_OLD): this sleep runs in the order before it.
+    tr_old_order: Atomic<bool>,
 
     #[pin]
     rx_work: Work<SepData, 0>,
@@ -1694,6 +1696,7 @@ impl SepData {
                 service <- new_mutex!(None),
                 sep_power: core::sync::atomic::AtomicU32::new(sleep::PWR_AWAKE),
                 dart_released: Atomic::new(false),
+                tr_old_order: Atomic::new(false),
                 rx_work <- new_work!("SepData::rx_work"),
                 bringup_work <- new_work!("SepData::bringup_work"),
                 fido_work <- new_work!("SepData::fido_work"),
@@ -7239,7 +7242,14 @@ impl platform::Driver for SepDriver {
 
     fn suspend<'bound>(_pdev: &'bound platform::Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
         // SAFETY: a plain read of the kernel's flags.
-        if unsafe { bindings::apple_s2ram_mem_flags() } & sleep::S2RAM_SEP == 0 {
+        let flags = unsafe { bindings::apple_s2ram_mem_flags() };
+        if flags & sleep::S2RAM_SEP == 0 {
+            return Ok(());
+        }
+        // [tr] the control: the order before build 39
+        if flags & sleep::S2RAM_SEP_TR_OLD != 0 {
+            this.0.tr_old_order.store(true, Relaxed);
+            dev_info!(this.0.dev, "[sep2] s2r: [tr] control: the DART kept through the sleep, the ROM's resume in the early resume (the order before build 39)\n");
             return Ok(());
         }
         this.0.dart_release();
@@ -7255,12 +7265,20 @@ impl platform::Driver for SepDriver {
         Ok(())
     }
 
-    fn resume_early<'bound>(_pdev: &'bound platform::Device<device::Core<'_>>, _this: Pin<&Self::Data<'bound>>) -> Result {
-        // the wake waits for the resume, after the DART's
+    fn resume_early<'bound>(_pdev: &'bound platform::Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
+        // the wake waits for the resume, after the DART's ([tr] but the control's, here as before build 39)
+        if this.0.tr_old_order.load(Relaxed) {
+            SepData::sep_wake(&this.0);
+        }
         Ok(())
     }
 
     fn resume<'bound>(_pdev: &'bound platform::Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
+        // [tr] the control woke it in the early resume
+        if this.0.tr_old_order.load(Relaxed) {
+            this.0.tr_old_order.store(false, Relaxed);
+            return Ok(());
+        }
         // only what dart_release and sep_sleep did: they keep the state, and the flags may be gone by now
         SepData::sep_wake(&this.0);
         Ok(())
