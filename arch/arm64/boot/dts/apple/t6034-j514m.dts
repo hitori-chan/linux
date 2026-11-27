@@ -366,3 +366,8 @@
 &atcphy3_xbar {
 	status = "okay";
 };
+
+/* WIP: dcpext0 by t6031's compatible alone, as dcpext1 above */
+&dcpext0 {
+	compatible = "apple,t6031-dcpext";
+};
