@@ -245,3 +245,12 @@
 &atcphy0_xbar {
 	status = "okay";
 };
+
+/*
+ * WIP: dcpext1 by t6031's compatible alone, while the packaged kernel shares
+ * boot.bin's device tree: a kernel without the t6031 dcpext driver leaves it
+ * unbound and its display subsystem does not wait for it.
+ */
+&dcpext1 {
+	compatible = "apple,t6031-dcpext";
+};
