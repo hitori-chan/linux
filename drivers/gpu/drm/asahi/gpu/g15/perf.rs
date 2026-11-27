@@ -617,6 +617,60 @@ impl GpuManager::ver {
             f,
             "transfer {transfer} bell {bell} low {low} levels {} {} {}",
             l[0], l[1], l[2]
+        )?;
+        self.g15_dvfs_show(f)
+    }
+
+    /// [tr] The firmware's last DVFS sample as it left HwDataA, which it
+    /// cleans to memory each sample (`armfw_g15c_272` 0xfffffc000003e6b8):
+    /// the arbitration's demand, winning cap and final target as (reason,
+    /// state × 100) (`sub_FFFFFC0000015C6C`), the state, the GPU's power in
+    /// mW (`sub_FFFFFC000000FDE4`); the PPM loop's target, filtered power,
+    /// integral, output (f32 bits) and cap (`sub_FFFFFC0000025CF4`); the
+    /// average-power loop's target and cap (`sub_FFFFFC00000261CC`); the
+    /// utilization controller's demand and forced value; the PB's power
+    /// interface targets (+0x88…+0x90); the energy counter (nJ).
+    fn g15_dvfs_show(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let a = self
+            .initdata
+            .hwdata_a
+            .with(|raw, _| core::ptr::from_ref(raw).cast::<u8>());
+        // SAFETY: HwDataA (0x9c68 bytes), mapped for the device's life; each
+        // offset is inside it and 4-aligned.
+        let u = |off: usize| unsafe { a.add(off).cast::<u32>().read_volatile() };
+        writeln!(
+            f,
+            "demand {} {} cap {} {} final {} {} state {} power_mw {}",
+            u(0x3c),
+            u(0x40),
+            u(0x44),
+            u(0x48),
+            u(0x4c),
+            u(0x50),
+            u(0x38),
+            u(0x218)
+        )?;
+        writeln!(
+            f,
+            "ppm target_mw {} filtered {:#x} integral {:#x} out {:#x} cap {}",
+            u(0xacc),
+            u(0xac8),
+            u(0xaf4),
+            u(0xaf8),
+            u(0xb00)
+        )?;
+        let pt = self.initdata.pb_table.with(|raw, _| raw.pwr_target);
+        writeln!(
+            f,
+            "avgpwr target_mw {} cap {} util demand {} forced {} pb_pwr_target {} {} {} energy_nj {}",
+            u(0x2e38),
+            u(0x2e6c),
+            u(0xbd0),
+            u(0xbd4),
+            pt[0],
+            pt[1],
+            pt[2],
+            self.g15_energy_nj()
         )
     }
 
