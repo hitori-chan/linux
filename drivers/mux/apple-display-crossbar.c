@@ -17,28 +17,42 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 
 /*
- * T602x register interface is cleary different so most of the names below are
- * probably wrong.
+ * The T602x interface, as macOS's AppleT602XATCDPXBAR drives it (rda
+ * AppleDisplayCrossbar_272): a connection's UFP bit is 1 << sel, sel being
+ * the mux state (2 * dispext + its port), its DFP bit 1 << 8, 0 or 4 for
+ * dpphy, dpin0 and dpin1 (getMuxSelector 0xfffffe00093d6b90). 0x30 holds
+ * each DFP's selector twice, 0x18 a 2-bit PCLK choice per UFP and 0x28 one
+ * per DFP. The 0x8xx words are the enables' status.
  */
+#define T602X_UFP_FIFO_WR_EN 0x000
+#define T602X_UFP_FIFO_WR_RESET 0x004
+#define T602X_UFP_CLK_EN 0x008
+#define T602X_UFP_PCLK1_EN 0x00c
+#define T602X_UFP_PCLK2_EN 0x010
+#define T602X_UFP_FIFO_RD_RESET 0x014
+#define T602X_UFP_PCLK_SEL 0x018
+#define T602X_DFP_PCLK1_EN 0x01c
+#define T602X_DFP_PCLK2_EN 0x020
+#define T602X_DFP_RESET 0x024
+#define T602X_DFP_PCLK_SEL 0x028
+#define T602X_UFP_FIFO_RD_EN 0x02c
+#define T602X_MUX_SEL 0x030
+#define T602X_DFP_EN 0x034
 
-#define T602X_FIFO_WR_DPTX_CLK_EN 0x000
-#define T602X_FIFO_WR_N_CLK_EN 0x004
-#define T602X_FIFO_WR_UNK_EN 0x008
-#define T602X_REG_00C 0x00c
-#define T602X_REG_014 0x014
-#define T602X_REG_018 0x018
-#define T602X_REG_01C 0x01c
-#define T602X_FIFO_RD_PCLK2_EN 0x024
-#define T602X_FIFO_RD_N_CLK_EN 0x028
-#define T602X_FIFO_RD_UNK_EN 0x02c
-#define T602X_REG_030 0x030
-#define T602X_REG_034 0x034
+#define T602X_STAT_UFP_FIFO_WR_EN 0x800
+#define T602X_STAT_UFP_FIFO_WR_RESET 0x804
+#define T602X_STAT_UFP_PCLK1_EN 0x808
+#define T602X_STAT_UFP_PCLK2_EN 0x80c
+#define T602X_STAT_UFP_FIFO_RD_RESET 0x810
+#define T602X_STAT_DFP_PCLK1_EN 0x814
+#define T602X_STAT_DFP_PCLK2_EN 0x818
+#define T602X_STAT_DFP_RESET 0x81c
 
-#define T602X_REG_804_STAT 0x804 // status of 0x004
-#define T602X_REG_810_STAT 0x810 // status of 0x014
-#define T602X_REG_81C_STAT 0x81c // status of 0x024
+/* PCLK1, the default (pclkForConnection 0xfffffe00093d6bac; what picks PCLK2 is not traced) */
+#define T602X_PCLK_SEL_PCLK1 1
 
 /*
  * T8013, T600x, T8112 dp crossbar registers.
@@ -96,6 +110,7 @@ struct apple_dpxbar {
 	struct device *dev;
 	void __iomem *regs;
 	int selected_dispext[MUX_MAX];
+	bool pm_held;
 	spinlock_t lock;
 };
 
@@ -118,33 +133,99 @@ static inline void dpxbar_clear32(struct apple_dpxbar *xbar, u32 reg, u32 clear)
 	dpxbar_mask32(xbar, reg, clear, 0);
 }
 
+static const u32 t602x_dfp_bit[MUX_MAX] = { BIT(8), BIT(0), BIT(4) };
+static const u32 t602x_dfp_sel[MUX_MAX] = {
+	GENMASK(23, 20) | GENMASK(11, 8),
+	GENMASK(15, 12) | GENMASK(3, 0),
+	GENMASK(19, 16) | GENMASK(7, 4),
+};
+static const u8 t602x_dfp_pclk_shift[MUX_MAX] = { 8, 0, 4 };
+
+/* AppleT602XATCDPXBAR::bringConnectionUp::block_invoke, 0xfffffe00093e577c */
+static void apple_dpxbar_up_t602x(struct apple_dpxbar *dpxbar, unsigned int index,
+				  unsigned int sel)
+{
+	u32 ufp = BIT(sel), dfp = t602x_dfp_bit[index];
+	u32 shift = t602x_dfp_pclk_shift[index];
+
+	/* the selector, connect::block_invoke 0xfffffe00093e5428 */
+	dpxbar_mask32(dpxbar, T602X_MUX_SEL, t602x_dfp_sel[index],
+		      t602x_dfp_sel[index] & (0x111111 * sel));
+
+	dpxbar_clear32(dpxbar, T602X_UFP_FIFO_WR_RESET, ufp);
+	dpxbar_clear32(dpxbar, T602X_UFP_FIFO_RD_RESET, ufp);
+	dpxbar_clear32(dpxbar, T602X_DFP_RESET, dfp);
+	udelay(1);
+	if ((readl(dpxbar->regs + T602X_STAT_UFP_FIFO_WR_RESET) & ufp) ||
+	    (readl(dpxbar->regs + T602X_STAT_UFP_FIFO_RD_RESET) & ufp) ||
+	    (readl(dpxbar->regs + T602X_STAT_DFP_RESET) & dfp))
+		dev_warn(dpxbar->dev, "%s: a reset is still asserted\n",
+			 apple_dpxbar_names[index]);
+
+	dpxbar_set32(dpxbar, T602X_UFP_CLK_EN, ufp);
+	dpxbar_mask32(dpxbar, T602X_UFP_PCLK_SEL, 3 << (2 * sel),
+		      T602X_PCLK_SEL_PCLK1 << (2 * sel));
+	dpxbar_mask32(dpxbar, T602X_DFP_PCLK_SEL, 3 << shift,
+		      T602X_PCLK_SEL_PCLK1 << shift);
+	dpxbar_set32(dpxbar, T602X_UFP_FIFO_WR_EN, ufp);
+	dpxbar_set32(dpxbar, T602X_UFP_PCLK1_EN, ufp);
+	dpxbar_set32(dpxbar, T602X_DFP_PCLK1_EN, dfp);
+	dpxbar_set32(dpxbar, T602X_DFP_EN, dfp);
+	dpxbar_set32(dpxbar, T602X_UFP_FIFO_RD_EN, ufp);
+}
+
+/*
+ * AppleT602XATCDPXBAR::takeConnectionDown::block_invoke, 0xfffffe00093e5e74:
+ * the selector and the DFP enable stay as they are.
+ */
+static void apple_dpxbar_down_t602x(struct apple_dpxbar *dpxbar, unsigned int index,
+				    unsigned int sel)
+{
+	u32 ufp = BIT(sel), dfp = t602x_dfp_bit[index];
+	u32 shift = t602x_dfp_pclk_shift[index];
+
+	dpxbar_clear32(dpxbar, T602X_UFP_FIFO_RD_EN, ufp);
+	dpxbar_clear32(dpxbar, T602X_UFP_FIFO_WR_EN, ufp);
+	dpxbar_clear32(dpxbar, T602X_UFP_PCLK1_EN, ufp);
+	dpxbar_clear32(dpxbar, T602X_DFP_PCLK1_EN, dfp);
+	udelay(1);
+	if ((readl(dpxbar->regs + T602X_STAT_UFP_FIFO_WR_EN) & ufp) ||
+	    (readl(dpxbar->regs + T602X_STAT_UFP_PCLK1_EN) & ufp) ||
+	    (readl(dpxbar->regs + T602X_STAT_DFP_PCLK1_EN) & dfp))
+		dev_warn(dpxbar->dev, "%s: an enable is still set\n",
+			 apple_dpxbar_names[index]);
+
+	dpxbar_clear32(dpxbar, T602X_UFP_CLK_EN, ufp);
+	dpxbar_mask32(dpxbar, T602X_UFP_PCLK_SEL, 3 << (2 * sel), 0);
+	dpxbar_mask32(dpxbar, T602X_DFP_PCLK_SEL, 3 << shift, 0);
+	dpxbar_set32(dpxbar, T602X_UFP_FIFO_WR_RESET, ufp);
+	dpxbar_set32(dpxbar, T602X_UFP_FIFO_RD_RESET, ufp);
+	dpxbar_set32(dpxbar, T602X_DFP_RESET, dfp);
+}
+
 static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
 {
 	struct apple_dpxbar *dpxbar = mux_chip_priv(mux->chip);
 	unsigned int index = mux_control_get_index(mux);
 	unsigned long flags;
-	unsigned int mux_state;
-	unsigned int dispext_bit;
-	unsigned int dispext_bit_en;
-	bool enable;
+	bool enable, held;
 	int ret = 0;
 
-	if (state == MUX_IDLE_DISCONNECT) {
-		/*
-		 * Technically this will select dispext0,0 in the mux control
-		 * register. Practically that doesn't matter since everything
-		 * else is disabled.
-		 */
-		mux_state = 0;
+	if (state == MUX_IDLE_DISCONNECT)
 		enable = false;
-	} else if (state >= 0 && state < 9) {
-		dispext_bit = 1 << state;
-		dispext_bit_en = 1 << (2 * state);
-		mux_state = state;
+	else if (state >= 0 && state < 9)
 		enable = true;
-	} else {
+	else
 		return -EINVAL;
-	}
+
+	/* nothing to take down: no access (the registration's idle state) */
+	if (!enable && dpxbar->selected_dispext[index] < 0)
+		return 0;
+
+	/* the block is the ATC's: powered only while a connection is up */
+	ret = pm_runtime_resume_and_get(dpxbar->dev);
+	if (ret)
+		return ret;
 
 	spin_lock_irqsave(&dpxbar->lock, flags);
 
@@ -154,71 +235,45 @@ static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
 			if (i == index)
 				continue;
 			if (dpxbar->selected_dispext[i] == state) {
-				spin_unlock_irqrestore(&dpxbar->lock, flags);
-				return -EBUSY;
+				ret = -EBUSY;
+				goto out;
 			}
 		}
 	}
 
 	if (dpxbar->selected_dispext[index] >= 0) {
-		u32 prev_dispext_bit = 1 << dpxbar->selected_dispext[index];
-		u32 prev_dispext_bit_en = 1 << (2 * dpxbar->selected_dispext[index]);
-
-		dpxbar_clear32(dpxbar, T602X_FIFO_RD_UNK_EN, prev_dispext_bit);
-		dpxbar_clear32(dpxbar, T602X_FIFO_WR_DPTX_CLK_EN, prev_dispext_bit);
-		dpxbar_clear32(dpxbar, T602X_REG_00C, prev_dispext_bit_en);
-
-		dpxbar_clear32(dpxbar, T602X_REG_01C, 0x100);
-
-		dpxbar_clear32(dpxbar, T602X_FIFO_WR_UNK_EN, prev_dispext_bit);
-		dpxbar_clear32(dpxbar, T602X_REG_018, prev_dispext_bit_en);
-
-		dpxbar_clear32(dpxbar, T602X_FIFO_RD_N_CLK_EN, 0x100);
-
-		dpxbar_set32(dpxbar, T602X_FIFO_WR_N_CLK_EN, prev_dispext_bit);
-		dpxbar_set32(dpxbar, T602X_REG_014, 0x4);
-
-		dpxbar_set32(dpxbar, FIFO_RD_PCLK1_EN, 0x100);
-
+		apple_dpxbar_down_t602x(dpxbar, index, dpxbar->selected_dispext[index]);
 		dpxbar->selected_dispext[index] = -1;
 	}
 
 	if (enable) {
-		dpxbar_set32(dpxbar, T602X_REG_030, state << 20);
-		dpxbar_set32(dpxbar, T602X_REG_030, state << 8);
-		udelay(10);
-
-		dpxbar_clear32(dpxbar, T602X_FIFO_WR_N_CLK_EN, dispext_bit);
-		dpxbar_clear32(dpxbar, T602X_REG_014, 0x4);
-
-		dpxbar_clear32(dpxbar, T602X_FIFO_RD_PCLK2_EN, 0x100);
-
-		dpxbar_set32(dpxbar, T602X_FIFO_WR_UNK_EN, dispext_bit);
-		dpxbar_set32(dpxbar, T602X_REG_018, dispext_bit_en);
-
-		dpxbar_set32(dpxbar, T602X_FIFO_RD_N_CLK_EN, 0x100);
-		dpxbar_set32(dpxbar, T602X_FIFO_WR_DPTX_CLK_EN, dispext_bit);
-		dpxbar_set32(dpxbar, T602X_REG_00C, dispext_bit);
-
-		dpxbar_set32(dpxbar, T602X_REG_01C, 0x100);
-		dpxbar_set32(dpxbar, T602X_REG_034, 0x100);
-
-		dpxbar_set32(dpxbar, T602X_FIFO_RD_UNK_EN, dispext_bit);
-
+		apple_dpxbar_up_t602x(dpxbar, index, state);
 		dpxbar->selected_dispext[index] = state;
 	}
 
-	spin_unlock_irqrestore(&dpxbar->lock, flags);
+out:
+	held = false;
+	for (int i = 0; i < MUX_MAX; ++i)
+		held |= dpxbar->selected_dispext[i] >= 0;
+	if (held && !dpxbar->pm_held)
+		pm_runtime_get_noresume(dpxbar->dev);
+	else if (!held && dpxbar->pm_held)
+		pm_runtime_put_noidle(dpxbar->dev);
+	dpxbar->pm_held = held;
 
+	spin_unlock_irqrestore(&dpxbar->lock, flags);
+	pm_runtime_put(dpxbar->dev);
+
+	if (ret)
+		return ret;
 	if (enable)
 		dev_info(dpxbar->dev, "Switched %s to dispext%u,%u\n",
-			 apple_dpxbar_names[index], mux_state >> 1,
-			 mux_state & 1);
+			 apple_dpxbar_names[index], state >> 1, state & 1);
 	else
 		dev_info(dpxbar->dev, "Switched %s to disconnected state\n",
 			 apple_dpxbar_names[index]);
 
-	return ret;
+	return 0;
 }
 
 static int apple_dpxbar_set(struct mux_control *mux, int state)
@@ -396,6 +451,13 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 		mux_chip->mux[i].states = hw->n_ufp;
 		mux_chip->mux[i].idle_state = MUX_IDLE_DISCONNECT;
 		dpxbar->selected_dispext[i] = -1;
+	}
+
+	/* T602x: powered on demand, from suspended (its idle state writes nothing) */
+	if (hw->ops == &apple_dpxbar_t602x_ops) {
+		ret = devm_pm_runtime_enable(dev);
+		if (ret)
+			return ret;
 	}
 
 	ret = devm_mux_chip_register(dev, mux_chip);
