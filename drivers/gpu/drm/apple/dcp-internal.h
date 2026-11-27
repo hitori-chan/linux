@@ -116,6 +116,8 @@ struct dcp_panel {
 
 struct apple_dcp_hw_data {
 	u32 num_dptx_ports;
+	/* sleeps, its domains off, while nothing is connected (runtime PM) */
+	bool sleeps;
 };
 
 /* TODO: move IOMFB members to its own struct */
@@ -301,6 +303,17 @@ struct apple_dcp {
 	bool awake_released;
 	struct mutex awake_lock;
 	struct delayed_work nap_work;
+
+	/*
+	 * Runtime PM (hw.sleeps): asleep from the RTKit's 0x201 to its wake,
+	 * the start's and the CRTC's references held, and the pipe's DART,
+	 * held while awake.
+	 */
+	bool rpm;
+	bool asleep;
+	bool pm_start_held;
+	bool pm_crtc_held;
+	struct device *pipe_dart;
 
 	/* these fields are output port specific */
 	struct phy *phy;
