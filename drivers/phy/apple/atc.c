@@ -1529,8 +1529,17 @@ static int atcphy_dp_poll(struct apple_atcphy *atcphy, u32 reg, u32 mask, u32 ex
 	return ret;
 }
 
-static int atcphy_auspll_set_command(struct apple_atcphy *atcphy, u32 command, bool request)
+/*
+ * A PLL command is taken when the request bit differs from the ack: macOS
+ * sets the request to the ack's inverse and waits for the ack to follow
+ * (aciophy_dptx_main_init, rda AppleT8122TypeCPhy_272 0xfffffe000a242a8c),
+ * so a command goes through whichever level the ack was left at.
+ */
+static int atcphy_auspll_set_command(struct apple_atcphy *atcphy, u32 command)
 {
+	bool request = !(readl(atcphy->regs.core + AUSPLL_APB_CMD_OVERRIDE) &
+			 AUSPLL_APB_CMD_OVERRIDE_ACK);
+
 	core_mask32(atcphy, AUSPLL_APB_CMD_OVERRIDE,
 		    AUSPLL_APB_CMD_OVERRIDE_REQ | AUSPLL_APB_CMD_OVERRIDE_CMD |
 		    AUSPLL_APB_CMD_OVERRIDE_UNK28,
@@ -1568,14 +1577,14 @@ static int atcphy_dp_start_pll_t8122(struct apple_atcphy *atcphy,
 		    FIELD_PREP(AUSPLL_CLKOUT_PLLA_REFBUFCLK_DI, 7));
 	core_set32(atcphy, AUSPLL_BGR_T8122, AUSPLL_BGR_CTRL_AVAIL);
 	core_set32(atcphy, AUSPLL_CLKOUT_MASTER, AUSPLL_CLKOUT_MASTER_PCLK_DRVR_EN_T8122);
-	ret = atcphy_auspll_set_command(atcphy, 0, true);
+	ret = atcphy_auspll_set_command(atcphy, 0);
 	if (ret)
 		return ret;
 	ret = atcphy_dp_poll(atcphy, ACIOPHY_DP_PCLK_STAT_T8122, ACIOPHY_AUSPLL_LOCK,
 			     ACIOPHY_AUSPLL_LOCK);
 	if (ret)
 		return ret;
-	return atcphy_auspll_set_command(atcphy, 0x2800, false);
+	return atcphy_auspll_set_command(atcphy, 0x2800);
 }
 
 static void atcphy_dp_power_on_tx_t8122(struct apple_atcphy *atcphy, unsigned int lane)
@@ -1831,10 +1840,10 @@ static int atcphy_dp_stop_link_t8122(struct apple_atcphy *atcphy)
 	core_mask32(atcphy, ACIOPHY_LANE_DP_CFG_BLK_TX_DP_CTRL0,
 		    DPTXPHY_PMA_LANE_RESET_N | DPTXPHY_PMA_LANE_RESET_N_OV,
 		    DPTXPHY_PMA_LANE_RESET_N_OV);
-	ret = atcphy_auspll_set_command(atcphy, 0, true);
+	ret = atcphy_auspll_set_command(atcphy, 0);
 	if (ret)
 		return ret;
-	ret = atcphy_auspll_set_command(atcphy, 3, false);
+	ret = atcphy_auspll_set_command(atcphy, 3);
 	if (ret)
 		return ret;
 	ret = atcphy_dp_poll(atcphy, ACIOPHY_DP_PCLK_STAT_T8122, ACIOPHY_AUSPLL_LOCK, 0);
