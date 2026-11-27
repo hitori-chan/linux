@@ -857,7 +857,7 @@ impl GpuManager::ver {
     /// word (`updateSubmitInProgress`), which the firmware's idle loop reads
     /// uncached: the line goes back to memory at once. Under 27.2 a start
     /// also counts in the monotonic submit counter after it (+0x84,
-    /// fw272-control.md §4), in the same line. Returns the old count.
+    /// submission.md#kick-type-7-0x87-272), in the same line. Returns the old count.
     pub(crate) fn g15_submit_in_progress(&self, start: bool) -> u32 {
         self.initdata.pb_table.with(|raw, _| {
             let w = &raw.submit_in_progress;
