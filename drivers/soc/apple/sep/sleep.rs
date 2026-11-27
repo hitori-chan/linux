@@ -539,11 +539,15 @@ impl SepData {
         }
         if v & PS_DEV_DISABLE != 0 {
             ps.write(v & !PS_DEV_DISABLE);
+            // SAFETY: [tr] a breadcrumb: DEV_DISABLE written clear, bit 11's wait next (0x51: it timed out).
+            unsafe { bindings::apple_s2ram_mark(0x58) };
         }
         let start = time::Instant::<time::Monotonic>::now();
         let mut now = ps.read();
         while now & PS_DISABLED != 0 {
             if start.elapsed().as_micros_ceil() >= ENABLE_US {
+                // SAFETY: [tr] a breadcrumb.
+                unsafe { bindings::apple_s2ram_mark(0x51) };
                 dev_err!(
                     self.dev,
                     "[sep2] s2r: wake: ps_sep {:#010x}: bit 11 still set {} us after DEV_DISABLE's clear (now {:#010x}; macOS panics)\n",
