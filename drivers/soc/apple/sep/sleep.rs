@@ -619,11 +619,15 @@ impl SepData {
     /// block left alone.
     fn ps_force_on(&self, ps: &PsSep, v: u32) -> Option<u32> {
         ps.write(v & PS_KEEP);
+        // SAFETY: [tr] a breadcrumb: auto-PM off, the wait for actual 0xF next (0x7a on, 0x7b not).
+        unsafe { bindings::apple_s2ram_mark(0x79) };
         let start = time::Instant::<time::Monotonic>::now();
         let mut now = ps.read();
         while ps_actual(now) != 0xf {
             if start.elapsed().as_micros_ceil() >= ENABLE_US {
                 ps.write((now & PS_KEEP) | PS_AUTO_ENABLE);
+                // SAFETY: [tr] a breadcrumb.
+                unsafe { bindings::apple_s2ram_mark(0x7b) };
                 dev_err!(
                     self.dev,
                     "[sep2] s2r: wake: ps_sep {:#010x} not on {} us after auto-PM's release (now {:#010x}): auto-PM put back ({:#010x}), the block left alone\n",
@@ -637,6 +641,8 @@ impl SepData {
             time::delay::fsleep(time::Delta::from_micros(ENABLE_POLL_US));
             now = ps.read();
         }
+        // SAFETY: [tr] a breadcrumb.
+        unsafe { bindings::apple_s2ram_mark(0x7a) };
         dev_info!(
             self.dev,
             "[sep2] s2r: wake: the SEP's block powered on as macOS's _setPSLevel powers one: ps_sep {:#010x} -> {:#010x} after {} us, auto-PM off until the wake ends\n",
@@ -706,6 +712,12 @@ impl SepData {
             (Some(ps), Some(v)) => this.ps_restore(ps, v),
             _ => None,
         };
+        if let Some(v) = v {
+            // [tr] the word after the clear: 0x70 | (actual != 0) << 2 | bit 11 << 1 | DEV_DISABLE
+            let m = 0x70 | u32::from(ps_actual(v) != 0) << 2 | ((v >> 11) & 1) << 1 | ((v >> 10) & 1);
+            // SAFETY: [tr] a breadcrumb.
+            unsafe { bindings::apple_s2ram_mark(m as u8) };
+        }
         // SAFETY: a plain read of the kernel's flags.
         let flags = unsafe { bindings::apple_s2ram_mem_flags() };
         // 2. The block on before any access: flag 536870912 powers an auto-gated one on, auto-PM held off until the
