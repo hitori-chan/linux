@@ -11,6 +11,15 @@ use super::*;
 /// ray query's SCS and driver stacks (uma.md, Sizes).
 const G15_UMA_CL_MIN_PAGES: usize = 14952;
 
+/// The largest thread-private stack a program declares, in bytes a thread: a
+/// specTPR's 12-bit word count less its 4 (Mesa's `AGX_ESL_MAX_STACK_B`).
+pub(crate) const G15_RQ_MAX_THREAD_STACK: u32 = ((1 << 12) - 1 - 4) * 4;
+
+/// The simdgroups a core Metal sizes a pass's pool for (`0x60`,
+/// `SpillInfoGen3::checkSpillParamsForCompute`, `AGXMetalG15X_M1_272`
+/// `0x24c077094`: 96 over a threadgroup's simdgroups, its threadgroups).
+const G15_RQ_SIMDGROUPS_A_CORE: usize = 96;
+
 /// The data master a ray-unit state is for. Each has its own copy of the
 /// unit's registers, which the 27.2 kext's list builders write from its
 /// descriptors: `AGXCLChannelG15::generateRegisterList` (`AGXG15C_272`
@@ -75,17 +84,28 @@ pub(crate) struct G15ClRq {
     pub(crate) cliques: u32,
     /// The traversal depth (`0x1A0E8`).
     pub(crate) depth: u32,
+    /// The largest thread-private stack of the programs that issue the
+    /// walk, in bytes a thread (0: not counted).
+    pub(crate) thread_stack: u32,
 }
 
-/// The pool's blocks for `pages` pages of ray-unit state: Metal's least
-/// compute pool plus them (`SpillInfoGen3::allocateUSCSpillBuffer`,
-/// `AGXMetalG15X_M1_272` `0x24c077a10`, which adds a stage's `(P + K + E)`
-/// times its cores to the pass's request). None past `G15_UMA_RQ_MAX_PAGES`.
-pub(crate) fn g15_rq_pool_blocks(pages: usize) -> Option<usize> {
+/// The pool's blocks for `pages` pages of ray-unit state and `stacks` pages
+/// of the programs' own stacks: Metal's least compute pool plus both
+/// (`SpillInfoGen3::allocateUSCSpillBuffer`, `AGXMetalG15X_M1_272`
+/// `0x24c077a10`, which adds a stage's `(P + K + E)` times its cores to the
+/// pass's request, whose ideal `checkSpillParamsForCompute` `0x24c077094`
+/// sized for the stacks). None when the state alone is past
+/// `G15_UMA_RQ_MAX_PAGES`; the stacks are clamped to it.
+pub(crate) fn g15_rq_pool_blocks(pages: usize, stacks: usize) -> Option<usize> {
+    let max = G15_UMA_RQ_MAX_PAGES / G15_UMA_BLOCK_PAGES;
     let blocks = (G15_UMA_CL_MIN_PAGES + pages)
         .div_ceil(G15_UMA_BLOCK_PAGES)
         .max(G15_UMA_QUEUE_BLOCKS);
-    (blocks * G15_UMA_BLOCK_PAGES <= G15_UMA_RQ_MAX_PAGES).then_some(blocks)
+    (blocks <= max).then(|| {
+        (G15_UMA_CL_MIN_PAGES + pages + stacks)
+            .div_ceil(G15_UMA_BLOCK_PAGES)
+            .clamp(blocks, max)
+    })
 }
 
 impl G15ClRq {
@@ -97,10 +117,22 @@ impl G15ClRq {
         per_core * cores as usize
     }
 
+    /// The pages the programs' own stacks take on `cores` cores, as Metal
+    /// sizes a pass's ideal pool: a simdgroup's `(32 · stack + 0x17FF) >>
+    /// 12` pages (`checkSpillParamsForCompute`'s `v19`, its stack term) for
+    /// each of a core's 96 simdgroups. None for a 0 stack.
+    pub(crate) fn stack_pages(&self, cores: u32) -> usize {
+        if self.thread_stack == 0 {
+            return 0;
+        }
+        let per_simdgroup = (32 * self.thread_stack as usize + 0x17FF) >> 12;
+        per_simdgroup * G15_RQ_SIMDGROUPS_A_CORE * cores as usize
+    }
+
     /// The compute pool's blocks a job with this state needs on `cores`
     /// cores (`g15_rq_pool_blocks`).
     pub(crate) fn pool_blocks(&self, cores: u32) -> Option<usize> {
-        g15_rq_pool_blocks(self.pages(cores))
+        g15_rq_pool_blocks(self.pages(cores), self.stack_pages(cores))
     }
 
     /// Puts the state in `stage`'s register list (the plain job's 0 and
