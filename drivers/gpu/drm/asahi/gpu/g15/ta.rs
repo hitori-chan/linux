@@ -168,6 +168,9 @@ impl GpuManager::ver {
             (0xA5A1, 0x60_0040_0020),
             (0xD419, ((0x60 * 8) << 32) | (0x20 * 8)),
         ];
+        if let Some(rq) = &cmd.rq_ta {
+            rq.apply(G15RqStage::Ta, &mut entries);
+        }
         let n_entries = variant_list(&mut entries, self.cfg.gpu_variant);
         // The mesh payload buffer, in a pass with a payload as macOS's
         // (between 0x10798 and 0xA5A0): the buffer's VA with bits 9:0 clear,
@@ -194,8 +197,8 @@ impl GpuManager::ver {
             (0x1C910, r1c910),
         ];
         // SAFETY: every store is in bounds of the job's own fresh buffers:
-        // the 0x940-byte job state (its 0x700-byte list body holds the 76
-        // entries' 0x390 bytes at most), the 0x400-byte stream (0x300 bytes
+        // the 0x940-byte job state (its 0x700-byte list body holds the 77
+        // entries' 0x39C bytes at most), the 0x400-byte stream (0x300 bytes
         // used, 0x328 with the perf markers) and the 0x40-byte record.
         unsafe {
             let j = W(job_state.raw_ptr());
@@ -208,7 +211,13 @@ impl GpuManager::ver {
             j.u64(o.info, info);
             j.u64(o.scene, scene);
             j.u64(o.trailer, pb.trailer());
-            let n = j.reglist(0x40, &entries[..n_entries]);
+            // With a ray query, `0x17E0` = 1 first, as the kext's TA list
+            // has it when its stage has an SCS (`desc+0x13E8` != 0).
+            let n = match cmd.rq_ta {
+                Some(_) => j.reglist(0x40, &[(0x17E1, 1)]),
+                None => 0,
+            };
+            let n = n + j.reglist(0x40 + n as usize * 12, &entries[..n_entries]);
             let n = n + j.reglist(0x40 + n as usize * 12, meshpay.as_slice());
             let n = n + j.reglist(
                 0x40 + n as usize * 12,
@@ -283,7 +292,11 @@ impl GpuManager::ver {
             s.u32(p(0x50), 0);
             s.u32(p(0x54), 0);
             s.u32(p(0x58), 0);
-            s.u32(p(0x5C), 0);
+            // `desc+0x1420`: the vertex stage has an SCS (macOS: P != 0). The
+            // firmware's TA kick then sets the slot's bit in its ray mask
+            // (`armfw_g15c_272` `0xfffffc000001a6f0`, BSS `0xC4498`), and
+            // `AGFA_KickFlush` appends `0x17D9` = 1 (`0xfffffc0000024d54`).
+            s.u32(p(0x5C), u32::from(cmd.rq_ta.is_some()));
             s.u64(p(0x60), js + 0x784);
             s.u64(p(0x68), js + o.barrier as u64);
             s.id(p(st.ctx_job_id), id);
