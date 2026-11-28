@@ -313,7 +313,11 @@ struct apple_dcp {
 	bool asleep;
 	bool pm_start_held;
 	bool pm_crtc_held;
+	/* asleep at the system suspend: its resume takes the same path */
+	bool sys_asleep;
 	struct device *pipe_dart;
+	/* the ASC wrapper's idle status, read before the CPU's stop */
+	void __iomem *asc_idle;
 
 	/* these fields are output port specific */
 	struct phy *phy;

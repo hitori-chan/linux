@@ -10,6 +10,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iommu.h>
+#include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/kconfig.h>
 #include <linux/kernel.h>
@@ -48,6 +49,18 @@
 #define APPLE_DCP_COPROC_CPU_CONTROL	 0x44
 #define APPLE_DCP_COPROC_CPU_CONTROL_RUN BIT(4)
 #define APPLE_DCP_COPROC_CPU_STATUS	 0x48
+/*
+ * macOS's stop clears this bit after RUN and never sets it
+ * (AppleASCWrapV6::_runCPU 0xfffffe0008c0e364); its meaning is not known
+ */
+#define APPLE_DCP_COPROC_CPU_CONTROL_BIT5 BIT(5)
+/*
+ * The wrapper's idle status, in the mailbox's window: macOS stops the CPU once
+ * one of its two low bits is set (AppleASCWrapV6::_isIdle 0xfffffe0008c0e2c0)
+ */
+#define APPLE_DCP_ASC_IDLE_STATUS	 0x8000
+#define APPLE_DCP_ASC_IDLE_MASK		 GENMASK(1, 0)
+#define APPLE_DCP_ASC_IDLE_TIMEOUT_US	 10000
 
 #define DCP_BOOT_TIMEOUT msecs_to_jiffies(1000)
 
@@ -1497,17 +1510,18 @@ static const struct component_ops dcp_comp_ops = {
 
 /*
  * An external DCP sleeps while nothing uses it, as macOS's AppleDCPExpert
- * goes to its state 0 with nothing connected (rda AppleDCP_272
- * _changeDCPPowerStateInternal 0xfffffe000935db48): the RTKit at 0x201, the
- * CPU stopped (AppleA7IOP::stopCPU 0xfffffe0008eea430), then its domains off,
- * the PMP's report, DISPEXTn_FE and DISPEXTn_CPU. Its use wakes it: the
- * domains on, the CPU run, then 0x220, the firmware resuming on the context it
- * saved at 0x201.
+ * goes to its state 0 once its last assertion goes (rda AppleDCP_272
+ * _setPowerAssertionGated 0xfffffe00093603f8, _changeDCPPowerStateInternal
+ * 0xfffffe000935db48): the RTKit at 0x201, the CPU stopped once idle
+ * (AppleA7IOP_272 stopCPU 0xfffffe0008c11e50), then its domains off, the
+ * PMP's report, DISPEXTn_FE and DISPEXTn_CPU. Its use wakes it: the domains
+ * on, the mailbox up, the CPU run, and the firmware, resuming on the context
+ * it saved at 0x201, acks 0x20 by itself.
  */
 static int dcp_runtime_suspend(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
-	u32 cpu_ctrl;
+	u32 cpu_ctrl, idle;
 	int ret;
 
 	if (dcp->crashed || IS_ERR_OR_NULL(dcp->rtk))
@@ -1526,12 +1540,26 @@ static int dcp_runtime_suspend(struct device *dev)
 		return -EBUSY;
 	}
 
+	/* the firmware parks right after its ack: macOS waits 10 ms at most */
+	ret = readl_poll_timeout(dcp->asc_idle, idle,
+				 idle & APPLE_DCP_ASC_IDLE_MASK, 1000,
+				 APPLE_DCP_ASC_IDLE_TIMEOUT_US);
+	if (ret) {
+		/* macOS panics here: the CPU and its domains stay on */
+		dev_err(dev, "not idle 10 ms after 0x201 (0x%x): kept on\n", idle);
+		dcp->crashed = true;
+		return -EBUSY;
+	}
+
 	cpu_ctrl = readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
 	writel_relaxed(cpu_ctrl & ~APPLE_DCP_COPROC_CPU_CONTROL_RUN,
 		       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	cpu_ctrl = readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	writel_relaxed(cpu_ctrl & ~APPLE_DCP_COPROC_CPU_CONTROL_BIT5,
+		       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
 
 	pm_runtime_put(dcp->pipe_dart);
-	dev_info(dev, "asleep: RTKit 0x201, CPU stopped\n");
+	dev_info(dev, "asleep: RTKit 0x201, CPU stopped (idle 0x%x)\n", idle);
 	return 0;
 }
 
@@ -1545,11 +1573,19 @@ static int dcp_runtime_resume(struct device *dev)
 	if (ret)
 		return ret;
 
+	/* the mailbox before RUN, as macOS's startCPUWithOptions has it */
+	ret = apple_rtkit_prepare_resume(dcp->rtk);
+	if (ret) {
+		dev_err(dev, "RTKit not ready for the wake: %d\n", ret);
+		pm_runtime_put(dcp->pipe_dart);
+		return ret;
+	}
+
 	cpu_ctrl = readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
 	writel_relaxed(cpu_ctrl | APPLE_DCP_COPROC_CPU_CONTROL_RUN,
 		       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
 
-	ret = apple_rtkit_wake(dcp->rtk);
+	ret = apple_rtkit_resume(dcp->rtk);
 	if (ret) {
 		/* nothing talks to it again: its state is unknown */
 		dev_err(dev, "RTKit wake failed: %d, CPU_STATUS 0x%x\n", ret,
@@ -1559,7 +1595,7 @@ static int dcp_runtime_resume(struct device *dev)
 		return ret;
 	}
 	WRITE_ONCE(dcp->asleep, false);
-	dev_info(dev, "awake: RTKit 0x220 acked\n");
+	dev_info(dev, "awake: RTKit 0x20 acked\n");
 
 	/* a sleep before the nap's time left the boot's keep-awake held */
 	if (!dcp->awake_released && nap_after_s &&
@@ -1587,10 +1623,21 @@ static int dcp_init_sleep(struct apple_dcp *dcp)
 	struct device_node *np __free(device_node) =
 		of_parse_phandle(dcp->piodma->dev.of_node, "iommus", 0);
 	struct platform_device *dart;
+	struct resource *res;
 	int ret;
 
 	if (!np)
 		return dev_err_probe(dev, -ENODEV, "piodma has no DART\n");
+
+	/* a read of macOS's stop: in the mailbox's window, which that driver maps */
+	res = platform_get_resource_byname(to_platform_device(dev),
+					   IORESOURCE_MEM, "coproc");
+	if (!res)
+		return -EINVAL;
+	dcp->asc_idle = devm_ioremap(dev, res->start + APPLE_DCP_ASC_IDLE_STATUS, 4);
+	if (!dcp->asc_idle)
+		return -ENOMEM;
+
 	dart = of_find_device_by_node(np);
 	if (!dart)
 		return -EPROBE_DEFER;
@@ -1803,9 +1850,17 @@ static int dcp_platform_suspend(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
-	/* asleep: its domains are off already, and nothing is connected */
-	if (dcp->rpm && pm_runtime_status_suspended(dev))
+	/*
+	 * asleep: its domains are off already, and nothing is connected. The
+	 * HDMI port's hot-plug waits for the resume: its handler wakes the DCP,
+	 * which runtime PM cannot do from suspend_late on.
+	 */
+	dcp->sys_asleep = dcp->rpm && pm_runtime_status_suspended(dev);
+	if (dcp->sys_asleep) {
+		if (dcp->hdmi_hpd_irq)
+			disable_irq(dcp->hdmi_hpd_irq);
 		return 0;
+	}
 
 	if (dcp->avep)
 		av_service_disconnect(dcp);
@@ -1829,8 +1884,16 @@ static int dcp_platform_resume(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
-	if (dcp->rpm && pm_runtime_status_suspended(dev))
+	/*
+	 * the suspend's path, whatever woke the DCP since (a USB-C plug); a plug
+	 * while the IRQ was off comes now, from the pending edge
+	 */
+	if (dcp->sys_asleep) {
+		dcp->sys_asleep = false;
+		if (dcp->hdmi_hpd_irq)
+			enable_irq(dcp->hdmi_hpd_irq);
 		return 0;
+	}
 
 	if (dcp->hdmi_hpd_irq)
 		enable_irq(dcp->hdmi_hpd_irq);
