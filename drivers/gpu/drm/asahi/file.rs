@@ -398,6 +398,8 @@ impl File {
         }
         if crate::gpu::g15_ray_query(gpu.get_dyncfg()) {
             params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RAY_QUERY);
+            params.features |=
+                u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RENDER_RAY_QUERY);
         }
 
         let size = core::mem::size_of::<uapi::drm_asahi_params_global>().min(data.size.try_into()?);
