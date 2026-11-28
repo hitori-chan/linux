@@ -9,7 +9,13 @@
 // sep_sleep and sep_wake take no PM context, so an s2idle path can call them too. Nothing here fails a suspend: an
 // outcome is logged and kept in `SepData::sep_power`, and every wait has its timeout. The MMIO: reads of ps_sep's
 // power-state word, stopCPU's one write, the mailbox's I2A enable off (stop_cpu), and the wake's one, ps_sep's
-// DEV_DISABLE cleared as macOS's platform wake clears it (ps_restore).
+// DEV_DISABLE cleared as macOS's platform wake clears it (ps_restore); with flag 536870912, ps_sep's auto-PM off and
+// back on around the wake, as macOS's `_setPSLevel` powers a device on (ps_force_on).
+//
+// macOS never wakes a SEP whose SoC stayed awake: each core's sleep ends in a WFI loop it cannot return from (rda
+// PMGR_272 `arm64_prepare_for_sleep` 0xfffffe000bccd170, from `ml_arm_sleep` 0xfffffe000bea8134), and the platform's
+// Active actions, restoreHW among them, run only on the boot core back at its reset vector (`PE_cpu_machine_init`
+// 0xfffffe000c6108d4). Linux's pm_test=platform, s2idle and an entry whose WFIs return are that case.
 //
 // The SEP's power at the wake, as macOS brings it back (rda PMGR_272 and AppleA7IOP_272): the SEP sets its own power
 // state word's DEV_DISABLE as it gates itself after SLEEP (#775: 0x1f0003ff at stopCPU, 0x1000070f at once after, no
@@ -80,11 +86,18 @@ const PS_SEP: u64 = 0x2_9228_0c00;
 const PS_DEV_DISABLE: u32 = 1 << 10;
 const PS_DISABLED: u32 = 1 << 11;
 const PS_AUTO_ENABLE: u32 = 1 << 28;
-/// macOS's wait for bit 11 after the clear: 0x2EE00 ticks of its timebase, then a panic
-/// (`ApplePMGR::waitPMGRSOCEastReg` 0xfffffe0009bc27cc, `waitReg32` 0xfffffe0009bc220c); a bound here, as
-/// apple_s2ram's own clear has it, polled every 10 us.
+/// What `ApplePMGR::_setPSLevel` keeps of the word as it writes it (rda PMGR_272 0xfffffe0009bb1f60: `& 0xEFFFFCFF`):
+/// all but AUTO_ENABLE and the two write-1-to-clear flags (bits 8, 9), which it writes 0.
+const PS_KEEP: u32 = 0xefff_fcff;
+/// macOS's wait for bit 11 after the clear, and `_setPSLevel`'s for the actual state: 0x2EE00 ticks of its timebase,
+/// then a panic (`ApplePMGR::waitPMGRSOCEastReg` 0xfffffe0009bc27cc, `waitReg32` 0xfffffe0009bc220c); a bound here,
+/// as apple_s2ram's own clear has it, polled every 10 us.
 const ENABLE_US: i64 = 10_000;
 const ENABLE_POLL_US: i64 = 10;
+/// `apple_s2ram`'s flags for the wake, with 8192: 32768 touches the SEP's block whatever ps_sep reads (build 40's
+/// path); 536870912 powers an auto-gated SEP on before any access (ps_force_on).
+const S2RAM_SEP_TOUCH: u32 = 32768;
+const S2RAM_SEP_FORCE_ON: u32 = 536_870_912;
 
 /// The SEP's power, `SepData::sep_power`, and what may be sent in each (may_send).
 pub(crate) const PWR_AWAKE: u32 = 0;
@@ -178,13 +191,33 @@ const fn ps_auto(v: u32) -> u32 {
     (v >> 24) & 0xf
 }
 
-/// Whether the SEP's block (its mailbox and DART) may be accessed: not disabled, its target on, and either on or
-/// auto-gated, where an access powers it. The idle SEP sits auto-gated (`0x1000030f`) and its DART's suspend read its
-/// registers there (#775); its mailbox runs so in daily use, the domain on 0.18 % of an idle minute (IDLE-SOC.md).
+/// Whether the SEP's block (its mailbox and DART) may be accessed after its sleep: not disabled, its target on, and on.
+/// An auto-gated SEP is not: the idle SEP's `0x1000030f` answers an access (its DART's suspend read its registers there,
+/// #775), but the same word after its SLEEP did not (#780, build 40: the wake reset by the deadline, I), where the
+/// sepOS gated itself for good.
 const fn ps_reachable(v: u32) -> bool {
-    v & (PS_DEV_DISABLE | PS_DISABLED) == 0
-        && ps_target(v) == 0xf
-        && (ps_actual(v) == 0xf || v & PS_AUTO_ENABLE != 0)
+    v & (PS_DEV_DISABLE | PS_DISABLED) == 0 && ps_target(v) == 0xf && ps_actual(v) == 0xf
+}
+
+/// The word `_setPSLevel` takes as on with auto-PM, which it leaves alone: not disabled (and bit 30 clear, which it
+/// also tests: `& 0x40000400`), its target on, AUTO_ENABLE set; whatever the actual state.
+const fn ps_enabled(v: u32) -> bool {
+    v & (PS_DEV_DISABLE | PS_DISABLED | 1 << 30) == 0 && ps_target(v) == 0xf && v & PS_AUTO_ENABLE != 0
+}
+
+/// ps_sep's auto-PM held off from ps_force_on to the wake's end, then put back as `_setPSLevel` ends its power-on: the
+/// word as read with AUTO_ENABLE set, the flag bits written 0.
+struct AutoOff<'a> {
+    ps: &'a PsSep,
+    dev: &'a kernel::device::Device,
+}
+
+impl Drop for AutoOff<'_> {
+    fn drop(&mut self) {
+        let v = self.ps.read();
+        self.ps.write((v & PS_KEEP) | PS_AUTO_ENABLE);
+        dev_info!(self.dev, "[sep2] s2r: wake: ps_sep's auto-PM back on: {:#010x} -> {:#010x}\n", v, self.ps.read());
+    }
 }
 
 /// pm_runtime.h, which the bindings do not include: the runtime status that a device link's suppliers follow.
@@ -573,11 +606,57 @@ impl SepData {
         Some(now)
     }
 
+    /// Flag 536870912: an enabled SEP left gated by its own auto-PM after its sleep (ps_enabled, actual not 0xF),
+    /// powered on as macOS's `_setPSLevel` (rda PMGR_272 0xfffffe0009bb1f60) powers an auto-PM device on: the word
+    /// written with AUTO_ENABLE clear (and the flag bits 0), then the actual state waited at 0xF. At every wake
+    /// macOS's PMGR runs it for each device on (`ApplePMGR::restoreHW` 0xfffffe0009bbd264 → `_syncDevicePsStatusV2`
+    /// 0xfffffe0009bd66f8), the SEP among them (ADT pmgr device 352, flags 0x29, auto min level 0), but leaves a word
+    /// that is already enabled, on target and auto alone: macOS never writes this to the word found here, as its SEP
+    /// never sleeps with the SoC awake (its boot core cannot return from the sleep's WFI, rda PMGR_272
+    /// `arm64_prepare_for_sleep` 0xfffffe000bccd170) and the wake's power cycle restarts it at its ROM (I). Auto-PM
+    /// goes back on when the wake ends (AutoOff), where `_setPSLevel` sets it at once, so that the SEP restarted by
+    /// this power-on is not gated again before its ROM answers. The word once on, or None: auto-PM put back, the
+    /// block left alone.
+    fn ps_force_on(&self, ps: &PsSep, v: u32) -> Option<u32> {
+        ps.write(v & PS_KEEP);
+        let start = time::Instant::<time::Monotonic>::now();
+        let mut now = ps.read();
+        while ps_actual(now) != 0xf {
+            if start.elapsed().as_micros_ceil() >= ENABLE_US {
+                ps.write((now & PS_KEEP) | PS_AUTO_ENABLE);
+                dev_err!(
+                    self.dev,
+                    "[sep2] s2r: wake: ps_sep {:#010x} not on {} us after auto-PM's release (now {:#010x}): auto-PM put back ({:#010x}), the block left alone\n",
+                    v,
+                    ENABLE_US,
+                    now,
+                    ps.read()
+                );
+                return None;
+            }
+            time::delay::fsleep(time::Delta::from_micros(ENABLE_POLL_US));
+            now = ps.read();
+        }
+        dev_info!(
+            self.dev,
+            "[sep2] s2r: wake: the SEP's block powered on as macOS's _setPSLevel powers one: ps_sep {:#010x} -> {:#010x} after {} us, auto-PM off until the wake ends\n",
+            v,
+            now,
+            start.elapsed().as_micros_ceil()
+        );
+        Some(now)
+    }
+
     /// The SEP woken after sep_sleep, in the resume, after the DART's, as macOS brings it back from SEP_ASLEEP:
     /// 1. ps_sep's DEV_DISABLE cleared (ps_restore), as macOS's platform wake does before any driver: the SEP sets it
-    ///    as it gates itself after SLEEP. A block still disabled, or not on and not auto-gated (ps_reachable), is left
-    ///    alone: an access to it would hang;
-    /// 2. `_setPowerState` (0xfffffe0009db0a84) to state 2: the IOP's `startCPU` (rda AppleA7IOP_272
+    ///    as it gates itself after SLEEP;
+    /// 2. the block accessed only once the PMGR reads it on (ps_reachable). macOS's wake writes nothing more to an
+    ///    enabled word on target with auto-PM (`_setPSLevel` leaves it), and its SEP is on by then, restarted at its
+    ///    ROM by the wake's power cycle (I). A SEP that slept with the SoC awake (pm_test=platform, s2idle, an entry
+    ///    whose WFIs returned: a case macOS never runs) stays gated after the clear, and an access to it never ends
+    ///    (I, #780). It is left lost, unless flag 536870912 powers it on first (ps_force_on); flag 32768 touches it
+    ///    regardless;
+    /// 3. `_setPowerState` (0xfffffe0009db0a84) to state 2: the IOP's `startCPU` (rda AppleA7IOP_272
     ///    `startCPUWithOptions` 0xfffffe0008c11aec): the clock and power votes (`_enablePower` 0xfffffe0008c11930,
     ///    which leave ps_sep at 0xF), the mapper active first (`_setMapperActive` 0xfffffe0008c127c8: dart_take), then
     ///    the mailbox (its interrupts and the outbox), and no CPU start (`cpu-ctrl-filtered` clears the run bit's write
@@ -627,10 +706,21 @@ impl SepData {
             (Some(ps), Some(v)) => this.ps_restore(ps, v),
             _ => None,
         };
-        drop(ps);
-        // [tr] apple_s2ram flag 32768 touches the block whatever ps_sep reads.
         // SAFETY: a plain read of the kernel's flags.
-        let touch = unsafe { bindings::apple_s2ram_mem_flags() } & 32768 != 0;
+        let flags = unsafe { bindings::apple_s2ram_mem_flags() };
+        // 2. The block on before any access: flag 536870912 powers an auto-gated one on, auto-PM held off until the
+        // wake ends (_auto_off, dropped before ps).
+        let (v, _auto_off) = match (ps.as_ref(), v) {
+            (Some(ps), Some(v)) if !ps_reachable(v) && ps_enabled(v) && flags & S2RAM_SEP_FORCE_ON != 0 => {
+                match this.ps_force_on(ps, v) {
+                    Some(on) => (Some(on), Some(AutoOff { ps, dev: &this.dev })),
+                    None => (Some(ps.read()), None),
+                }
+            }
+            _ => (v, None),
+        };
+        // [tr] flag 32768 touches the block whatever ps_sep reads: build 40's path, the access to an auto-gated SEP.
+        let touch = flags & S2RAM_SEP_TOUCH != 0;
         if !v.is_some_and(ps_reachable) && !touch {
             // SAFETY: [tr] a breadcrumb.
             unsafe { bindings::apple_s2ram_mark(0x57) };
@@ -638,18 +728,18 @@ impl SepData {
             match v {
                 Some(v) => dev_err!(
                     this.dev,
-                    "[sep2] s2r: wake: the SEP's block is not reachable, ps_sep {:#010x} (target {}, actual {}, auto-enable {}, DEV_DISABLE {}): its mailbox and its DART left alone (flag 32768 touches them); Touch ID is unavailable until a reboot\n",
+                    "[sep2] s2r: wake: the SEP's block is not on, ps_sep {:#010x} (target {}, actual {}, auto-enable {}, DEV_DISABLE {}): its mailbox and its DART left alone (flag 536870912 powers it on, 32768 touches it); Touch ID is unavailable until a reboot\n",
                     v,
                     ps_target(v),
                     ps_actual(v),
                     (v >> 28) & 1,
                     (v >> 10) & 1
                 ),
-                None => dev_err!(this.dev, "[sep2] s2r: wake: ps_sep unread or still disabled: the SEP's mailbox and its DART left alone (flag 32768 touches them); Touch ID is unavailable until a reboot\n"),
+                None => dev_err!(this.dev, "[sep2] s2r: wake: ps_sep unread or still disabled: the SEP's mailbox and its DART left alone; Touch ID is unavailable until a reboot\n"),
             }
             return;
         }
-        // 2. startCPU's order: the mapper active first, so that the sepOS the ROM resumes finds its DART as it left it,
+        // 3. startCPU's order: the mapper active first, so that the sepOS the ROM resumes finds its DART as it left it,
         // then the mailbox
         if !this.dart_take() {
             this.sep_power.store(PWR_LOST, CR);
