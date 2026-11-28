@@ -357,6 +357,8 @@ impl Queue::ver {
             slc: [gpu::G15SlcRange::default(); gpu::G15_SLC_RANGES],
             slc_count: 0,
             atts: 0,
+            rq_ta: None,
+            rq_3d: None,
         })
     }
 
@@ -446,9 +448,9 @@ impl Queue::ver {
         Ok((va[0], va[1]))
     }
 
-    /// Checks a compute command's ray-unit state
-    /// (`DRM_ASAHI_COMPUTE_RAY_QUERY`) against what is traced and what the
-    /// queue's VM can back. macOS's kext checks none of it
+    /// Checks a command's ray-unit state (`DRM_ASAHI_COMPUTE_RAY_QUERY`, or
+    /// a render stage's) against what is traced and what the queue's VM can
+    /// back. macOS's kext checks none of it
     /// (`AGXComputeHardwareKernelCommand::parseAndValidate`, `AGXG15C_272`
     /// `0xfffffe0008b72770`, bounds the command only), as its client sizes
     /// the pool, which here is the kernel's. Each address the unit reads from
@@ -549,9 +551,10 @@ impl Queue::ver {
         let mut ts: KVec<KVec<fw::job::UserTimestamp>> = KVec::new();
         let mut cmds: KVec<Cmd> = KVec::new();
         let (mut n_cl, mut n_rd) = (0usize, 0usize);
-        // The compute pool's blocks the submission's ray queries need (0:
-        // none).
+        // The compute and render pools' blocks the submission's ray queries
+        // need (0: none).
         let mut rq_blocks = 0usize;
+        let mut rd_rq_blocks = 0usize;
         let cores = gpu.get_dyncfg().id.total_active_cores;
         // The fragment attachments for the next render command.
         let mut slc: Option<([gpu::G15SlcRange; gpu::G15_SLC_RANGES], u32)> = None;
@@ -621,8 +624,54 @@ impl Queue::ver {
                     }
                     let r: uapi::drm_asahi_cmd_render = cmdbuf.read()?;
                     let g: uapi::drm_asahi_cmd_render_g15 = cmdbuf.read()?;
-                    cmdbuf.skip(size - rsize - gsize);
+                    // The stages' ray-unit state, the vertex stage's first.
+                    let qsize = core::mem::size_of::<uapi::drm_asahi_cmd_compute_ray_query>();
+                    let vtx = r.flags
+                        & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_RAY_QUERY_VERTEX
+                        != 0;
+                    let frag = r.flags
+                        & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_RAY_QUERY_FRAGMENT
+                        != 0;
+                    let nq = usize::from(vtx) + usize::from(frag);
+                    if nq > 0
+                        && (!gpu::g15_ray_query(gpu.get_dyncfg())
+                            || size < rsize + gsize + nq * qsize)
+                    {
+                        cls_pr_debug!(
+                            Errors,
+                            "G15 submit: a render's ray query without the feature or its state ({} B)\n",
+                            size
+                        );
+                        return Err(EINVAL);
+                    }
+                    let mut stage = |on: bool| -> Result<Option<gpu::G15ClRq>> {
+                        if !on {
+                            return Ok(None);
+                        }
+                        let q: uapi::drm_asahi_cmd_compute_ray_query = cmdbuf.read()?;
+                        Ok(Some(self.g15_ray_query(&q, cores)?.0))
+                    };
+                    let rq_ta = stage(vtx)?;
+                    let rq_3d = stage(frag)?;
+                    cmdbuf.skip(size - rsize - gsize - nq * qsize);
+                    if nq > 0 {
+                        // Both stages may hold their SCS and stacks on every
+                        // core at once: the render pool backs their sum.
+                        let pages = rq_ta.map_or(0, |q| q.pages(cores))
+                            + rq_3d.map_or(0, |q| q.pages(cores));
+                        let Some(blocks) = gpu::g15_rq_pool_blocks(pages) else {
+                            cls_pr_debug!(
+                                Errors,
+                                "G15 submit: a render's ray queries need {} pages per pool\n",
+                                pages
+                            );
+                            return Err(EINVAL);
+                        };
+                        rd_rq_blocks = rd_rq_blocks.max(blocks);
+                    }
                     let mut cmd = Self::g15_render_cmd(&r, &g)?;
+                    cmd.rq_ta = rq_ta;
+                    cmd.rq_3d = rq_3d;
                     if let Some((ranges, count)) = slc.take() {
                         cmd.slc = ranges;
                         cmd.slc_count = count;
@@ -691,11 +740,36 @@ impl Queue::ver {
             }
         }
         if n_rd > 0 && self.g15_rd.is_none() {
-            self.g15_uma = gpu.g15_uma_queue(&self.inner.ualloc, false, 0);
+            self.g15_uma = gpu.g15_uma_queue(&self.inner.ualloc, false, rd_rq_blocks);
             let q = gpu.g15_rd_queue_new(&self.inner.ualloc, self.g15_uma.clone(), self.g15_prio);
             let rd = Arc::pin_init(new_mutex!(q, "g15_rd_queue"), GFP_KERNEL)?;
             gpu.g15_rd_queue_add(&rd)?;
             self.g15_rd = Some(rd);
+        }
+        // A render stage's SCS and driver stacks come from the queue's render
+        // pool, as the compute stage's from its compute pool: a larger pool
+        // when the queue's cannot hold them, for its passes not yet rung (the
+        // rung ones keep theirs), never the device's.
+        if rd_rq_blocks > 0
+            && self
+                .g15_uma
+                .as_ref()
+                .is_none_or(|u| u.blocks() < rd_rq_blocks)
+        {
+            let Some(u) = gpu.g15_uma_queue(&self.inner.ualloc, false, rd_rq_blocks) else {
+                cls_pr_debug!(
+                    Errors,
+                    "G15 submit: no render pool of {} blocks for a ray query\n",
+                    rd_rq_blocks
+                );
+                return Err(ENOMEM);
+            };
+            if let Some(rd) = self.g15_rd.as_ref() {
+                rd.lock().set_uma(u.clone());
+            }
+            if let Some(old) = self.g15_uma.replace(u) {
+                gpu.g15_uma_put(&old);
+            }
         }
 
         let fence: UserFence<JobFence::ver> = self
