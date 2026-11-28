@@ -201,6 +201,11 @@ pub(crate) struct G15RdCmd {
     /// The fragment attachment list's length, 0 with none: what a counter
     /// session's pass selector reads (`pickatt=`).
     pub(crate) atts: u32,
+    /// The vertex and fragment stages' ray-unit state
+    /// (`DRM_ASAHI_RENDER_RAY_QUERY_VERTEX`, `_FRAGMENT`), checked by the
+    /// submit path, which sized the queue's render pool for both.
+    pub(crate) rq_ta: Option<G15ClRq>,
+    pub(crate) rq_3d: Option<G15ClRq>,
 }
 
 /// One job of a render pass, TA or 3D: its job state and stream, its own
@@ -322,6 +327,13 @@ impl G15RdQueue {
     /// The queue's TA-only render-target buffers, for `g15_rt_new`.
     pub(crate) fn rt_cache(&mut self) -> &mut Option<Arc<G15RtShared>> {
         &mut self.rt
+    }
+
+    /// Moves the queue's passes not yet rung to the render pool `uma`,
+    /// returning the one it had: a larger pool for a ray query's SCS. Rung
+    /// passes keep the pool their jobs registered (`G15RdJob::uma`).
+    pub(crate) fn set_uma(&mut self, uma: Arc<G15Uma>) -> Option<Arc<G15Uma>> {
+        self.uma.replace(uma)
     }
 }
 
