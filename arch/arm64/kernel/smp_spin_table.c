@@ -115,7 +115,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  *      orders its mappers around SLEEP and bootSEP
  * 16384 with 512, the PMP's mailbox receive enable off after the 0x201 ack and on before 0x220 (RTBuddy's
  *      stopCPU and startCPUWithOptions)
- * 32768 with 8192, the SEP's wake touches its mailbox even when ps_sep reads it power-gated (otherwise the SEP
+ * 32768 with 8192, the SEP's wake touches its DART and mailbox even when ps_sep reads it gated (otherwise the SEP
  *      is reported lost: no S2R power-cycled it)
  * 131072 macOS's order in the boot CPU's last step (quiesceHW and the Quiesce priorities, deep-sleep-272.md §4):
  *      the memory cache, the display and the clusters, the clocks (262144), the S2R timer (quiesceHW's last write,
@@ -159,6 +159,9 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  *      power-down (0x10071ad576c)
  * 268435456 [tr] with 8192, build 39's control: the SEP keeps its DART through the sleep (the system's resume
  *      restores it) and runs the ROM's resume in its early resume, the order before build 39
+ * 536870912 with 8192, the SEP's wake powers an auto-gated SEP on before it touches the block, as macOS's
+ *      _setPSLevel powers a device on (auto-PM off, actual 0xF waited, auto-PM back on at the wake's end);
+ *      otherwise a SEP not on after DEV_DISABLE's clear is reported lost (sleep.rs: ps_force_on)
  * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
  */
 #define S2RAM_ENTER	BIT(0)
