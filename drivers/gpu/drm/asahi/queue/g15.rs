@@ -477,7 +477,7 @@ impl Queue::ver {
         let entry = q.default_entry[0] & 0xFFFF_FFFF_FFFF;
         // In order: each test runs only once the ones before it passed, so
         // no sum or product below takes an unchecked user value.
-        let ok = q.pad == 0
+        let ok = q.thread_stack <= gpu::G15_RQ_MAX_THREAD_STACK
             && q.table % PAGE == 0
             && q.table_size % 16 == 0
             && q.table_size <= 0x3800
@@ -508,6 +508,7 @@ impl Queue::ver {
             stack_pages: q.stack_pages,
             cliques: q.cliques,
             depth: q.depth,
+            thread_stack: q.thread_stack,
         };
         match if ok { rq.pool_blocks(cores) } else { None } {
             Some(blocks) => Ok((rq, blocks)),
@@ -659,7 +660,9 @@ impl Queue::ver {
                         // core at once: the render pool backs their sum.
                         let pages = rq_ta.map_or(0, |q| q.pages(cores))
                             + rq_3d.map_or(0, |q| q.pages(cores));
-                        let Some(blocks) = gpu::g15_rq_pool_blocks(pages) else {
+                        let stacks = rq_ta.map_or(0, |q| q.stack_pages(cores))
+                            + rq_3d.map_or(0, |q| q.stack_pages(cores));
+                        let Some(blocks) = gpu::g15_rq_pool_blocks(pages, stacks) else {
                             cls_pr_debug!(
                                 Errors,
                                 "G15 submit: a render's ray queries need {} pages per pool\n",
