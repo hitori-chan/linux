@@ -162,6 +162,9 @@ impl GpuManager::ver {
             (0xA5A9, 0x60_0040_0020),
             (0xD429, ((0x60 * 8) << 32) | (0x20 * 8)),
         ];
+        if let Some(rq) = &cmd.rq_3d {
+            rq.apply(G15RqStage::D3, &mut entries);
+        }
         let n_entries = variant_list(&mut entries, self.cfg.gpu_variant);
         // The kick IDs while a session runs, last, as the kext's list writes
         // them (register-lists.md entries 79–81, the barrier triple): the
@@ -172,7 +175,7 @@ impl GpuManager::ver {
             [(0x160E0, v), (0x1499, v), (0xA341, v)]
         });
         // SAFETY: every store is in bounds of the job's own fresh buffers:
-        // the 0xC80-byte job state (27.2: 0xCA0; the 82 entries take 0x3D8
+        // the 0xC80-byte job state (27.2: 0xCA0; the 83 entries take 0x3E4
         // bytes of its 0x700-byte list body) and the 0x400-byte stream (0x338
         // bytes used, 0x360 with the perf markers).
         unsafe {
@@ -193,7 +196,17 @@ impl GpuManager::ver {
             j.u32(0x58, 1);
             j.u32(0x68, cmd.merge_x);
             j.u32(0x6C, cmd.merge_y);
-            let n = j.reglist(0x80, &entries[..n_entries]);
+            // With a ray query, `0x17E0` = 1 after the inline `0x1738`, as
+            // the kext's 3D list has it when its stage has an SCS
+            // (`desc+0xA50` != 0).
+            let n = match cmd.rq_3d {
+                Some(_) => {
+                    let n = j.reglist(0x80, &entries[..1]);
+                    let n = n + j.reglist(0x80 + n as usize * 12, &[(0x17E1, 1)]);
+                    n + j.reglist(0x80 + n as usize * 12, &entries[1..n_entries])
+                }
+                None => j.reglist(0x80, &entries[..n_entries]),
+            };
             let n = n + j.reglist(
                 0x80 + n as usize * 12,
                 kick.as_ref().map_or(&[][..], |k| &k[..]),
@@ -290,7 +303,11 @@ impl GpuManager::ver {
             s.u32(p(st.ctx_flags), 0); // partial renders allowed
             s.u32(p(st.ctx_flags + 4), 0);
             s.u32(p(st.ctx_flags + 8), 0);
-            s.u32(p(st.ctx_flags + 0xC), 0);
+            // `desc+0xA88`: the fragment stage has an SCS (macOS: P != 0).
+            // The firmware's 3D kick then sets the slot's bit in its ray mask
+            // (`armfw_g15c_272` `0xfffffc0000019ef8`, BSS `0xC4330`), and
+            // `AGFA_KickFlush` appends `0x17D9` = 1 (`0xfffffc0000024d54`).
+            s.u32(p(st.ctx_flags + 0xC), u32::from(cmd.rq_3d.is_some()));
             s.u64(p(st.ctx_a58), js + 0xA58);
             s.u64(p(st.ctx_frag_barrier), js + o.frag_barrier as u64);
             s.id(p(st.ctx_job_id), id);

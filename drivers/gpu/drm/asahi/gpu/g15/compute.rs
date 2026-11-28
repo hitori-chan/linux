@@ -11,16 +11,58 @@ use super::*;
 /// ray query's SCS and driver stacks (uma.md, Sizes).
 const G15_UMA_CL_MIN_PAGES: usize = 14952;
 
-/// A compute job's ray-unit state (`DRM_ASAHI_COMPUTE_RAY_QUERY`), checked
-/// by the submit path: the values the 27.2 kext's
-/// `AGXCLChannelG15::generateRegisterList` (`AGXG15C_272`
-/// `0xfffffe0008bb6938`) writes from its compute command's descriptor,
-/// which `AGXCommandQueue::processComputeSetup` (`0xfffffe0008b69734`)
-/// fills from the command (ray-tracing.md, The job; register-lists.md).
+/// The data master a ray-unit state is for. Each has its own copy of the
+/// unit's registers, which the 27.2 kext's list builders write from its
+/// descriptors: `AGXCLChannelG15::generateRegisterList` (`AGXG15C_272`
+/// `0xfffffe0008bb6938`), `AGXTAChannelG15::generateRegisterList`
+/// (`0xfffffe0008bb9cec`, from the TA descriptor's `+0x13B8`...`+0x140C`) and
+/// `AGX3DChannelG15::generateRegisterListFor3D` (`0xfffffe0008bb105c`, from
+/// the 3D descriptor's `+0xA20`...`+0xA74`) (ray-tracing.md, The job).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum G15RqStage {
+    /// A compute job.
+    Cl,
+    /// A render pass's vertex stage, its TA job.
+    Ta,
+    /// A render pass's fragment stage, its 3D job.
+    D3,
+}
+
+impl G15RqStage {
+    /// The stage's list headers, in the order of [`G15ClRq::apply`]'s
+    /// values: the driver table, its size, the window, its last page, the
+    /// default entry's two words, P | K << 16, E, the depth and the cliques.
+    const fn regs(self) -> [u32; 10] {
+        match self {
+            G15RqStage::Cl => [
+                0x1A089, 0x1A091, 0x1A059, 0x1A061, 0x1A0B9, 0x1A0C1, 0x101D1, 0xD479, 0x1A0E9,
+                0x107A1,
+            ],
+            G15RqStage::Ta => [
+                0x1A099, 0x1A0A1, 0x1A069, 0x1A071, 0x1A0C9, 0x1A0D1, 0x101C9, 0xD471, 0x1A0F1,
+                0x10799,
+            ],
+            G15RqStage::D3 => [
+                0x1A0A9, 0x1A0B1, 0x1A079, 0x1A081, 0x1A0D9, 0x1A0E1, 0x101C1, 0xD469, 0x1A0F9,
+                0x10791,
+            ],
+        }
+    }
+}
+
+/// A job's ray-unit state (`DRM_ASAHI_COMPUTE_RAY_QUERY`, or a render
+/// stage's `DRM_ASAHI_RENDER_RAY_QUERY_VERTEX` or `_FRAGMENT`), checked by
+/// the submit path: the values the 27.2 kext's list builders
+/// ([`G15RqStage`]) write from their descriptors, which
+/// `AGXCommandQueue::processComputeSetup` (`0xfffffe0008b69734`) and
+/// `processRenderSetup` (`0xfffffe0008b6d44c`, with
+/// `AGXHardwareKernelCommandUtil::copy3DCommonPassthroughData`
+/// `0xfffffe0008bc17d8`) fill from the command (ray-tracing.md, The job;
+/// register-lists.md).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct G15ClRq {
     /// The driver table, its size, the window and its last page, the
-    /// default entry's two words: `0x1A088`, `0x1A090`, `0x1A058`,
+    /// default entry's two words: compute's `0x1A088`, `0x1A090`, `0x1A058`,
     /// `0x1A060`, `0x1A0B8`, `0x1A0C0`.
     pub(crate) regs: [u64; 6],
     /// The SCS's pages per core (`0x101D0` bits 15:0).
@@ -35,39 +77,57 @@ pub(crate) struct G15ClRq {
     pub(crate) depth: u32,
 }
 
+/// The pool's blocks for `pages` pages of ray-unit state: Metal's least
+/// compute pool plus them (`SpillInfoGen3::allocateUSCSpillBuffer`,
+/// `AGXMetalG15X_M1_272` `0x24c077a10`, which adds a stage's `(P + K + E)`
+/// times its cores to the pass's request). None past `G15_UMA_RQ_MAX_PAGES`.
+pub(crate) fn g15_rq_pool_blocks(pages: usize) -> Option<usize> {
+    let blocks = (G15_UMA_CL_MIN_PAGES + pages)
+        .div_ceil(G15_UMA_BLOCK_PAGES)
+        .max(G15_UMA_QUEUE_BLOCKS);
+    (blocks * G15_UMA_BLOCK_PAGES <= G15_UMA_RQ_MAX_PAGES).then_some(blocks)
+}
+
 impl G15ClRq {
-    /// The compute pool's blocks a job with this state needs on `cores`
-    /// cores: Metal's least pool, plus the SCS and stack pages of every
-    /// core (`SpillInfoGen3::allocateUSCSpillBuffer`, `AGXMetalG15X_M1_272`
-    /// `0x24c077a10`). None past the pool's page list.
-    pub(crate) fn pool_blocks(&self, cores: u32) -> Option<usize> {
+    /// The pages this state takes on `cores` cores: every core's SCS, list
+    /// and stack pages.
+    pub(crate) fn pages(&self, cores: u32) -> usize {
         let per_core =
             self.scs_pages as usize + self.scs_list_pages as usize + self.stack_pages as usize;
-        let pages = G15_UMA_CL_MIN_PAGES + per_core * cores as usize;
-        let blocks = pages
-            .div_ceil(G15_UMA_BLOCK_PAGES)
-            .max(G15_UMA_QUEUE_BLOCKS);
-        (blocks * G15_UMA_BLOCK_PAGES <= G15_UMA_CAPACITY).then_some(blocks)
+        per_core * cores as usize
     }
 
-    /// Puts the state in a job's register list (the plain job's 0 and
-    /// default values replaced), as the kext's list builder does: the
-    /// cliques' word takes bit 24 with an SCS.
-    fn apply(&self, entries: &mut [(u32, u64)]) {
+    /// The compute pool's blocks a job with this state needs on `cores`
+    /// cores (`g15_rq_pool_blocks`).
+    pub(crate) fn pool_blocks(&self, cores: u32) -> Option<usize> {
+        g15_rq_pool_blocks(self.pages(cores))
+    }
+
+    /// Puts the state in `stage`'s register list (the plain job's 0 and
+    /// default values replaced), as the kext's list builders do: the
+    /// cliques' word takes bit 24 with an SCS and keeps its plain bits 2 and
+    /// 9 (the fragment stage's `0xFF0200`: `(v | 1 << 24) & 0x1000204 |
+    /// cliques << 16`, `generateRegisterListFor3D`).
+    pub(crate) fn apply(&self, stage: G15RqStage, entries: &mut [(u32, u64)]) {
+        let r = stage.regs();
+        let values = [
+            self.regs[0],
+            self.regs[1],
+            self.regs[2],
+            self.regs[3],
+            self.regs[4],
+            self.regs[5],
+            u64::from(self.scs_pages) | u64::from(self.scs_list_pages) << 16,
+            u64::from(self.stack_pages),
+            u64::from(self.depth),
+        ];
         for e in entries.iter_mut() {
-            e.1 = match e.0 {
-                0x1A089 => self.regs[0],
-                0x1A091 => self.regs[1],
-                0x1A059 => self.regs[2],
-                0x1A061 => self.regs[3],
-                0x1A0B9 => self.regs[4],
-                0x1A0C1 => self.regs[5],
-                0x101D1 => u64::from(self.scs_pages) | u64::from(self.scs_list_pages) << 16,
-                0xD479 => u64::from(self.stack_pages),
-                0x1A0E9 => u64::from(self.depth),
-                0x107A1 => u64::from(self.cliques) << 16 | 1 << 24,
-                _ => continue,
-            };
+            if let Some(i) = r.iter().position(|h| *h == e.0) {
+                e.1 = match values.get(i) {
+                    Some(v) => *v,
+                    None => e.1 & 0x204 | u64::from(self.cliques) << 16 | 1 << 24,
+                };
+            }
         }
     }
 }
@@ -231,7 +291,7 @@ impl GpuManager::ver {
             (0xD411, ((0x60 * 8) << 32) | (0x20 * 8)),
         ];
         if let Some(rq) = rq {
-            rq.apply(&mut entries);
+            rq.apply(G15RqStage::Cl, &mut entries);
         }
         let n_entries = variant_list(&mut entries, self.cfg.gpu_variant);
         // SAFETY: every write is one in-bounds field of the job's own
