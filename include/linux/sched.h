@@ -922,6 +922,10 @@ struct task_struct {
 	 * Must be updated with task_rq_lock() held.
 	 */
 	struct uclamp_se		uclamp[UCLAMP_CNT];
+	/* GROUP_LEVEL: the run time up to which the task's running has raised its group's effort */
+	u64				group_rec_credit;
+	/* GROUP_LEVEL: the run time at which the task's run began, as it last blocked */
+	u64				group_rec_run;
 #endif
 
 	struct sched_statistics         stats;
