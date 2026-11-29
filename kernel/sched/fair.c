@@ -6359,8 +6359,15 @@ unsigned int sysctl_sched_group_rec_ramp_ms = 40;
 unsigned int sysctl_sched_group_rec_rundown_ms = 200;
 /* burst_ms: the level for a task's first burst_ms of running since it was picked, schedutil's share after (0: always) */
 unsigned int sysctl_sched_group_rec_burst_ms;
-/* busy_ms: a tick raises the effort once the task has run busy_ms since it was picked (at least a tick) */
+/* busy_ms: a tick raises the effort once the task's run has lasted busy_ms (at least a tick) */
 unsigned int sysctl_sched_group_rec_busy_ms = 8;
+/*
+ * credit: a run lasts from the task's wake-up to its block, over its preemptions and moves, and the tick that finds
+ * it past busy_ms raises the effort by all of its time not counted yet, its first busy_ms included, as macOS's
+ * thread group counts every sample its threads keep busy until they block; 0: a run lasts from the task's pick,
+ * and a tick past busy_ms raises the effort by a tick's worth, the run's first busy_ms not counted
+ */
+unsigned int sysctl_sched_group_rec_credit = 1;
 
 static struct task_group *group_rec_tg(struct task_struct *p)
 {
@@ -6460,29 +6467,45 @@ static unsigned long group_rec_effort(struct task_group *tg, u64 now)
 	return effort > drop ? effort - drop : 0;
 }
 
-/* Under the task's run queue's lock, at a tick that finds it running, for ran ns since it was picked */
-void group_rec_tick(struct task_struct *p, u64 ran)
+#ifdef CONFIG_UCLAMP_TASK
+/*
+ * Under the task's run queue's lock, at a tick that finds it running, its run time sum by then: the ns of running
+ * the effort counted (0: none)
+ */
+u64 group_rec_tick(struct task_struct *p, u64 sum)
 {
 	unsigned int ramp = READ_ONCE(sysctl_sched_group_rec_ramp_ms);
+	bool credit = READ_ONCE(sysctl_sched_group_rec_credit);
 	unsigned long effort, add = SCHED_CAPACITY_SCALE;
+	u64 start, from, fresh = TICK_NSEC, now;
 	struct task_group *tg;
-	u64 now;
 
-	if (!sched_feat(GROUP_LEVEL) || !READ_ONCE(sysctl_sched_group_rec_mode) ||
-	    ran < max_t(u64, TICK_NSEC, (u64)READ_ONCE(sysctl_sched_group_rec_busy_ms) * NSEC_PER_MSEC))
-		return;
+	/* the run: since the task last blocked (credit) or since it was picked */
+	start = credit ? p->group_rec_run : p->se.prev_sum_exec_runtime;
+	if (!sched_feat(GROUP_LEVEL) || !READ_ONCE(sysctl_sched_group_rec_mode) || sum < start ||
+	    sum - start < max_t(u64, TICK_NSEC, (u64)READ_ONCE(sysctl_sched_group_rec_busy_ms) * NSEC_PER_MSEC))
+		return 0;
 
 	tg = group_rec_tg(p);
 	if (!tg)
-		return;
+		return 0;
 
+	/* credit: the run's time not counted yet, whichever pick it ran in */
+	if (credit) {
+		from = max(start, p->group_rec_credit);
+		fresh = sum > from ? sum - from : 0;
+	}
+	p->group_rec_credit = sum;
 	if (ramp)
-		add = div64_u64((u64)SCHED_CAPACITY_SCALE * TICK_NSEC, (u64)ramp * NSEC_PER_MSEC);
+		add = min_t(u64, div64_u64((u64)SCHED_CAPACITY_SCALE * fresh, (u64)ramp * NSEC_PER_MSEC),
+			    SCHED_CAPACITY_SCALE);
 	now = local_clock();
 	effort = min(group_rec_effort(tg, now) + add, SCHED_CAPACITY_SCALE);
 	WRITE_ONCE(tg->rec_effort, effort);
 	WRITE_ONCE(tg->rec_effort_stamp, now);
+	return fresh;
 }
+#endif /* CONFIG_UCLAMP_TASK */
 
 unsigned long group_rec_level(struct task_struct *p)
 {
