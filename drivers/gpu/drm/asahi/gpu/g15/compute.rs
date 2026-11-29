@@ -203,7 +203,7 @@ pub(crate) struct G15ClJob {
     /// The job's context ID.
     pub(crate) ctx: u32,
     /// The UMA pool the job registers.
-    pub(crate) uma: Arc<G15Uma>,
+    pub(crate) uma: G15UmaRef,
 }
 
 #[versions(AGX)]
@@ -475,7 +475,7 @@ impl GpuManager::ver {
             stamp: 0,
             kicks: 0,
             ctx,
-            uma,
+            uma: G15UmaRef::new(uma),
         })
     }
 
