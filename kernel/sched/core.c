@@ -1949,11 +1949,16 @@ static void uclamp_group_tick(struct rq *rq, struct task_struct *p)
 	if (!sched_feat(GROUP_LEVEL) || !uclamp_is_used() || !p->uclamp[UCLAMP_MIN].active)
 		return;
 
-	/* how long it has run since it was picked: since the tick before, a CPU kept busy */
-	group_rec_tick(p, p->se.sum_exec_runtime - p->se.prev_sum_exec_runtime +
-			  (s64)(rq_clock_task(rq) - p->se.exec_start));
+	/* its run time by now: since the tick before, a CPU kept busy */
+	group_rec_tick(p, p->se.sum_exec_runtime + (s64)(rq_clock_task(rq) - p->se.exec_start));
 	if (uclamp_eff_get(p, UCLAMP_MIN).value != p->uclamp[UCLAMP_MIN].value)
 		uclamp_rq_reinc_id(rq, p, UCLAMP_MIN);
+}
+
+/* GROUP_LEVEL: the running task blocks: its run ends, the next starts from its run time now */
+static inline void uclamp_group_block(struct rq *rq, struct task_struct *p)
+{
+	p->group_rec_run = p->se.sum_exec_runtime + (s64)(rq_clock_task(rq) - p->se.exec_start);
 }
 
 static inline void
@@ -2118,6 +2123,8 @@ static void uclamp_fork(struct task_struct *p)
 	 */
 	for_each_clamp_id(clamp_id)
 		p->uclamp[clamp_id].active = false;
+	p->group_rec_credit = 0;
+	p->group_rec_run = 0;
 
 	if (likely(!p->sched_reset_on_fork))
 		return;
@@ -2179,6 +2186,7 @@ static inline void uclamp_fork(struct task_struct *p) { }
 static inline void uclamp_post_fork(struct task_struct *p) { }
 static inline void init_uclamp(void) { }
 static inline void uclamp_group_tick(struct rq *rq, struct task_struct *p) { }
+static inline void uclamp_group_block(struct rq *rq, struct task_struct *p) { }
 #endif /* !CONFIG_UCLAMP_TASK */
 
 bool sched_task_on_rq(struct task_struct *p)
@@ -6787,6 +6795,7 @@ static bool try_to_block_task(struct rq *rq, struct task_struct *p,
 	}
 
 	p->is_blocked = 1;
+	uclamp_group_block(rq, p);
 
 	if (p->in_iowait) {
 		p->iowait_cpu = cpu_of(rq);

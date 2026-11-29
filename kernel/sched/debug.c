@@ -740,6 +740,7 @@ static __init int sched_init_debug(void)
 	debugfs_create_u32("group_rec_rundown_ms", 0644, debugfs_sched, &sysctl_sched_group_rec_rundown_ms);
 	debugfs_create_u32("group_rec_burst_ms", 0644, debugfs_sched, &sysctl_sched_group_rec_burst_ms);
 	debugfs_create_u32("group_rec_busy_ms", 0644, debugfs_sched, &sysctl_sched_group_rec_busy_ms);
+	debugfs_create_u32("group_rec_credit", 0644, debugfs_sched, &sysctl_sched_group_rec_credit);
 #endif
 
 	sched_domains_mutex_lock();
