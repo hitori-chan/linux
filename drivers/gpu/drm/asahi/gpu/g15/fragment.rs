@@ -388,7 +388,7 @@ impl GpuManager::ver {
             after: None,
             pre: None,
             stamp,
-            uma: uma.clone(),
+            uma: G15UmaRef::new(uma.clone()),
         })
     }
 }
