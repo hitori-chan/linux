@@ -225,7 +225,7 @@ pub(crate) struct G15RdJob {
     pub(crate) pre: Option<fw::types::GpuArray<u8>>,
     pub(crate) stamp: u32,
     /// The UMA pool the job registers.
-    pub(super) uma: Arc<crate::gpu::G15Uma>,
+    pub(super) uma: G15UmaRef,
 }
 
 impl G15RdJob {
