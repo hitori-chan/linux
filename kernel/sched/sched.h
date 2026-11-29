@@ -1167,11 +1167,12 @@ extern unsigned int sysctl_sched_group_rec_ramp_ms;
 extern unsigned int sysctl_sched_group_rec_rundown_ms;
 extern unsigned int sysctl_sched_group_rec_burst_ms;
 extern unsigned int sysctl_sched_group_rec_busy_ms;
+extern unsigned int sysctl_sched_group_rec_credit;
 extern unsigned long group_rec_level(struct task_struct *p);
-extern void group_rec_tick(struct task_struct *p, u64 ran);
+extern u64 group_rec_tick(struct task_struct *p, u64 sum);
 #else
 static inline unsigned long group_rec_level(struct task_struct *p) { return 0; }
-static inline void group_rec_tick(struct task_struct *p, u64 ran) { }
+static inline u64 group_rec_tick(struct task_struct *p, u64 sum) { return 0; }
 #endif
 #endif /* CONFIG_UCLAMP_TASK */
 
