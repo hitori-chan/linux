@@ -315,6 +315,17 @@ struct brcmf_msgbuf {
 	struct work_struct flowring_work;
 	spinlock_t flowring_work_lock;
 	struct list_head work_queue;
+
+	/* [tr] the last TX status items as the firmware wrote them */
+	struct {
+		u32 w[6];
+		u32 seq;
+		u32 slot;
+		u64 ms;
+	} tr_txs[32];
+	u32 tr_txs_seq;
+	u32 tr_bad_tx;
+	u32 tr_tmo;
 };
 
 struct brcmf_msgbuf_pktid {
@@ -551,8 +562,13 @@ static int brcmf_msgbuf_query_dcmd(struct brcmf_pub *drvr, int ifidx,
 	timeout = brcmf_msgbuf_ioctl_resp_wait(msgbuf);
 	if (!timeout) {
 		bphy_err(drvr, "Timeout on response for query command\n");
+		msgbuf->tr_tmo++;
+		if (msgbuf->tr_tmo == 1 || msgbuf->tr_tmo == 4)
+			brcmf_pcie_tr_dump(drvr->bus_if->dev, "cmd-timeout",
+					   true);
 		return -EIO;
 	}
+	msgbuf->tr_tmo = 0;
 
 	skb = brcmf_msgbuf_get_pktid(msgbuf->drvr->bus_if->dev,
 				     msgbuf->rx_pktids,
@@ -959,6 +975,24 @@ brcmf_msgbuf_process_ioctl_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 }
 
 
+/* [tr] */
+static void brcmf_msgbuf_tr_txs(struct brcmf_msgbuf *msgbuf, void *buf)
+{
+	struct brcmf_commonring *cr;
+	u32 n, i, slot;
+	__le32 *p = buf;
+
+	cr = msgbuf->commonrings[BRCMF_D2H_MSGRING_TX_COMPLETE];
+	n = min_t(u32, 24, cr->item_len - msgbuf->rx_dataoffset) / 4;
+	slot = msgbuf->tr_txs_seq++ % ARRAY_SIZE(msgbuf->tr_txs);
+	for (i = 0; i < 6; i++)
+		msgbuf->tr_txs[slot].w[i] = i < n ? le32_to_cpu(p[i]) : 0;
+	msgbuf->tr_txs[slot].seq = msgbuf->tr_txs_seq;
+	msgbuf->tr_txs[slot].slot = ((u8 *)buf - msgbuf->rx_dataoffset -
+				     (u8 *)cr->buf_addr) / cr->item_len;
+	msgbuf->tr_txs[slot].ms = ktime_get_boottime_ns() / NSEC_PER_MSEC;
+}
+
 static void
 brcmf_msgbuf_process_txstatus(struct brcmf_msgbuf *msgbuf, void *buf)
 {
@@ -972,6 +1006,10 @@ brcmf_msgbuf_process_txstatus(struct brcmf_msgbuf *msgbuf, void *buf)
 
 	tx_status = (struct msgbuf_tx_status *)buf;
 	idx = le32_to_cpu(tx_status->msg.request_id) - 1;
+	brcmf_msgbuf_tr_txs(msgbuf, buf);
+	if (idx >= msgbuf->tx_pktids->array_size &&
+	    !(msgbuf->tr_bad_tx++ % 256))
+		brcmf_pcie_tr_dump(msgbuf->drvr->bus_if->dev, "bad-txid", true);
 	flow_ring_id = le16_to_cpu(tx_status->compl_hdr.flow_ring_id);
 	if (idx < msgbuf->tx_pktids->array_size)
 		gen = msgbuf->tx_pktids->array[idx].gen;
@@ -1667,6 +1705,59 @@ int brcmf_msgbuf_h2d_mb_write(struct brcmf_pub *drvr, u32 data)
 	brcmf_commonring_unlock(commonring);
 
 	return err;
+}
+
+
+/* [tr]: the flowrings, the packet ids, the last TX statuses */
+void brcmf_msgbuf_tr_dump(struct brcmf_pub *drvr, const char *why)
+{
+	struct brcmf_msgbuf *msgbuf;
+	struct brcmf_flowring_ring *ring;
+	struct brcmf_flowring_hash *hash;
+	struct brcmf_commonring *cr;
+	u32 flowid, i, used_tx = 0, used_rx = 0, seq;
+	u16 r, w;
+
+	if (!drvr || !drvr->proto || !drvr->proto->pd)
+		return;
+	msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
+
+	for (i = 0; i < msgbuf->tx_pktids->array_size; i++)
+		used_tx += !!msgbuf->tx_pktids->array[i].allocated.counter;
+	for (i = 0; i < msgbuf->rx_pktids->array_size; i++)
+		used_rx += !!msgbuf->rx_pktids->array[i].allocated.counter;
+	pr_info("[tr] %s: msgbuf tx pktids used %u (last %u) rx %u, rxbufpost %u, bad txid %u, cmd timeouts %u, txs seen %u, held %*pb\n",
+		why, used_tx, msgbuf->tx_pktids->last_allocated_idx, used_rx,
+		msgbuf->rxbufpost, msgbuf->tr_bad_tx, msgbuf->tr_tmo,
+		msgbuf->tr_txs_seq, (int)msgbuf->max_flowrings,
+		msgbuf->flow_delete_held);
+	for (flowid = 0; flowid < msgbuf->max_flowrings; flowid++) {
+		ring = msgbuf->flow->rings[flowid];
+		if (!ring)
+			continue;
+		cr = msgbuf->flowrings[flowid];
+		hash = &msgbuf->flow->hash[ring->hash_id];
+		brcmf_pcie_tr_ring_idx(cr, &r, &w);
+		pr_info("[tr] %s: flow %u status %d gen %u qlen %u outstanding %d host r/w %u/%u depth %u, index array r/w %u/%u, blocked %d ifidx %u fifo %u\n",
+			why, flowid, ring->status, msgbuf->flowring_gen[flowid],
+			skb_queue_len(&ring->skblist),
+			atomic_read(&cr->outstanding_tx), cr->r_ptr, cr->w_ptr,
+			cr->depth, r, w, ring->blocked, hash->ifidx,
+			hash->fifo);
+	}
+	seq = msgbuf->tr_txs_seq;
+	for (i = 0; i < ARRAY_SIZE(msgbuf->tr_txs); i++) {
+		u32 slot = (seq + i) % ARRAY_SIZE(msgbuf->tr_txs);
+
+		if (!msgbuf->tr_txs[slot].seq)
+			continue;
+		pr_info("[tr] %s: txs #%u ring slot %u at %llu ms: %08x %08x %08x %08x %08x %08x\n",
+			why, msgbuf->tr_txs[slot].seq, msgbuf->tr_txs[slot].slot,
+			msgbuf->tr_txs[slot].ms,
+			msgbuf->tr_txs[slot].w[0], msgbuf->tr_txs[slot].w[1],
+			msgbuf->tr_txs[slot].w[2], msgbuf->tr_txs[slot].w[3],
+			msgbuf->tr_txs[slot].w[4], msgbuf->tr_txs[slot].w[5]);
+	}
 }
 
 

@@ -415,6 +415,9 @@ struct brcmf_pciedev_info {
 	bool irq_allocated;
 	bool irq_ready;
 	bool have_msi;
+	/* [tr] */
+	u32 tr_con_idx;
+	bool tr_con_init;
 	bool wowl_enabled;
 	u8 dma_idx_sz;
 	void *idxbuf;
@@ -1051,6 +1054,144 @@ static void brcmf_pcie_bus_console_read(struct brcmf_pciedev_info *devinfo,
 			console->log_idx = 0;
 		}
 	}
+}
+
+
+/* [tr]: what the rings, the flowrings and the firmware console hold */
+static DEFINE_MUTEX(brcmf_pcie_tr_lock);
+
+void brcmf_pcie_tr_ring_idx(struct brcmf_commonring *commonring, u16 *r, u16 *w)
+{
+	struct brcmf_pcie_ringbuf *ring = commonring->cr_ctx;
+	struct brcmf_pciedev_info *devinfo = ring->devinfo;
+
+	*r = devinfo->read_ptr(devinfo, ring->r_idx_addr);
+	*w = devinfo->read_ptr(devinfo, ring->w_idx_addr);
+}
+
+/* the control submit items the firmware has not taken: it reads from r_idx */
+static void brcmf_pcie_tr_ctl_pending(struct brcmf_pciedev_info *devinfo)
+{
+	struct brcmf_pcie_ringbuf *ring;
+	struct brcmf_commonring *cr;
+	u16 r, w, n = 0;
+
+	ring = devinfo->shared.commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+	if (!ring)
+		return;
+	cr = &ring->commonring;
+	brcmf_pcie_tr_ring_idx(cr, &r, &w);
+	while (r != cr->w_ptr && r < cr->depth && n < 8) {
+		__le32 *p = cr->buf_addr + r * cr->item_len;
+
+		pr_info("[tr]   ctl pending slot %u: %08x %08x %08x\n", r,
+			le32_to_cpu(p[0]), le32_to_cpu(p[1]), le32_to_cpu(p[2]));
+		r++;
+		if (r == cr->depth)
+			r = 0;
+		n++;
+	}
+}
+
+/* the console lines written since the last read, at most 2 KB */
+static void brcmf_pcie_tr_console(struct brcmf_pciedev_info *devinfo)
+{
+	struct brcmf_pcie_console *con = &devinfo->shared.console;
+	u32 widx, n, skipped = 0, i, pos;
+	char line[200];
+	u32 li = 0;
+	u8 ch;
+
+	if (!con->base_addr || !con->buf_addr || !con->bufsize) {
+		pr_info("[tr] fwcon: no console (base %x buf %x size %u)\n",
+			con->base_addr, con->buf_addr, con->bufsize);
+		return;
+	}
+	widx = brcmf_pcie_read_tcm32(devinfo,
+				     con->base_addr +
+				     BRCMF_CONSOLE_WRITEIDX_OFFSET);
+	if (widx >= con->bufsize) {
+		pr_info("[tr] fwcon: write idx %u past the buffer of %u\n",
+			widx, con->bufsize);
+		return;
+	}
+	if (!devinfo->tr_con_init) {
+		devinfo->tr_con_init = true;
+		devinfo->tr_con_idx = (widx + con->bufsize - min(con->bufsize, 2048u)) %
+				      con->bufsize;
+	}
+	n = (widx + con->bufsize - devinfo->tr_con_idx) % con->bufsize;
+	if (n > 2048) {
+		skipped = n - 2048;
+		n = 2048;
+	}
+	pos = (widx + con->bufsize - n) % con->bufsize;
+	pr_info("[tr] fwcon: widx %u, %u new bytes, %u skipped\n", widx, n,
+		skipped);
+	for (i = 0; i < n; i++) {
+		ch = brcmf_pcie_read_tcm8(devinfo, con->buf_addr + pos);
+		pos = (pos + 1) % con->bufsize;
+		if (ch == '\r')
+			continue;
+		if (ch != '\n')
+			line[li++] = ch;
+		if (ch == '\n' || li == sizeof(line) - 1) {
+			line[li] = 0;
+			if (li)
+				pr_info("[tr] fwcon: %s\n", line);
+			li = 0;
+		}
+	}
+	if (li) {
+		line[li] = 0;
+		pr_info("[tr] fwcon: %s\n", line);
+	}
+	devinfo->tr_con_idx = widx;
+}
+
+/*
+ * The state at an event: the common rings (the host's r/w pointers and the
+ * index array's, the firmware's view of the host's and its own), the control
+ * items the firmware has not taken, the flowrings and the last TX statuses
+ * (msgbuf), the firmware console. con false for a state after the D3 ack,
+ * before the device is up again: no read of the device's memory then.
+ */
+void brcmf_pcie_tr_dump(struct device *dev, const char *why, bool con)
+{
+	static const char * const names[BRCMF_NROF_COMMON_MSGRINGS] = {
+		"h2d_ctl", "h2d_rxp", "d2h_ctl", "d2h_txc", "d2h_rxc"
+	};
+	struct brcmf_bus *bus = dev_get_drvdata(dev);
+	struct brcmf_pciedev_info *devinfo;
+	struct brcmf_pcie_ringbuf *ring;
+	u16 r, w;
+	int i;
+
+	if (!bus || !bus->bus_priv.pcie)
+		return;
+	devinfo = bus->bus_priv.pcie->devinfo;
+	if (!devinfo)
+		return;
+
+	mutex_lock(&brcmf_pcie_tr_lock);
+	pr_info("[tr] %s: pcie state %d bus %d irq_ready %d in_irq %d flags %08x flags2 %08x ver %u mb_via_ctl %d\n",
+		why, devinfo->state, bus->state, devinfo->irq_ready,
+		devinfo->in_irq, devinfo->shared.flags, devinfo->shared.flags2,
+		devinfo->shared.version, devinfo->shared.mb_via_ctl);
+	for (i = 0; i < BRCMF_NROF_COMMON_MSGRINGS; i++) {
+		ring = devinfo->shared.commonrings[i];
+		if (!ring)
+			continue;
+		brcmf_pcie_tr_ring_idx(&ring->commonring, &r, &w);
+		pr_info("[tr] %s: %s host r/w %u/%u depth %u, index array r/w %u/%u\n",
+			why, names[i], ring->commonring.r_ptr,
+			ring->commonring.w_ptr, ring->commonring.depth, r, w);
+	}
+	brcmf_pcie_tr_ctl_pending(devinfo);
+	brcmf_msgbuf_tr_dump(bus->drvr, why);
+	if (con)
+		brcmf_pcie_tr_console(devinfo);
+	mutex_unlock(&brcmf_pcie_tr_lock);
 }
 
 
@@ -3031,6 +3172,7 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	brcmf_fweh_flush(bus->drvr);
 	brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
 
+	brcmf_pcie_tr_dump(dev, "d3-inform", true);
 	devinfo->mbdata_completed = false;
 	brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D3_INFORM);
 
@@ -3038,11 +3180,13 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 			   BRCMF_PCIE_MBDATA_TIMEOUT);
 	if (!devinfo->mbdata_completed) {
 		brcmf_err(bus, "Timeout on response for entering D3 substate\n");
+		brcmf_pcie_tr_dump(dev, "d3-timeout", true);
 		brcmf_bus_change_state(bus, BRCMF_BUS_UP);
 		brcmf_msgbuf_delete_held_flowrings(bus->drvr);
 		return -EIO;
 	}
 
+	brcmf_pcie_tr_dump(dev, "d3-acked", false);
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
 
 	return 0;
@@ -3076,6 +3220,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 		brcmf_pcie_hostready(devinfo);
 		brcmf_pcie_fwcon_timer(devinfo, true);
 		brcmf_msgbuf_delete_held_flowrings(bus->drvr);
+		brcmf_pcie_tr_dump(dev, "d3-exit", true);
 		return 0;
 	}
 

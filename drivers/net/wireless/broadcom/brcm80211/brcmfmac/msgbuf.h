@@ -34,6 +34,12 @@ void brcmf_msgbuf_delete_held_flowrings(struct brcmf_pub *drvr);
 int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr);
 void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr);
 int brcmf_msgbuf_h2d_mb_write(struct brcmf_pub *drvr, u32 data);
+/* [tr] */
+struct brcmf_commonring;
+void brcmf_msgbuf_tr_dump(struct brcmf_pub *drvr, const char *why);
+void brcmf_pcie_tr_dump(struct device *dev, const char *why, bool con);
+void brcmf_pcie_tr_ring_idx(struct brcmf_commonring *commonring, u16 *r,
+			    u16 *w);
 #else
 static inline int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
 {
