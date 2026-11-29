@@ -28,6 +28,15 @@ pub(crate) struct G15Uma {
     pub(super) metrics: fw::types::GpuArray<u8>,
     /// The next metrics slot (a byte offset, modulo 0x4000).
     pub(super) metrics_next: AtomicU32,
+    /// The jobs counted on the pool (`G15UmaRef::count_submit`) that the host
+    /// has not freed. The host frees a job after its host stamp word, which
+    /// the firmware writes after the job's post-process, and each data
+    /// master's post-process retires the pool first (`AGFA_UMAPoolRetire`;
+    /// 27.2 `sub_FFFFFC000002BE84`, from `sub_FFFFFC0000021FB0` TA,
+    /// `sub_FFFFFC0000022D94` 3D and `sub_FFFFFC0000023D74` CL): with none
+    /// held and the completion count at the submit count, the firmware is
+    /// done with the pool (`G15Uma::done`).
+    held: AtomicU32,
 }
 
 /// The data masters with a pool of their own; the index is the pool's
@@ -317,6 +326,7 @@ impl G15Uma {
             submits,
             metrics,
             metrics_next: AtomicU32::new(0),
+            held: AtomicU32::new(0),
         })
     }
 
@@ -418,14 +428,61 @@ impl G15Uma {
         }
     }
 
-    /// Counts one more job, before its doorbell
+    /// Counts one more job in the firmware's submit count
     /// (AGXUMAFList::updateSubmitInfo).
-    pub(super) fn count_submit(&self) {
+    fn count_fw_submit(&self) {
         let p = self.submits.raw_ptr();
         // SAFETY: the 8-byte aligned u64 submit count, which only the host
         // writes.
         unsafe { (*(p as *const AtomicU64)).fetch_add(1, Ordering::AcqRel) };
         crate::mem::dc_civac(p.cast_const(), 8);
+    }
+
+    /// Whether the firmware is done with the pool: the host has freed every
+    /// job counted on it, and its completion count has reached its submit
+    /// count.
+    pub(super) fn done(&self) -> bool {
+        self.held.load(Ordering::Acquire) == 0 && self.idle()
+    }
+}
+
+/// A job's UMA pool. The pool counts the job (`G15Uma::held`) from its first
+/// doorbell until the host frees it, so that the host knows when the
+/// firmware has retired the pool.
+pub(crate) struct G15UmaRef {
+    uma: Arc<G15Uma>,
+    counted: AtomicBool,
+}
+
+impl G15UmaRef {
+    pub(crate) fn new(uma: Arc<G15Uma>) -> Self {
+        Self {
+            uma,
+            counted: AtomicBool::new(false),
+        }
+    }
+
+    /// Counts one more job on the pool before its doorbell, and holds the
+    /// pool until the job is freed.
+    pub(super) fn count_submit(&self) {
+        if !self.counted.swap(true, Ordering::AcqRel) {
+            self.uma.held.fetch_add(1, Ordering::AcqRel);
+        }
+        self.uma.count_fw_submit();
+    }
+}
+
+impl core::fmt::Debug for G15UmaRef {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.uma.fmt(f)
+    }
+}
+
+impl Drop for G15UmaRef {
+    fn drop(&mut self) {
+        if *self.counted.get_mut() {
+            self.uma.held.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
@@ -457,8 +514,9 @@ impl GpuManager::ver {
     /// pages twice under load, and two jobs handed one page share their
     /// imageblock and stack storage, so one process's tile words and stack
     /// land in another's (uma.md). With `G15_UMA_MAX_POOLS` held, the queue
-    /// waits for a gone queue's pool to be freed, and goes past the bound
-    /// when no queue has gone or the wait outlasts the pools' hold.
+    /// frees a gone queue's pool the firmware is done with, else waits for
+    /// one, and goes past the bound when no queue has gone or after
+    /// `2 * G15_DEAD_MS` (a gone queue's job still running).
     pub(crate) fn g15_uma_queue(
         &self,
         vm: &Arc<Mutex<alloc::DefaultAllocator>>,
@@ -485,18 +543,38 @@ impl GpuManager::ver {
                 return Some(e.uma.clone());
             }
         }
+        // A gone queue's pool kept for its VM's next queue makes room at
+        // once when the firmware is done with it: the bound is the pools'
+        // memory, and waiting out their hold (r238) cost each new VM up to
+        // 4 s once 32 were held.
         let mut waited = 0;
         while pools.len() >= G15_UMA_MAX_POOLS
             && pools.iter().any(|e| e.gone.is_some())
             && waited < 2 * G15_DEAD_MS
         {
+            if let Some(i) = pools.iter().position(|e| e.gone.is_some() && e.uma.done()) {
+                // Dropped under the lock, as the sweep drops them.
+                let _ = pools.remove(i);
+                continue;
+            }
             drop(pools);
-            kernel::time::delay::fsleep(Delta::from_millis(10));
-            waited += 10;
+            kernel::time::delay::fsleep(Delta::from_millis(1));
+            waited += 1;
             pools = self.g15.uma_pools.lock();
             Self::g15_uma_sweep(&mut pools);
         }
-        let slot = (G15_UMA_POOLS..256u32).find(|s| !pools.iter().any(|e| e.uma.slot == *s))?;
+        // The next free slot after the last one taken, round the table, so a
+        // freed pool's slot comes back last: a retire the firmware deferred
+        // behind a pool-table flush in flight runs when the flush ends
+        // (`sub_FFFFFC000003CD9C`) and must not find the slot another pool's.
+        let n = 256 - G15_UMA_POOLS;
+        let from = self.g15.uma_slot_next.load(Ordering::Relaxed);
+        let slot = (0..n)
+            .map(|k| G15_UMA_POOLS + (from + k) % n)
+            .find(|s| !pools.iter().any(|e| e.uma.slot == *s))?;
+        self.g15
+            .uma_slot_next
+            .store((slot - G15_UMA_POOLS + 1) % n, Ordering::Relaxed);
         pools.reserve(1, GFP_KERNEL).ok()?;
         // One allocator lock at a time.
         let mem = G15UmaMem::new(&mut vm.lock(), blocks);
@@ -526,11 +604,13 @@ impl GpuManager::ver {
         }
     }
 
-    /// Lets a queue's pool go with its queue. A pool with no queue left is
-    /// freed, by the next queue's setup or the poller, once the firmware has
-    /// completed its every job and `G15_DEAD_MS` more have passed: the pool's retire
-    /// (`AGFA_UMAPoolRetire`, which flushes its slot and writes the state)
-    /// runs in the post-processing after the completion.
+    /// Lets a queue's pool go with its queue. A pool with no queue left stays
+    /// `G15_DEAD_MS` for its VM's next queue, then is freed, here, by the
+    /// next queue's setup or by the poller, once the firmware is done with
+    /// it (`G15Uma::done`): the pool's retire (`AGFA_UMAPoolRetire`, which
+    /// flushes its slot and writes the state) runs in each job's
+    /// post-processing, before the job's host stamp word. A new VM short of
+    /// room under the bound frees one sooner (`g15_uma_queue`).
     /// The device's pool stays.
     pub(crate) fn g15_uma_put(&self, uma: &Arc<G15Uma>) {
         let mut pools = self.g15.uma_pools.lock();
@@ -557,8 +637,9 @@ impl GpuManager::ver {
 
     fn g15_uma_sweep(pools: &mut KVec<G15UmaEntry>) {
         pools.retain(|e| {
-            !e.gone
-                .is_some_and(|t| t.elapsed() >= Delta::from_millis(G15_DEAD_MS) && e.uma.idle())
+            !(e.gone
+                .is_some_and(|t| t.elapsed() >= Delta::from_millis(G15_DEAD_MS))
+                && e.uma.done())
         });
     }
 
