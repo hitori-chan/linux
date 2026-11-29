@@ -215,6 +215,9 @@ pub(crate) struct G15State {
     /// The queues' render pools (`asahi.g15_uma_pools`).
     #[pin]
     uma_pools: Mutex<KVec<G15UmaEntry>>,
+    /// Where the next queue pool's descriptor-table slot is looked for, from
+    /// `G15_UMA_POOLS` (`g15_uma_queue`).
+    uma_slot_next: AtomicU32,
     /// Host stops so far. A channel or a render queue set up before the
     /// last one is set up again at its next submission, as the firmware's
     /// rebuild forgot it.
@@ -344,6 +347,7 @@ impl G15State {
             releasing <- new_mutex!(KVec::new(), "g15_releasing"),
             uma,
             uma_pools <- new_mutex!(KVec::new(), "g15_uma_pools"),
+            uma_slot_next: AtomicU32::new(0),
             reset_gen: AtomicU32::new(0),
             rt_gen: AtomicU32::new(0),
             restarting: AtomicBool::new(false),
