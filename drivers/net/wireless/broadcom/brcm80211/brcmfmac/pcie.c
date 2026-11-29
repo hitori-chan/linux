@@ -597,12 +597,21 @@ brcmf_pcie_write_tcm16(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
 }
 
 
+/*
+ * The ring indices and the ring items are separate DMA buffers. Where the
+ * PCIe port is not DMA coherent (Apple's), they are write-combining memory
+ * for the CPU: loads and stores to them are not kept in order. A write index
+ * is therefore published only after the items it covers are written, and
+ * the items behind a read index are read only after the index was.
+ */
 static u16
 brcmf_pcie_read_idx(struct brcmf_pciedev_info *devinfo, u32 mem_offset)
 {
 	u16 *address = devinfo->idxbuf + mem_offset;
+	u16 idx = READ_ONCE(*address);
 
-	return (*(address));
+	dma_rmb();
+	return idx;
 }
 
 
@@ -612,7 +621,8 @@ brcmf_pcie_write_idx(struct brcmf_pciedev_info *devinfo, u32 mem_offset,
 {
 	u16 *address = devinfo->idxbuf + mem_offset;
 
-	*(address) = value;
+	dma_wmb();
+	WRITE_ONCE(*address, value);
 }
 
 
