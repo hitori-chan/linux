@@ -1868,6 +1868,61 @@ static void dcp_icc_curve_req(struct dcp_set_block_dcp_req *req, u32 loc,
 	}
 }
 
+/* The third row of icc.want and icc.sent: a layer's location-0 matrix */
+#define DCP_ICC_MATRIX	2
+
+/*
+ * A surface's primaries to XYZ D50, as IEEE 754 singles by rows, the DCP's
+ * own choice by the primaries tag (rda t603xdcp_272 0x1F26A0, 0x1F2400): P3
+ * is its P3-to-XYZ D50 (the ICC manager's +0x28), which its XYZ D50-to-P3
+ * at location 1 undoes; BT.2020 and every other tag are its tables 0x1B and
+ * 0x18 (BT.2020 and BT.709 to P3, 0x329C00, 0x329B4C) times that, so a layer
+ * converts exactly as the DCP's own path would.
+ */
+static const u32 dcp_icc_to_xyz[3][9] = {
+	/* BT.709 */
+	{ 0x3edf40b2, 0x3ec52dd1, 0x3e127abd, 0x3e63d392, 0x3f378780,
+	  0x3d784995, 0x3c6400ce, 0x3dc6cf5a, 0x3f36c314 },
+	/* BT.2020 */
+	{ 0x3f2c6965, 0x3e29a55b, 0x3e000cd4, 0x3e8edfad, 0x3f2ce364,
+	  0x3d3adc2b, 0xbafe19b5, 0x3cf5abd3, 0x3f4bfeb1 },
+	/* P3-D65 */
+	{ 0x3f03def8, 0x3e957e02, 0x3e20dfdf, 0x3e76fc16, 0x3f3136f8,
+	  0x3d885800, 0xba8a001f, 0x3d2b9006, 0x3f48b902 },
+};
+
+/* A surface's matrix key: the index in dcp_icc_to_xyz plus one */
+static u32 dcp_icc_matrix_key(const struct dcp_surface *surf)
+{
+	switch (surf->colorspace) {
+	case DCP_COLORSPACE_P3:
+		return 3;
+	case DCP_COLORSPACE_BT2020:
+		return 2;
+	default:
+		return 1;
+	}
+}
+
+/* The matrix block: a key's matrix for a layer at location 0 */
+static void dcp_icc_matrix_req(struct dcp_set_block_dcp_req *req, u32 layer,
+			       u32 key)
+{
+	struct dcp_icc_matrix *mat = (struct dcp_icc_matrix *)req->data;
+	int i;
+
+	memset(req, 0, sizeof(*req));
+	req->type = IOMFB_BLOCK_ICC_MATRIX_27_2;
+	req->idx[1] = IOMFB_ICC_SRC2XYZ;
+	req->idx[2] = layer;
+	req->nidx = 3;
+	req->len = sizeof(*mat);
+
+	mat->version = cpu_to_le32(1);
+	for (i = 0; i < 9; i++)
+		mat->m[i] = cpu_to_le32(dcp_icc_to_xyz[key - 1][i]);
+}
+
 /*
  * Picks the curves of layer l for its surface, with pq for one shown as HDR.
  *
@@ -1890,6 +1945,13 @@ static void dcp_icc_curve_req(struct dcp_set_block_dcp_req *req, u32 loc,
  * layer needs the encode off in the same swap, which the DCP's own rule does
  * a swap late (+0x558): it gets an encode curve of none, and from then on the
  * layer's other surfaces get sRGB's, the DCP's own encode.
+ *
+ * With its curve a PQ layer gets its location-0 matrix, from its primaries to
+ * XYZ D50, as macOS sends one with every curve (27.2's QuartzCore
+ * swap_set_layer → set_icc_matrix_and_trc). On 27.2 a layer with a block takes
+ * its matrix from the ICC manager alone (rda t603xdcp_272 0x1F26A0 →
+ * 0x1B56AC): the host's, or one the DCP derives when none was sent (0x1B57AC).
+ * From then on every surface on that layer gets its own, by its primaries.
  */
 static void dcp_icc_layer(struct apple_dcp *dcp, u32 l, struct dcp_surface *surf,
 			  bool pq)
@@ -1929,6 +1991,9 @@ static void dcp_icc_layer(struct apple_dcp *dcp, u32 l, struct dcp_surface *surf
 		dcp->icc.want[IOMFB_ICC_XYZ2BLEND][l] = DCP_ICC_BYPASS + 1;
 	else if (dcp->icc.want[IOMFB_ICC_XYZ2BLEND][l])
 		dcp->icc.want[IOMFB_ICC_XYZ2BLEND][l] = DCP_ICC_PARAM4 + 1;
+	if (!dcp->icc.mat_failed &&
+	    (pq || dcp->icc.sent[DCP_ICC_MATRIX][l]))
+		dcp->icc.want[DCP_ICC_MATRIX][l] = dcp_icc_matrix_key(surf);
 }
 #endif
 
@@ -2019,20 +2084,37 @@ static void dcp_curves_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
 		loc = (i - 1) / DCP_MAX_PLANES;
 		l = (i - 1) % DCP_MAX_PLANES;
 		if (*(u32 *)out) {
-			dev_warn(dcp->dev, "layer %u: curve %u %#x refused: %#x\n",
-				 l, loc, dcp->icc.want[loc][l], *(u32 *)out);
-			dcp->icc.failed = true;
+			dev_warn(dcp->dev, "layer %u: %s %u %#x refused: %#x\n",
+				 l, loc == DCP_ICC_MATRIX ? "matrix" : "curve",
+				 loc, dcp->icc.want[loc][l], *(u32 *)out);
+			/*
+			 * A refused matrix stops the matrices only, the curves
+			 * go on: the DCP checks a matrix's index and version
+			 * alone (rda t603xdcp_272 0x1B54C4).
+			 */
+			if (loc == DCP_ICC_MATRIX) {
+				dcp->icc.mat_failed = true;
+				for (l = 0; l < DCP_MAX_PLANES; l++)
+					dcp->icc.want[loc][l] =
+						dcp->icc.sent[loc][l];
+			} else {
+				dcp->icc.failed = true;
+			}
 		} else {
 			dcp->icc.sent[loc][l] = dcp->icc.want[loc][l];
 		}
 	}
 
-	for (i = 0; i < 2 * DCP_MAX_PLANES && !dcp->icc.failed; i++) {
+	for (i = 0; i < 3 * DCP_MAX_PLANES && !dcp->icc.failed; i++) {
 		loc = i / DCP_MAX_PLANES;
 		l = i % DCP_MAX_PLANES;
 		if (dcp->icc.want[loc][l] == dcp->icc.sent[loc][l])
 			continue;
-		dcp_icc_curve_req(dcp->icc.req, loc, l, dcp->icc.want[loc][l]);
+		if (loc == DCP_ICC_MATRIX)
+			dcp_icc_matrix_req(dcp->icc.req, l, dcp->icc.want[loc][l]);
+		else
+			dcp_icc_curve_req(dcp->icc.req, loc, l,
+					  dcp->icc.want[loc][l]);
 		dcp_set_block_dcp(dcp, false, dcp->icc.req, dcp_curves_then_swap,
 				  (void *)(i + 1));
 		return;

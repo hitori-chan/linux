@@ -245,16 +245,19 @@ struct apple_dcp {
 	/* the internal panel's PRC calibration, sent at power-on (adcl.c) */
 	struct dcp_prc *prc;
 
-	/* The layers' curves, ICC blocks the DCP keeps until it restarts */
+	/* The layers' curves and matrices, ICC blocks the DCP keeps until it restarts */
 	struct {
 		/*
-		 * a curve's key (iomfb_template.c) by location and layer; 0:
-		 * none sent, the stage is the DCP's own
+		 * a curve's key (iomfb_template.c) by location and layer, then
+		 * the location-0 matrix's (DCP_ICC_MATRIX); 0: none sent, the
+		 * stage is the DCP's own
 		 */
-		u32 sent[2][DCP_MAX_PLANES];
-		u32 want[2][DCP_MAX_PLANES];
+		u32 sent[3][DCP_MAX_PLANES];
+		u32 want[3][DCP_MAX_PLANES];
 		/* the DCP refused a block: no other is sent */
 		bool failed;
+		/* the DCP refused a matrix: no other matrix is sent */
+		bool mat_failed;
 		struct dcp_set_block_dcp_req *req;
 	} icc;
 
