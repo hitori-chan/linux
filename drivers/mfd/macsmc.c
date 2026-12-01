@@ -561,7 +561,9 @@ static int apple_smc_suspend_late(struct device *dev)
 	mutex_lock(&smc->mutex);
 	smc->s2r_asleep = true;
 	mutex_unlock(&smc->mutex);
-	ret = (apple_smc_s2r_handshake & SMC_S2R_APPWR) ? apple_rtkit_set_ap_asleep(smc->rtk, true) : -ENOEXEC;
+	/* Sent, its echo or not: the SMC holds the state from the message on */
+	smc->s2r_ap_told = apple_smc_s2r_handshake & SMC_S2R_APPWR;
+	ret = smc->s2r_ap_told ? apple_rtkit_set_ap_asleep(smc->rtk, true) : -ENOEXEC;
 	dev_info(dev, "s2r: told the SMC (%s, AP power 0x201: %d)\n",
 		 (apple_smc_s2r_handshake & SMC_S2R_SLPS) ? "slps" : "slpa", ret);
 	return 0;
@@ -573,7 +575,13 @@ static void apple_smc_s2r_wake(struct apple_smc *smc)
 	u64 mbsw = 0;
 	int ret, r1, r2;
 
-	ret = (apple_smc_s2r_handshake & SMC_S2R_APPWR) ? apple_rtkit_set_ap_asleep(smc->rtk, false) : -ENOEXEC;
+	/*
+	 * 0x20 only after a 0x201: the SMC panics on the AP power state it already holds
+	 * ("Invalid AP power", then a reset), which an entry stopped before ->suspend_late met
+	 * through ->complete (#801)
+	 */
+	ret = smc->s2r_ap_told ? apple_rtkit_set_ap_asleep(smc->rtk, false) : -ENOEXEC;
+	smc->s2r_ap_told = false;
 	mutex_lock(&smc->mutex);
 	smc->s2r_asleep = false;
 	mutex_unlock(&smc->mutex);
