@@ -101,6 +101,11 @@ kernel::module_platform_driver! {
             // permissions: 0,
             description: "G15: with a value, the completion poller ticks this many ms, in place of g15_poll_ms, while no finished job waits for its host word, and a completion interrupt brings its pass forward only for such a job (0: off; debugfs asahi/g15_poll_slow_ms sets it at runtime)",
         },
+        g15_idle_release_ms: u32 {
+            default: 0,
+            // permissions: 0,
+            description: "G15: with a value, drop the firmware's keep-awake reference once nothing has been pending for this many ms, so its coprocessor hibernates as macOS's does at idle, and take it again before the next message (0: held from boot, the default; debugfs asahi/g15_idle_release_ms sets it at runtime)",
+        },
         perfctr: bool {
             default: false,
             // permissions: 0,
