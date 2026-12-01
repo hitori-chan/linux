@@ -1895,7 +1895,7 @@ static const u32 dcp_icc_to_xyz[3][9] = {
 	  0x3d885778, 0xba89ffc5, 0x3d2b8fb6, 0x3f48b8aa },
 };
 
-/* XYZ D50 to P3-D65: macOS 27.2.1's location 1 for every layer */
+/* XYZ D50 to P3-D65: macOS 27.2.1's location 1 for every layer and matrix 5 */
 static const u32 dcp_icc_xyz_to_p3[9] = {
 	0x4019dadf, 0xbf7d6ac8, 0xbecb970c, 0xbf579d6b, 0x3fe6418f,
 	0x3c8343b0, 0x3d458373, 0xbdc7871a, 0x3fa312c4,
@@ -1938,23 +1938,65 @@ static void dcp_icc_matrix_req(struct dcp_set_block_dcp_req *req, u32 loc,
 }
 
 /*
- * The fixed blocks, sent once: each layer's tone-mapping stages reset, curves
- * 3, 7, 6 and 0xB to BYPASS and matrices 2 and 3 to the identity, as 27.2's
- * QuartzCore does for a layer whose surface has no display tone map
- * (set_tonemapping_state); macOS 27.2.1's readback holds them so.
+ * The fixed blocks, sent once. First the display stage's, as 27.2's
+ * QuartzCore sends them (update_blend_display_color_spaces, finish_update):
+ * the blend space to XYZ D50 at matrix 4 with its decode at curve 0xC, XYZ
+ * D50 to the display at matrix 5 with its encode at curve 0xF, and 0xF's
+ * companion 0x12, the DICOM OOTF, as BYPASS (update_dicom_ootf). Matrix 6
+ * stays the DCP's: macOS sends its all-zero one only with CAEnableHarmonyXYZ
+ * (off), else IOMobileFramebufferSetMatrix(9), the driver's CTM. Any of them
+ * sets the ICC manager's +0x17D, which turns on the DCP's host-managed
+ * display path and the PCC2D's EDR headroom (rda t603xdcp_272 sub_1B4A40,
+ * sub_2985F0). The blend and display spaces are P3, the panel's.
+ *
+ * Curve 0xF feeds the "Apple look", on unless macOS's preset turns it off
+ * (block 0x3E, which Linux never sends): ColorManager_v4 encodes with 0xF
+ * below SDR white, scaled by the swap's EDR factor, and with x^(1/2.2) above
+ * (0x118000, sub_1B74CC stage 5, sub_1B8E4C), then decodes with x^2.2
+ * (0x11AA18, stage 6, sub_1B9558). The panel's profile curve is sRGB's: its
+ * encode gives sRGB-encoded values shown with a 2.2 power, as the DCP's own
+ * table does without host blocks (sub_1E9970). A curve does not mark the
+ * ColorManager dirty, a matrix does (its listener's slot 0x28 is empty,
+ * sub_1B4C4C; sub_1E80FC), so 0xF goes before matrix 5.
+ *
+ * Then each layer's tone-mapping stages reset, curves 3, 7, 6 and 0xB to
+ * BYPASS and matrices 2 and 3 to the identity, as QuartzCore does for a
+ * layer whose surface has no display tone map (set_tonemapping_state).
+ * macOS 27.2.1's readback holds all of them so.
  */
-#define DCP_ICC_FIXED_TM	0
+#define DCP_ICC_FIXED_TM	5
 #define DCP_ICC_FIXED_BLOCKS	(DCP_ICC_FIXED_TM + 6 * DCP_MAX_PLANES)
+static_assert(DCP_ICC_FIXED_BLOCKS <= 32);
 
 static void dcp_icc_fixed_req(struct dcp_set_block_dcp_req *req, u32 d)
 {
 	static const u8 tm_curves[4] = { 3, 7, 6, 0xb };
 	u32 l = (d - DCP_ICC_FIXED_TM) / 6, k = (d - DCP_ICC_FIXED_TM) % 6;
 
-	if (k < 4)
-		dcp_icc_curve_req(req, tm_curves[k], l, DCP_ICC_BYPASS + 1);
-	else
-		dcp_icc_matrix_req(req, 2 + k - 4, l, dcp_icc_identity);
+	switch (d) {
+	case 0:
+		dcp_icc_curve_req(req, 0xc, 0, DCP_ICC_PARAM3 + 1);
+		break;
+	case 1:
+		dcp_icc_matrix_req(req, 4, 0, dcp_icc_to_xyz[2]);
+		break;
+	case 2:
+		dcp_icc_curve_req(req, 0xf, 0, DCP_ICC_PARAM4 + 1);
+		break;
+	case 3:
+		dcp_icc_matrix_req(req, 5, 0, dcp_icc_xyz_to_p3);
+		break;
+	case 4:
+		dcp_icc_curve_req(req, 0x12, 0, DCP_ICC_BYPASS + 1);
+		break;
+	default:
+		if (k < 4)
+			dcp_icc_curve_req(req, tm_curves[k], l,
+					  DCP_ICC_BYPASS + 1);
+		else
+			dcp_icc_matrix_req(req, 2 + k - 4, l, dcp_icc_identity);
+		break;
+	}
 }
 
 /*
