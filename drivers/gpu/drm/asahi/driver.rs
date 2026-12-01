@@ -76,6 +76,10 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// debugfs `asahi/g15_poll_slow_ms`: the poller's slow tick
     /// (`gpu::G15_POLL_SLOW_MS`), read and set at runtime.
     _poll_slow: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
+    /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
+    /// spell and the releases so far.
+    _idle_release: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
     _debugfs: debugfs::Dir,
     /// The GPU as a thermal cooling device, when it could register.
     _cooling: Option<crate::cooling::Cooling>,
@@ -506,6 +510,34 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let idle_release = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_idle_release_ms",
+                Ok::<_, Error>(gpu.clone()),
+                &|_: &Arc<dyn gpu::GpuManager>, f| {
+                    use core::sync::atomic::Ordering;
+                    let ms = gpu::G15_IDLE_RELEASE_MS.load(Ordering::Relaxed);
+                    let n = gpu::G15_IDLE_RELEASES.load(Ordering::Relaxed);
+                    writeln!(f, "{ms} {n}")
+                },
+                &|g: &Arc<dyn gpu::GpuManager>, r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let ms = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    g.g15_idle_release_set(ms)
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let cooling = match crate::cooling::Cooling::new(pdev.as_ref().as_raw(), gpu.clone()) {
             Ok(c) => Some(c),
             Err(e) => {
@@ -526,6 +558,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _perfctr: perfctr,
             _perfctr_rings: perfctr_rings,
             _poll_slow: poll_slow,
+            _idle_release: idle_release,
             _cooling: cooling,
             _debugfs: debugfs,
             _device: reg.device().into(),
