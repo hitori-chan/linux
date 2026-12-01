@@ -69,6 +69,9 @@ bool hdr_host_curve = true;
 module_param(hdr_host_curve, bool, 0644);
 MODULE_PARM_DESC(hdr_host_curve, "In HDR mode send each RGB layer of the internal panel its ST 2084 curve as an ICC block, as macOS does, instead of leaving the decode to the surface's transfer tag (default on; a layer that got a curve keeps the host's until the DCP restarts)");
 
+unsigned int tr_hdr_matrix = 1;
+module_param(tr_hdr_matrix, uint, 0644);
+MODULE_PARM_DESC(tr_hdr_matrix, "[tr] the location-0 matrix an HDR layer with the host's curve gets: 0 none (the DCP's own), 1 BT.2020 to XYZ D50 (default, as macOS), 2 P3 to XYZ D50 (BT.2020 shown as P3); from the next swap");
 
 unsigned int idle_cache_ms;
 module_param(idle_cache_ms, uint, 0644);

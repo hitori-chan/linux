@@ -337,6 +337,7 @@ extern unsigned int present_margin_us;
 extern unsigned int present_hold_margin_us;
 extern unsigned int hdr_sdr_white;
 extern bool hdr_host_curve;
+extern unsigned int tr_hdr_matrix;
 /* The panel's peak in nits: the ADT's LmaxProduct, DCP's max_system_brightness */
 #define DCP_EDR_PEAK 1600
 void dcp_idle_cache_arm(struct apple_dcp *dcp);
