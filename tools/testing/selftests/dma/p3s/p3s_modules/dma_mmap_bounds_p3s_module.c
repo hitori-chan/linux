@@ -195,7 +195,7 @@ static int bounds_setup(void)
 	if (IS_ERR(direct_device))
 		return PTR_ERR(direct_device);
 	direct_device->dev.dma_mask = &direct_device->dev.coherent_dma_mask;
-	direct_device->dev.dma_coherent = true;
+	dev_set_dma_coherent(&direct_device->dev);
 	error = dma_set_mask_and_coherent(&direct_device->dev, DMA_BIT_MASK(64));
 	if (error)
 		goto free_direct;

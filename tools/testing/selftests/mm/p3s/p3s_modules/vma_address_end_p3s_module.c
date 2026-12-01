@@ -40,7 +40,7 @@ static bool fixture_vma_address_end(void)
 	pvmw.vma = &vma;
 	pvmw.pgoff = vma.vm_pgoff;
 	pvmw.nr_pages = 1;
-	pvmw.address = vma_address(&vma, pvmw.pgoff, pvmw.nr_pages);
+	pvmw.address = vma_filebacked_address(&vma, pvmw.pgoff, pvmw.nr_pages);
 	end = vma_address_end(&pvmw);
 	expected = vma.vm_start + PAGE_SIZE - offset_in_page(file_offset);
 	return pvmw.address == vma.vm_start && end == expected;
