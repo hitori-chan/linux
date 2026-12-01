@@ -47,7 +47,7 @@ unlock:
 	spin_unlock_irqrestore(&ctx->lock, flags);
 }
 
-static int mmu_notifier_p3s_clear_young(struct mmu_notifier *notifier,
+static bool mmu_notifier_p3s_clear_young(struct mmu_notifier *notifier,
 					 struct mm_struct *mm,
 					 unsigned long start,
 					 unsigned long end)
@@ -56,7 +56,7 @@ static int mmu_notifier_p3s_clear_young(struct mmu_notifier *notifier,
 	return false;
 }
 
-static int
+static bool
 mmu_notifier_p3s_clear_flush_young(struct mmu_notifier *notifier,
 				    struct mm_struct *mm,
 				    unsigned long start,
