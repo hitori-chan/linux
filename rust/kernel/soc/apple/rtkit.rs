@@ -268,6 +268,13 @@ impl<T: Operations> RtKit<T> {
         to_result(unsafe { bindings::apple_rtkit_hold_awake(self.rtk) })
     }
 
+    /// Drops one RTKit keep-awake reference ([`RtKit::hold_awake`]'s), so the co-processor's power
+    /// thread may hibernate it at idle once none is left.
+    pub fn release_awake(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_release_awake(self.rtk) })
+    }
+
     /// Tells the co-processor the AP sleeps (AP power state 0x201, its state kept) or is awake
     /// again (0x20), and waits for the echo: management type 0xB only, the co-processor's own
     /// (IOP) power state untouched. While the AP state is not 0x20 no message reaches a non-system
