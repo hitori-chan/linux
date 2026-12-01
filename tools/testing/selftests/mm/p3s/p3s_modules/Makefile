@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0
 # Kernel-side fixtures for the mm P3S selftests, one misc device each.
 ifneq ($(KERNELRELEASE),)
-ccflags-y += -I$(srctree)/mm
+# the full tree for mm/internal.h when the kernel's build directory is its headers alone
+ccflags-y += -I$(if $(P3S_KERNEL_SOURCE),$(P3S_KERNEL_SOURCE),$(srctree))/mm
 
 # Fixtures must use the exports of the tested kernel; do not add exports only
 # for tests, and do not turn compiler failures into SKIPs.

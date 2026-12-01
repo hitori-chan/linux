@@ -114,7 +114,7 @@ $(addprefix $(OUTPUT)/,$(P3S_NATIVE_SH_PROGS)): $(OUTPUT)/%_native_p3s:
 		'exec sh "$$here/$*_p3s.sh" --native "$$@"' > $@
 	@chmod +x $@
 
-$(OUTPUT)/pagemap_ioctl: ../pagemap_ioctl.c ../thp_settings.c
+$(OUTPUT)/pagemap_ioctl: ../pagemap_ioctl.c ../hugepage_settings.c
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 # Shared headers used by userspace tests and their fixture modules.

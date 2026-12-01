@@ -37,7 +37,7 @@ static int dma_mmap_attrs_p3s_setup(void)
 	if (IS_ERR(test_pdev))
 		return PTR_ERR(test_pdev);
 	test_pdev->dev.dma_mask = &test_pdev->dev.coherent_dma_mask;
-	test_pdev->dev.dma_coherent = true;
+	dev_set_dma_coherent(&test_pdev->dev);
 	error = dma_set_mask_and_coherent(&test_pdev->dev, DMA_BIT_MASK(64));
 	if (error)
 		goto unregister_device;

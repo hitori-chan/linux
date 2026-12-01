@@ -17,7 +17,7 @@ static unsigned long mremap_get_area(struct file *file, unsigned long addr,
 {
 	if (pgoff != 1 && pgoff != HIGH_COOKIE_PGOFF)
 		return -EINVAL;
-	return mm_get_unmapped_area(current->mm, file, addr, len, pgoff, flags);
+	return mm_get_unmapped_area(file, addr, len, pgoff, flags);
 }
 
 static int mremap_pgoff_p3s_mmap(struct file *file,
