@@ -63,7 +63,7 @@ MODULE_PARM_DESC(unstable_edid, "Enable unstable EDID retrival support");
 
 unsigned int hdr_sdr_white = 203;
 module_param(hdr_sdr_white, uint, 0644);
-MODULE_PARM_DESC(hdr_sdr_white, "The PQ luminance the compositor gives SDR white, in nits: the internal panel shows it at its brightness, and HDR content up to the metadata's MaxCLL gets the headroom above it, up to 1600 nits (default 203, BT.2408's; 0: no headroom)");
+MODULE_PARM_DESC(hdr_sdr_white, "The PQ luminance the compositor gives SDR white, in nits: the internal panel shows it at its brightness B, and HDR content above it up to 16 B and its 1600 nits, as macOS does (default 203, BT.2408's; 0: no headroom)");
 
 unsigned int idle_cache_ms;
 module_param(idle_cache_ms, uint, 0644);
