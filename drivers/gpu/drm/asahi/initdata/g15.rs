@@ -706,6 +706,14 @@ impl<'a> InitDataBuilder::ver<'a> {
             raw.dom2_0x64 = 1.0;
             raw.dom2_0x68 = [0, 1, 1, 0];
             raw.dom2_0x90 = 100;
+            raw.arm2_0x7c = raw.arm_0x3c;
+            // The clock descriptor's low bound (+0x2204, f32) and floor
+            // (+0x2220) are `chip+0x11564`, base·100, in 27.2's Arm P&P
+            // and `setupConfig` (0xfffffe0008ba6768, 0xfffffe0008baa644,
+            // T), where 14.8.3's were the minimum duty cycle.
+            let base100 = 100 * pw.perf_base_pstate;
+            raw.clock_0x2200[4..8].copy_from_slice(&F32::from(base100).to_bits().to_le_bytes());
+            raw.clock_0x2200[0x20..0x24].copy_from_slice(&base100.to_le_bytes());
             raw.pwrup_0x9c = [1; 4];
             raw.perf_dz_0xb4c = dz;
             raw.perf_dz_0xba4 = dz;
@@ -729,8 +737,7 @@ impl<'a> InitDataBuilder::ver<'a> {
             raw.aonptd_found_r = a14.aonptd_found_r;
             raw.aonptd_id_f = a14.aonptd_id_f;
             raw.aonptd_found_f = a14.aonptd_found_f;
-            // Left zero: the clock descriptor (+0x2200, reordered, not
-            // placed), the per-domain record and pair (+0x54…+0xaf),
+            // Left zero: the per-domain record and pair (+0x54…+0xaf),
             // `chip+0x11734` (+0x9408), the Turbo and AvgPStateLimiter
             // controllers (enables 0, the kext's default) and 14.8.3's
             // UMA descriptor-table address (+0x830, not placed in 27.2).
