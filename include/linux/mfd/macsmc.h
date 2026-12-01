@@ -129,6 +129,7 @@ struct apple_smc {
 	bool s2r;
 	bool s2r_told;
 	bool s2r_asleep;
+	bool s2r_ap_told;
 	struct completion cmd_done;
 	u64 cmd_ret;
 
