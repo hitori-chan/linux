@@ -294,7 +294,8 @@ static long file_refs_ioctl(unsigned long arg)
 	file = fget(request.fd);
 	if (!file)
 		return -EBADF;
-	if (!shmem_file(file) || i_size_read(file_inode(file)) != PAGE_SIZE) {
+	if (!shmem_mapping(file->f_mapping) ||
+	    i_size_read(file_inode(file)) != PAGE_SIZE) {
 		ret = -EINVAL;
 		goto out_file;
 	}
