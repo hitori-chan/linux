@@ -7281,8 +7281,8 @@ module_platform_driver! {
             description: "The lab's logging: every message, SBIO transaction and the sensor's status (1)",
         },
         fido_bind: u32 {
-            default: 0,
-            description: "The authenticator's hmac-secret after a user verification from a key the SEP uses only with the match's credential: 1 a dku key on the bag, 2 an aku key on the session (0 off: not verified with a finger yet)",
+            default: 1,
+            description: "The authenticator's hmac-secret after a user verification from a key the SEP uses only with the match's credential: 1 a dku key on the bag (default), 2 an aku key on the session, 0 off; a credential keeps what it was made with",
         },
         token_lifetime: u32 {
             default: 172800,
