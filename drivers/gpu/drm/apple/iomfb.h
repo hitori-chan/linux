@@ -380,6 +380,24 @@ struct dcp_icc_curve {
 
 static_assert(sizeof(struct dcp_icc_curve) == IOMFB_ICC_CURVE_LEN_27_2);
 
+/*
+ * The matrix block: a layer's matrix at a location, indexed { 0, location,
+ * layer } (rda t603xdcp_272 0x1B54C4: location up to 7, layer up to 3,
+ * version 1; it marks the pipes as a curve does). Location 0 takes the
+ * layer's linear RGB to XYZ D50, the ICC PCS: 27.2's QuartzCore converts each
+ * layer's colour space to kCGColorSpaceGenericXYZ there (swap_set_layer,
+ * CAGetColorSpace(0x25)) and sends the matrix with every curve. The DCP
+ * applies pre, then m, then post (0x2E1800).
+ */
+struct dcp_icc_matrix {
+	__le32 version;		/* 1, or the block is refused */
+	__le32 pre[3];		/* IEEE 754 singles, added before m */
+	__le32 m[9];		/* by rows: out = m * in */
+	__le32 post[3];		/* added after m */
+} __packed;
+
+static_assert(sizeof(struct dcp_icc_matrix) == 0x40);
+
 struct dcp_swap_complete_intent_gated {
 	u32 swap_id;
 	u8 unkBool;

@@ -69,6 +69,7 @@ bool hdr_host_curve = true;
 module_param(hdr_host_curve, bool, 0644);
 MODULE_PARM_DESC(hdr_host_curve, "In HDR mode send each RGB layer of the internal panel its ST 2084 curve as an ICC block, as macOS does, instead of leaving the decode to the surface's transfer tag (default on; a layer that got a curve keeps the host's until the DCP restarts)");
 
+
 unsigned int idle_cache_ms;
 module_param(idle_cache_ms, uint, 0644);
 MODULE_PARM_DESC(idle_cache_ms, "Hand the internal panel's DCP an idle-cache (replay) buffer after this many ms without a swap (default 0: off)");
