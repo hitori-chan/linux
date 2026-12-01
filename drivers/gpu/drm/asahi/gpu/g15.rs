@@ -59,7 +59,7 @@ use uma::*;
 
 pub(crate) use self::{
     channel::{G15After, G15ClChannel, G15Dead, G15Prio},
-    completion::G15_POLL_SLOW_MS,
+    completion::{G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS},
     compute::{
         g15_ray_query, g15_rq_pool_blocks, G15ClJob, G15ClRq, G15RqStage, G15_RQ_MAX_THREAD_STACK,
     },
@@ -89,6 +89,9 @@ struct G15Poll {
     progress: (u32, Instant<Monotonic>),
     /// When the last host stop was asked for.
     host_stop: Option<Instant<Monotonic>>,
+    /// Since when nothing has been pending, while the idle release waits
+    /// out its spell (`G15_IDLE_RELEASE_MS`).
+    idle_since: Option<Instant<Monotonic>>,
 }
 
 /// The G15 part of the GPU manager: channels, jobs in flight and the
@@ -243,6 +246,10 @@ pub(crate) struct G15State {
     /// Set by a DRM scheduler timeout: the next progress check stops the
     /// firmware.
     stop_asked: AtomicBool,
+    /// Set while the idle release has dropped the keep-awake reference
+    /// `g15_start` takes: `g15_send` takes it again before its message.
+    /// Changed only under the RTKit lock.
+    awake_released: AtomicBool,
     /// The performance counters.
     #[pin]
     pub(super) perf: G15Perf,
@@ -313,6 +320,10 @@ impl G15State {
             crate::module_parameters::g15_poll_slow_ms.value(),
             Ordering::Relaxed,
         );
+        G15_IDLE_RELEASE_MS.store(
+            crate::module_parameters::g15_idle_release_ms.value(),
+            Ordering::Relaxed,
+        );
         try_pin_init!(Self {
             trace <- new_mutex!((KVec::<[u64; 7]>::new(), 0usize), "g15_trace"),
             rings <- new_mutex!([0; fw::g15::RINGS], "g15_rings"),
@@ -358,10 +369,12 @@ impl G15State {
                     stop_seen: None,
                     progress: (0, Instant::<Monotonic>::now()),
                     host_stop: None,
+                    idle_since: None,
                 },
                 "g15_poll"
             ),
             stop_asked: AtomicBool::new(false),
+            awake_released: AtomicBool::new(false),
             perf <- G15Perf::new(),
             perfctr,
             perfctr_mem: kernel::sync::SetOnce::new(),
@@ -841,8 +854,94 @@ impl GpuManager::ver {
         // order them for the firmware's core.
         crate::mem::sync();
         let mut guard = self.rtkit.lock();
+        let mut rtk = guard.as_mut().as_pin_mut().ok_or(EIO)?;
+        // The idle release dropped the reference: take it again first. A
+        // management message reaches a hibernated coprocessor, where a
+        // doorbell alone does not; the doorbell queues behind it in the
+        // inbox (I: #668 ran a vktri after each retake), and a ring the
+        // firmware leaves unconsumed is rung again by the poller.
+        let retook = self.g15.awake_released.load(Ordering::Relaxed);
+        if retook {
+            rtk.as_mut().hold_awake()?;
+            self.g15.awake_released.store(false, Ordering::Relaxed);
+        }
+        let r = rtk.send_message(ep, msg);
+        drop(guard);
+        if retook {
+            // A message that tracks no job (a cache flush, a channel's
+            // release, a counter command) kicks no poller: without this the
+            // reference stayed held until the next job. The pass starts the
+            // spell, and the release follows it.
+            self.g15_kick(false);
+        }
+        r
+    }
+
+    /// Sets the idle release's spell. A spell starts the poller, whose pass
+    /// finds nothing pending at an idle GPU and so starts counting; 0 takes
+    /// a dropped reference again at once, the coprocessor then awake as
+    /// from boot.
+    pub(super) fn g15_idle_release_set(&self, ms: u32) -> Result {
+        G15_IDLE_RELEASE_MS.store(ms, Ordering::Relaxed);
+        if ms != 0 {
+            self.g15_kick(false);
+            return Ok(());
+        }
+        self.g15.poll.lock().idle_since = None;
+        let mut guard = self.rtkit.lock();
         let rtk = guard.as_mut().as_pin_mut().ok_or(EIO)?;
-        rtk.send_message(ep, msg)
+        if self.g15.awake_released.load(Ordering::Relaxed) {
+            rtk.hold_awake()?;
+            self.g15.awake_released.store(false, Ordering::Relaxed);
+        }
+        Ok(())
+    }
+
+    /// The idle release, at a poller pass that found nothing pending: once
+    /// nothing has been pending for `G15_IDLE_RELEASE_MS`, drops the
+    /// keep-awake reference. Returns the jiffies to the pass that ends the
+    /// spell, or `None` when the poller may stop.
+    pub(super) fn g15_idle_release(&self) -> Option<kernel::time::Jiffies> {
+        let ms = G15_IDLE_RELEASE_MS.load(Ordering::Relaxed);
+        if ms == 0
+            || self.g15.awake_released.load(Ordering::Relaxed)
+            || self.is_crashed()
+            || self.g15_fw_stopped()
+        {
+            self.g15.poll.lock().idle_since = None;
+            return None;
+        }
+        let since = *self
+            .g15
+            .poll
+            .lock()
+            .idle_since
+            .get_or_insert_with(Instant::<Monotonic>::now);
+        let left = i64::from(ms) - since.elapsed().as_millis();
+        if left > 0 {
+            return Some(kernel::time::msecs_to_jiffies(left as u32).max(1));
+        }
+        self.g15.poll.lock().idle_since = None;
+        // A submission that came since this pass's check rang under the
+        // lock taken here, before the release or after it (then taking the
+        // reference again first). One whose job is still running gets the
+        // release too: the firmware's own reference holds the coprocessor
+        // until the GPU's idle power-down.
+        let mut guard = self.rtkit.lock();
+        let Some(rtk) = guard.as_mut().as_pin_mut() else {
+            return None;
+        };
+        if self.g15.awake_released.load(Ordering::Relaxed) {
+            return None;
+        }
+        match rtk.release_awake() {
+            Ok(()) => {
+                self.g15.awake_released.store(true, Ordering::Relaxed);
+                G15_IDLE_RELEASES.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(e) => dev_warn!(self.dev.as_ref(), "G15: keep-awake not dropped: {e:?}\n"),
+        }
+        None
     }
 
     /// Rings class `class`'s doorbell on row `row` for entries already
