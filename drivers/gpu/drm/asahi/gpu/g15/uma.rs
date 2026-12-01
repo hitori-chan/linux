@@ -610,12 +610,23 @@ impl GpuManager::ver {
     }
 
     /// Frees the pools whose queues have gone (`g15_uma_put`), from the
-    /// poller, as a gone queue may be the last; returns whether any still
-    /// waits, which keeps the poller running.
-    pub(super) fn g15_uma_reap(&self) -> bool {
+    /// poller, as a gone queue may be the last; returns the jiffies to the
+    /// pass that may free the next, `None` with none left. A pool past its
+    /// hold waits for its jobs' frees, which no kick follows: it is looked
+    /// at again each `G15_DEAD_MS`, so a job never freed (a restart's
+    /// orphans, leaked) costs the poller no more than that.
+    pub(super) fn g15_uma_reap(&self) -> Option<kernel::time::Jiffies> {
         let mut pools = self.g15.uma_pools.lock();
         Self::g15_uma_sweep(&mut pools);
-        pools.iter().any(|e| e.gone.is_some())
+        let left = pools
+            .iter()
+            .filter_map(|e| e.gone)
+            .map(|t| match G15_DEAD_MS - t.elapsed().as_millis() {
+                ms if ms > 0 => ms,
+                _ => G15_DEAD_MS,
+            })
+            .min()?;
+        Some(kernel::time::msecs_to_jiffies(left as u32).max(1))
     }
 
     fn g15_uma_sweep(pools: &mut KVec<G15UmaEntry>) {

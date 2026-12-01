@@ -95,7 +95,8 @@ const DEBUG_CLASS: DebugFlags = DebugFlags::Gpu;
 mod g15;
 pub(crate) use g15::{
     G15ClChannel, G15ClJob, G15Hold, G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15Rt, G15SlcRange,
-    G15Uma, G15_PROGRESS_MS, G15_SLC_RANGES, G15_UMA_POOLS,
+    G15Uma, G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS, G15_PROGRESS_MS,
+    G15_SLC_RANGES, G15_UMA_POOLS,
 };
 use g15::{
     G15UmaMem, G15_FW_NC_RECYCLE_CAP, G15_FW_NC_RECYCLE_KEEP, G15_FW_WORDS, G15_FW_WORD_STRIDE,
@@ -410,6 +411,10 @@ pub(crate) trait GpuManager: Send + Sync {
     fn g15_poll(&self) -> Option<kernel::time::Jiffies>;
     /// Sets the G15 completion poller's kick, which submissions run.
     fn g15_set_kick(&self, kick: G15Kick);
+    /// Sets the G15 idle release's spell in ms (debugfs
+    /// `asahi/g15_idle_release_ms`); 0 takes a dropped keep-awake
+    /// reference again at once.
+    fn g15_idle_release_set(&self, ms: u32) -> Result;
     /// Sets the firmware's target for the GPU's power, in mW.
     fn ppm_target(&self, mw: u32);
     /// The GPU's energy since its firmware started, by the firmware's measure, in nJ.
@@ -2036,6 +2041,10 @@ impl GpuManager for GpuManager::ver {
 
     fn g15_set_kick(&self, kick: G15Kick) {
         *self.g15.kick.lock() = Some(kick);
+    }
+
+    fn g15_idle_release_set(&self, ms: u32) -> Result {
+        self.g15_idle_release_set(ms)
     }
 
     fn ppm_target(&self, mw: u32) {
