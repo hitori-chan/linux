@@ -70,6 +70,10 @@ static_assert(offsetof(struct dcp_swap_v27_2_0, brightness) == 0x35e);
 static_assert(offsetof(struct dcp_swap_v27_2_0, bl_limit) == 0x376);
 static_assert(offsetof(struct dcp_swap_v27_2_0, edr_factor) == 0x37e);
 static_assert(offsetof(struct dcp_swap_v27_2_0, edr_headroom) == 0x3e6);
+static_assert(offsetof(struct dcp_swap_v27_2_0, lux_update) == 0x412);
+static_assert(offsetof(struct dcp_swap_v27_2_0, ce_strength) == 0x41e);
+static_assert(offsetof(struct dcp_swap_v27_2_0, gcp_update) == 0x422);
+static_assert(offsetof(struct dcp_swap_v27_2_0, gcp_strength) == 0x42a);
 
 /* A457 after the record moves by 0x1d8 (rda t603xdcp_272 sub_1D4FC8) */
 static_assert(offsetof(struct dcp_swap_submit_req_v27_2_0, surf) == 0x6e0);
