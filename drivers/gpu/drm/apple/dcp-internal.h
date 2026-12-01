@@ -96,6 +96,8 @@ struct dcp_brightness {
 	bool update;
 	/* the headroom H last sent, 16.16 (its EDR factor is 1 / H); 0: SDR */
 	u32 edr;
+	/* the headroom in use last sent, 16.16; 0: none sent */
+	u32 edr_used;
 	/* panel_power_savings: 0, or 1 to 4 for macOS's dim under the user's value */
 	u8 power_savings;
 };
@@ -258,6 +260,9 @@ struct apple_dcp {
 		bool failed;
 		/* the DCP refused a matrix: no other matrix is sent */
 		bool mat_failed;
+		/* [tr] the display blocks sent (bits), one refused */
+		u8 disp_sent;
+		bool disp_failed;
 		struct dcp_set_block_dcp_req *req;
 	} icc;
 
@@ -338,6 +343,8 @@ extern unsigned int present_hold_margin_us;
 extern unsigned int hdr_sdr_white;
 extern bool hdr_host_curve;
 extern unsigned int tr_hdr_matrix;
+extern bool tr_hdr_used;
+extern bool tr_hdr_display;
 /* The panel's peak in nits: the ADT's LmaxProduct, DCP's max_system_brightness */
 #define DCP_EDR_PEAK 1600
 void dcp_idle_cache_arm(struct apple_dcp *dcp);

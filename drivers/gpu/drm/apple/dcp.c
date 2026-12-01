@@ -73,6 +73,14 @@ unsigned int tr_hdr_matrix = 1;
 module_param(tr_hdr_matrix, uint, 0644);
 MODULE_PARM_DESC(tr_hdr_matrix, "[tr] the location-0 matrix an HDR layer with the host's curve gets: 0 none (the DCP's own), 1 BT.2020 to XYZ D50 (default, as macOS), 2 P3 to XYZ D50 (BT.2020 shown as P3); from the next swap");
 
+bool tr_hdr_used;
+module_param(tr_hdr_used, bool, 0644);
+MODULE_PARM_DESC(tr_hdr_used, "[tr] send the swap's headroom in use (A457 +0x3E6): H with HDR content, 1.0 without, as macOS (off by default: 1.0); from the next swap");
+
+bool tr_hdr_display;
+module_param(tr_hdr_display, bool, 0644);
+MODULE_PARM_DESC(tr_hdr_display, "[tr] send the display stage's ICC blocks once, as macOS (P3 blend and display spaces): the DCP keeps them until it restarts (default off)");
+
 unsigned int idle_cache_ms;
 module_param(idle_cache_ms, uint, 0644);
 MODULE_PARM_DESC(idle_cache_ms, "Hand the internal panel's DCP an idle-cache (replay) buffer after this many ms without a swap (default 0: off)");
