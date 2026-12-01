@@ -1155,11 +1155,6 @@ impl AOP for AopData {
         }
         false
     }
-    fn set_ap_asleep(&self, asleep: bool) -> Result {
-        let mut guard = self.rtkit.lock();
-        let rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
-        rtk.set_ap_asleep(asleep)
-    }
     fn remove(&self) {
         if let Err(e) = self.stop() {
             dev_err!(self.dev, "Failed to stop AOP {:?}", e);
@@ -1186,7 +1181,8 @@ impl AOP for AopData {
         // As macOS's RTBuddy for the AOP, which it does not power-manage: the AP's state only
         // (0x201), the AOP's own untouched. Recorded before the echo: one that comes late still
         // moves RTKit's AP state, which then refuses every endpoint message until resume's 0x20.
-        // Sent under `rtkit`, its echo waited for without it (ap_asleep_wait).
+        // Sent under `rtkit`, its echo waited for without it (ap_asleep_wait). Once a sleep, suspend
+        // to RAM's too: the firmware panics on the state it already holds ("Invalid AP power", #801).
         let sent = {
             let mut guard = self.rtkit.lock();
             let Some(rtk) = guard.as_mut().as_pin_mut() else {
@@ -1303,38 +1299,6 @@ impl platform::Driver for AopDriver {
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
     const HAS_SUSPEND: bool = true;
     const HAS_RESUME: bool = true;
-
-    /*
-     * Suspend to RAM, experimental (SLEEP.md, apple_s2ram flag 1024): macOS tells the AOP the AP
-     * sleeps (SetAPPower 0x201) and is back (0x20); the AOP keeps running.
-     */
-    const HAS_SLEEP_LATE: bool = true;
-
-    fn suspend_late<'bound>(
-        dev: &'bound platform::Device<Core<'_>>,
-        this: Pin<&Self::Data<'bound>>,
-    ) -> Result {
-        // SAFETY: a plain read of the kernel's flags.
-        if unsafe { bindings::apple_s2ram_mem_flags() } & 1024 == 0 {
-            return Ok(());
-        }
-        let r = this.0.set_ap_asleep(true);
-        dev_info!(dev.as_ref(), "s2r: AP power 0x201: {:?}\n", r);
-        r
-    }
-
-    fn resume_early<'bound>(
-        dev: &'bound platform::Device<Core<'_>>,
-        this: Pin<&Self::Data<'bound>>,
-    ) -> Result {
-        // SAFETY: a plain read of the kernel's flags.
-        if unsafe { bindings::apple_s2ram_mem_flags() } & 1024 == 0 {
-            return Ok(());
-        }
-        let r = this.0.set_ap_asleep(false);
-        dev_info!(dev.as_ref(), "s2r: AP power 0x20: {:?}\n", r);
-        Ok(())
-    }
 
     fn probe<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
