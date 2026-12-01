@@ -768,7 +768,12 @@ pub(crate) struct HwDataAV27_2 {
     pub(crate) dom2_0x5c: [u32; 2],
     pub(crate) dom2_0x64: f32,
     pub(crate) dom2_0x68: [u32; 4],
-    pad_0x78: Pad<0x18>,
+    pad_0x78: Pad<4>,
+    /// +0x7c…+0x8b the second domain's override, +0x3c…+0x4b again (Arm
+    /// P&P `0xfffffe0008ba6768`, T; no reader in the firmware's perf code
+    /// found)
+    pub(crate) arm2_0x7c: [u32; 4],
+    pad_0x8c: Pad<4>,
     pub(crate) dom2_0x90: u32,
     pad_0x94: Pad<8>,
     /// +0x9c…+0xab the power-up perf states, `chip+0x10ea4` and
@@ -1365,6 +1370,7 @@ const _: () = assert!(
 
 at!(HwDataAV27_2, head, 0x00);
 at!(HwDataAV27_2, arm_0x3c, 0x3c);
+at!(HwDataAV27_2, arm2_0x7c, 0x7c);
 at!(HwDataAV27_2, const_0x50, 0x50);
 at!(HwDataAV27_2, dom2_0x5c, 0x5c);
 at!(HwDataAV27_2, dom2_0x64, 0x64);
