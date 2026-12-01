@@ -136,11 +136,29 @@ struct DCP_FW_NAME(dcp_swap) {
 	 * A457 +0x3E6, a double: the headroom in use, H with EDR content
 	 * and 1.0 without (QuartzCore's swap_display_headroom_used); the
 	 * DCP turns the PCC2D's 0x14C008 on when it is not 1.0 (sub_2985F0).
-	 * Not sent, as on 14.x.
 	 */
 	u64 edr_headroom;
+	u8 unk_3ee[0x24];
+	/*
+	 * A457 +0x412/+0x416 the ambient lux (float), +0x41A/+0x41E the
+	 * contrast enhancer's strength (float), +0x422/+0x42A the gamma
+	 * contrast preservation's (double): IOMobileFramebuffer 27.2's
+	 * kern_SwapSetAmbientLux, kern_SwapSetCEStrength and
+	 * kern_SwapSetGCPStrength at the user struct's A457 + 0x18; the DCP
+	 * hands GCP's to runtime property 0xB2, GCPStrength (a nonzero one
+	 * turns its GCPHandler on, rda t603xdcp_272 sub_1B272C)
+	 */
+	u8 lux_update;
+	u8 unk_413[3];
+	__le32 lux;
+	u8 ce_update;
+	u8 unk_41b[3];
+	__le32 ce_strength;
+	u8 gcp_update;
+	u8 unk_423[7];
+	u64 gcp_strength;
 	/* 0x533 on is new; all zero, as the driver sets none of them */
-	u8 unk_3ee[0x2f2];
+	u8 unk_432[0x2ae];
 #endif
 #if DCP_FW_VER >= DCP_FW_VERSION(13, 2, 0) && DCP_FW_VER < DCP_FW_VERSION(27, 2, 0)
 	u8 unk_320[0x13f];

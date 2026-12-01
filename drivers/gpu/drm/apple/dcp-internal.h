@@ -96,6 +96,12 @@ struct dcp_brightness {
 	bool update;
 	/* the headroom H last sent, 16.16 (its EDR factor is 1 / H); 0: SDR */
 	u32 edr;
+	/* the headroom in use last sent, 16.16; 0: none sent */
+	u32 edr_used;
+	/* the GCP strength last sent, a float's bits; 0: none */
+	u32 gcp;
+	/* the contrast enhancer's strength sent */
+	bool ce;
 	/* panel_power_savings: 0, or 1 to 4 for macOS's dim under the user's value */
 	u8 power_savings;
 };
