@@ -63,6 +63,10 @@ unsigned int hdr_sdr_white = 203;
 module_param(hdr_sdr_white, uint, 0644);
 MODULE_PARM_DESC(hdr_sdr_white, "The PQ luminance the compositor gives SDR white, in nits: the internal panel shows it at its brightness B, and HDR content above it up to 16 B and its 1600 nits, as macOS does (default 203, BT.2408's; 0: no headroom)");
 
+bool yuv_bt1886 = true;
+module_param(yuv_bt1886, bool, 0644);
+MODULE_PARM_DESC(yuv_bt1886, "Decode the internal panel's SDR YUV layers with BT.1886's 2.4 power, as Hyprland renders bt1886-tagged video and macOS shows Rec. 709 on this panel; off: sRGB's curve (default on)");
+
 bool panel_srgb;
 module_param(panel_srgb, bool, 0644);
 MODULE_PARM_DESC(panel_srgb, "Show RGB surfaces on the internal panel as sRGB, which DCP converts to the panel's gamut (default: the panel's native gamut)");

@@ -243,6 +243,24 @@ struct apple_dcp {
 	/* the internal panel's PRC calibration, sent at power-on (adcl.c) */
 	struct dcp_prc *prc;
 
+	/* The ICC blocks, which the DCP keeps until it restarts */
+	struct {
+		/*
+		 * a layer's block key (iomfb_template.c) by row and layer: its
+		 * curves at locations 0 and 1, then its matrices; 0: none sent
+		 */
+		u32 sent[4][DCP_MAX_PLANES];
+		u32 want[4][DCP_MAX_PLANES];
+		/* the DCP refused a curve: no other block is sent */
+		bool failed;
+		/* the DCP refused a matrix: no other matrix is sent */
+		bool mat_failed;
+		/* the fixed blocks sent, by bit; one refused: no other */
+		u32 fixed_sent;
+		bool fixed_failed;
+		struct dcp_set_block_dcp_req *req;
+	} icc;
+
 	/* Workqueue for updating the initial brightness */
 	struct work_struct bl_register_wq;
 	struct mutex bl_register_mutex;
@@ -298,6 +316,7 @@ bool dcp_has_panel(struct apple_dcp *dcp);
 int dcp_keep_awake(struct apple_dcp *dcp, bool hold);
 
 extern bool panel_srgb;
+extern bool yuv_bt1886;
 extern unsigned int hdr_sdr_white;
 
 struct dcp_set_block_dcp_req;

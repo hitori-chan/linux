@@ -307,6 +307,80 @@ struct dcp_set_block_dcp_req {
 
 static_assert(sizeof(struct dcp_set_block_dcp_req) == 0x106c);
 
+/*
+ * The DCP's ICC manager takes a layer's own curves as a block indexed
+ * { 0, location, channel mask, layer }: macOS sends them for every layer.
+ * Location 0 is the decode to linear light and 1 the encode for the blend
+ * (27.0.1 QuartzCore's Src2XYZ and XYZ2Blend), sampled into the layer's
+ * degamma and regamma tables (rda t603xdcp_1483 0x12F178).
+ *
+ * The block's type and length are the firmware's: 14.8.3 registers the
+ * curve as 0x33 with 0x248 bytes and the matrix as 0x32 (t603xdcp_1483
+ * 0x12D034); 27.2 has them one up, the curve 0x34 with 0x290 bytes and the
+ * matrix 0x33 (t603xdcp_273 0x2C0AB0, 0x2C0B74; handlers 0x1B53A0 and
+ * 0x1B63FC), as 27.2's IOMobileFramebuffer sends them
+ * (IOMobileFramebufferSwapSetICCCurve, SwapSetICCMatrix). The wrong type or
+ * length answers 0x80000001, which the call returns as 4 (0x1BC804).
+ */
+#define IOMFB_BLOCK_ICC_CURVE_27_2	0x34
+#define IOMFB_BLOCK_ICC_MATRIX_27_2	0x33
+#define IOMFB_ICC_CURVE_LEN_27_2	0x290
+#define IOMFB_ICC_SRC2XYZ	0
+#define IOMFB_ICC_XYZ2BLEND	1
+
+/*
+ * The curve types the DCP evaluates from the block alone (0x12EB08). A table
+ * type (8, 9, 12) sent without its samples is read through a null pointer
+ * (0x12EDBC).
+ */
+enum dcp_icc_curve_type {
+	DCP_ICC_BYPASS = 0,	/* none: the stage is bypassed */
+	DCP_ICC_POWER = 1,	/* x^g */
+	DCP_ICC_PARAM3 = 4,	/* (ax + b)^g from d up, cx below */
+	DCP_ICC_PARAM4 = 5,	/* (ax + b)^g + e from d up, cx + f below */
+	DCP_ICC_PQ_OETF = 6,
+	DCP_ICC_PQ_EOTF = 7,	/* ST 2084's, 1.0 at 10000 nits */
+};
+
+/*
+ * A curve block's data; the parameters are IEEE 754 singles. 27.2 reads the
+ * same first 0x3c bytes (0x1B6A64) and adds fields to 0x290, which only its
+ * new curve types use (0xe to 0x11, IOMobileFramebufferSwapSetICCCurve).
+ */
+struct dcp_icc_curve {
+	__le32 version;		/* 1, or the block is refused */
+	__le32 unk_4;
+	__le32 type;
+	__le32 g, a, b, c, d, e, f;
+	/* a table's samples: the DCP maps them from the address (0x130AB8) */
+	__le32 x_max;
+	__le32 count;
+	__le64 samples;
+	__le32 samples_len;
+	u8 unk_3c[0x254];
+} __packed;
+
+static_assert(sizeof(struct dcp_icc_curve) == IOMFB_ICC_CURVE_LEN_27_2);
+
+/*
+ * The matrix block: a layer's matrix at a location, indexed { 0, location,
+ * layer } (rda t603xdcp_273 0x1B63FC: location up to 7, layer up to 3,
+ * version 1; it marks the pipes as a curve does). Location 0 takes the
+ * layer's linear RGB to XYZ D50, the ICC PCS, and location 1 XYZ D50 to the
+ * blend space: 27.2's QuartzCore converts each layer's colour space to
+ * kCGColorSpaceGenericXYZ (swap_set_layer, CAGetColorSpace(0x25)) and sends
+ * the matrix with every curve. The DCP applies pre, then m, then post
+ * (0x2E3BAC).
+ */
+struct dcp_icc_matrix {
+	__le32 version;		/* 1, or the block is refused */
+	__le32 pre[3];		/* IEEE 754 singles, added before m */
+	__le32 m[9];		/* by rows: out = m * in */
+	__le32 post[3];		/* added after m */
+} __packed;
+
+static_assert(sizeof(struct dcp_icc_matrix) == 0x40);
+
 struct dcp_swap_complete_intent_gated {
 	u32 swap_id;
 	u8 unkBool;
