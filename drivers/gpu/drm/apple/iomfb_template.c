@@ -13,6 +13,7 @@
 #include <linux/hdmi.h>
 #include <linux/iommu.h>
 #include <linux/kref.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/of_device.h>
 #include <linux/pm_runtime.h>
@@ -1690,23 +1691,117 @@ static bool dcp_bt2020_sdr(struct apple_dcp *dcp)
  * the brightness at the peak, B times H, as macOS sends them in one swap
  * (27.0.1 QuartzCore swap_display_edr_factor, swap_brightness), and puts the
  * SDR level at the brightness times the factor (rda t603xdcp_1483 0x1D08B0).
- * H follows MaxCLL, DRM's one sign of HDR content, over hdr_sdr_white, up to
- * the panel's peak; SDR content stays at B whatever H is.
+ * H is CoreBrightness 27.2's: 1 until content asks for headroom, then the
+ * panel's peak over B, between 1 and the potential headroom (CBEDR
+ * availableHeadroom, cappedHeadroomFromUncapped, sanityCheck; the request is
+ * the potential headroom, as for macOS 27.2.1's HDR10 pattern). Content asks
+ * by a MaxCLL above hdr_sdr_white, DRM's one sign of it (the fork's Hyprland
+ * sends the largest light level shown). CoreBrightness's ramp, secondsPerStop
+ * per stop, is not taken. SDR content stays at B whatever H is.
  */
 static u32 dcp_edr_headroom(struct apple_dcp *dcp, u32 b)
 {
 	const struct hdr_output_metadata *md =
 		dcp->connector->base.state->hdr_output_metadata->data;
-	u32 maxcll = md->hdmi_metadata_type1.max_cll;
-	u64 cap;
 
-	if (!hdr_sdr_white || !maxcll || b < 0x10000)
+	if (!hdr_sdr_white || md->hdmi_metadata_type1.max_cll <= hdr_sdr_white ||
+	    b < 0x10000)
 		return 0x10000;
+	return clamp_t(u64, div_u64((u64)DCP_EDR_PEAK << 32, b), 0x10000,
+		       DCP_EDR_MAX);
+}
 
-	cap = clamp_t(u64, div_u64((u64)DCP_EDR_PEAK << 32, b), 0x10000,
-		      DCP_EDR_MAX);
-	return clamp_t(u64, div_u64((u64)maxcll << 16, hdr_sdr_white), 0x10000,
-		       cap);
+/* an IEEE 754 single's bits as a double's, subnormals as zero */
+static u64 dcp_float_to_double(u32 f)
+{
+	u64 sign = (u64)(f >> 31) << 63;
+	u32 e = (f >> 23) & 0xff;
+	u64 m = f & GENMASK(22, 0);
+
+	if (!e)
+		return sign;
+	if (e == 0xff)
+		return sign | GENMASK_ULL(62, 52) | m << 29;
+	return sign | (u64)(e - 127 + 1023) << 52 | m << 29;
+}
+
+/* log2(x), x > 0, in Q32: its top bit, then the fraction by squaring */
+static s64 dcp_log2_q32(u64 x)
+{
+	int n = fls64(x) - 1, i;
+	u64 m = n > 31 ? x >> (n - 31) : x << (31 - n);
+	s64 r = (s64)n << 32;
+
+	for (i = 1; i <= 32; i++) {
+		m = (m * m) >> 31;
+		if (m >> 32) {
+			m >>= 1;
+			r += 1LL << (32 - i);
+		}
+	}
+	return r;
+}
+
+/* 2^y for y in Q32 within [-32, 32), in Q32: 2^frac as e^(frac ln 2) in Q62 */
+static u64 dcp_exp2_q32(s64 y)
+{
+	const u64 ln2 = 0x2c5c85fdf473de6bULL;
+	int k = (int)(y >> 32), i;
+	u64 t = mul_u64_u64_shr((u64)(u32)y << 30, ln2, 62);
+	u64 term = 1ULL << 62, sum = term;
+
+	for (i = 1; i < 16 && term; i++) {
+		term = div_u64(mul_u64_u64_shr(term, t, 62), i);
+		sum += term;
+	}
+	sum >>= 30;
+	return k >= 0 ? sum << k : sum >> -k;
+}
+
+/* a positive Q32 value as a float's bits, rounded to nearest */
+static u32 dcp_q32_to_float(u64 s)
+{
+	int n = fls64(s) - 1, e = n - 32 + 127;
+	u64 m = s << (63 - n);
+	u64 r = (m >> 40) + ((m >> 39) & 1);
+
+	if (r >> 24) {
+		r >>= 1;
+		e++;
+	}
+	return (u32)e << 23 | ((u32)r & GENMASK(22, 0));
+}
+
+/*
+ * CoreBrightness 27.2's gamma contrast preservation strength
+ * (-[CBGammaContrastPreservationPolicy strengthForNits:andLux:], rda
+ * CoreBrightness_272 0x1BE2D4324) with its built-in parameters
+ * (-[CBGammaContrastPreservationParams initWithProvider:], 0x1BE289228: Kb
+ * 1.1504, ASb 1.25, Kl 0.98, reference white 203 nits, nits within [0.1,
+ * 10000], ambient within [0.5, 150000] lux, gamma within [0.25, 1.75],
+ * factors 1 and 0.6) and no light, as macOS 27.2.1's log had it (lux 0):
+ * v = (B / 203)^(log2 Kb log2 ASb) (0.5 / pi / 5)^(log2 Kl), the strength
+ * 1 - f (1 - v), f 1 for v up to 1, else 0.6. B, the SDR brightness in 16.16
+ * nits; the strength as a float's bits, as macOS's powf gives within an ulp
+ * (13.664 nits: 0.927633; macOS's 0.927632 at 13.66 printed).
+ */
+static u32 dcp_gcp_strength(u32 b)
+{
+	const u64 one = 1ULL << 32;
+	s64 x, y;
+	u64 v, s;
+
+	b = clamp_t(u32, b, 6554, 10000U << 16);
+	/* log2(B / 203): log2(203) is 0x7AA537465 in Q32 */
+	x = dcp_log2_q32(b) - (16LL << 32) - 0x7aa537465LL;
+	/* log2 Kb log2 ASb 0.065073 and log2 Kl log2(0.5 / pi / 5) 0.144957 */
+	y = (s64)mul_s64_u64_shr(x, 0x10a8a21f, 32) + 0x251be6ef;
+	v = dcp_exp2_q32(y);
+	if (v <= one)
+		s = v;
+	else
+		s = one + mul_u64_u64_shr(v - one, 0x99999a00, 32);
+	return dcp_q32_to_float(clamp_t(u64, s, one / 4, one * 7 / 4));
 }
 
 /* The backlight table's brightness, a double's bits, and as 16.16 nits */
@@ -2326,11 +2421,16 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 
 #if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
 		/*
-		 * A PQ layer's own EDR factor, hdr_sdr_white / 100: DCP scales
-		 * it by the swap's factor over this one and takes PQ 100 nits
-		 * at the SDR level, so the compositor's SDR white lands at the
-		 * brightness and its highlights up to H times it. Other layers
-		 * keep 0 / 0, a factor of 1, so SDR white is at the brightness.
+		 * A PQ layer's EDR pair r = num / den, hdr_sdr_white / 100.
+		 * The DCP takes PQ in units of 100 nits (x100 after the EOTF
+		 * for transfer 0x10, rda t603xdcp_272 sub_1F7134) and scales
+		 * the layer by the swap's F = 1 / H over r in its matrix
+		 * (sub_1CB954, sub_1F26A0): PQ P nits shows at P B / (100 r),
+		 * up to B H. So the compositor's SDR white lands at the
+		 * brightness B and its highlights up to H times it. Other
+		 * layers keep 0 / 0, r 1, so SDR white is at B. QuartzCore
+		 * writes r as an IOSurface attachment, the factor in Q20 over
+		 * 2^20 (CA::Render::iosurface_set_edr_factor).
 		 */
 		if (h && hdr_sdr_white && hdr &&
 		    !new_state->fb->format->is_yuv) {
@@ -2396,6 +2496,43 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			dcp_q16_to_double(h ? div_u64(1ULL << 32, h) : 0x10000);
 		dcp->brightness.edr = h;
 		dcp->brightness.update = true;
+	}
+	/*
+	 * The headroom in use, H with HDR content and 1.0 without, as 27.2's
+	 * QuartzCore sends it (swap_display_headroom_used); the DCP turns its
+	 * PCC2D's 0x14C008 on when it is not 1.0 (rda t603xdcp_272 sub_2985F0).
+	 */
+	if (dcp_has_panel(dcp)) {
+		u32 used = h ? h : 0x10000;
+
+		if (used != dcp->brightness.edr_used) {
+			req->swap.edr_headroom_update = 1;
+			req->swap.edr_headroom = dcp_q16_to_double(used);
+			dcp->brightness.edr_used = used;
+		}
+	}
+	/*
+	 * The gamma contrast preservation (GCP) strength by CoreBrightness's
+	 * formula at the SDR brightness, and the contrast enhancer's -1, on
+	 * change, as QuartzCore 27.2's swap_brightness sends them
+	 * (iomfb_swap_set_contrast_preservation_f,
+	 * IOMobileFrameBufferSwapSetContrastEnhancerStrength): 0.927632 and -1
+	 * in macOS 27.2.1's log at 13.66 nits and no light.
+	 */
+	if (dcp_has_panel(dcp) && dcp->brightness.dac) {
+		u32 gcp = dcp_gcp_strength(dcp_double_to_q16(
+			dcp_brightness_bits(dcp)));
+
+		if (gcp != dcp->brightness.gcp) {
+			req->swap.gcp_update = 1;
+			req->swap.gcp_strength = dcp_float_to_double(gcp);
+			dcp->brightness.gcp = gcp;
+		}
+	}
+	if (dcp_has_panel(dcp) && !dcp->brightness.ce) {
+		req->swap.ce_update = 1;
+		req->swap.ce_strength = cpu_to_le32(0xbf800000);
+		dcp->brightness.ce = true;
 	}
 #endif
 
