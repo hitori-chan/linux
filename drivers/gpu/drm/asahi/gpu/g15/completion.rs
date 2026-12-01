@@ -24,6 +24,22 @@ use super::*;
 /// while the interrupt completes most jobs.
 pub(crate) static G15_POLL_SLOW_MS: AtomicU32 = AtomicU32::new(0);
 
+/// The idle release's spell in ms, 0 for none (`asahi.g15_idle_release_ms`,
+/// at probe; debugfs `asahi/g15_idle_release_ms` at runtime). With one, the
+/// poller's last pass of a busy period waits out this long with nothing
+/// pending and then drops the keep-awake reference `g15_start` takes, so
+/// the firmware's coprocessor hibernates at the GPU's next idle, as
+/// macOS's does (its RTBuddy sends no keep-awake, rda `RTBuddy_272`
+/// `readyPowerNap` `0xfffffe000b79fdb8`, called only from
+/// `_handleEPRollCall`). The next message takes it again first
+/// (`g15_send`). The spell keeps the reference through a light load's
+/// gaps between frames, where a hibernate and wake each frame costs more
+/// than it saves (spec/agx-g15c/power.md, "the IOP's idle hibernate").
+pub(crate) static G15_IDLE_RELEASE_MS: AtomicU32 = AtomicU32::new(0);
+
+/// The idle releases since boot, for debugfs `asahi/g15_idle_release_ms`.
+pub(crate) static G15_IDLE_RELEASES: AtomicU64 = AtomicU64::new(0);
+
 /// How long after a pass's firmware stamp its TA's host stamp word may stay
 /// behind before the pass's buffers go anyway.
 const G15_TA_HOST_MS: i64 = 1000;
@@ -697,13 +713,29 @@ impl GpuManager::ver {
             let trailing = pending.iter().any(|p| !p.signaled && p.fw_at.is_some());
             (!pending.is_empty(), trailing)
         };
-        let urgent = trailing
+        // What the firmware or the host still owes: a held-back submission,
+        // an answer, a restart.
+        let owed = trailing
             || !self.g15.deferred.lock().is_empty()
             || !self.g15.pb_grow_reqs.lock().is_empty()
             || !self.g15.chan_errs.lock().is_empty()
-            || reaping
             || self.g15.restarting.load(Ordering::Relaxed);
+        let urgent = owed || reaping;
+        let busy = owed || pending;
+        if busy {
+            // Work again: an idle release's spell starts over.
+            self.g15.poll.lock().idle_since = None;
+        }
         if urgent {
+            // A gone queue's pool alone (`reaping`, G15_DEAD_MS after its
+            // queue went) is no work for the firmware: the post-process of
+            // the pool's last job retired the pool before the job's host
+            // word, so before the job left `pending`. The spell runs on
+            // through it; otherwise the release came only G15_DEAD_MS after
+            // a process's exit, and never between processes run closer.
+            if !busy {
+                let _ = self.g15_idle_release();
+            }
             Some(1)
         } else if pending {
             let ms = match G15_POLL_SLOW_MS.load(Ordering::Relaxed) {
@@ -712,7 +744,7 @@ impl GpuManager::ver {
             };
             Some(kernel::time::msecs_to_jiffies(ms))
         } else {
-            None
+            self.g15_idle_release()
         }
     }
 
