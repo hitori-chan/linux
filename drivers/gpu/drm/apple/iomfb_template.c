@@ -1860,36 +1860,118 @@ static void dcp_icc_curve_req(struct dcp_set_block_dcp_req *req, u32 loc,
 	case DCP_ICC_PARAM4:
 		/* sRGB's encode: 1.055 x^(1 / 2.4) - 0.055 from 0.0031308 up, 12.92 x below */
 		curve->g = cpu_to_le32(0x3ed55555);
-		curve->a = cpu_to_le32(0x3f918d1d);
+		curve->a = cpu_to_le32(0x3f918d1e);
 		curve->c = cpu_to_le32(0x414eb852);
-		curve->d = cpu_to_le32(0x3b4d2e1c);
+		curve->d = cpu_to_le32(0x3b4d2e31);
 		curve->e = cpu_to_le32(0xbd6147ae);
 		break;
 	}
 }
 
 /*
- * Picks the curves of layer l for its surface, with pq for one shown as HDR.
+ * The third and fourth rows of icc.want and icc.sent: a layer's matrices at
+ * locations 0 and 1
+ */
+#define DCP_ICC_MATRIX	2
+#define DCP_ICC_MATRIX1	3
+#define DCP_ICC_ROWS	4
+
+/*
+ * A surface's primaries to XYZ D50, as IEEE 754 singles by rows: macOS
+ * 27.2.1's location-0 matrices as the DCP holds them (read back with
+ * get_block_dcp: an sRGB, a Display P3 and a PQ BT.2020 layer), QuartzCore's
+ * programs to kCGColorSpaceGenericXYZ. They are within 269 ulps of the DCP's
+ * own (rda t603xdcp_272 0x1F26A0, 0x1F2400).
+ */
+static const u32 dcp_icc_to_xyz[3][9] = {
+	/* BT.709 */
+	{ 0x3edf3f4f, 0x3ec52ddb, 0x3e127cec, 0x3e63d5c8, 0x3f37866f,
+	  0x3d7841f0, 0x3c63f2a9, 0x3dc6c45e, 0x3f36c44e },
+	/* BT.2020 */
+	{ 0x3f2c6991, 0x3e29a48f, 0x3e000c6c, 0x3e8ede8f, 0x3f2ce3ad,
+	  0x3d3ad0bb, 0xbafe00c6, 0x3cf5a0c0, 0x3f4bfe9f },
+	/* P3-D65 */
+	{ 0x3f03dee6, 0x3e957de3, 0x3e20dfe1, 0x3e76fb09, 0x3f31364f,
+	  0x3d885778, 0xba89ffc5, 0x3d2b8fb6, 0x3f48b8aa },
+};
+
+/* XYZ D50 to P3-D65: macOS 27.2.1's location 1 for every layer */
+static const u32 dcp_icc_xyz_to_p3[9] = {
+	0x4019dadf, 0xbf7d6ac8, 0xbecb970c, 0xbf579d6b, 0x3fe6418f,
+	0x3c8343b0, 0x3d458373, 0xbdc7871a, 0x3fa312c4,
+};
+
+static const u32 dcp_icc_identity[9] = {
+	0x3f800000, 0, 0, 0, 0x3f800000, 0, 0, 0, 0x3f800000,
+};
+
+/* A surface's location-0 matrix key: its row in dcp_icc_to_xyz plus one */
+static u32 dcp_icc_matrix_key(const struct dcp_surface *surf)
+{
+	switch (surf->colorspace) {
+	case DCP_COLORSPACE_P3:
+		return 3;
+	case DCP_COLORSPACE_BT2020:
+		return 2;
+	default:
+		return 1;
+	}
+}
+
+/* The matrix block: m for a layer at a location */
+static void dcp_icc_matrix_req(struct dcp_set_block_dcp_req *req, u32 loc,
+			       u32 layer, const u32 *m)
+{
+	struct dcp_icc_matrix *mat = (struct dcp_icc_matrix *)req->data;
+	int i;
+
+	memset(req, 0, sizeof(*req));
+	req->type = IOMFB_BLOCK_ICC_MATRIX_27_2;
+	req->idx[1] = loc;
+	req->idx[2] = layer;
+	req->nidx = 3;
+	req->len = sizeof(*mat);
+
+	mat->version = cpu_to_le32(1);
+	for (i = 0; i < 9; i++)
+		mat->m[i] = cpu_to_le32(m[i]);
+}
+
+/*
+ * The fixed blocks, sent once: each layer's tone-mapping stages reset, curves
+ * 3, 7, 6 and 0xB to BYPASS and matrices 2 and 3 to the identity, as 27.2's
+ * QuartzCore does for a layer whose surface has no display tone map
+ * (set_tonemapping_state); macOS 27.2.1's readback holds them so.
+ */
+#define DCP_ICC_FIXED_TM	0
+#define DCP_ICC_FIXED_BLOCKS	(DCP_ICC_FIXED_TM + 6 * DCP_MAX_PLANES)
+
+static void dcp_icc_fixed_req(struct dcp_set_block_dcp_req *req, u32 d)
+{
+	static const u8 tm_curves[4] = { 3, 7, 6, 0xb };
+	u32 l = (d - DCP_ICC_FIXED_TM) / 6, k = (d - DCP_ICC_FIXED_TM) % 6;
+
+	if (k < 4)
+		dcp_icc_curve_req(req, tm_curves[k], l, DCP_ICC_BYPASS + 1);
+	else
+		dcp_icc_matrix_req(req, 2 + k - 4, l, dcp_icc_identity);
+}
+
+/*
+ * Picks layer l's blocks for its surface, with pq for one shown as HDR, as
+ * 27.2's QuartzCore sends them for every layer (swap_set_layer →
+ * set_icc_matrix_and_trc): at location 0 the surface's decode curve and its
+ * primaries to XYZ D50, at location 1 sRGB's encode and XYZ D50 to the blend
+ * space, P3.
  *
- * With a decode curve for the layer the DCP samples it into the layer's
- * degamma table, times 100 for a PQ surface as it does its own (rda
- * t603xdcp_1483 0x15F21C: 1.0 is 100 nits), and keeps the conversion from the
- * surface's primaries (0x12EA40, 0x15DA24) and its sRGB encode. The layer's
- * factor stays the surface's own: the swap's 1 / H still reaches the layer
- * (measured on the panel, 2026-11-13: with H in the layer's factor too, SDR
- * white showed at 1 / H of the brightness; without, at it, and PQ above SDR
- * white up to H times it), though the code read gives the override 1.0 on a
- * panel with a 2D backlight (0x15E184).
- *
- * A block cannot be taken back: its handler frees a curve only for the next
- * (0x12D494), and the call always carries one (0x141580). So a layer that had
- * a curve gets one for every surface after it, by the DCP's own rule for a
- * layer without: none for a half-float surface not tagged sRGB, which is
- * linear (0x1901C0), or for one in the panel's primaries at a scale of 1.0,
- * the layer the DCP leaves untouched; sRGB's for every other. The untouched
- * layer needs the encode off in the same swap, which the DCP's own rule does
- * a swap late (+0x558): it gets an encode curve of none, and from then on the
- * layer's other surfaces get sRGB's, the DCP's own encode.
+ * The decode is ST 2084's for a PQ surface, which the DCP samples into the
+ * layer's degamma table times 100 (1.0 is 100 nits, rda t603xdcp_272
+ * sub_1F7134), none for a half-float surface not tagged sRGB, which is linear
+ * (rda t603xdcp_1483 0x1901C0), and sRGB's for every other. A layer with a
+ * block takes its matrices from the ICC manager alone (rda t603xdcp_272
+ * 0x1F26A0 → 0x1B56AC). A block cannot be taken back: its handler frees a
+ * curve only for the next (rda t603xdcp_1483 0x12D494), so the DCP's own
+ * rules for a layer (its untouched P3 layer among them) no longer run.
  */
 static void dcp_icc_layer(struct apple_dcp *dcp, u32 l, struct dcp_surface *surf,
 			  bool pq)
@@ -1897,38 +1979,25 @@ static void dcp_icc_layer(struct apple_dcp *dcp, u32 l, struct dcp_surface *surf
 	bool half = surf->format == DCP_FORMAT_AhGR;
 	bool linear = half && surf->xfer_func != DCP_XFER_FUNC_SRGB;
 	u32 type;
-	bool native;
 
 	if (half)
 		pq = false;
-	if (!dcp->icc.sent[0][l] && !(pq && hdr_host_curve && !dcp->icc.failed))
+	if (!dcp->icc.req || dcp->icc.failed)
 		return;
 
-	if (!dcp->icc.req)
-		dcp->icc.req = devm_kzalloc(dcp->dev, sizeof(*dcp->icc.req),
-					    GFP_KERNEL);
-	if (!dcp->icc.req)
-		return;
-
-	native = !pq && !linear && surf->colorspace == DCP_COLORSPACE_P3 &&
-		 surf->xfer_func != DCP_XFER_FUNC_PQ &&
-		 surf->unk_num == surf->unk_denom;
-
-	if (pq) {
+	if (pq)
 		type = DCP_ICC_PQ_EOTF;
-	} else if (native || linear) {
+	else if (linear)
 		type = DCP_ICC_BYPASS;
-	} else {
+	else
 		type = DCP_ICC_PARAM3;
-	}
 
-	if (dcp->icc.failed)
-		return;
 	dcp->icc.want[IOMFB_ICC_SRC2XYZ][l] = DCP_ICC_KEY(type, surf, 0);
-	if (native)
-		dcp->icc.want[IOMFB_ICC_XYZ2BLEND][l] = DCP_ICC_BYPASS + 1;
-	else if (dcp->icc.want[IOMFB_ICC_XYZ2BLEND][l])
-		dcp->icc.want[IOMFB_ICC_XYZ2BLEND][l] = DCP_ICC_PARAM4 + 1;
+	dcp->icc.want[IOMFB_ICC_XYZ2BLEND][l] = DCP_ICC_PARAM4 + 1;
+	if (!dcp->icc.mat_failed) {
+		dcp->icc.want[DCP_ICC_MATRIX][l] = dcp_icc_matrix_key(surf);
+		dcp->icc.want[DCP_ICC_MATRIX1][l] = 1;
+	}
 }
 #endif
 
@@ -2004,10 +2073,11 @@ static u64 dcp_present_delay(struct apple_dcp *dcp,
 #endif
 
 /*
- * Sends the layers' new curves one by one, then swaps: a curve is the layer's
- * from the next swap, which programs every layer (its handler marks the
- * pipes, rda t603xdcp_1483 0x12E470, 0x15DB2C; 0x1DC8A4). cookie is the
- * curve out answers: its location times the layers plus its layer, plus one.
+ * Sends the layers' new blocks one by one, then the fixed blocks not sent yet,
+ * then swaps: a block is the layer's from the next swap, which programs every
+ * layer (its handler marks the pipes, rda t603xdcp_1483 0x12E470, 0x15DB2C;
+ * 0x1DC8A4). cookie is the block out answers, plus one: its row times the
+ * layers plus its layer, then the fixed blocks.
  */
 static void dcp_curves_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
 {
@@ -2015,26 +2085,69 @@ static void dcp_curves_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
 	unsigned long i = (unsigned long)cookie;
 	u32 loc, l;
 
-	if (i) {
+	if (i > DCP_ICC_ROWS * DCP_MAX_PLANES) {
+		u32 d = i - 1 - DCP_ICC_ROWS * DCP_MAX_PLANES;
+
+		if (*(u32 *)out) {
+			dev_warn(dcp->dev, "fixed block %u refused: %#x\n", d,
+				 *(u32 *)out);
+			dcp->icc.fixed_failed = true;
+		} else {
+			dcp->icc.fixed_sent |= BIT(d);
+		}
+	} else if (i) {
 		loc = (i - 1) / DCP_MAX_PLANES;
 		l = (i - 1) % DCP_MAX_PLANES;
 		if (*(u32 *)out) {
-			dev_warn(dcp->dev, "layer %u: curve %u %#x refused: %#x\n",
-				 l, loc, dcp->icc.want[loc][l], *(u32 *)out);
-			dcp->icc.failed = true;
+			dev_warn(dcp->dev, "layer %u: %s %u %#x refused: %#x\n",
+				 l, loc >= DCP_ICC_MATRIX ? "matrix" : "curve",
+				 loc, dcp->icc.want[loc][l], *(u32 *)out);
+			/*
+			 * A refused matrix stops the matrices only, the curves
+			 * go on: the DCP checks a matrix's index and version
+			 * alone (rda t603xdcp_272 0x1B54C4).
+			 */
+			if (loc >= DCP_ICC_MATRIX) {
+				dcp->icc.mat_failed = true;
+				for (l = 0; l < DCP_MAX_PLANES; l++) {
+					dcp->icc.want[DCP_ICC_MATRIX][l] =
+						dcp->icc.sent[DCP_ICC_MATRIX][l];
+					dcp->icc.want[DCP_ICC_MATRIX1][l] =
+						dcp->icc.sent[DCP_ICC_MATRIX1][l];
+				}
+			} else {
+				dcp->icc.failed = true;
+			}
 		} else {
 			dcp->icc.sent[loc][l] = dcp->icc.want[loc][l];
 		}
 	}
 
-	for (i = 0; i < 2 * DCP_MAX_PLANES && !dcp->icc.failed; i++) {
+	for (i = 0; i < DCP_ICC_ROWS * DCP_MAX_PLANES && !dcp->icc.failed; i++) {
 		loc = i / DCP_MAX_PLANES;
 		l = i % DCP_MAX_PLANES;
 		if (dcp->icc.want[loc][l] == dcp->icc.sent[loc][l])
 			continue;
-		dcp_icc_curve_req(dcp->icc.req, loc, l, dcp->icc.want[loc][l]);
+		if (loc == DCP_ICC_MATRIX1)
+			dcp_icc_matrix_req(dcp->icc.req, IOMFB_ICC_XYZ2BLEND, l,
+					   dcp_icc_xyz_to_p3);
+		else if (loc == DCP_ICC_MATRIX)
+			dcp_icc_matrix_req(dcp->icc.req, IOMFB_ICC_SRC2XYZ, l,
+					   dcp_icc_to_xyz[dcp->icc.want[loc][l] - 1]);
+		else
+			dcp_icc_curve_req(dcp->icc.req, loc, l,
+					  dcp->icc.want[loc][l]);
 		dcp_set_block_dcp(dcp, false, dcp->icc.req, dcp_curves_then_swap,
 				  (void *)(i + 1));
+		return;
+	}
+	for (i = 0; i < DCP_ICC_FIXED_BLOCKS && dcp->icc.req &&
+		    !dcp->icc.failed && !dcp->icc.fixed_failed; i++) {
+		if (dcp->icc.fixed_sent & BIT(i))
+			continue;
+		dcp_icc_fixed_req(dcp->icc.req, i);
+		dcp_set_block_dcp(dcp, false, dcp->icc.req, dcp_curves_then_swap,
+				  (void *)(DCP_ICC_ROWS * DCP_MAX_PLANES + i + 1));
 		return;
 	}
 #endif
@@ -2062,6 +2175,13 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		b = dcp_double_to_q16(dcp_brightness_bits(dcp));
 		h = dcp_edr_headroom(dcp, b);
 	}
+	/*
+	 * The ICC blocks go to the internal panel alone: an external
+	 * display's spaces are its own, which the driver does not know
+	 */
+	if (dcp_has_panel(dcp) && !dcp->icc.req)
+		dcp->icc.req = devm_kzalloc(dcp->dev, sizeof(*dcp->icc.req),
+					    GFP_KERNEL);
 #endif
 
 	/* Reset all surfaces to defaults */
