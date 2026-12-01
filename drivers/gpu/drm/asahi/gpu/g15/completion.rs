@@ -14,6 +14,33 @@
 use super::*;
 use kernel::alloc::kvec::PushError;
 
+/// The poller's slow tick in ms, 0 for none (`asahi.g15_poll_slow_ms`, at
+/// probe; debugfs `asahi/g15_poll_slow_ms` at runtime). With one, the
+/// poller ticks every jiffy only while its work is urgent
+/// (`g15_poll_work`: a finished job waiting for its host word, an answer
+/// owed to the firmware, a held-back submission, a restart), and
+/// at this period otherwise (in place of `asahi.g15_poll_ms`), and a drain
+/// brings its pass forward only for a finished job or an answer: the
+/// 1 kHz tick through every GPU-busy period keeps a core out of deep idle,
+/// while the interrupt completes most jobs.
+pub(crate) static G15_POLL_SLOW_MS: AtomicU32 = AtomicU32::new(0);
+
+/// The idle release's spell in ms, 0 for none (`asahi.g15_idle_release_ms`,
+/// at probe; debugfs `asahi/g15_idle_release_ms` at runtime). With one, the
+/// poller's last pass of a busy period waits out this long with nothing
+/// pending and then drops the keep-awake reference `g15_start` takes, so
+/// the firmware's coprocessor hibernates at the GPU's next idle, as
+/// macOS's does (its RTBuddy sends no keep-awake, rda `RTBuddy_273`
+/// `readyPowerNap` `0xfffffe000b7e43a8`, called only from
+/// `_handleEPRollCall`). The next message takes it again first
+/// (`g15_send`). The spell keeps the reference through a light load's
+/// gaps between frames, where a hibernate and wake each frame costs more
+/// than it saves (spec/agx-g15c/power.md, "the IOP's idle hibernate").
+pub(crate) static G15_IDLE_RELEASE_MS: AtomicU32 = AtomicU32::new(0);
+
+/// The idle releases since boot, for debugfs `asahi/g15_idle_release_ms`.
+pub(crate) static G15_IDLE_RELEASES: AtomicU64 = AtomicU64::new(0);
+
 /// How long after a pass's firmware stamp its TA's host stamp word may stay
 /// behind before the pass's buffers go anyway.
 const G15_TA_HOST_MS: i64 = 1000;
@@ -199,7 +226,16 @@ impl GpuManager::ver {
             drop(list);
             // The job may already be complete; otherwise the poller watches it.
             self.g15_cl_retire(G15Retirer::Submit);
-            self.g15_kick(false);
+            // With the slow tick, a job this walk found finished on the GPU
+            // with its host word late gets the next jiffy, as after a drain.
+            let soon = G15_POLL_SLOW_MS.load(Ordering::Relaxed) != 0
+                && self
+                    .g15
+                    .pending
+                    .lock()
+                    .iter()
+                    .any(|p| !p.signaled && p.fw_at.is_some());
+            self.g15_kick(soon);
             return;
         } else {
             ENOMEM
@@ -241,8 +277,16 @@ impl GpuManager::ver {
 
     /// Starts the poller if it is idle; `soon` also brings a queued pass
     /// forward to the next jiffy, for work that should not wait for the
-    /// slow tick (`asahi.g15_poll_ms`).
+    /// slow tick (`asahi.g15_poll_ms`). A poller parked for the idle
+    /// release's spell (up to `G15_IDLE_RELEASE_MS` away) is always brought
+    /// forward: otherwise the work that came waited out the spell unpolled,
+    /// and with no compute job's kick to bring it forward (render passes
+    /// alone, each completion by its interrupt) the held-back buffers went
+    /// uncollected (27 passes in 7 s of `BENCH_CLOCK=wall fill hold` R = 32:
+    /// the rt heap grew from 7 to 422 MB, 4311 freed buffers held, each
+    /// submission 640 us against 118 with the passes).
     pub(super) fn g15_kick(&self, soon: bool) {
+        let soon = soon || self.g15.poll_parked.swap(false, Ordering::Relaxed);
         if let Some(kick) = self.g15.kick.lock().as_ref() {
             kick(soon);
         }
@@ -615,7 +659,8 @@ impl GpuManager::ver {
     /// held-back submissions, and ring again what the firmware has not
     /// picked up. Returns the jiffies to the next pass while work is
     /// pending: one while a finished job waits for its host word or the host
-    /// owes the firmware an answer, else `asahi.g15_poll_ms`.
+    /// owes the firmware an answer, else `asahi.g15_poll_ms`, or the slow
+    /// tick (`G15_POLL_SLOW_MS`) when set.
     pub(crate) fn g15_poll_work(&self) -> Option<kernel::time::Jiffies> {
         if self.is_crashed() {
             // A crashed firmware runs nothing more: fail every pending job
@@ -647,7 +692,7 @@ impl GpuManager::ver {
         }
         self.g15_collect_garbage();
         self.g15_reclaim_dead();
-        let reaping = self.g15_uma_reap();
+        let reap = self.g15_uma_reap();
         // Before `stopped`: the check can stop the firmware.
         self.g15_check_progress();
         // A stopped firmware takes no doorbell, and a mailbox full of them
@@ -698,19 +743,40 @@ impl GpuManager::ver {
             let trailing = pending.iter().any(|p| !p.signaled && p.fw_at.is_some());
             (!pending.is_empty(), trailing)
         };
-        let urgent = trailing
+        // What the firmware or the host still owes: a held-back submission,
+        // an answer, a restart.
+        let owed = trailing
             || !self.g15.deferred.lock().is_empty()
             || !self.g15.pb_grow_reqs.lock().is_empty()
             || !self.g15.chan_errs.lock().is_empty()
-            || reaping
             || self.g15.restarting.load(Ordering::Relaxed);
-        if urgent {
+        if owed || pending {
+            // Work again: an idle release's spell starts over.
+            self.g15.poll.lock().idle_since = None;
+        }
+        self.g15.poll_parked.store(false, Ordering::Relaxed);
+        if owed {
             Some(1)
         } else if pending {
-            let ms = crate::module_parameters::g15_poll_ms.value().max(1);
+            let ms = match G15_POLL_SLOW_MS.load(Ordering::Relaxed) {
+                0 => crate::module_parameters::g15_poll_ms.value().max(1),
+                slow => slow,
+            };
             Some(kernel::time::msecs_to_jiffies(ms))
         } else {
-            None
+            // A gone queue's pool (`reap`) is no work for the firmware: the
+            // post-process of the pool's last job retired the pool before
+            // the job's host word, so before the job left `pending`. Its
+            // pass comes when its hold ends, with the idle release's spell
+            // running through it.
+            let next = match (self.g15_idle_release(), reap) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+            self.g15
+                .poll_parked
+                .store(next.is_some(), Ordering::Relaxed);
+            next
         }
     }
 
