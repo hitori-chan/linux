@@ -1906,23 +1906,69 @@ static u32 dcp_icc_matrix_key(const struct dcp_surface *surf, bool pq)
 	}
 }
 
-/* The matrix block: a key's matrix for a layer at location 0 */
-static void dcp_icc_matrix_req(struct dcp_set_block_dcp_req *req, u32 layer,
-			       u32 key)
+/* The matrix block: m (or zeros) for a layer at a location */
+static void dcp_icc_matrix_loc_req(struct dcp_set_block_dcp_req *req, u32 loc,
+				   u32 layer, const u32 *m)
 {
 	struct dcp_icc_matrix *mat = (struct dcp_icc_matrix *)req->data;
 	int i;
 
 	memset(req, 0, sizeof(*req));
 	req->type = IOMFB_BLOCK_ICC_MATRIX_27_2;
-	req->idx[1] = IOMFB_ICC_SRC2XYZ;
+	req->idx[1] = loc;
 	req->idx[2] = layer;
 	req->nidx = 3;
 	req->len = sizeof(*mat);
 
 	mat->version = cpu_to_le32(1);
-	for (i = 0; i < 9; i++)
-		mat->m[i] = cpu_to_le32(dcp_icc_to_xyz[key - 1][i]);
+	for (i = 0; m && i < 9; i++)
+		mat->m[i] = cpu_to_le32(m[i]);
+}
+
+/* The matrix block: a key's matrix for a layer at location 0 */
+static void dcp_icc_matrix_req(struct dcp_set_block_dcp_req *req, u32 layer,
+			       u32 key)
+{
+	dcp_icc_matrix_loc_req(req, IOMFB_ICC_SRC2XYZ, layer,
+			       dcp_icc_to_xyz[key - 1]);
+}
+
+/* XYZ D50 to P3-D65, the inverse of dcp_icc_to_xyz's P3 row */
+static const u32 dcp_icc_xyz_to_p3[9] = {
+	0x4019dad1, 0xbf7d69f5, 0xbecb9691, 0xbf579d74, 0x3fe640bd,
+	0x3c834333, 0x3d458381, 0xbdc7866b, 0x3fa3127c,
+};
+
+/*
+ * [tr] The display stage's blocks as 27.2's QuartzCore sends them
+ * (update_blend_display_color_spaces, finish_update): the blend space to XYZ
+ * D50 at matrix 4 with its decode at curve 0xC, XYZ D50 to the display at
+ * matrix 5 with its encode at curve 0xF, and matrix 6 all zero. Any of them
+ * sets the ICC manager's +0x17D, which turns on the DCP's host-managed
+ * display path and the PCC2D's EDR headroom (rda t603xdcp_272 sub_1B4A40,
+ * sub_2985F0). Here the blend and display spaces are P3, the DCP's own.
+ */
+#define DCP_ICC_DISP_BLOCKS 5
+
+static void dcp_icc_disp_req(struct dcp_set_block_dcp_req *req, u32 d)
+{
+	switch (d) {
+	case 0:
+		dcp_icc_matrix_loc_req(req, 4, 0, dcp_icc_to_xyz[2]);
+		break;
+	case 1:
+		dcp_icc_curve_req(req, 0xc, 0, DCP_ICC_PARAM3 + 1);
+		break;
+	case 2:
+		dcp_icc_matrix_loc_req(req, 5, 0, dcp_icc_xyz_to_p3);
+		break;
+	case 3:
+		dcp_icc_curve_req(req, 0xf, 0, DCP_ICC_BYPASS + 1);
+		break;
+	default:
+		dcp_icc_matrix_loc_req(req, 6, 0, NULL);
+		break;
+	}
 }
 
 /*
@@ -2082,7 +2128,15 @@ static void dcp_curves_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
 	unsigned long i = (unsigned long)cookie;
 	u32 loc, l;
 
-	if (i) {
+	if (i > 3 * DCP_MAX_PLANES) {
+		u32 d = i - 1 - 3 * DCP_MAX_PLANES;
+
+		dev_info(dcp->dev, "[tr] display block %u: %#x\n", d, *(u32 *)out);
+		if (*(u32 *)out)
+			dcp->icc.disp_failed = true;
+		else
+			dcp->icc.disp_sent |= BIT(d);
+	} else if (i) {
 		loc = (i - 1) / DCP_MAX_PLANES;
 		l = (i - 1) % DCP_MAX_PLANES;
 		if (*(u32 *)out) {
@@ -2119,6 +2173,15 @@ static void dcp_curves_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
 					  dcp->icc.want[loc][l]);
 		dcp_set_block_dcp(dcp, false, dcp->icc.req, dcp_curves_then_swap,
 				  (void *)(i + 1));
+		return;
+	}
+	for (i = 0; i < DCP_ICC_DISP_BLOCKS && tr_hdr_display && dcp->icc.req &&
+		    !dcp->icc.failed && !dcp->icc.disp_failed; i++) {
+		if (dcp->icc.disp_sent & BIT(i))
+			continue;
+		dcp_icc_disp_req(dcp->icc.req, i);
+		dcp_set_block_dcp(dcp, false, dcp->icc.req, dcp_curves_then_swap,
+				  (void *)(3 * DCP_MAX_PLANES + i + 1));
 		return;
 	}
 #endif
@@ -2319,6 +2382,20 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		dcp->brightness.edr = h;
 		dcp->brightness.update = true;
 	}
+	/*
+	 * The headroom in use, H with HDR content and 1.0 without, as 27.2's
+	 * QuartzCore sends it (swap_display_headroom_used); the DCP turns its
+	 * PCC2D's 0x14C008 on when it is not 1.0 (rda t603xdcp_272 sub_2985F0).
+	 */
+	if (dcp_has_panel(dcp)) {
+		u32 used = tr_hdr_used && h ? h : 0x10000;
+
+		if (used != dcp->brightness.edr_used) {
+			req->swap.edr_headroom_update = 1;
+			req->swap.edr_headroom = dcp_q16_to_double(used);
+			dcp->brightness.edr_used = used;
+		}
+	}
 #endif
 
 	/* update brightness if changed */
@@ -2368,9 +2445,21 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			mat.matrix[0] = mat.matrix[4] = mat.matrix[8] = 1LLU << 32;
 		}
 
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+	if (tr_hdr_display && !dcp->icc.req)
+		dcp->icc.req = devm_kzalloc(dcp->dev, sizeof(*dcp->icc.req),
+					    GFP_KERNEL);
+#endif
 		iomfb_set_matrix(dcp, false, &mat, dcp_curves_then_swap, NULL);
-	} else
+	} else {
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+		if (tr_hdr_display && !dcp->icc.req)
+			dcp->icc.req = devm_kzalloc(dcp->dev,
+						    sizeof(*dcp->icc.req),
+						    GFP_KERNEL);
+#endif
 		dcp_curves_then_swap(dcp, NULL, NULL);
+	}
 }
 
 static void res_is_main_display(struct apple_dcp *dcp, void *out, void *cookie)
