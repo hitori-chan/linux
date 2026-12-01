@@ -1892,8 +1892,10 @@ static const u32 dcp_icc_to_xyz[3][9] = {
 };
 
 /* A surface's matrix key: the index in dcp_icc_to_xyz plus one */
-static u32 dcp_icc_matrix_key(const struct dcp_surface *surf)
+static u32 dcp_icc_matrix_key(const struct dcp_surface *surf, bool pq)
 {
+	if (pq && tr_hdr_matrix == 2)
+		return 3;
 	switch (surf->colorspace) {
 	case DCP_COLORSPACE_P3:
 		return 3;
@@ -1992,8 +1994,8 @@ static void dcp_icc_layer(struct apple_dcp *dcp, u32 l, struct dcp_surface *surf
 	else if (dcp->icc.want[IOMFB_ICC_XYZ2BLEND][l])
 		dcp->icc.want[IOMFB_ICC_XYZ2BLEND][l] = DCP_ICC_PARAM4 + 1;
 	if (!dcp->icc.mat_failed &&
-	    (pq || dcp->icc.sent[DCP_ICC_MATRIX][l]))
-		dcp->icc.want[DCP_ICC_MATRIX][l] = dcp_icc_matrix_key(surf);
+	    ((pq && tr_hdr_matrix) || dcp->icc.sent[DCP_ICC_MATRIX][l]))
+		dcp->icc.want[DCP_ICC_MATRIX][l] = dcp_icc_matrix_key(surf, pq);
 }
 #endif
 
