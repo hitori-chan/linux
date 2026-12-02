@@ -137,6 +137,13 @@ struct dcp_core_analytics_req {
 	u8 padding[3];
 } __packed;
 
+struct dcp_link_shutdown_signal_req {
+	u8 hibernate;
+	/* macOS: not from the DCP expert's own power change; the firmware does not read it */
+	u8 not_expert;
+	u8 padding[2];
+} __packed;
+
 struct dcp_core_analytics_resp {
 	u8 dict[DCP_LINK_DICT_SIZE];
 	u32 status;
@@ -199,6 +206,7 @@ enum dcpep_method {
 	iomfbep_set_matrix,
 	dcpep_set_block_dcp,
 	dcpep_init_ca_pmu,
+	dcpep_link_shutdown_signal,
 	dcpep_num_methods
 };
 
