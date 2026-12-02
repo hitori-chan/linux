@@ -214,6 +214,7 @@ struct apple_dart_hw {
  * @pgsize: pagesize supported by this DART
  * @supports_bypass: indicates if this DART supports bypass mode
  * @locked: indicates if this DART is locked
+ * @lock_lost: a locked DART came back from a power-off unlocked once
  * @sid2group: maps stream ids to iommu_groups
  * @iommu: iommu core device
  */
@@ -236,6 +237,8 @@ struct apple_dart {
 	u32 supports_bypass : 1;
 	u32 four_level : 1;
 	u32 locked : 1;
+	/* written by the resume only: no bitfield beside the others */
+	bool lock_lost;
 
 	dma_addr_t dma_min;
 	dma_addr_t dma_max;
@@ -1717,14 +1720,17 @@ static const struct apple_dart_hw apple_dart_hw_t8110 = {
 	.ttbr_count = 1,
 };
 
+/*
+ * A locked DART's translation registers are the bootloader's and are saved
+ * too: its domain's power-off may lose them with the lock. macOS's SPTM keeps
+ * its own copy and, at each power-up, checks the registers while the lock
+ * reads set and writes them back once it reads clear (POWERUP, sptm.t6031 272
+ * 0xfffffff0270e1cc0; t8110dart_dart_regs_are_locked 0xfffffff0270e1978).
+ */
 static __maybe_unused int apple_dart_suspend(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 	unsigned int sid, idx;
-
-	/* Locked DARTs can't be restored so skip saving their registers. */
-	if (dart->locked)
-		return 0;
 
 	for (sid = 0; sid < dart->num_streams; sid++) {
 		dart->save_tcr[sid] = readl(dart->regs + DART_TCR(dart, sid));
@@ -1736,15 +1742,49 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 	return 0;
 }
 
+/* a locked DART whose lock came through: its registers should have too */
+static void apple_dart_check_locked(struct apple_dart *dart)
+{
+	unsigned int sid, idx;
+
+	for (sid = 0; sid < dart->num_streams; sid++) {
+		u32 tcr = readl(dart->regs + DART_TCR(dart, sid));
+
+		for (idx = 0; idx < dart->hw->ttbr_count; idx++) {
+			u32 ttbr = readl(dart->regs + DART_TTBR(dart, sid, idx));
+
+			if (ttbr != dart->save_ttbr[sid][idx])
+				dev_warn_ratelimited(dart->dev,
+					"locked, but SID %u TTBR[%u] 0x%08x, saved 0x%08x\n",
+					sid, idx, ttbr, dart->save_ttbr[sid][idx]);
+		}
+		if (tcr != dart->save_tcr[sid])
+			dev_warn_ratelimited(dart->dev,
+				"locked, but SID %u TCR 0x%08x, saved 0x%08x\n",
+				sid, tcr, dart->save_tcr[sid]);
+	}
+}
+
 static __maybe_unused int apple_dart_resume(struct device *dev)
 {
 	struct apple_dart *dart = dev_get_drvdata(dev);
 	unsigned int sid, idx;
 	int ret;
 
-	/* Locked DARTs can't be restored, and they should not need it */
-	if (dart->locked)
-		return 0;
+	if (dart->locked) {
+		if (apple_dart_is_locked(dart)) {
+			dev_dbg(dev, "resume: the lock came through\n");
+			apple_dart_check_locked(dart);
+			return 0;
+		}
+		/* the bootloader's tables, through the saved TTBRs, again */
+		if (!dart->lock_lost) {
+			dart->lock_lost = true;
+			dev_info(dev, "resume: the lock was lost, the registers restored\n");
+		} else {
+			dev_dbg(dev, "resume: the lock was lost, the registers restored\n");
+		}
+	}
 
 	ret = apple_dart_hw_reset(dart);
 	if (ret) {
