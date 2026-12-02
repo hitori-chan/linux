@@ -524,6 +524,7 @@ static int apple_smc_prepare(struct device *dev)
 	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpw));
 	if (ret)
 		dev_warn(dev, "s2r: MBSE = slpw: %d\n", ret);
+	apple_s2ram_socd(0x190, (u32)ret, 0);	/* [tr] */
 	smc->s2r_told = true;
 	return 0;
 }
@@ -538,6 +539,7 @@ static int apple_smc_suspend(struct device *dev)
 	ret = apple_smc_write_u8(smc, SMC_KEY(WKTP), 2);
 	if (ret)
 		dev_warn(dev, "s2r: WKTP = 2: %d\n", ret);
+	apple_s2ram_socd(0x191, (u32)ret, 0);	/* [tr] */
 	return 0;
 }
 
@@ -551,6 +553,7 @@ static int apple_smc_suspend_late(struct device *dev)
 	if (apple_smc_s2r_handshake & SMC_S2R_SLPA) {
 		bool slps = apple_smc_s2r_handshake & SMC_S2R_SLPS;
 
+		apple_s2ram_socd(0x192, slps, 0);	/* [tr] */
 		ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), slps ? SMC_KEY(slps) : SMC_KEY(slpa));
 		if (ret) {
 			dev_err(dev, "s2r: MBSE = %s: %d\n", slps ? "slps" : "slpa", ret);
@@ -564,6 +567,7 @@ static int apple_smc_suspend_late(struct device *dev)
 	/* Sent, its echo or not: the SMC holds the state from the message on */
 	smc->s2r_ap_told = apple_smc_s2r_handshake & SMC_S2R_APPWR;
 	ret = smc->s2r_ap_told ? apple_rtkit_set_ap_asleep(smc->rtk, true) : -ENOEXEC;
+	apple_s2ram_socd(0x193, (u32)ret, 0);	/* [tr] */
 	dev_info(dev, "s2r: told the SMC (%s, AP power 0x201: %d)\n",
 		 (apple_smc_s2r_handshake & SMC_S2R_SLPS) ? "slps" : "slpa", ret);
 	return 0;
