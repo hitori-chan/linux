@@ -262,13 +262,28 @@ impl QueueJob::ver {
         };
         if let Some(h) = hold {
             gpu.g15_held(h);
-            list.runs.push(run, GFP_KERNEL)?;
-            if list.runs.len() == 1 {
-                let held = held.clone();
-                gpu.g15_defer(KBox::new(
-                    move || G15Run::ver::advance_all(&mut held.lock().runs),
-                    GFP_KERNEL,
-                )?)?;
+            // A run that cannot be held back fails its commands not rung:
+            // dropped, they would never complete, the job would time out and
+            // its host stop would fail every client's jobs; left in the list
+            // with no deferral, it would hold back the queue for good.
+            if list.runs.reserve(1, GFP_KERNEL).is_err() {
+                run.cancel(ENOMEM);
+            } else {
+                let _ = list.runs.push_within_capacity(run);
+                if list.runs.len() == 1 {
+                    let held = held.clone();
+                    let deferred = KBox::new(
+                        move || G15Run::ver::advance_all(&mut held.lock().runs),
+                        GFP_KERNEL,
+                    )
+                    .map_err(Error::from)
+                    .and_then(|f| gpu.g15_defer(f));
+                    if deferred.is_err() {
+                        if let Some(mut run) = list.runs.pop() {
+                            run.cancel(ENOMEM);
+                        }
+                    }
+                }
             }
         }
         job.did_run = true;
