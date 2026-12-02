@@ -28,14 +28,18 @@ pub(crate) struct G15Uma {
     pub(super) metrics: fw::types::GpuArray<u8>,
     /// The next metrics slot (a byte offset, modulo 0x4000).
     pub(super) metrics_next: AtomicU32,
-    /// The jobs counted on the pool (`G15UmaRef::count_submit`) that the host
-    /// has not freed. The host frees a job after its host stamp word, which
-    /// the firmware writes after the job's post-process, and each data
+    /// The jobs built on the pool (`G15UmaRef`) that the host has not freed,
+    /// rung or not. The host frees a rung job after its host stamp word,
+    /// which the firmware writes after the job's post-process, and each data
     /// master's post-process retires the pool first (`AGFA_UMAPoolRetire`;
     /// 27.2 `sub_FFFFFC000002BE84`, from `sub_FFFFFC0000021FB0` TA,
     /// `sub_FFFFFC0000022D94` 3D and `sub_FFFFFC0000023D74` CL): with none
     /// held and the completion count at the submit count, the firmware is
-    /// done with the pool (`G15Uma::done`).
+    /// done with the pool (`G15Uma::done`). A compute job is built at the
+    /// submit ioctl, its pool's state and slot in its stream, and rung when
+    /// the scheduler runs it: a pool its queue replaced meanwhile (a ray
+    /// query's larger one) must not count as done, or its slot would go to
+    /// another client's pool before the job registers it there.
     held: AtomicU32,
 }
 
@@ -439,35 +443,28 @@ impl G15Uma {
     }
 
     /// Whether the firmware is done with the pool: the host has freed every
-    /// job counted on it, and its completion count has reached its submit
+    /// job built on it, and its completion count has reached its submit
     /// count.
     pub(super) fn done(&self) -> bool {
         self.held.load(Ordering::Acquire) == 0 && self.idle()
     }
 }
 
-/// A job's UMA pool. The pool counts the job (`G15Uma::held`) from its first
-/// doorbell until the host frees it, so that the host knows when the
-/// firmware has retired the pool.
+/// A job's UMA pool. The pool counts the job (`G15Uma::held`) from its build
+/// until the host frees it, so that the host knows when the firmware has
+/// retired the pool.
 pub(crate) struct G15UmaRef {
     uma: Arc<G15Uma>,
-    counted: AtomicBool,
 }
 
 impl G15UmaRef {
     pub(crate) fn new(uma: Arc<G15Uma>) -> Self {
-        Self {
-            uma,
-            counted: AtomicBool::new(false),
-        }
+        uma.held.fetch_add(1, Ordering::AcqRel);
+        Self { uma }
     }
 
-    /// Counts one more job on the pool before its doorbell, and holds the
-    /// pool until the job is freed.
+    /// Counts one more job in the pool's submit count, before its doorbell.
     pub(super) fn count_submit(&self) {
-        if !self.counted.swap(true, Ordering::AcqRel) {
-            self.uma.held.fetch_add(1, Ordering::AcqRel);
-        }
         self.uma.count_fw_submit();
     }
 }
@@ -480,9 +477,7 @@ impl core::fmt::Debug for G15UmaRef {
 
 impl Drop for G15UmaRef {
     fn drop(&mut self) {
-        if *self.counted.get_mut() {
-            self.uma.held.fetch_sub(1, Ordering::AcqRel);
-        }
+        self.uma.held.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
