@@ -159,9 +159,11 @@ static void apple_rtkit_management_rx_hello(struct apple_rtkit *rtk, u64 msg)
 		goto abort_boot;
 	}
 
-	dev_info(rtk->dev, "RTKit: Initializing (protocol version %d)\n",
-		 want_ver);
+	dev_info(rtk->dev, "RTKit: Initializing (protocol version %d)%s\n",
+		 want_ver, READ_ONCE(rtk->warm_restart) ? ", a warm restart" : "");
 	rtk->version = want_ver;
+	if (READ_ONCE(rtk->warm_restart))
+		rtk->warm_hello = true;
 
 	reply = FIELD_PREP(APPLE_RTKIT_MGMT_HELLO_MINVER, want_ver);
 	reply |= FIELD_PREP(APPLE_RTKIT_MGMT_HELLO_MAXVER, want_ver);
@@ -243,7 +245,11 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 	 * keep-awake reference held) loses the doorbells that follow; take
 	 * the reference while the boot still keeps it busy.
 	 */
-	if (rtk->keep_awake) {
+	/*
+	 * A warm restart keeps the firmware's count, in its DRAM (the G15 GPU's
+	 * resume path writes none of it): the reference is not taken twice.
+	 */
+	if (rtk->keep_awake && !READ_ONCE(rtk->warm_restart)) {
 		ret = apple_rtkit_hold_awake(rtk);
 		if (ret)
 			goto error;
@@ -314,6 +320,18 @@ static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 	u64 reply;
 	int err;
 
+	/*
+	 * A warm restart that asks again for a buffer it has gets the same one:
+	 * the firmware's context, and its pointers into it, are the ones saved
+	 * at 0x201.
+	 */
+	if (READ_ONCE(rtk->warm_restart) && buffer->size) {
+		dev_info(rtk->dev,
+			 "RTKit: ep 0x%02x asked again for its buffer after a restart\n",
+			 ep);
+		goto send_reply;
+	}
+
 	/* The different size vs. IOVA shifts look odd but are indeed correct this way */
 	if (ep == APPLE_RTKIT_EP_OSLOG) {
 		buffer->size = FIELD_GET(APPLE_RTKIT_OSLOG_SIZE, msg);
@@ -348,6 +366,7 @@ static int apple_rtkit_common_rx_get_buffer(struct apple_rtkit *rtk,
 		}
 	}
 
+send_reply:
 	if (!buffer->is_mapped) {
 		/* oslog uses different fields and needs a shifted IOVA instead of size */
 		if (ep == APPLE_RTKIT_EP_OSLOG) {
@@ -566,6 +585,8 @@ static void apple_rtkit_syslog_rx_init(struct apple_rtkit *rtk, u64 msg)
 	rtk->syslog_n_entries = FIELD_GET(APPLE_RTKIT_SYSLOG_N_ENTRIES, msg);
 	rtk->syslog_msg_size = FIELD_GET(APPLE_RTKIT_SYSLOG_MSG_SIZE, msg);
 
+	/* a warm restart's init again */
+	kfree(rtk->syslog_msg_buffer);
 	rtk->syslog_msg_buffer = kzalloc(rtk->syslog_msg_size, GFP_KERNEL);
 
 	dev_dbg(rtk->dev,
@@ -795,6 +816,13 @@ int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 message,
 		return -EINVAL;
 	}
 
+	/* the mailbox's block may be powered off: no MMIO there */
+	if (READ_ONCE(rtk->slept)) {
+		dev_warn_ratelimited(rtk->dev,
+				     "RTKit: asleep, message to ep 0x%02x dropped\n", ep);
+		return -EIO;
+	}
+
 	/*
 	 * The message will be sent with a MMIO write. We need the barrier
 	 * here to ensure any previous writes to buffers are visible to the
@@ -808,6 +836,8 @@ EXPORT_SYMBOL_GPL(apple_rtkit_send_message);
 
 int apple_rtkit_poll(struct apple_rtkit *rtk)
 {
+	if (READ_ONCE(rtk->slept))
+		return 0;
 	return apple_mbox_poll(rtk->mbox);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_poll);
@@ -818,19 +848,24 @@ bool apple_rtkit_has_endpoint(struct apple_rtkit *rtk, u8 ep)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_has_endpoint);
 
+static int apple_rtkit_send_start_ep(struct apple_rtkit *rtk, u8 endpoint)
+{
+	u64 msg = FIELD_PREP(APPLE_RTKIT_MGMT_STARTEP_EP, endpoint);
+
+	msg |= APPLE_RTKIT_MGMT_STARTEP_FLAG;
+	return apple_rtkit_management_send(rtk, APPLE_RTKIT_MGMT_STARTEP, msg);
+}
+
 int apple_rtkit_start_ep(struct apple_rtkit *rtk, u8 endpoint)
 {
-	u64 msg;
-
 	if (!test_bit(endpoint, rtk->endpoints))
 		return -EINVAL;
 	if (endpoint >= APPLE_RTKIT_APP_ENDPOINT_START &&
 	    !apple_rtkit_is_running(rtk))
 		return -EINVAL;
 
-	msg = FIELD_PREP(APPLE_RTKIT_MGMT_STARTEP_EP, endpoint);
-	msg |= APPLE_RTKIT_MGMT_STARTEP_FLAG;
-	return apple_rtkit_management_send(rtk, APPLE_RTKIT_MGMT_STARTEP, msg);
+	set_bit(endpoint, rtk->started);
+	return apple_rtkit_send_start_ep(rtk, endpoint);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_start_ep);
 
@@ -862,6 +897,7 @@ struct apple_rtkit *apple_rtkit_init(struct device *dev, void *cookie,
 
 	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
+	bitmap_zero(rtk->started, APPLE_RTKIT_MAX_ENDPOINTS);
 
 	if (mbox_name)
 		rtk->mbox = apple_mbox_get_byname(dev, mbox_name);
@@ -941,6 +977,7 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk)
 
 	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
+	bitmap_zero(rtk->started, APPLE_RTKIT_MAX_ENDPOINTS);
 
 	reinit_completion(&rtk->epmap_completion);
 	reinit_completion(&rtk->iop_pwr_ack_completion);
@@ -1109,6 +1146,233 @@ int apple_rtkit_quiesce(struct apple_rtkit *rtk)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_quiesce);
+
+/*
+ * apple_rtkit_wait_for_completion() for a runtime PM callback: not
+ * interruptible, so a signal to the task that wakes the device does not leave
+ * the co-processor half-way through its sleep or its wake.
+ */
+static int apple_rtkit_wait_for_completion_nosig(struct apple_rtkit *rtk,
+						 struct completion *c)
+{
+	unsigned long timeout = jiffies + msecs_to_jiffies(1000);
+	int ret;
+
+	do {
+		ret = apple_rtkit_poll(rtk);
+		if (ret < 0)
+			return ret;
+		if (wait_for_completion_timeout(c, msecs_to_jiffies(10)))
+			return 0;
+	} while (time_before(jiffies, timeout));
+
+	return -ETIME;
+}
+
+static int apple_rtkit_set_ap_power_state_nosig(struct apple_rtkit *rtk,
+						unsigned int state)
+{
+	int i, ret;
+
+	ret = apple_rtkit_send_ap_power_state(rtk, state);
+	if (ret)
+		return ret;
+
+	/*
+	 * The echo of an earlier request may still be on its way (one given up
+	 * on): it is passed over. The state is written before the completion,
+	 * so an echo that lands between the wait and the re-arm is not lost.
+	 */
+	for (i = 0; i < 3; i++) {
+		ret = apple_rtkit_wait_for_completion_nosig(rtk,
+							    &rtk->ap_pwr_ack_completion);
+		if (ret)
+			return ret;
+		reinit_completion(&rtk->ap_pwr_ack_completion);
+		if (READ_ONCE(rtk->ap_power_state) == state)
+			return 0;
+	}
+
+	return -EINVAL;
+}
+
+/*
+ * A sleep that failed: the AP's state back to 0x20. The request is always
+ * sent, the echo of 0x201 seen or not: the firmware holds the state asked last
+ * and panics when it is asked for again ("Invalid AP power", the DCP's 27.2
+ * firmware, rda t603xdcp_272 sub_22C2C). The state is then 0x20 here whatever
+ * the echo, as it was before, and the endpoints stay usable.
+ */
+static int apple_rtkit_undo_ap_sleep(struct apple_rtkit *rtk)
+{
+	int ret = apple_rtkit_set_ap_power_state_nosig(rtk, APPLE_RTKIT_PWR_STATE_ON);
+
+	if (ret) {
+		dev_err(rtk->dev, "RTKit: AP state not back to 0x20: %d\n", ret);
+		rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	}
+	return ret;
+}
+
+/* RTBuddy takes an ack's low byte 1 or 2 as the sleep's (_handlePowerAck) */
+static bool apple_rtkit_iop_asleep(struct apple_rtkit *rtk)
+{
+	unsigned int ack = rtk->iop_power_state & 0xff;
+
+	return ack == 1 || ack == 2;
+}
+
+/*
+ * Put a co-processor to sleep before the AP powers its domain off, as macOS's
+ * RTBuddy does for a user-power-managed nub at its state 0 (RTBuddy_272):
+ * the AP's state 0x201 and its echo, sent only when it changes
+ * (RTBuddyManagementEndpoint::_onPowerStateGated 0xfffffe000b79f970,
+ * _signalApPowerGated 0xfffffe000b79fb08), then the IOP's 0x201 and its ack
+ * (_performPowerStateChangeGated 0xfffffe000b78cab4). The firmware saves its
+ * context and parks; the mailbox stops, its interrupt off, and the received
+ * messages are handled, so the caller may stop the CPU and let the domain go.
+ * The buffers stay: apple_rtkit_prepare_resume() and apple_rtkit_resume()
+ * wake it on them.
+ *
+ * The firmware echoes the AP's state only once each of its AP-power handlers
+ * has returned (rda t603xdcp_272 sub_20788), so the caller first does what
+ * they wait for. A failure takes the AP's state back to 0x20: -EBUSY then, and
+ * -EIO when that was not echoed either.
+ */
+int apple_rtkit_sleep(struct apple_rtkit *rtk)
+{
+	u64 msg;
+	int ret;
+
+	if (rtk->crashed)
+		return -EINVAL;
+
+	if (rtk->ap_power_state != APPLE_RTKIT_PWR_STATE_IDLE) {
+		ret = apple_rtkit_set_ap_power_state_nosig(rtk,
+							   APPLE_RTKIT_PWR_STATE_IDLE);
+		if (ret) {
+			dev_err(rtk->dev, "RTKit: AP sleep not echoed: %d (state 0x%x)\n",
+				ret, rtk->ap_power_state);
+			return apple_rtkit_undo_ap_sleep(rtk) ? -EIO : -EBUSY;
+		}
+	}
+
+	reinit_completion(&rtk->iop_pwr_ack_completion);
+	msg = FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, APPLE_RTKIT_PWR_STATE_IDLE);
+	ret = apple_rtkit_management_send(rtk, APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE,
+					  msg);
+	if (!ret)
+		ret = apple_rtkit_wait_for_completion_nosig(rtk,
+							    &rtk->iop_pwr_ack_completion);
+	if (!ret && !apple_rtkit_iop_asleep(rtk))
+		ret = -EINVAL;
+	if (ret) {
+		dev_err(rtk->dev, "RTKit: IOP sleep failed: %d (state 0x%x)\n",
+			ret, rtk->iop_power_state);
+		return apple_rtkit_undo_ap_sleep(rtk) ? -EIO : -EBUSY;
+	}
+
+	WRITE_ONCE(rtk->slept, true);
+	apple_mbox_stop(rtk->mbox);
+	flush_workqueue(rtk->wq);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_sleep);
+
+/*
+ * The first half of the wake from apple_rtkit_sleep(), its domain powered on
+ * again and before the caller runs the CPU: the IOP's ack armed and the
+ * mailbox up, as macOS's AppleA7IOP::startCPUWithOptions has them before RUN
+ * (AppleA7IOP_272 0xfffffe0008c11aec: the power, the mapper, the mailboxes,
+ * then RUN).
+ */
+int apple_rtkit_prepare_resume(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	if (rtk->crashed || !apple_rtkit_iop_asleep(rtk))
+		return -EINVAL;
+
+	reinit_completion(&rtk->iop_pwr_ack_completion);
+	rtk->warm_hello = false;
+	WRITE_ONCE(rtk->warm_restart, true);
+	ret = apple_mbox_start(rtk->mbox);
+	if (!ret)
+		WRITE_ONCE(rtk->slept, false);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_prepare_resume);
+
+/*
+ * The second half, once the CPU runs: the firmware resumes on the context it
+ * saved at 0x201 and acks the IOP's 0x20 unasked; macOS sends no 0x220 from
+ * a sleep (RTBuddyManagementEndpoint::wakeQuiesced 0xfffffe000b7a0ac8 runs
+ * only from the boot's quiesced state) and waits for that ack (RTBuddy
+ * _iopValidate 0xfffffe000b78d984), answering a hello and an endpoint map if
+ * they come first, as the G15 GPU's 27.2 firmware sends them. Then the AP's
+ * 0x20, only if it changes. 1 when the firmware said hello, 0 when it did not,
+ * or an error.
+ */
+int apple_rtkit_resume(struct apple_rtkit *rtk)
+{
+	unsigned int ep;
+	int ret;
+
+	ret = apple_rtkit_wait_for_completion_nosig(rtk,
+						    &rtk->iop_pwr_ack_completion);
+	/* the ack ends the restart: the messages before it are handled */
+	WRITE_ONCE(rtk->warm_restart, false);
+	if (!ret && rtk->crashed)
+		ret = -EIO;
+	if (!ret && (rtk->iop_power_state & 0xff) != APPLE_RTKIT_PWR_STATE_ON)
+		ret = -EINVAL;
+	if (ret)
+		goto err_stop;
+
+	/*
+	 * A restart through a hello has every endpoint closed: the firmware
+	 * clears them at the IOP's 0x201 (rda t603xdcp_272 sub_22A4C,
+	 * sub_1EC50), and its sends on one wait until the AP starts it again
+	 * (sub_1E854). Their state is kept, so nothing else is set up. Before
+	 * the AP's 0x20, whose handlers may send.
+	 */
+	if (rtk->warm_hello) {
+		ep = APPLE_RTKIT_APP_ENDPOINT_START;
+		for_each_set_bit_from(ep, rtk->started, APPLE_RTKIT_MAX_ENDPOINTS) {
+			ret = apple_rtkit_send_start_ep(rtk, ep);
+			if (ret)
+				goto err_stop;
+		}
+	}
+
+	if (rtk->ap_power_state != APPLE_RTKIT_PWR_STATE_ON) {
+		/*
+		 * On from here, not from the echo: the firmware's handlers run
+		 * before it, and what they send (the DCP's link, open again)
+		 * has to be answered for them to return.
+		 */
+		rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+		ret = apple_rtkit_set_ap_power_state_nosig(rtk,
+							   APPLE_RTKIT_PWR_STATE_ON);
+		if (ret)
+			goto err_stop;
+	}
+
+	return rtk->warm_hello;
+
+err_stop:
+	/* the caller's domain goes off again: no MMIO to the mailbox after it */
+	WRITE_ONCE(rtk->slept, true);
+	apple_mbox_stop(rtk->mbox);
+	/*
+	 * The messages are not waited for, as apple_rtkit_sleep() does: a
+	 * handler may want a lock the caller holds (the DCP's takes
+	 * mode_config.mutex, a wake runs under the CRTC's), and a firmware that
+	 * did not wake sends none. What a late one sends is refused above.
+	 */
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_resume);
 
 int apple_rtkit_wake(struct apple_rtkit *rtk)
 {
