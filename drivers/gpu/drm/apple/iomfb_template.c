@@ -93,6 +93,8 @@ DCP_THUNK_OUT(dcp_late_init_signal, dcpep_late_init_signal, u32);
 DCP_THUNK_IN(dcp_flush_supports_power, dcpep_flush_supports_power, u32);
 #if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
 DCP_THUNK_OUT(dcp_init_ca_pmu, dcpep_init_ca_pmu, u32);
+DCP_THUNK_IN(dcp_link_shutdown_signal, dcpep_link_shutdown_signal,
+	     struct dcp_link_shutdown_signal_req);
 #endif
 DCP_THUNK_OUT(dcp_create_default_fb, dcpep_create_default_fb, u32);
 DCP_THUNK_OUT(dcp_start_signal, dcpep_start_signal, u32);
@@ -1325,6 +1327,46 @@ void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp)
 	kref_put(&cookie->refcount, release_wait_cookie);
 	dev_info(dcp->dev, "dcp_sleep() done\n");
 }
+
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+/*
+ * Close the IOMFB link before the DCP sleeps, as macOS's
+ * IOMFB::DCPPowerManager::set_power_state does at 0 (rda IOMFB-DCP_272
+ * 0xfffffe000ae73ab4: link_shutdown_signal, A550). The firmware's handler
+ * (t603xdcp_272 sub_1926F0) waits for its callbacks to be answered, closes its
+ * side and clears the link's driver power; its AP-power handler
+ * (sub_18824C, sub_1883CC) waits for that without a limit at the AP's 0x201,
+ * so without this the AP's state is never echoed. Only the AP's 0x201 and then
+ * its 0x20 open the link again: nothing may be sent here in between.
+ */
+int DCP_FW_NAME(iomfb_link_shutdown)(struct apple_dcp *dcp)
+{
+	struct dcp_link_shutdown_signal_req req = {
+		.not_expert = 1,
+	};
+	struct dcp_wait_cookie *cookie;
+	unsigned long left;
+
+	/* a call or a callback under way: the caller comes back later */
+	if (dcp->ch_cmd.depth || dcp->ch_oobcmd.depth || dcp->ch_cb.depth ||
+	    dcp->ch_oobcb.depth || dcp->ch_async.depth || dcp->ch_oobasync.depth)
+		return -EAGAIN;
+
+	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
+	if (!cookie)
+		return -ENOMEM;
+	init_completion(&cookie->done);
+	kref_init(&cookie->refcount);
+	/* increase refcount to ensure the receiver has a reference */
+	kref_get(&cookie->refcount);
+
+	dcp_link_shutdown_signal(dcp, false, &req, complete_set_powerstate, cookie);
+	left = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(1000));
+	kref_put(&cookie->refcount, release_wait_cookie);
+
+	return left ? 0 : -ETIMEDOUT;
+}
+#endif
 
 static void dcpep_cb_hotplug(struct apple_dcp *dcp, u64 *connected)
 {
