@@ -43,6 +43,7 @@ static const struct dcp_method_entry dcp_methods[dcpep_num_methods] = {
 	IOMFB_METHOD("A529", dcpep_flush_supports_power),
 	IOMFB_METHOD("A530", iomfbep_abort_swaps_dcp),
 	IOMFB_METHOD("A535", dcpep_set_power_state),
+	IOMFB_METHOD("A550", dcpep_link_shutdown_signal),
 };
 
 #define DCP_FW v27_3_0
@@ -63,6 +64,7 @@ static_assert(sizeof(struct dcp_set_power_state_req_v27_3_0) == 0x10);
 static_assert(offsetof(struct dcp_set_power_state_req_v27_3_0, unkint_null) == 0xc);
 static_assert(sizeof(struct dcp_set_power_state_resp) == 0x8);
 static_assert(sizeof(struct dcp_surface_v27_3_0) == 0x22c);
+static_assert(sizeof(struct dcp_link_shutdown_signal_req) == 4);
 
 /*
  * The swap record's fields the driver sets: 27.2's [0x98, 0x2a8) at +0x40,
