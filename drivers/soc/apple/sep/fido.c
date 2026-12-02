@@ -71,10 +71,14 @@ static void fido_close(struct hid_device *hid)
 	f->closed(f->ctx);
 }
 
-/* hidraw passes the report number first: 0, as the descriptor numbers no report */
+/*
+ * hidraw passes the report number first: 0, as the descriptor numbers no report. The count taken is the count given,
+ * which hidraw's write() returns: one past it would tell a writer of the bare 64 bytes it wrote 65.
+ */
 static int fido_output_report(struct hid_device *hid, u8 *buf, size_t len)
 {
 	struct apple_sep_fido *f = hid->driver_data;
+	size_t given = len;
 
 	if (len == FIDO_REPORT + 1 && buf[0] == 0) {
 		buf++;
@@ -83,7 +87,7 @@ static int fido_output_report(struct hid_device *hid, u8 *buf, size_t len)
 	if (len != FIDO_REPORT)
 		return -EINVAL;
 	f->rx(f->ctx, buf);
-	return FIDO_REPORT + 1;
+	return given;
 }
 
 static int fido_raw_request(struct hid_device *hid, unsigned char reportnum, u8 *buf, size_t len,
