@@ -22,6 +22,8 @@
 #include <linux/moduleparam.h>
 #include <linux/unaligned.h>
 
+#include <clocksource/arm_arch_timer.h>
+
 #include <asm/cacheflush.h>
 #include <asm/cpu_ops.h>
 #include <asm/cputype.h>
@@ -164,7 +166,16 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  * 536870912 with 8192, the SEP's wake powers an auto-gated SEP on before it touches the block, as macOS's
  *      _setPSLevel powers a device on (auto-PM off, actual 0xF waited, auto-PM back on at the wake's end);
  *      otherwise a SEP not on after DEV_DISABLE's clear is reported lost (sleep.rs: ps_force_on)
- * 4 and 8 need m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes.
+ * 1073741824 [tr] build 44, with 16777216: the observer also sleeps, in the WFI a core idles in every day (CYC_OVRD's
+ *      WFI mode 3: its system registers kept), and its own timer wakes it for a look at the AON engine, four times
+ *      (apple_s2ram_obs_sleep()). With 32, a practice run: nothing starts the S2R engine, the other cores park as for
+ *      a CPU offline, and the cycle returns; ->begin refuses it with any flag that tells another block to sleep.
+ * apple_s2ram_clu_mask (default 7): the CPU clusters that take part (bit 0 E, 1 P0, 2 P1): the others keep their
+ *      power target (flag 128) and their cores stay parked as for a CPU offline. iBoot's own halt sets up E and P0
+ *      alone (27.2 sub_10071AD57A8, sub_10071AD58A4); macOS's quiesceHW takes all three (PMGR_272 0xfffffe0009f86960).
+ *      An observer in a cluster that takes part goes down for good as the other secondaries do.
+ * 4 and 8 use m1n1's "apple,cpu-start" and "apple,cpu-start-bit" in the CPU nodes, or without them the t6031's start
+ * block and the first bit of each of the ADT's clusters (build 44: the package's m1n1 gives neither).
  */
 #define S2RAM_ENTER	BIT(0)
 #define S2RAM_SEC_DEEP	BIT(1)
@@ -194,10 +205,13 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_OBS_PARK	BIT(25)
 #define S2RAM_PMU_HALT	BIT(26)
 #define S2RAM_APWD	BIT(27)
+#define S2RAM_OBS_SLEEP	BIT(30)
 
 static unsigned int apple_s2ram;
 core_param(apple_s2ram, apple_s2ram, uint, 0644);
 static bool apple_s2ram_entering, apple_s2ram_late_go;
+static unsigned int apple_s2ram_clu_mask = 7;
+core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
 static void __iomem *apple_cpu_start;
 static u32 apple_cpu_start_bit[NR_CPUS];
@@ -287,6 +301,18 @@ static unsigned int apple_s2ram_obs = 1;
 core_param(apple_s2ram_obs, apple_s2ram_obs, uint, 0644);
 static bool apple_s2ram_observe(unsigned int cpu);
 
+/* build 44: a practice run, the boot CPU awake and no block told to sleep */
+static bool apple_s2ram_dry(void)
+{
+	return (apple_s2ram & (S2RAM_OBS_SLEEP | S2RAM_BOOT_AWAKE)) == (S2RAM_OBS_SLEEP | S2RAM_BOOT_AWAKE);
+}
+
+/* the CPU's cluster takes part in the sleep (MPIDR's Aff1: 0 E, 1 P0, 2 P1) */
+static bool apple_s2ram_clu_in(unsigned int cpu)
+{
+	return apple_s2ram_clu_mask & BIT(MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1));
+}
+
 static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 {
 	typeof(cpu_soft_restart) *restart;
@@ -297,7 +323,8 @@ static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 	u64 c6 = 0;
 
 	/* [tr] the observer: back here only if no last step came (the entry ended first) */
-	if (late && (apple_s2ram & S2RAM_OBSERVER) && cpu == apple_s2ram_obs && apple_s2ram_observe(cpu))
+	if ((late || (apple_s2ram_entering && apple_s2ram_dry())) && (apple_s2ram & S2RAM_OBSERVER) &&
+	    cpu == apple_s2ram_obs && apple_s2ram_observe(cpu))
 		late = deep = false;
 	if (deep && !late) {
 		/* As macOS's cores go down for a system sleep; none is expected back here */
@@ -324,6 +351,12 @@ static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 		/* XNU's order: the boot CPU's last step sends this core into its sleep WFI */
 		if (late && READ_ONCE(apple_s2ram_late_go) &&
 		    !cpumask_test_cpu(cpu, &apple_cpus_late_deep)) {
+			if (!apple_s2ram_clu_in(cpu)) {
+				/* its cluster stays out: parked as it is */
+				cpumask_set_cpu(cpu, &apple_cpus_late_deep);
+				late = deep = false;
+				continue;
+			}
 			if ((apple_s2ram & S2RAM_SEC_MASK) && apple_cpu_start)
 				writel(BIT(apple_cpu_start_bit[cpu]), apple_cpu_start);
 			c6 = read_sysreg_s(SYS_IMP_APL_S3_5_C15_C6_2);
@@ -452,6 +485,8 @@ static void apple_s2ram_clusters_off(void)
 		u32 v = readl(apple_s2ram_clu + 4 * i);
 
 		apple_s2ram_clu_saved[i] = v;
+		if (!(apple_s2ram_clu_mask & BIT(i)))
+			continue;
 		writel(v & ~APPLE_PMGR_CLU_STATE, apple_s2ram_clu + 4 * i);
 	}
 	apple_s2ram_clu_down = true;
@@ -591,6 +626,8 @@ static void apple_s2ram_clusters_on(void)
 	if (!apple_s2ram_clu_down)
 		return;
 	for (i = 0; i < APPLE_S2RAM_CLU_CPU; i++) {
+		if (!(apple_s2ram_clu_mask & BIT(i)))
+			continue;
 		v = readl(apple_s2ram_clu + 4 * i);
 		writel((v & ~APPLE_PMGR_CLU_STATE) | (apple_s2ram_clu_saved[i] & APPLE_PMGR_CLU_STATE),
 		       apple_s2ram_clu + 4 * i);
@@ -716,7 +753,7 @@ static void apple_s2ram_socd_begin(void)
  * not reach the secondaries (late_go) within 20 s of its start, the byte is instead the step it reached (bit 7 clear).
  */
 static const u64 apple_s2ram_obs_pa[] = {
-	0x292800030, 0x292800098, 0x2a02d0114, 0x2a02d0120, 0x2a02d0044, 0x2a05c4008,
+	0x292800030, 0x292800098, 0x2a02d0114, 0x2a02d0120, 0x2a02d0044, 0x2a05c4008, 0x2a02d0118, 0x2a02d0040,
 };
 static void __iomem *apple_s2ram_obsm[ARRAY_SIZE(apple_s2ram_obs_pa)];
 /* [tr] the boot core's last step, stage by stage (apple_s2ram_down()), for the observer */
@@ -742,6 +779,166 @@ static u32 apple_s2ram_spmi_write(u8 sid, u16 reg, u8 val)
 	return readl(apple_s2ram_spmi + 0x8);
 }
 
+/*
+ * Build 44 (flag 1073741824): the observer asleep between its looks. Awake, it keeps its own cluster up, and the AON
+ * engine's first wait (+0x44 bit 2) may be for every cluster off; a live bit also reads clear to a core that had to
+ * wake to read it, so what counts is how far the engine went: its marker (+0x120), its sync (+0x118) and the master's
+ * acknowledge (+0x4008 bit 24), which stay. Reads only, of words earlier builds read.
+ */
+struct apple_s2ram_look {
+	u64 t;		/* CNTVCT */
+	u32 slept_us, wfis, lost;
+	u32 w44, w120, w114, w118, w40, m4008;
+	u32 on;		/* actual states not 0: E cores 3:0, P0 9:4, P1 15:10, the cluster managers 18:16 */
+	u32 clu;	/* the CPU clusters' control words' low bytes, E, P0, P1 */
+};
+static const u16 apple_s2ram_obs_ms[] = { 20, 480, 2000, 3500 };
+#define APPLE_S2RAM_LOOKS	(ARRAY_SIZE(apple_s2ram_obs_ms) + 2)
+/* 0 before the last step, 1 the end of the awake watch, then one after each sleep */
+static struct apple_s2ram_look apple_s2ram_looks[APPLE_S2RAM_LOOKS];
+static unsigned int apple_s2ram_nlooks;
+static bool apple_s2ram_obs_done;
+static void __iomem *apple_s2ram_cpups;
+#define APPLE_S2RAM_CPUPS_PA	0x292800000ULL
+#define APPLE_S2RAM_CPUPS_SZ	0xa8
+static const u8 apple_s2ram_cpups_off[] = {	/* / 8: the E cores, P0's, P1's, the cluster managers */
+	0x0, 0x1, 0x2, 0x3, 0x6, 0x7, 0x8, 0x9, 0xa, 0xb, 0xc, 0xd, 0xe, 0xf, 0x10, 0x11, 0x12, 0x13, 0x14,
+};
+
+static void apple_s2ram_look(struct apple_s2ram_look *l)
+{
+	unsigned int i;
+
+	l->t = read_sysreg(cntvct_el0);
+	l->on = 0;
+	l->clu = 0;
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_cpups_off); i++)
+		if (readl(apple_s2ram_cpups + 8 * apple_s2ram_cpups_off[i]) & 0xf0)
+			l->on |= BIT(i);
+	for (i = 0; i < APPLE_S2RAM_CLU_CPU; i++)
+		l->clu |= (readl(apple_s2ram_clu + 4 * i) & 0xff) << (8 * i);
+	l->w114 = readl(apple_s2ram_obsm[2]);
+	l->w120 = readl(apple_s2ram_obsm[3]);
+	l->w44 = readl(apple_s2ram_obsm[4]);
+	l->m4008 = readl(apple_s2ram_obsm[5]);
+	l->w118 = readl(apple_s2ram_obsm[6]);
+	l->w40 = readl(apple_s2ram_obsm[7]);
+}
+
+static struct apple_s2ram_look *apple_s2ram_look_next(void)
+{
+	return &apple_s2ram_looks[min_t(unsigned int, apple_s2ram_nlooks++, APPLE_S2RAM_LOOKS - 1)];
+}
+
+/* the engine past its first wait, as far as a core can see it */
+static bool apple_s2ram_engine_moved(const struct apple_s2ram_look *l)
+{
+	return (l->w44 & BIT(2)) || (l->m4008 & BIT(24)) || (l->w120 && l->w120 != 4);
+}
+
+/*
+ * One sleep: the core's own timer @ms ahead and the daily idle's WFI until then. FIQ is masked, so the timer only ends
+ * the WFI. The kernel's timer is off here (the CPU is offline) and off again after.
+ */
+static void apple_s2ram_obs_doze(unsigned int cpu, unsigned int ms)
+{
+	u64 f = read_sysreg(cntfrq_el0), t0, now;
+	u32 n = 0, lost = 0;
+	struct apple_s2ram_look *l;
+
+	isb();
+	t0 = read_sysreg(cntpct_el0);
+	write_sysreg(t0 + ms * f / 1000, cntp_cval_el0);
+	write_sysreg(ARCH_TIMER_CTRL_ENABLE, cntp_ctl_el0);
+	isb();
+	do {
+		lost += apple_cpu_sleep_wfi();
+		n++;
+		isb();
+		now = read_sysreg(cntpct_el0);
+		if (cpumask_test_cpu(cpu, &apple_cpus_revive))
+			break;
+	} while (now < t0 + ms * f / 1000);
+	write_sysreg(0, cntp_ctl_el0);
+	isb();
+
+	l = apple_s2ram_look_next();
+	l->slept_us = div_u64((now - t0) * 1000, f / 1000);
+	l->wfis = n;
+	l->lost = lost;
+	apple_s2ram_look(l);
+}
+
+/* true: back on the way to the pen (a practice run, or a resume) */
+static bool apple_s2ram_obs_sleep(unsigned int cpu)
+{
+	u64 c6 = read_sysreg_s(SYS_IMP_APL_S3_5_C15_C6_2), cyc = read_sysreg_s(SYS_IMP_APL_CYC_OVRD);
+	u64 f = read_sysreg(cntfrq_el0), end;
+	struct apple_s2ram_look *l = apple_s2ram_look_next();
+	bool moved = false;
+	unsigned int i;
+
+	/* awake: the others go down; if the engine moves on with this core up, watch it instead of sleeping */
+	end = read_sysreg(cntvct_el0) + (apple_s2ram_dry() ? f / 100 : f);
+	do {
+		apple_s2ram_look(l);
+		if (!moved && !apple_s2ram_dry() && apple_s2ram_engine_moved(l)) {
+			moved = true;
+			end += 6 * f;
+		}
+		cpu_relax();
+	} while (read_sysreg(cntvct_el0) < end && !cpumask_test_cpu(cpu, &apple_cpus_revive));
+
+	if (!apple_s2ram_dry() && apple_s2ram_clu_in(cpu)) {
+		/* its cluster takes part: down as the late secondaries, for good (no look after this one) */
+		if ((apple_s2ram & S2RAM_SEC_MASK) && apple_cpu_start)
+			writel(BIT(apple_cpu_start_bit[cpu]), apple_cpu_start);
+		write_sysreg_s(c6 | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
+		write_sysreg_s(cyc | CYC_OVRD_SLEEP, SYS_IMP_APL_CYC_OVRD);
+	} else {
+		write_sysreg_s(cyc | FIELD_PREP(CYC_OVRD_WFI_MODE, CYC_OVRD_WFI_MODE_DOWN), SYS_IMP_APL_CYC_OVRD);
+		isb();
+		for (i = 0; i < ARRAY_SIZE(apple_s2ram_obs_ms) && !moved; i++) {
+			if (cpumask_test_cpu(cpu, &apple_cpus_revive))
+				break;
+			apple_s2ram_obs_doze(cpu, apple_s2ram_obs_ms[i]);
+		}
+	}
+	isb();
+
+	if (apple_s2ram_dry()) {
+		smp_store_release(&apple_s2ram_obs_done, true);
+		dsb(ish);
+		apple_cpu_ipi(0);	/* the boot CPU, waiting in its WFI */
+	} else {
+		/* until the reset, or the resume's IPI if the boot CPU came back */
+		while (!cpumask_test_cpu(cpu, &apple_cpus_revive)) {
+			apple_cpu_park_wfi();
+			write_sysreg_s(IPI_SR_PENDING, SYS_IMP_APL_IPI_SR_EL1);
+			isb();
+		}
+		apple_cpu_ipi(cpu);	/* the revival's IPI may be taken above: one for the park's WFI */
+	}
+	write_sysreg_s(c6, SYS_IMP_APL_S3_5_C15_C6_2);
+	write_sysreg_s(cyc, SYS_IMP_APL_CYC_OVRD);
+	isb();
+	cpumask_clear_cpu(cpu, &apple_cpus_parked);
+	return true;
+}
+
+static void apple_s2ram_looks_print(void)
+{
+	unsigned int i, n = min_t(unsigned int, apple_s2ram_nlooks, APPLE_S2RAM_LOOKS);
+
+	for (i = 0; i < n; i++) {
+		const struct apple_s2ram_look *l = &apple_s2ram_looks[i];
+
+		pr_info("apple_s2ram: look %u: slept %u us in %u WFIs (%u lost the registers), AON +0x44 %#x +0x120 %#x +0x114 %#x +0x118 %#x +0x40 %#x, master +0x4008 %#x, cores on %#x, clusters %#x\n",
+			i, l->slept_us, l->wfis, l->lost, l->w44, l->w120, l->w114, l->w118, l->w40, l->m4008,
+			l->on, l->clu);
+	}
+}
+
 static bool apple_s2ram_observe(unsigned int cpu)
 {
 	u64 f = read_sysreg(cntfrq_el0), end = read_sysreg(cntvct_el0) + 120 * f, t1 = 0, beat = 0;
@@ -753,9 +950,13 @@ static bool apple_s2ram_observe(unsigned int cpu)
 			return true;
 	if (!apple_s2ram_spmi || !apple_s2ram_wdt)
 		return true;
+	if ((apple_s2ram & S2RAM_OBS_SLEEP) && (!apple_s2ram_cpups || !apple_s2ram_clu))
+		return true;
 	WRITE_ONCE(apple_s2ram_step, 0);
 	cpumask_set_cpu(cpu, &apple_cpus_parked);
 	apple_s2ram_socd_mark(0x200, 0, 0);
+	if (apple_s2ram & S2RAM_OBS_SLEEP)
+		apple_s2ram_look(apple_s2ram_look_next());
 	/* the boot core's last step, or the entry's end; a last step stuck for 20 s is reported */
 	while (!READ_ONCE(apple_s2ram_late_go)) {
 		u32 st = READ_ONCE(apple_s2ram_step);
@@ -779,6 +980,8 @@ static bool apple_s2ram_observe(unsigned int cpu)
 	}
 	cpumask_set_cpu(cpu, &apple_cpus_late_deep);
 	apple_s2ram_socd_mark(0x201, READ_ONCE(apple_s2ram_step), 0);
+	if (apple_s2ram & S2RAM_OBS_SLEEP)
+		return apple_s2ram_obs_sleep(cpu);
 	end = read_sysreg(cntvct_el0) + 15 * f;
 	beat = 0;
 	while (read_sysreg(cntvct_el0) < end) {
@@ -1249,6 +1452,15 @@ static void apple_s2ram_secondaries_down(void)
 	unsigned int cpu;
 	u64 t;
 
+	if (apple_s2ram_dry()) {
+		/* the observer alone; the others stay parked */
+		WRITE_ONCE(apple_s2ram_late_go, true);
+		dsb(ish);
+		t = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 100;
+		while (!cpumask_test_cpu(apple_s2ram_obs, &apple_cpus_late_deep) && read_sysreg(cntvct_el0) < t)
+			cpu_relax();
+		return;
+	}
 	if ((apple_s2ram & (S2RAM_SEC_DEEP | S2RAM_SEC_LATE)) != (S2RAM_SEC_DEEP | S2RAM_SEC_LATE))
 		return;
 	WRITE_ONCE(apple_s2ram_late_go, true);
@@ -1411,10 +1623,25 @@ static int apple_s2ram_down(unsigned long unused)
 	apple_s2ram_wfis = 0;
 	apple_s2ram_lost = 0;
 	apple_s2ram_socd_vals(0x10d);
+	if (apple_s2ram_dry()) {
+		/* until the observer's IPI; were it never to wake, this core's own timer ends the wait after 10 s */
+		u64 f = read_sysreg(cntfrq_el0);
+
+		end = read_sysreg(cntvct_el0) + 10 * f;
+		isb();
+		write_sysreg(read_sysreg(cntpct_el0) + 10 * f, cntp_cval_el0);
+		write_sysreg(ARCH_TIMER_CTRL_ENABLE, cntp_ctl_el0);
+		isb();
+	}
 	do {
 		apple_s2ram_lost += apple_cpu_sleep_wfi();
 		apple_s2ram_wfis++;
-	} while (read_sysreg(cntvct_el0) < end);
+	} while (read_sysreg(cntvct_el0) < end && !(apple_s2ram_dry() && smp_load_acquire(&apple_s2ram_obs_done)));
+	if (apple_s2ram_dry()) {
+		write_sysreg(0, cntp_ctl_el0);
+		write_sysreg_s(IPI_SR_PENDING, SYS_IMP_APL_IPI_SR_EL1);
+		isb();
+	}
 	apple_s2ram_socd_mark(0x10e, apple_s2ram_wfis, apple_s2ram_lost);
 	apple_s2ram_ps_read(2);
 	if (apple_s2ram_dbg & 32)
@@ -1498,6 +1725,23 @@ static int apple_s2ram_valid(suspend_state_t state)
 static int apple_s2ram_begin(suspend_state_t state)
 {
 	apple_s2ram_entering = state == PM_SUSPEND_MEM;
+	if (apple_s2ram_entering && (apple_s2ram & S2RAM_OBS_SLEEP)) {
+		const unsigned int ok = S2RAM_ENTER | S2RAM_BOOT_AWAKE | S2RAM_MACOS_ORDER | S2RAM_OBSERVER |
+					S2RAM_OBS_SLEEP;
+
+		/* a practice run touches no other block; every run needs the deadline as its way back */
+		if ((apple_s2ram_dry() && (apple_s2ram & ~ok)) || !(apple_s2ram & S2RAM_OBSERVER) || !apple_s2ram_dl ||
+		    (apple_s2ram_dbg & 3) || !(apple_s2ram_deadline || (apple_s2ram & S2RAM_WD_OFF)) ||
+		    !apple_s2ram_obs || apple_s2ram_obs >= nr_cpu_ids || !cpu_online(apple_s2ram_obs)) {
+			pr_err("apple_s2ram: flags %#x refused: no deadline, no observer, or a practice run with other flags\n",
+			       apple_s2ram);
+			return -EINVAL;
+		}
+		pr_info("apple_s2ram: %s, the observer CPU %u (cluster %u %s), clusters %#x take part\n",
+			apple_s2ram_dry() ? "a practice run" : "a real entry", apple_s2ram_obs,
+			(u32)MPIDR_AFFINITY_LEVEL(cpu_logical_map(apple_s2ram_obs), 1),
+			apple_s2ram_clu_in(apple_s2ram_obs) ? "takes part" : "stays out", apple_s2ram_clu_mask);
+	}
 	apple_s2ram_socd_begin();
 	apple_s2ram_socd_vals(0x180);
 	/*
@@ -1524,6 +1768,8 @@ static bool apple_s2ram_ways;
 static int apple_s2ram_prepare(void)
 {
 	cpumask_clear(&apple_cpus_late_deep);
+	apple_s2ram_nlooks = 0;
+	apple_s2ram_obs_done = false;
 	if (!(apple_s2ram_dbg & 1))
 		apple_s2ram_wdt_arm();
 	if (!(apple_s2ram_dbg & 2))
@@ -1611,6 +1857,7 @@ static int apple_s2ram_enter(suspend_state_t state)
 		ret ? "the boot CPU did not go through reset" : "back through the reset vector", ret,
 		apple_s2ram, apple_s2ram_wfis, apple_s2ram_lost,
 		cpumask_weight(&apple_cpus_late_deep), cpumask_weight(&apple_cpus_parked));
+	apple_s2ram_looks_print();
 	if (apple_s2ram_psok[1] && !(apple_s2ram_dbg & 64))	/* dbg 64 reports from them in ->wake */
 		apple_s2ram_ps_print();
 	if (apple_s2ram & S2RAM_DISP_OFF)
@@ -1945,6 +2192,14 @@ static void __init apple_s2ram_socd_init(void)
 		pa, size, apple_s2ram_socd_n);
 }
 
+/*
+ * The cores' start block (PMGR + 0x88000) and each cluster's first bit in its mask, the ADT's clusters. A write to
+ * +0x0 sets a core's bit (stopped), as ApplePMGR::configMiscCores() does for each secondary before its last WFI
+ * (PMGR_272 0xfffffe0009bbf020, from PE_cpu_machine_quiesce 0xfffffe000c610a40 through disableCPUCore).
+ */
+#define APPLE_S2RAM_START_PA	0x292888000ULL
+static const u8 apple_s2ram_start_bit[] __initconst = { 0, 4, 10 };
+
 static int __init apple_s2ram_init(void)
 {
 	struct device_node *dn;
@@ -1978,6 +2233,18 @@ static int __init apple_s2ram_init(void)
 		of_node_put(dn);
 	}
 
+	if (!apple_cpu_start) {
+		/* the package's m1n1 gives none (S2RAM.md, the start block) */
+		apple_cpu_start = ioremap_np(APPLE_S2RAM_START_PA, 0x40);
+		for_each_possible_cpu(cpu) {
+			u64 mpidr = cpu_logical_map(cpu);
+			unsigned int clu = MPIDR_AFFINITY_LEVEL(mpidr, 1);
+
+			if (clu < ARRAY_SIZE(apple_s2ram_start_bit))
+				apple_cpu_start_bit[cpu] = apple_s2ram_start_bit[clu] + MPIDR_AFFINITY_LEVEL(mpidr, 0);
+		}
+	}
+
 	dn = of_find_compatible_node(NULL, NULL, "apple,t8103-wdt");
 	if (dn) {
 		struct clk *clk = of_clk_get(dn, 0);
@@ -2003,6 +2270,7 @@ static int __init apple_s2ram_init(void)
 	/* [tr] the observer's reads and the SPMI controller (the flags are set per entry, so always) */
 	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_obs_pa); cpu++)
 		apple_s2ram_obsm[cpu] = ioremap_np(apple_s2ram_obs_pa[cpu], 4);
+	apple_s2ram_cpups = ioremap_np(APPLE_S2RAM_CPUPS_PA, APPLE_S2RAM_CPUPS_SZ);
 	apple_s2ram_spmi = ioremap_np(APPLE_S2RAM_SPMI_PA, 0x100);
 	if (apple_s2ram_obs < nr_cpu_ids)
 		pr_info("apple_s2ram: [tr] the observer CPU %u: MPIDR %#llx\n", apple_s2ram_obs,
