@@ -58,9 +58,11 @@ static bool cs42l84_volatile_register(struct device *dev, unsigned int reg)
 	switch (reg) {
 	case CS42L84_DEVID ... CS42L84_DEVID+5:
 	case CS42L84_TSRS_PLUG_INT_STATUS:
+	case CS42L84_INTC_IRQ_STATUS3:
 	case CS42L84_PLL_LOCK_STATUS:
 	case CS42L84_TSRS_PLUG_STATUS:
 	case CS42L84_HS_DET_STATUS2:
+	case CS42L84_HS_DET_STATUS:
 		return true;
 	default:
 		return false;
@@ -709,6 +711,103 @@ static const struct cs42l84_irq_params irq_params_table[] = {
 		CS42L84_TSRS_PLUG_VAL_MASK}
 };
 
+/* Connect HSBIAS and the ground to the pins the plug's wiring puts them on */
+static void cs42l84_connect_hs(struct cs42l84_private *cs42l84, bool omtp)
+{
+	regmap_write(cs42l84->regmap, CS42L84_HS_SWITCH_CTL,
+		     omtp ? CS42L84_HS_SWITCH_CTL_OMTP : CS42L84_HS_SWITCH_CTL_CTIA);
+	regmap_update_bits(cs42l84->regmap, CS42L84_HS_DET_CTL2,
+			   CS42L84_HS_DET_CTL2_CTL | CS42L84_HS_DET_CTL2_SET,
+			   FIELD_PREP(CS42L84_HS_DET_CTL2_CTL, CS42L84_HS_DET_CTL2_CTL_OFF) |
+			   FIELD_PREP(CS42L84_HS_DET_CTL2_SET, omtp ? 1 : 0));
+}
+
+/* macOS checks AUTO_DONE 1 ms after the trigger */
+#define CS42L84_HS_TYPE_DETECT_TIMEOUT_US	50000
+
+static bool omtp_detect = true;
+module_param(omtp_detect, bool, 0644);
+MODULE_PARM_DESC(omtp_detect,
+		 "Type the plug's wiring (CTIA or OMTP) when a headset is plugged; off: CTIA only");
+
+/*
+ * Run the codec's automatic headset type detection the way macOS does
+ * (AppleCSHTDCodecMikey::mikeyDetectHeadsetSwitch): the switches grounded,
+ * HSBIAS up (the caller's), the headphone clamp on, then HS_DET_CTL2 to
+ * automatic and wait for AUTO_DONE; an open result is tried once more.
+ *
+ * Returns whether the plug is wired OMTP. Everything else, a CTIA plug, a
+ * 3-pole one, an open result and a timeout alike, takes the CTIA path, as in
+ * macOS.
+ */
+static bool cs42l84_detect_hs_omtp(struct cs42l84_private *cs42l84)
+{
+	static const char * const names[] = { "CTIA", "OMTP", "headphone", "open" };
+	unsigned int status = 0, type = CS42L84_HS_TYPE_CTIA, clamp = 0, ctl1 = 0;
+	bool done = false;
+	int attempt, ret;
+
+	if (!omtp_detect)
+		return false;
+
+	/* The detection clamps the headphone output: not under a playing stream */
+	if (cs42l84->stream_use)
+		return false;
+
+	/* Both registers go back as they were: only the detection needs macOS's values */
+	regmap_read(cs42l84->regmap, CS42L84_HS_DET_CTL1, &ctl1);
+	regmap_write(cs42l84->regmap, CS42L84_HS_DET_CTL1, CS42L84_HS_DET_CTL1_MACOS);
+	regmap_read(cs42l84->regmap, CS42L84_DAC_CTL2, &clamp);
+	regmap_update_bits(cs42l84->regmap, CS42L84_DAC_CTL2,
+			   CS42L84_DAC_CTL2_HP_CLAMP, CS42L84_DAC_CTL2_HP_CLAMP_ON);
+	udelay(100);
+
+	for (attempt = 0; attempt < 2; attempt++) {
+		regmap_write(cs42l84->regmap, CS42L84_HS_SWITCH_CTL, CS42L84_HS_SWITCH_CTL_GND);
+		regmap_update_bits(cs42l84->regmap, CS42L84_HS_DET_CTL2,
+				   CS42L84_HS_DET_CTL2_CTL | CS42L84_HS_DET_CTL2_SET,
+				   FIELD_PREP(CS42L84_HS_DET_CTL2_CTL,
+					      CS42L84_HS_DET_CTL2_CTL_OFF) |
+				   FIELD_PREP(CS42L84_HS_DET_CTL2_SET, 2));
+		/* AUTO_DONE is a status bit: read it once before the trigger, as macOS does */
+		regmap_read(cs42l84->regmap, CS42L84_INTC_IRQ_STATUS3, &status);
+
+		regmap_update_bits(cs42l84->regmap, CS42L84_HS_DET_CTL2,
+				   CS42L84_HS_DET_CTL2_CTL,
+				   FIELD_PREP(CS42L84_HS_DET_CTL2_CTL,
+					      CS42L84_HS_DET_CTL2_CTL_AUTO));
+		usleep_range(1000, 2000);
+
+		ret = regmap_read_poll_timeout(cs42l84->regmap, CS42L84_INTC_IRQ_STATUS3, status,
+					       status & CS42L84_INTC_IRQ_STATUS3_HSDET_AUTO_DONE,
+					       500, CS42L84_HS_TYPE_DETECT_TIMEOUT_US);
+		done = !ret;
+		if (!done)
+			break;
+
+		ret = regmap_read(cs42l84->regmap, CS42L84_HS_DET_STATUS, &status);
+		if (ret) {
+			done = false;
+			break;
+		}
+		type = FIELD_GET(CS42L84_HS_DET_STATUS_TYPE, status);
+		if (type != CS42L84_HS_TYPE_OPEN)
+			break;
+	}
+
+	regmap_update_bits(cs42l84->regmap, CS42L84_DAC_CTL2,
+			   CS42L84_DAC_CTL2_HP_CLAMP, clamp);
+	regmap_write(cs42l84->regmap, CS42L84_HS_DET_CTL1, ctl1);
+	udelay(100);
+
+	if (done)
+		dev_info(cs42l84->dev, "Plug wiring detected: %s\n", names[type]);
+	else
+		dev_info(cs42l84->dev, "Plug wiring detection timed out, assuming CTIA\n");
+
+	return done && type == CS42L84_HS_TYPE_OMTP;
+}
+
 static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 {
 	unsigned int reg;
@@ -728,18 +827,8 @@ static void cs42l84_detect_hs(struct cs42l84_private *cs42l84)
 	/* TODO: Optimize */
 	msleep(50);
 
-	/* Connect HSBIAS in CTIA wiring */
-	/* TODO: Should likely be subject of detection */
-	regmap_write(cs42l84->regmap,
-		CS42L84_HS_SWITCH_CTL,
-		CS42L84_HS_SWITCH_CTL_REF_HS3 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS3 | \
-		CS42L84_HS_SWITCH_CTL_HSB_HS4);
-	regmap_update_bits(cs42l84->regmap,
-		CS42L84_HS_DET_CTL2,
-		CS42L84_HS_DET_CTL2_SET,
-		FIELD_PREP(CS42L84_HS_DET_CTL2_SET, 0));
+	/* Connect HSBIAS in the wiring the plug has */
+	cs42l84_connect_hs(cs42l84, cs42l84_detect_hs_omtp(cs42l84));
 
 	regmap_update_bits(cs42l84->regmap,
 		CS42L84_MISC_DET_CTL,
@@ -797,14 +886,7 @@ static void cs42l84_revert_hs(struct cs42l84_private *cs42l84)
 		FIELD_PREP(CS42L84_MISC_DET_CTL_DETECT_MODE, 0));
 
 	/* Disconnect HSBIAS */
-	regmap_write(cs42l84->regmap,
-		CS42L84_HS_SWITCH_CTL,
-		CS42L84_HS_SWITCH_CTL_REF_HS3 | \
-		CS42L84_HS_SWITCH_CTL_REF_HS4 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS4 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS3 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS4);
+	regmap_write(cs42l84->regmap, CS42L84_HS_SWITCH_CTL, CS42L84_HS_SWITCH_CTL_GND);
 	regmap_update_bits(cs42l84->regmap,
 		CS42L84_HS_DET_CTL2,
 		CS42L84_HS_DET_CTL2_SET,
@@ -958,14 +1040,7 @@ static void cs42l84_setup_plug_detect(struct cs42l84_private *cs42l84)
 		FIELD_PREP(CS42L84_MIC_DET_CTL1_HS_DET_LEVEL, 0x2c)); /* ~1.9 V */
 
 	/* Disconnect HSBIAS (initially) */
-	regmap_write(cs42l84->regmap,
-		CS42L84_HS_SWITCH_CTL,
-		CS42L84_HS_SWITCH_CTL_REF_HS3 | \
-		CS42L84_HS_SWITCH_CTL_REF_HS4 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS3 | \
-		CS42L84_HS_SWITCH_CTL_HSB_FILT_HS4 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS3 | \
-		CS42L84_HS_SWITCH_CTL_GNDHS_HS4);
+	regmap_write(cs42l84->regmap, CS42L84_HS_SWITCH_CTL, CS42L84_HS_SWITCH_CTL_GND);
 	regmap_update_bits(cs42l84->regmap,
 		CS42L84_HS_DET_CTL2,
 		CS42L84_HS_DET_CTL2_SET | CS42L84_HS_DET_CTL2_CTL,
