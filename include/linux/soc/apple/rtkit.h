@@ -128,6 +128,24 @@ int apple_rtkit_quiesce(struct apple_rtkit *rtk);
 int apple_rtkit_wake(struct apple_rtkit *rtk);
 
 /*
+ * Put the co-processor to sleep before its domain powers off: the AP's and
+ * the IOP's state 0x201, then the mailbox stopped. The caller then stops the
+ * CPU. The buffers stay. On a failure the AP's state is back to 0x20: -EBUSY,
+ * or -EIO when the co-processor did not echo that either.
+ */
+int apple_rtkit_sleep(struct apple_rtkit *rtk);
+
+/*
+ * Wake a co-processor put to sleep by apple_rtkit_sleep(), its domain powered
+ * on again: apple_rtkit_prepare_resume() before its CPU runs (the mailbox up),
+ * apple_rtkit_resume() after (the firmware's own 0x20 ack, through a hello or
+ * not, then the AP's 0x20): 1 when the firmware said hello, 0 when it did not,
+ * or an error.
+ */
+int apple_rtkit_prepare_resume(struct apple_rtkit *rtk);
+int apple_rtkit_resume(struct apple_rtkit *rtk);
+
+/*
  * Take one RTKit keep-awake reference: the co-processor does not hibernate
  * at idle while one is held.
  */
