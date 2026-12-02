@@ -943,6 +943,9 @@ static bool apple_s2ram_obs_sleep(unsigned int cpu)
 			isb();
 		}
 		apple_cpu_ipi(cpu);	/* the revival's IPI may be taken above: one for the park's WFI */
+		/* as the late secondaries do: a stop bit left set at a revive has reset the Mac */
+		if (apple_s2ram_clu_in(cpu) && (apple_s2ram & S2RAM_SEC_MASK) && apple_cpu_start)
+			writel(BIT(apple_cpu_start_bit[cpu]), apple_cpu_start + 0x4);
 	}
 	write_sysreg_s(c6, SYS_IMP_APL_S3_5_C15_C6_2);
 	write_sysreg_s(cyc, SYS_IMP_APL_CYC_OVRD);
