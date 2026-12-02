@@ -41,8 +41,19 @@ struct apple_rtkit {
 	bool crashed;
 	bool sync_syslog_ack;
 	bool keep_awake;
+	/*
+	 * From apple_rtkit_prepare_resume() to apple_rtkit_resume()'s end: the
+	 * firmware restarts on the context it saved at 0x201; warm_hello is set
+	 * when it says hello on the way.
+	 */
+	bool warm_restart;
+	bool warm_hello;
+	/* apple_rtkit_sleep() stopped the mailbox: its block may be unpowered */
+	bool slept;
 
 	DECLARE_BITMAP(endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
+	/* the endpoints the AP has started: a warm restart starts them again */
+	DECLARE_BITMAP(started, APPLE_RTKIT_MAX_ENDPOINTS);
 
 	struct apple_rtkit_shmem ioreport_buffer;
 	struct apple_rtkit_shmem crashlog_buffer;
