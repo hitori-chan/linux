@@ -681,6 +681,9 @@ static unsigned long apple_s2ram_wdt_rate;
  *   0x200-0x204  the observer: waiting, the last step reached it (arg2 the step), a new bit (arg2 its byte, arg3
  *                AON +0x120 | +0x44 << 32), its report (arg2 its byte), its park; 0x2fe and 0x2ff its heartbeat
  *                while waiting and watching, every 100 ms in the last slot (arg2 its byte | the step << 8)
+ *   0x210, 0x218 build 44's observer at the end of its awake watch (apple_s2ram_look_mark()); 0x211, 0x219 the moment it
+ *                saw the engine move on with it awake; 0x220 | i, 0x228 | i after its sleep i; in the last slot 0x2fc its
+ *                watch (arg2 cores on, arg3 +0x44) and 0x2fd a sleep (arg2 i; arg3 0 about to sleep, 1 awake again)
  *   0x400 | n    dbg 16's device n of the resume
  * The other slots are a ring from 0 at ->begin; the reader sorts by time. dbg 128: no SOCD marks (the control).
  */
@@ -825,6 +828,19 @@ static void apple_s2ram_look(struct apple_s2ram_look *l)
 	l->w40 = readl(apple_s2ram_obsm[7]);
 }
 
+/*
+ * [tr] a look in two marks: @step: arg2 +0x44 | +0x120 << 32, arg3 the master's +0x4008 | +0x114 << 32 | +0x118 << 48 |
+ * +0x40 << 56; @step + 8: arg2 cores on | us slept << 32, arg3 clusters | WFIs that lost the registers << 24 | WFIs << 32
+ */
+static void apple_s2ram_look_mark(u64 step, const struct apple_s2ram_look *l)
+{
+	apple_s2ram_socd_mark(step, l->w44 | (u64)l->w120 << 32,
+			      l->m4008 | (u64)(l->w114 & 0xffff) << 32 | (u64)(l->w118 & 0xff) << 48 |
+			      (u64)(l->w40 & 0xff) << 56);
+	apple_s2ram_socd_mark(step + 8, l->on | (u64)l->slept_us << 32,
+			      (l->clu & 0xffffff) | (u64)min(l->lost, 0xffU) << 24 | (u64)min(l->wfis, 0xffffU) << 32);
+}
+
 static struct apple_s2ram_look *apple_s2ram_look_next(void)
 {
 	return &apple_s2ram_looks[min_t(unsigned int, apple_s2ram_nlooks++, APPLE_S2RAM_LOOKS - 1)];
@@ -840,12 +856,13 @@ static bool apple_s2ram_engine_moved(const struct apple_s2ram_look *l)
  * One sleep: the core's own timer @ms ahead and the daily idle's WFI until then. FIQ is masked, so the timer only ends
  * the WFI. The kernel's timer is off here (the CPU is offline) and off again after.
  */
-static void apple_s2ram_obs_doze(unsigned int cpu, unsigned int ms)
+static void apple_s2ram_obs_doze(unsigned int cpu, unsigned int i, unsigned int ms)
 {
 	u64 f = read_sysreg(cntfrq_el0), t0, now;
 	u32 n = 0, lost = 0;
 	struct apple_s2ram_look *l;
 
+	apple_s2ram_socd_beat(0x2fd, i, 0);
 	isb();
 	t0 = read_sysreg(cntpct_el0);
 	write_sysreg(t0 + ms * f / 1000, cntp_cval_el0);
@@ -861,19 +878,21 @@ static void apple_s2ram_obs_doze(unsigned int cpu, unsigned int ms)
 	} while (now < t0 + ms * f / 1000);
 	write_sysreg(0, cntp_ctl_el0);
 	isb();
+	apple_s2ram_socd_beat(0x2fd, i, 1);	/* before any read of a block */
 
 	l = apple_s2ram_look_next();
 	l->slept_us = div_u64((now - t0) * 1000, f / 1000);
 	l->wfis = n;
 	l->lost = lost;
 	apple_s2ram_look(l);
+	apple_s2ram_look_mark(0x220 | i, l);
 }
 
 /* true: back on the way to the pen (a practice run, or a resume) */
 static bool apple_s2ram_obs_sleep(unsigned int cpu)
 {
 	u64 c6 = read_sysreg_s(SYS_IMP_APL_S3_5_C15_C6_2), cyc = read_sysreg_s(SYS_IMP_APL_CYC_OVRD);
-	u64 f = read_sysreg(cntfrq_el0), end;
+	u64 f = read_sysreg(cntfrq_el0), end, beat = 0;
 	struct apple_s2ram_look *l = apple_s2ram_look_next();
 	bool moved = false;
 	unsigned int i;
@@ -885,9 +904,15 @@ static bool apple_s2ram_obs_sleep(unsigned int cpu)
 		if (!moved && !apple_s2ram_dry() && apple_s2ram_engine_moved(l)) {
 			moved = true;
 			end += 6 * f;
+			apple_s2ram_look_mark(0x211, l);
+		}
+		if (l->t > beat) {
+			apple_s2ram_socd_beat(0x2fc, l->on, l->w44 | (u64)l->w120 << 32);
+			beat = l->t + f / 10;
 		}
 		cpu_relax();
 	} while (read_sysreg(cntvct_el0) < end && !cpumask_test_cpu(cpu, &apple_cpus_revive));
+	apple_s2ram_look_mark(0x210, l);
 
 	if (!apple_s2ram_dry() && apple_s2ram_clu_in(cpu)) {
 		/* its cluster takes part: down as the late secondaries, for good (no look after this one) */
@@ -901,7 +926,7 @@ static bool apple_s2ram_obs_sleep(unsigned int cpu)
 		for (i = 0; i < ARRAY_SIZE(apple_s2ram_obs_ms) && !moved; i++) {
 			if (cpumask_test_cpu(cpu, &apple_cpus_revive))
 				break;
-			apple_s2ram_obs_doze(cpu, apple_s2ram_obs_ms[i]);
+			apple_s2ram_obs_doze(cpu, i, apple_s2ram_obs_ms[i]);
 		}
 	}
 	isb();
