@@ -665,11 +665,17 @@ static int macsmc_ac_get_property(struct power_supply *psy,
 	int ret = 0;
 	u16 vu16;
 	u32 vu32;
+	bool flag = false;
 
 	switch (psp) {
 	case POWER_SUPPLY_PROP_ONLINE:
-		ret = apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &vu32);
-		val->intval = !!vu32;
+		/*
+		 * macOS's external connected (AppleSmartBattery 27.2,
+		 * externalConnectedTimeout). CHIS is set by any input, a USB
+		 * hub's 2.4 W too, which does not stop the discharge.
+		 */
+		ret = apple_smc_read_flag(power->smc, SMC_KEY(CHCE), &flag);
+		val->intval = flag;
 		break;
 	case POWER_SUPPLY_PROP_VOLTAGE_NOW:
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(AC-n), &vu16);
