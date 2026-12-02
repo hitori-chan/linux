@@ -142,6 +142,8 @@ static int tas2764_update_pwr_ctrl(struct tas2764_priv *tas2764)
 	return 0;
 }
 
+static int tas2764_apply_init_quirks(struct tas2764_priv *tas2764);
+
 #ifdef CONFIG_PM
 static int tas2764_codec_suspend(struct snd_soc_component *component)
 {
@@ -191,6 +193,17 @@ static int tas2764_codec_resume(struct snd_soc_component *component)
 	ret = regcache_sync(tas2764->regmap);
 	if (ret < 0)
 		return ret;
+
+	/*
+	 * SDZ low dropped every register, and the quirks' writes to the test
+	 * pages are volatile, so the cache does not hold them. macOS writes
+	 * the whole setup again at each wake.
+	 */
+	if (tas2764->devid == DEVID_SN012776) {
+		ret = tas2764_apply_init_quirks(tas2764);
+		if (ret < 0)
+			return ret;
+	}
 
 	return tas2764_update_pwr_ctrl(tas2764);
 }
