@@ -475,6 +475,15 @@ fn unlock(data: &SepData, user: UserPtr) -> Result<isize> {
     })?;
     drop(st);
     match made {
+        // `bag` is a BAG_MAX buffer: a longer bag would be written past it (CHANGE_SECRET's check)
+        Some(bag) if bag.len() > BAG_MAX => {
+            dev_err!(
+                data.dev,
+                "[sep2] bio: UNLOCK's new bag, {:#x} bytes, is over BAG_MAX\n",
+                bag.len()
+            );
+            return Err(EOVERFLOW);
+        }
         Some(bag) => {
             UserSlice::new(UserPtr::from_addr(bag_ptr), bag.len())
                 .writer()
