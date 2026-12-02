@@ -17,6 +17,7 @@
 #include <linux/of_device.h>
 #include <linux/of_graph.h>
 #include <linux/of_platform.h>
+#include <linux/pm_runtime.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -674,12 +675,28 @@ static int apple_platform_probe(struct platform_device *pdev)
 {
 	struct device *mdev = &pdev->dev;
 	struct component_match *match = NULL;
+	struct device_node *np;
 	int num_dcp;
 
 	/* add DCP components, handle less than 1 as probe error */
 	num_dcp = add_dcp_components(mdev, &match);
 	if (num_dcp < 1)
 		return -ENODEV;
+
+	/*
+	 * t6031's internal DCP sleeps while its panel is off and holds the
+	 * display pipe's DART while awake. This device maps the framebuffers
+	 * into that DART, and the reference its IOMMU link took at the attach
+	 * would hold it, and DISP_FE, on for good: drop it, as for any device
+	 * whose runtime PM never runs. Its maps and unmaps still power the
+	 * DART up for their TLB flush.
+	 */
+	np = of_find_compatible_node(NULL, NULL, "apple,t6031-dcp");
+	if (np) {
+		if (of_device_is_available(np))
+			pm_runtime_set_suspended(mdev);
+		of_node_put(np);
+	}
 
 	return component_master_add_with_match(mdev, &apple_drm_ops, match);
 }
