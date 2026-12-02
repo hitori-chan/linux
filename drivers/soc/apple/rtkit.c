@@ -222,7 +222,16 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 			ret = apple_rtkit_start_ep(rtk, ep);
 			if (ret)
 				goto error;
-			if (ep == APPLE_RTKIT_EP_DEBUG) {
+			/*
+			 * Once per firmware boot, as macOS
+			 * (RTBuddyKdebugEndpoint::enable, from the first roll
+			 * call only): each one makes the firmware ask for its
+			 * trace buffers and register them again, the old ones
+			 * never freed (rda t603xdcp_272 sub_243E4). Its table
+			 * of 192 fills up, and it panics ("!kb reg:80000005").
+			 */
+			if (ep == APPLE_RTKIT_EP_DEBUG &&
+			    !READ_ONCE(rtk->warm_restart)) {
 				u64 msg = FIELD_PREP(APPLE_RTKIT_KDEBUG_TYPE,
 						     APPLE_RTKIT_KDEBUG_START);
 
