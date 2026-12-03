@@ -82,8 +82,15 @@ void fill_comp(struct avd_comp *comp, enum avd_image_fmt image_fmt, u32 width,
 	comp->size = y_meta + y + uv_meta + uv;
 }
 
+/*
+ * A buffer of at least the size: the one there is if it is large enough, with
+ * what it holds (a caller that needs zeroes frees it first).
+ */
 int avd_buf_alloc(struct avd_dev *avd, struct avd_buf *buf, size_t size)
 {
+	if (buf->cpu && size && size <= buf->size)
+		return 0;
+
 	avd_buf_free(avd, buf);
 
 	if (!size)

@@ -1318,6 +1318,8 @@ static int avd_av1_alloc_work_bufs(struct avd_ctx *ctx, struct avd_av1_run *run)
 		return ret;
 
 	if (frame->segmentation.flags & V4L2_AV1_SEGMENTATION_FLAG_UPDATE_MAP) {
+		/* the map: a new one is zeroes */
+		avd_buf_free(avd, &av1_ctx->bufs.seg);
 		ret = avd_buf_alloc(
 			avd, &av1_ctx->bufs.seg,
 			(ALIGN(h, 64 << sb_shift) * ALIGN(w, 64 << sb_shift)) /
