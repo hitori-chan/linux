@@ -66,6 +66,8 @@
 #define VP9_SEG_RESET(v)	FIELD_PREP(BIT(26), !!(v))
 
 #define VP9_MAX_TILE_COLS	(1 << 4)
+#define VP9_MAX_TILES		(VP9_MAX_TILE_COLS * 4)
+#define VP9_MIN_TILE_SB64	4
 #define VP9_REF_SCALE_SHIFT	14
 #define VP9_LAST_FRAME		1
 #define VP9_GOLDEN_FRAME	2
@@ -193,7 +195,12 @@ struct avd_vp9_ctx {
 	} bufs;
 	struct avd_vp9_frame_info cur;
 	struct avd_vp9_frame_info last;
-	u8 submit_num;
+	/* the frame's tiles in the coded buffer (avd_vp9_check_tiles) */
+	struct {
+		u32 offset;
+		u32 size;
+	} tiles[VP9_MAX_TILES];
+	u16 submit_num;
 };
 
 static void set_refs(struct avd_ctx *ctx, struct avd_vp9_run *run)
@@ -457,63 +464,97 @@ static void set_header(struct avd_ctx *ctx, struct avd_vp9_run *run)
 		set_refs(ctx, run);
 }
 
+/*
+ * The frame's tiles: their sizes are in the bitstream, which userspace can
+ * still write, so they are read once, here. The hardware reads each tile at the
+ * address and of the size it is given, with nothing but the decoder's DART to
+ * bound the read.
+ */
+static int avd_vp9_check_tiles(struct avd_ctx *ctx,
+			       const struct avd_vp9_run *run)
+{
+	const struct v4l2_ctrl_vp9_frame *frame = run->decode_params;
+	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
+	struct vb2_buffer *src = &run->base.bufs.src->vb2_buf;
+	const u8 *data = vb2_plane_vaddr(src, 0);
+	u32 len = vb2_get_plane_payload(src, 0);
+	u32 offset = (u32)frame->uncompressed_header_size +
+		     frame->compressed_header_size;
+	u32 num = 1 << (frame->tile_rows_log2 + frame->tile_cols_log2);
+	u32 sb_64_cols = DIV_ROUND_UP(frame->frame_width_minus_1 + 1, 64);
+
+	/* 6.2.14: a tile is at least four superblocks wide */
+	if (frame->tile_cols_log2 &&
+	    (sb_64_cols >> frame->tile_cols_log2) < VP9_MIN_TILE_SB64)
+		return -EINVAL;
+	if (num > VP9_MAX_TILES || !data || offset >= len)
+		return -EINVAL;
+
+	for (u32 i = 0; i < num; i++) {
+		u32 size = len - offset;
+
+		if (i < num - 1) {
+			if (size < 4)
+				return -EINVAL;
+			size = get_unaligned_be32(&data[offset]);
+			offset += 4;
+		}
+		if (!size || size > len - offset)
+			return -EINVAL;
+
+		vp9_ctx->tiles[i].offset = offset;
+		vp9_ctx->tiles[i].size = size;
+		offset += size;
+	}
+
+	return 0;
+}
+
 static void set_tiles(struct avd_ctx *ctx, struct avd_vp9_run *run)
 {
 	const struct v4l2_ctrl_vp9_frame *frame = run->decode_params;
 	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
-	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
-	const u8 *data = vb2_plane_vaddr(&src->vb2_buf, 0);
-
-	u32 offset =
-		frame->uncompressed_header_size + frame->compressed_header_size;
-	u32 size = vb2_get_plane_payload(&src->vb2_buf, 0) - offset;
 	u32 num_tile_rows = 1 << frame->tile_rows_log2;
 	u32 num_tile_cols = 1 << frame->tile_cols_log2;
-	u32 tile_size;
 
 	/* 6.2.6 Compute image size syntax */
 	u32 sb_64_cols = (((frame->frame_width_minus_1 + 8) >> 3) + 7) >> 3;
 	u32 sb_64_rows = (((frame->frame_height_minus_1 + 8) >> 3) + 7) >> 3;
 
-	for (int row = 0; row < num_tile_rows; row++)
+	for (int row = 0; row < num_tile_rows; row++) {
+		u32 y = (row * sb_64_rows) / num_tile_rows;
+		u32 y_end = ((row + 1) * sb_64_rows) / num_tile_rows;
+
+		/* a frame of fewer superblock rows than tile rows; the last
+		 * one is never empty */
+		if (y == y_end)
+			continue;
+
 		for (int col = 0; col < num_tile_cols; col++) {
+			u32 i = row * num_tile_cols + col;
+			dma_addr_t addr =
+				run->base.coded_in + vp9_ctx->tiles[i].offset;
+
 			ctx->job.num++;
-			if (row == num_tile_rows - 1 &&
-			    col == num_tile_cols - 1) {
-				tile_size = size;
-			} else {
-				tile_size = get_unaligned_be32(&data[offset]);
-				/* i have crashed my computer because of this */
-				if (tile_size > size - 4)
-					return;
-				offset += 4;
-				size -= 4;
-			}
 			push(AVD_OP_CODED_DATA |
-				     AVD_OP_CODED_DATA_ADDR(
-					     run->base.coded_in >> 32),
+				     AVD_OP_CODED_DATA_ADDR(addr >> 32),
 			     "cm3_cmd_set_slice_data");
-			push((u32)((run->base.coded_in + offset) & 0xffffffff),
-			     "til_ab4_tile_addr_low");
-			push(tile_size, "til_ab8_tile_size");
-			push(AVD_OP_SL_DIM_START |
-				     AVD_OP_SL_DIM_START_Y((row * sb_64_rows) /
-							   num_tile_rows) |
+			push((u32)(addr & 0xffffffff), "til_ab4_tile_addr_low");
+			push(vp9_ctx->tiles[i].size, "til_ab8_tile_size");
+			push(AVD_OP_SL_DIM_START | AVD_OP_SL_DIM_START_Y(y) |
 				     AVD_OP_SL_DIM_START_X((col * sb_64_cols) /
 							   num_tile_cols),
 			     "i");
 
 			push(AVD_SL_DIM_END_COL(col) |
-				     AVD_SL_DIM_END_Y(((row + 1) * sb_64_rows) /
-							      num_tile_rows - 1) |
+				     AVD_SL_DIM_END_Y(y_end - 1) |
 				     AVD_SL_DIM_END_X(((col + 1) * sb_64_cols) /
 							      num_tile_cols - 1),
 			     "til_ac0_tile_dims");
 
-			offset += tile_size;
-			size -= tile_size;
 			vp9_ctx->submit_num++;
 		}
+	}
 }
 
 static void update_dec_buf_info(struct avd_decoded_buffer *buf,
@@ -803,6 +844,10 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 		return ret;
 
 	run->decode_params = dec_params;
+
+	ret = avd_vp9_check_tiles(ctx, run);
+	if (ret)
+		return ret;
 
 	vp9_ctx->cur.tx_mode = run->prob_updates->tx_mode;
 
