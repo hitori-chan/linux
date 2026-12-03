@@ -933,13 +933,15 @@ static int stream_slices(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	struct avd_hevc_tile_info *tile_info = &run->tile_info;
 	bool tiles_enabled, first_slice, first_segment;
 	bool hflip, vflip;
-	int slice_segment_offset, entry_point_idx = 0, pos = 0, offset = 0;
+	int entry_point_idx = 0, pos = 0;
+	u32 slice_segment_offset, offset = 0;
 	int row, col, i, s, to;
 	int slice_flag, size, new_offset;
 	int tile_id, last_tile_id;
 	u16 log2_min_cb_size, width, height;
 	s32 max_cu_width, pic_in_ctbs_width, pic_in_ctbs_height;
 	u32 num_cols, last_tile_block = 0;
+	u32 len = vb2_get_plane_payload(&run->base.bufs.src->vb2_buf, 0);
 	struct sl_ctx last = {
 		.q1_col = -1,
 		.q1_row = -1,
@@ -960,8 +962,16 @@ static int stream_slices(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	pic_in_ctbs_height = (height + max_cu_width - 1) / max_cu_width;
 
 	for (s = 0; s < run->num_slices; s++) {
+		u32 bytes, left;
+
 		sl = &run->sl[s];
 		slice_segment_offset = 0;
+
+		/* the slice, then each part of it, within the coded buffer */
+		bytes = sl->bit_size / 8;
+		if (bytes > len - offset || sl->data_byte_offset >= bytes)
+			return -EINVAL;
+		left = bytes - sl->data_byte_offset;
 		to = tiles_enabled ? sl->num_entry_point_offsets + 1 : 1;
 		if (sl->slice_segment_addr >=
 		    (u32)(pic_in_ctbs_width * pic_in_ctbs_height)) {
@@ -990,17 +1000,15 @@ static int stream_slices(struct avd_ctx *ctx, struct avd_hevc_run *run)
 						       [entry_point_idx++];
 					new_offset = size;
 				} else {
-					size = sl->bit_size / 8 -
-					       sl->data_byte_offset -
-					       slice_segment_offset;
-					new_offset =
-						size + sl->data_byte_offset;
+					size = left - slice_segment_offset;
+					new_offset = size;
 				}
 			} else {
-				size = (sl->bit_size) / 8 -
-				       sl->data_byte_offset;
-				new_offset = size + sl->data_byte_offset;
+				size = left;
+				new_offset = size;
 			}
+			if (!size || size > left - slice_segment_offset)
+				return -EINVAL;
 
 			tile_id = tile_info->tile_ids
 					  [tile_info->ctb_addr_rs_to_ts
@@ -1073,7 +1081,7 @@ static int stream_slices(struct avd_ctx *ctx, struct avd_hevc_run *run)
 
 			slice_segment_offset += new_offset;
 		}
-		offset += sl->bit_size / 8;
+		offset += bytes;
 	}
 
 	hevc_ctx->submit_num = pos;
@@ -1394,7 +1402,8 @@ static int avd_hevc_get_ctrls(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	run->entry_point_offsets = ep->p_cur.p;
 	run->num_entry_point_offsets = ep->elems;
 
-	if (!run->num_slices)
+	/* again: the coded format may have been set since the SPS was */
+	if (!run->num_slices || avd_hevc_validate_sps(ctx, run->sps))
 		return -EINVAL;
 
 	dst_len = avd_plane_end(&run->base.bufs.dst->vb2_buf);
