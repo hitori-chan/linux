@@ -268,6 +268,7 @@ struct avd_av1_ctx {
 		struct avd_buf lf_above_info;
 		struct avd_buf lf_left;
 		struct avd_buf lf_left_info;
+		struct avd_buf lr_left;
 		struct avd_buf sr_left;
 		struct avd_buf rf_left;
 		struct avd_buf rf_left_info;
@@ -995,8 +996,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 	pusha(av1_ctx->bufs.lf_above_info.addr, "lf_above_info", 3);
 	pusha(av1_ctx->bufs.lf_left.addr, "lf_left", 0);
 	pusha(av1_ctx->bufs.lf_left_info.addr, "lf_left_info", 1);
-	/* make it obvious if its used */
-	pusha((dma_addr_t)0xa0a0a0a0a0a0, "", 0);
+	pusha(av1_ctx->bufs.lr_left.addr, "lr_left", 0);
 	pusha(av1_ctx->bufs.rf_above_info.addr, "rf_above_info", 0);
 	pusha(av1_ctx->bufs.sr_left.addr, "sr_left", 2);
 	pusha(av1_ctx->bufs.rf_left_info.addr, "rf_left_info", 1);
@@ -1449,6 +1449,8 @@ static int avd_av1_alloc_work_bufs(struct avd_ctx *ctx, struct avd_av1_run *run)
 									     0;
 	int w = frame->frame_width_minus_1 + 1;
 	int bit_depth = seq->bit_depth;
+	bool superres = !!(frame->flags & V4L2_AV1_FRAME_FLAG_USE_SUPERRES);
+	int rows;
 
 	for (i = 0; i < tile_info->tile_cols; i++) {
 		sb = tile_info->width_in_sbs_minus_1[i] + 1;
@@ -1504,34 +1506,35 @@ static int avd_av1_alloc_work_bufs(struct avd_ctx *ctx, struct avd_av1_run *run)
 			return ret;
 
 		/*
-		 * they all share the pattern of max_sb_row * something where
-		 * something is a block of luma and chroma aligned to
-		 * something. Depending on the height, the last
-		 * (or second last??) block has a different size from the
-		 * rest.
-		 *
-		 * I counted blocks as luma or chroma with padding until it
-		 * changes to the other
+		 * AppleAVD's sizes (CAHDecIxoraAvx::getPPSWorkBufSize) with
+		 * the last row's remainder rounded up to a row
 		 */
+		rows = max_sb_row + 1;
+
 		ret = avd_buf_alloc(avd, &av1_ctx->bufs.lf_left,
-				    (max_sb_row * 72 + 1) * 2 * bit_depth);
+				    rows * bit_depth * 144);
+		if (ret)
+			return ret;
+
+		ret = avd_buf_alloc(avd, &av1_ctx->bufs.lr_left,
+				    rows * bit_depth * 219);
 		if (ret)
 			return ret;
 
 		ret = avd_buf_alloc(avd, &av1_ctx->bufs.sr_left,
-				    max_sb_row * bit_depth * (53 + 52));
+				    rows * bit_depth * 105);
 		if (ret)
 			return ret;
 
 		ret = avd_buf_alloc(
 			avd, &av1_ctx->bufs.rf_left,
-			max_sb_row * bit_depth *
-				(192 + 96 + (bit_depth > 8 ? 12 : 0)));
+			rows * (8 * ALIGN(4 * bit_depth, 16) + 64 * bit_depth) *
+				(superres ? 4 : 3));
 		if (ret)
 			return ret;
 
 		ret = avd_buf_alloc(avd, &av1_ctx->bufs.rf_left_info,
-				    max_sb_row * 24);
+				    rows * 24);
 		if (ret)
 			return ret;
 	}
@@ -1613,6 +1616,7 @@ static void avd_av1_stop(struct avd_ctx *ctx)
 	avd_buf_free(avd, &av1_ctx->bufs.lf_above_info);
 	avd_buf_free(avd, &av1_ctx->bufs.lf_left);
 	avd_buf_free(avd, &av1_ctx->bufs.lf_left_info);
+	avd_buf_free(avd, &av1_ctx->bufs.lr_left);
 	avd_buf_free(avd, &av1_ctx->bufs.sr_left);
 	avd_buf_free(avd, &av1_ctx->bufs.rf_left);
 	avd_buf_free(avd, &av1_ctx->bufs.rf_left_info);
