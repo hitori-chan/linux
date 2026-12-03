@@ -400,8 +400,7 @@ static void set_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 			ref = avd_get_ref_buf(ctx, &dst->base.vb,
 					      avd_av1_ref_ts(frame, i));
 		}
-		addr = vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf, 0) +
-		       ref->comp.start_offset;
+		addr = ref->addr + ref->comp.start_offset;
 
 		if (!intrabc) {
 			int shift =
@@ -869,11 +868,9 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 			ref = avd_get_ref_buf(ctx, &dst->base.vb,
 					      avd_av1_ref_ts(frame, ref_idx));
 			ref_addr =
-				vb2_dma_contig_plane_dma_addr(
-					&ref->base.vb.vb2_buf, 0) +
-				AVD_AV1_COLOR_OFFSET(
-					avd_plane_end(&ref->base.vb.vb2_buf),
-					ref->av1.color_size);
+				ref->addr +
+				AVD_AV1_COLOR_OFFSET(ref->end,
+						     ref->av1.color_size);
 
 			pusha(ref_addr, "r_color", ref_idx);
 		}
