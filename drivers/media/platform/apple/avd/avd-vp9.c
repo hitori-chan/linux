@@ -223,9 +223,7 @@ static void set_refs(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	push(0, "");
 
 	for (int i = 0; i < V4L2_VP9_NUM_FRAME_CTX - 1; i++) {
-		addr = vb2_dma_contig_plane_dma_addr(
-			       &ref_buf[i]->base.vb.vb2_buf, 0) +
-		       ref_buf[i]->comp.start_offset;
+		addr = ref_buf[i]->addr + ref_buf[i]->comp.start_offset;
 
 		push(AVD_REF_FLAG_CONST, "hdr_9c_ref_100");
 		push(AVD_HDR_HEIGHT(ref_buf[i]->vp9.height - 1) |

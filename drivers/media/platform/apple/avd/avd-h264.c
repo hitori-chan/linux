@@ -121,8 +121,7 @@ static void stream_refs(struct avd_ctx *ctx, struct avd_h264_run *run)
 
 		ref = avd_get_ref_buf(ctx, &dst->base.vb, dpb[i].reference_ts);
 
-		addr = vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf, 0) +
-		       ref->comp.start_offset;
+		addr = ref->addr + ref->comp.start_offset;
 
 		push(AVD_REF_NUM(run->num_valid - 1) | AVD_REF_FLAG_CONST |
 			     AVD_REF_FLAG_LONG(
@@ -515,8 +514,8 @@ static int stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
 	if (use_col) {
 		/* bidirectional reference of previous mv */
 		dma_addr_t mv_color_addr =
-			col ? vb2_dma_contig_plane_dma_addr(col, 0) +
-					(avd_plane_end(col) -
+			col ? vb2_to_avd_decoded_buf(col)->addr +
+					(vb2_to_avd_decoded_buf(col)->end -
 					 mv_color_size(fmt_width(ctx),
 						       fmt_height(ctx))) :
 			     run->addresses.mv_color;
