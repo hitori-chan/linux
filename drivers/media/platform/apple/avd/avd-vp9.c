@@ -861,7 +861,7 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	unsigned int fctx_idx;
 	int ret;
 
-	avd_run_preamble(ctx, &run->base);
+	ret = avd_run_preamble(ctx, &run->base);
 
 	/* looked up first: v4l2_ctrl_find() takes the lock */
 	hdr = v4l2_ctrl_find(&ctx->ctrl_hdl,
@@ -870,6 +870,8 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 
 	mutex_lock(ctx->ctrl_hdl.lock);
 
+	if (ret)
+		return ret;
 	if (WARN_ON(!hdr || !frame))
 		return -EINVAL;
 	run->prob_updates = hdr->p_cur.p;

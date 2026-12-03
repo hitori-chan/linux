@@ -335,7 +335,7 @@ void avd_job_finish_no_pm(struct avd_ctx *ctx, enum vb2_buffer_state result);
 void avd_job_finish(struct avd_ctx *ctx, enum vb2_buffer_state result);
 
 bool avd_image_fmt_fits(const struct avd_ctx *ctx, enum avd_image_fmt fmt);
-void avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run);
+int avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run);
 void avd_run_postamble(struct avd_ctx *ctx, struct avd_run *run);
 
 extern const struct avd_coded_fmt_ops avd_h264_fmt_ops;
