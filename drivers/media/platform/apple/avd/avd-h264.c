@@ -385,7 +385,7 @@ static void stream_weights(struct avd_ctx *ctx, struct avd_h264_run *run)
 	}
 }
 
-static void stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
+static int stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
 {
 	const struct v4l2_ctrl_h264_decode_params *decode = run->decode_params;
 	const struct v4l2_ctrl_h264_pps *pps = run->pps;
@@ -404,12 +404,15 @@ static void stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
 	u32 off = 2;
 	u32 bytes_read = 2;
 
-	while (bytes_read < min_off) {
+	/* the header is the client's word, the slice's end is not */
+	while (bytes_read < min_off && off < payload_len) {
 		if (data[off - 2] != 0x00 || data[off - 1] != 0x00 ||
 		    data[off] != 0x03)
 			bytes_read++;
 		off++;
 	}
+	if (off >= payload_len)
+		return -EINVAL;
 
 	dma_addr_t slc_a84 = h264_ctx->active_slice->addr + off;
 
@@ -492,9 +495,12 @@ static void stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
 
 	if (sl->slice_type == V4L2_H264_SLICE_TYPE_B) {
 		/* bidirectional reference of previous mv */
-		struct vb2_buffer *vb = vb2_find_buffer(
-			&ctx->fh.m2m_ctx->cap_q_ctx.q,
-			decode->dpb[sl->ref_pic_list1[0].index].reference_ts);
+		u8 idx = sl->ref_pic_list1[0].index;
+		struct vb2_buffer *vb =
+			idx < ARRAY_SIZE(decode->dpb) ?
+				vb2_find_buffer(&ctx->fh.m2m_ctx->cap_q_ctx.q,
+						decode->dpb[idx].reference_ts) :
+				NULL;
 
 		dma_addr_t mv_color_addr =
 			vb ? vb2_dma_contig_plane_dma_addr(vb, 0) +
@@ -505,6 +511,8 @@ static void stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
 
 		pusha(mv_color_addr, "slc_a78_sps_tile_addr2_lsb8", 0);
 	}
+
+	return 0;
 }
 
 static int avd_h264_alloc_bufs(struct avd_ctx *ctx)
@@ -727,6 +735,21 @@ static int avd_h264_realloc_slices(struct avd_ctx *ctx)
 	return 0;
 }
 
+/*
+ * The picture, and the slice's place in it, are within the buffers, which are
+ * sized from the coded format: the SPS may come from before it was set.
+ */
+static bool avd_h264_fits(const struct avd_ctx *ctx,
+			  const struct avd_h264_run *run)
+{
+	const struct v4l2_pix_format_mplane *fmt = &ctx->coded_fmt.fmt.pix_mp;
+	u32 width = run->sps->pic_width_in_mbs_minus1 + 1;
+	u32 height = run->sps->pic_height_in_map_units_minus1 + 1;
+
+	return width * 16 <= fmt->width && height * 16 <= fmt->height &&
+	       run->slice_params->first_mb_in_slice < width * height;
+}
+
 static int avd_h264_run(struct avd_ctx *ctx)
 {
 	struct avd_h264_ctx *h264_ctx = ctx->priv;
@@ -736,20 +759,30 @@ static int avd_h264_run(struct avd_ctx *ctx)
 
 	avd_h264_run_preamble(ctx, &run);
 
+	if (!avd_h264_fits(ctx, &run)) {
+		ret = -EINVAL;
+		goto err_postamble;
+	}
+
 	/* the slices of a held frame fill the array whether or not a job is open */
 	if (h264_ctx->slice_num >= h264_ctx->alloc_slice_num) {
 		ret = avd_h264_realloc_slices(ctx);
 		if (ret)
-			goto err_free_jobs;
+			goto err_postamble;
 	}
 
 	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	u32 payload_len = vb2_get_plane_payload(&src->vb2_buf, 0);
 	const u8 *data = vb2_plane_vaddr(&src->vb2_buf, 0);
+
+	if (!data) {
+		ret = -EINVAL;
+		goto err_postamble;
+	}
 	h264_ctx->active_slice = &h264_ctx->slices[h264_ctx->slice_num];
 	ret = avd_buf_alloc(ctx->dev, h264_ctx->active_slice, payload_len);
 	if (ret)
-		goto err_free_jobs;
+		goto err_postamble;
 	memcpy(h264_ctx->active_slice->cpu, data, payload_len);
 	h264_ctx->slice_num++;
 
@@ -778,7 +811,9 @@ static int avd_h264_run(struct avd_ctx *ctx)
 		return -EINVAL;
 
 	ctx->job.num++;
-	stream_slice(ctx, &run);
+	ret = stream_slice(ctx, &run);
+	if (ret)
+		goto err_free_jobs;
 
 	if (run.base.bufs.src->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF) {
 		avd_job_finish(ctx, VB2_BUF_STATE_DONE);
@@ -787,6 +822,8 @@ static int avd_h264_run(struct avd_ctx *ctx)
 
 	return avd_submit_job(ctx);
 
+err_postamble:
+	avd_run_postamble(ctx, &run.base);
 err_free_jobs:
 	kfree(ctx->job.segments);
 	ctx->job.segments = NULL;
