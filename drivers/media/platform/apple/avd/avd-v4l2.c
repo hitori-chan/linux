@@ -891,28 +891,6 @@ static void avd_buf_request_complete(struct vb2_buffer *vb)
 	v4l2_ctrl_request_complete(vb->req_obj.req, &ctx->ctrl_hdl);
 }
 
-static int avd_start_streaming(struct vb2_queue *q, unsigned int count)
-{
-	struct avd_ctx *ctx = vb2_get_drv_priv(q);
-	const struct avd_coded_fmt_desc *desc;
-	int ret;
-
-	if (V4L2_TYPE_IS_CAPTURE(q->type))
-		return 0;
-
-	desc = ctx->coded_fmt_desc;
-	if (WARN_ON(!desc))
-		return -EINVAL;
-
-	if (desc->ops->start) {
-		ret = desc->ops->start(ctx);
-		if (ret)
-			return ret;
-	}
-
-	return 0;
-}
-
 static void avd_queue_cleanup(struct vb2_queue *vq, u32 state)
 {
 	struct avd_ctx *ctx = vb2_get_drv_priv(vq);
@@ -932,6 +910,30 @@ static void avd_queue_cleanup(struct vb2_queue *vq, u32 state)
 					   &ctx->ctrl_hdl);
 		v4l2_m2m_buf_done(vbuf, state);
 	}
+}
+
+static int avd_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct avd_ctx *ctx = vb2_get_drv_priv(q);
+	const struct avd_coded_fmt_desc *desc;
+	int ret;
+
+	if (V4L2_TYPE_IS_CAPTURE(q->type))
+		return 0;
+
+	desc = ctx->coded_fmt_desc;
+	if (WARN_ON(!desc))
+		return -EINVAL;
+
+	if (desc->ops->start) {
+		ret = desc->ops->start(ctx);
+		if (ret) {
+			avd_queue_cleanup(q, VB2_BUF_STATE_QUEUED);
+			return ret;
+		}
+	}
+
+	return 0;
 }
 
 static void avd_stop_streaming(struct vb2_queue *q)
