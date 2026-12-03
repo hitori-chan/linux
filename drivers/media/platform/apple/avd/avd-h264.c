@@ -532,10 +532,8 @@ static int avd_h264_alloc_bufs(struct avd_ctx *ctx)
 	struct avd_h264_ctx *h264_ctx = ctx->priv;
 	int ret, w, bit_depth, mb;
 	w = fmt_width(ctx);
-	bit_depth = (ctx->image_fmt == AVD_IMG_FMT_420_10BIT ||
-		     ctx->image_fmt == AVD_IMG_FMT_422_10BIT) ?
-			    10 :
-			    8;
+	/* a 10-bit SPS may come once the buffers are made: only CAPTURE's stop it */
+	bit_depth = 10;
 
 	ret = avd_buf_alloc(dev, &h264_ctx->bufs.inst, fifo_size());
 	if (ret) {
@@ -672,11 +670,12 @@ err_free_ctx:
 }
 
 /* Returns with the controls' lock held, which v4l2_ctrl_find() takes too. */
-static void avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
+static int avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
 {
 	struct v4l2_ctrl_handler *hdl = &ctx->ctrl_hdl;
 	struct v4l2_ctrl *decode, *sps, *pps, *slice, *scaling, *weights;
 	u32 dst_len, mv_color_len;
+	int ret;
 
 	decode = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_H264_DECODE_PARAMS);
 	sps = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_H264_SPS);
@@ -685,7 +684,7 @@ static void avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
 	scaling = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_H264_SCALING_MATRIX);
 	weights = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_H264_PRED_WEIGHTS);
 
-	avd_run_preamble(ctx, &run->base);
+	ret = avd_run_preamble(ctx, &run->base);
 
 	mutex_lock(hdl->lock);
 
@@ -701,6 +700,7 @@ static void avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
 	mv_color_len = mv_color_size(fmt_width(ctx), fmt_height(ctx));
 
 	run->addresses.mv_color = run->base.y_out + (dst_len - mv_color_len);
+	return ret;
 }
 
 static int avd_h264_realloc_slices(struct avd_ctx *ctx)
@@ -790,7 +790,9 @@ static int avd_h264_run(struct avd_ctx *ctx)
 	struct avd_h264_run run;
 	int ret;
 
-	avd_h264_run_preamble(ctx, &run);
+	ret = avd_h264_run_preamble(ctx, &run);
+	if (ret)
+		goto err_unlock;
 
 	if (!avd_h264_fits(ctx, &run)) {
 		ret = -EINVAL;
