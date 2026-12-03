@@ -819,7 +819,8 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 	if (ret)
 		return ret;
 	ret = avd_buf_alloc(avd, &vp9_ctx->bufs.lf_above,
-			    DIV_ROUND_UP(w, 8) * 16 * bit_depth);
+			    DIV_ROUND_UP(w, 8) * 16 * bit_depth +
+				    (VP9_MAX_TILE_COLS - 1) * 192);
 	if (ret)
 		return ret;
 
@@ -839,8 +840,7 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 		return ret;
 
 	ret = avd_buf_alloc(avd, &vp9_ctx->bufs.az_left,
-			    bit_depth * 36 * DIV_ROUND_UP(h, 8) +
-				    bit_depth * 18 * DIV_ROUND_UP(h, 16));
+			    avd_sw_left_size(h, bit_depth));
 	if (ret)
 		return ret;
 
