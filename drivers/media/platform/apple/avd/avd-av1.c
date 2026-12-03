@@ -419,7 +419,7 @@ static void set_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 				     intrabc ? 0 : frame->order_hints[ref_idx]),
 		     "ref_flag");
 		push(AVD_HDR_HEIGHT(ref->av1.height) |
-			     AVD_HDR_WIDTH(ref->av1.width),
+			     AVD_HDR_WIDTH(ref->av1.upscaled_width - 1),
 		     "ref_height_width");
 
 		x_scale = ((ref->av1.upscaled_width << AV1_REF_SCALE_SHIFT) +
