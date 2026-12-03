@@ -201,12 +201,11 @@ static void stream_hdr(struct avd_ctx *ctx, struct avd_h264_run *run)
 	u32 bytesperline;
 	u32 width = (sps->pic_width_in_mbs_minus1 + 1) * 16;
 	u32 height = (sps->pic_height_in_map_units_minus1 + 1) * 16;
+	bool is_intra = (decode->flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC) ||
+			!run->num_valid;
 
 	push(AVD_OP_HDR | AVD_OP_HDR_FLAG_DECOMP(ctx->decomp) |
-		     AVD_OP_HDR_FLAG_INTRA(
-			     decode->flags &
-			     V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC) |
-		     AVD_OP_HDR_CONST |
+		     AVD_OP_HDR_FLAG_INTRA(is_intra) | AVD_OP_HDR_CONST |
 		     AVD_OP_HDR_FLAG_PIPE_STATE(
 			     !(avd->variant->quirks & AVD_QUIRK_NO_PIPE_STATE)),
 	     "hdr_34_start_hdr");
@@ -290,8 +289,13 @@ static void stream_hdr(struct avd_ctx *ctx, struct avd_h264_run *run)
 	push(0, "cm3_mark_end_section");
 	push(((height - 1) << 16) | (width - 1), "hdr_54_height_width");
 
-	if (!(decode->flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC))
+	if (!is_intra)
 		stream_refs(ctx, run);
+
+	/* decoded with no references, so without its motion (stream_refs) */
+	vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf)->h264.no_motion =
+		!(decode->flags & V4L2_H264_DECODE_PARAM_FLAG_IDR_PIC) &&
+		!run->num_valid;
 
 	if (pps->flags & V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT)
 		stream_scaling(ctx, run);
@@ -416,6 +420,18 @@ static int stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
 		return -EINVAL;
 
 	dma_addr_t slc_a84 = h264_ctx->active_slice->addr + off;
+	struct vb2_buffer *col = NULL;
+	bool use_col = false;
+
+	/* the motion of the first picture of list 1, where it was written */
+	if (sl->slice_type == V4L2_H264_SLICE_TYPE_B) {
+		u8 idx = sl->ref_pic_list1[0].index;
+
+		if (idx < ARRAY_SIZE(decode->dpb))
+			col = vb2_find_buffer(&ctx->fh.m2m_ctx->cap_q_ctx.q,
+					      decode->dpb[idx].reference_ts);
+		use_col = !col || !vb2_to_avd_decoded_buf(col)->h264.no_motion;
+	}
 
 	push(AVD_OP_CODED_DATA |
 		     AVD_OP_CODED_DATA_BIT_OFF(
@@ -488,24 +504,17 @@ static int stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
 					   V4L2_H264_SLICE_TYPE_P) |
 		     AVD_OP_SL_REF_SLICE_I(sl->slice_type ==
 					   V4L2_H264_SLICE_TYPE_I) |
-		     AVD_OP_SL_REF_SLICE_B(sl->slice_type ==
-					   V4L2_H264_SLICE_TYPE_B)
-
-		     ,
+		     AVD_OP_SL_REF_FLAG0(sl->slice_type ==
+						 V4L2_H264_SLICE_TYPE_B &&
+					 !use_col) |
+		     AVD_OP_SL_REF_SLICE_B(use_col),
 	     "slc_6e4_cmd_ref_type");
 
-	if (sl->slice_type == V4L2_H264_SLICE_TYPE_B) {
+	if (use_col) {
 		/* bidirectional reference of previous mv */
-		u8 idx = sl->ref_pic_list1[0].index;
-		struct vb2_buffer *vb =
-			idx < ARRAY_SIZE(decode->dpb) ?
-				vb2_find_buffer(&ctx->fh.m2m_ctx->cap_q_ctx.q,
-						decode->dpb[idx].reference_ts) :
-				NULL;
-
 		dma_addr_t mv_color_addr =
-			vb ? vb2_dma_contig_plane_dma_addr(vb, 0) +
-					(avd_plane_end(vb) -
+			col ? vb2_dma_contig_plane_dma_addr(col, 0) +
+					(avd_plane_end(col) -
 					 mv_color_size(fmt_width(ctx),
 						       fmt_height(ctx))) :
 			     run->addresses.mv_color;
