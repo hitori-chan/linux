@@ -96,6 +96,11 @@ struct avd_av1_decoded_buffer_info {
 	size_t color_size;
 };
 
+struct avd_h264_decoded_buffer_info {
+	/* Info needed when the decoded frame serves as a reference frame. */
+	bool no_motion;
+};
+
 struct avd_hevc_decoded_buffer_info {
 	/* Info needed when the decoded frame serves as a reference frame. */
 	bool is_intra;
@@ -143,6 +148,7 @@ struct avd_decoded_buffer {
 
 	union {
 		struct avd_vp9_decoded_buffer_info vp9;
+		struct avd_h264_decoded_buffer_info h264;
 		struct avd_hevc_decoded_buffer_info hevc;
 		struct avd_av1_decoded_buffer_info av1;
 	};
