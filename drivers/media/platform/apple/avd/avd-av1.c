@@ -1161,35 +1161,31 @@ static void update_dec_buf_info(struct avd_decoded_buffer *buf,
 		buf->av1.ref_frame_idx[i] = frame->ref_frame_idx[i];
 }
 
+/* Returns with the controls' lock held, whatever it returns. */
 static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
-	struct v4l2_ctrl *ctrl;
+	struct v4l2_ctrl *seq, *frame, *tiles, *grain;
 	int dst_len, tlb_len;
 
 	avd_run_preamble(ctx, &run->base);
 
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_AV1_SEQUENCE);
-	if (WARN_ON(!ctrl))
-		return -EINVAL;
-	run->seq = ctrl->p_cur.p;
+	/* looked up first: v4l2_ctrl_find() takes the lock */
+	seq = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_AV1_SEQUENCE);
+	frame = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_AV1_FRAME);
+	tiles = v4l2_ctrl_find(&ctx->ctrl_hdl,
+			       V4L2_CID_STATELESS_AV1_TILE_GROUP_ENTRY);
+	grain = v4l2_ctrl_find(&ctx->ctrl_hdl,
+			       V4L2_CID_STATELESS_AV1_FILM_GRAIN);
 
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_AV1_FRAME);
-	if (WARN_ON(!ctrl))
-		return -EINVAL;
-	run->frame = ctrl->p_cur.p;
+	mutex_lock(ctx->ctrl_hdl.lock);
 
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
-			      V4L2_CID_STATELESS_AV1_TILE_GROUP_ENTRY);
-	if (WARN_ON(!ctrl))
+	if (WARN_ON(!seq || !frame || !tiles || !grain))
 		return -EINVAL;
-	run->tile_group = ctrl->p_cur.p;
-	run->num_tile_group = ctrl->elems;
-
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
-			      V4L2_CID_STATELESS_AV1_FILM_GRAIN);
-	if (WARN_ON(!ctrl))
-		return -EINVAL;
-	run->grain = ctrl->p_cur.p;
+	run->seq = seq->p_cur.p;
+	run->frame = frame->p_cur.p;
+	run->tile_group = tiles->p_cur.p;
+	run->num_tile_group = tiles->elems;
+	run->grain = grain->p_cur.p;
 
 	dst_len = avd_plane_end(&run->base.bufs.dst->vb2_buf);
 	tlb_len = avd_color_size(run->frame->frame_width_minus_1 + 1,
@@ -1325,29 +1321,29 @@ static int avd_av1_run(struct avd_ctx *ctx)
 		ret = avd_av1_check_tiles(&run);
 	if (!ret)
 		ret = avd_av1_set_prob(ctx, &run);
-	if (ret) {
-		avd_run_postamble(ctx, &run.base);
-		return ret;
-	}
+	if (!ret)
+		ret = avd_av1_alloc_work_bufs(ctx, &run);
+	if (ret)
+		goto unlock;
 
 	ret = avd_init_job(ctx, AVD_CODEC_AV1,
 			   run.frame->tile_info.tile_cols *
 					   run.frame->tile_info.tile_rows +
 				   1);
 	if (ret)
-		return ret;
+		goto unlock;
 
 	dst = vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf);
 	update_dec_buf_info(dst, run.seq, run.frame);
 
-	avd_av1_alloc_work_bufs(ctx, &run);
-
 	set_header(ctx, &run);
 	set_tiles(ctx, &run);
 
+unlock:
+	mutex_unlock(ctx->ctrl_hdl.lock);
 	avd_run_postamble(ctx, &run.base);
 
-	return avd_submit_job(ctx);
+	return ret ? ret : avd_submit_job(ctx);
 }
 
 static int avd_av1_alloc_bufs(struct avd_ctx *ctx)

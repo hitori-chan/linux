@@ -658,29 +658,30 @@ static void avd_h264_stop(struct avd_ctx *ctx)
 	kfree(h264_ctx);
 }
 
+/* Returns with the controls' lock held, which v4l2_ctrl_find() takes too. */
 static void avd_h264_run_preamble(struct avd_ctx *ctx, struct avd_h264_run *run)
 {
-	struct v4l2_ctrl *ctrl;
+	struct v4l2_ctrl_handler *hdl = &ctx->ctrl_hdl;
+	struct v4l2_ctrl *decode, *sps, *pps, *slice, *scaling, *weights;
 	u32 dst_len, mv_color_len;
 
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
-			      V4L2_CID_STATELESS_H264_DECODE_PARAMS);
-	run->decode_params = ctrl ? ctrl->p_cur.p : NULL;
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_H264_SPS);
-	run->sps = ctrl ? ctrl->p_cur.p : NULL;
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_H264_PPS);
-	run->pps = ctrl ? ctrl->p_cur.p : NULL;
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
-			      V4L2_CID_STATELESS_H264_SLICE_PARAMS);
-	run->slice_params = ctrl ? ctrl->p_cur.p : NULL;
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
-			      V4L2_CID_STATELESS_H264_SCALING_MATRIX);
-	run->scaling_matrix = ctrl ? ctrl->p_cur.p : NULL;
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
-			      V4L2_CID_STATELESS_H264_PRED_WEIGHTS);
-	run->pred_weights = ctrl ? ctrl->p_cur.p : NULL;
+	decode = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_H264_DECODE_PARAMS);
+	sps = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_H264_SPS);
+	pps = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_H264_PPS);
+	slice = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_H264_SLICE_PARAMS);
+	scaling = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_H264_SCALING_MATRIX);
+	weights = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_H264_PRED_WEIGHTS);
 
 	avd_run_preamble(ctx, &run->base);
+
+	mutex_lock(hdl->lock);
+
+	run->decode_params = decode ? decode->p_cur.p : NULL;
+	run->sps = sps ? sps->p_cur.p : NULL;
+	run->pps = pps ? pps->p_cur.p : NULL;
+	run->slice_params = slice ? slice->p_cur.p : NULL;
+	run->scaling_matrix = scaling ? scaling->p_cur.p : NULL;
+	run->pred_weights = weights ? weights->p_cur.p : NULL;
 
 	dst_len = avd_plane_end(&run->base.bufs.dst->vb2_buf);
 
@@ -761,14 +762,14 @@ static int avd_h264_run(struct avd_ctx *ctx)
 
 	if (!avd_h264_fits(ctx, &run)) {
 		ret = -EINVAL;
-		goto err_postamble;
+		goto err_unlock;
 	}
 
 	/* the slices of a held frame fill the array whether or not a job is open */
 	if (h264_ctx->slice_num >= h264_ctx->alloc_slice_num) {
 		ret = avd_h264_realloc_slices(ctx);
 		if (ret)
-			goto err_postamble;
+			goto err_unlock;
 	}
 
 	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
@@ -777,12 +778,12 @@ static int avd_h264_run(struct avd_ctx *ctx)
 
 	if (!data) {
 		ret = -EINVAL;
-		goto err_postamble;
+		goto err_unlock;
 	}
 	h264_ctx->active_slice = &h264_ctx->slices[h264_ctx->slice_num];
 	ret = avd_buf_alloc(ctx->dev, h264_ctx->active_slice, payload_len);
 	if (ret)
-		goto err_postamble;
+		goto err_unlock;
 	memcpy(h264_ctx->active_slice->cpu, data, payload_len);
 	h264_ctx->slice_num++;
 
@@ -797,23 +798,26 @@ static int avd_h264_run(struct avd_ctx *ctx)
 	v4l2_h264_build_b_ref_lists(&reflist_builder, h264_ctx->reflists.b0,
 				    h264_ctx->reflists.b1);
 
-	avd_run_postamble(ctx, &run.base);
-
 	if (is_new_frame(run.slice_params)) {
 		ret = avd_init_job(ctx, AVD_CODEC_H264,
 				   h264_ctx->alloc_slice_num + 1);
 		if (ret)
-			return ret;
+			goto err_unlock;
 		stream_hdr(ctx, &run);
 	}
 
-	if (!ctx->job.segments)
-		return -EINVAL;
+	if (!ctx->job.segments) {
+		ret = -EINVAL;
+		goto err_unlock;
+	}
 
 	ctx->job.num++;
 	ret = stream_slice(ctx, &run);
 	if (ret)
-		goto err_free_jobs;
+		goto err_unlock;
+
+	mutex_unlock(ctx->ctrl_hdl.lock);
+	avd_run_postamble(ctx, &run.base);
 
 	if (run.base.bufs.src->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF) {
 		avd_job_finish(ctx, VB2_BUF_STATE_DONE);
@@ -822,9 +826,9 @@ static int avd_h264_run(struct avd_ctx *ctx)
 
 	return avd_submit_job(ctx);
 
-err_postamble:
+err_unlock:
+	mutex_unlock(ctx->ctrl_hdl.lock);
 	avd_run_postamble(ctx, &run.base);
-err_free_jobs:
 	kfree(ctx->job.segments);
 	ctx->job.segments = NULL;
 	return ret;
