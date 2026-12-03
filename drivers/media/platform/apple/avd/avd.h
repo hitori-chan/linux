@@ -131,6 +131,13 @@ struct avd_buf {
 	size_t size;
 };
 
+/* memory that outlives the capture buffer it was made for */
+struct avd_shared_buf {
+	struct kref ref;
+	struct avd_dev *avd;
+	struct avd_buf buf;
+};
+
 struct avd_decoded_buffer {
 	/* Must be the first field in this struct. */
 	struct v4l2_m2m_buffer base;
@@ -146,8 +153,11 @@ struct avd_decoded_buffer {
 	 * Freed with the buffer (avd_buf_cleanup()).
 	 */
 	struct avd_buf av1_cdfs;
-	/* AV1: its segment map, the same way */
-	struct avd_buf av1_seg;
+	/*
+	 * AV1: its segment map, the decoder's alone. A frame that does not
+	 * update its map has its primary reference's.
+	 */
+	struct avd_shared_buf *av1_seg;
 
 	union {
 		struct avd_vp9_decoded_buffer_info vp9;
@@ -276,6 +286,12 @@ struct avd_ctx {
 
 	struct delayed_work watchdog_work;
 
+	/*
+	 * A reference's av1_cdfs and av1_seg, which go with its memory
+	 * (avd_buf_cleanup(), from QBUF) while a run may look at them.
+	 */
+	struct mutex ref_lock;
+
 	void *priv;
 
 	struct avd_comp comp;
@@ -289,6 +305,8 @@ int avd_submit_job(struct avd_ctx *ctx);
 
 int avd_buf_alloc(struct avd_dev *avd, struct avd_buf *buf, size_t size);
 void avd_buf_free(struct avd_dev *avd, struct avd_buf *buf);
+struct avd_shared_buf *avd_shared_buf_alloc(struct avd_dev *avd, size_t size);
+void avd_shared_buf_put(struct avd_shared_buf *buf);
 
 void avd_reset_coded_fmt(struct avd_ctx *ctx);
 void avd_reset_decoded_fmt(struct avd_ctx *ctx);
