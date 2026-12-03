@@ -210,9 +210,8 @@ static void stream_refs(struct avd_ctx *ctx, struct avd_hevc_run *run)
 
 		ref_buf = avd_get_ref_buf(ctx, &dst->base.vb, dpb->timestamp);
 
-		dma_addr_t comp_addr = vb2_dma_contig_plane_dma_addr(
-					       &ref_buf->base.vb.vb2_buf, 0) +
-				       ref_buf->comp.start_offset;
+		dma_addr_t comp_addr =
+			ref_buf->addr + ref_buf->comp.start_offset;
 
 		push(AVD_REF_NUM(run->refs.num - 1) |
 			     AVD_REF_FLAG_CONST |
@@ -716,9 +715,8 @@ static void stream_slice_mv(struct avd_ctx *ctx, struct avd_hevc_run *run,
 
 	if (ref_valid) {
 		dma_addr_t mv_color_addr =
-			vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf,
-						      0) +
-			(avd_plane_end(&ref->base.vb.vb2_buf) -
+			ref->addr +
+			(ref->end -
 			 mv_color_size(fmt_width(ctx), fmt_height(ctx)));
 		pusha(mv_color_addr, "slc_bd4_sps_tile_addr2_lsb8",
 		      decode->dpb[ref_list[sl->collocated_ref_idx]]
