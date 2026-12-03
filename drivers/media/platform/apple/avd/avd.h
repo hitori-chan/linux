@@ -304,6 +304,17 @@ int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments);
 int avd_submit_job(struct avd_ctx *ctx);
 
 int avd_buf_alloc(struct avd_dev *avd, struct avd_buf *buf, size_t size);
+
+/*
+ * The last filter's lines left of a tile, the picture's whole height: the same
+ * for HEVC and VP9 (CAHDecIxoraHevc::allocWorkBuf_PPS).
+ */
+static inline size_t avd_sw_left_size(u32 h, u32 bit_depth)
+{
+	return bit_depth * 192 +
+	       (DIV_ROUND_UP(h, 8) + 2) * (bit_depth * 128 + 8);
+}
+
 void avd_buf_free(struct avd_dev *avd, struct avd_buf *buf);
 struct avd_shared_buf *avd_shared_buf_alloc(struct avd_dev *avd, size_t size);
 void avd_shared_buf_put(struct avd_shared_buf *buf);
