@@ -1437,6 +1437,8 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 	unsigned int plane, i;
 	int ret = 0;
 	bool reacquired = vb->planes[0].mem_priv == NULL;
+	/* the buffer still holds the memory the driver's buf_init() saw */
+	bool held = !reacquired;
 
 	memset(planes, 0, sizeof(planes[0]) * vb->num_planes);
 	/* Copy relevant information provided by the userspace */
@@ -1484,6 +1486,7 @@ static int __prepare_dmabuf(struct vb2_buffer *vb)
 			vb->copied_timestamp = 0;
 			call_void_vb_qop(vb, buf_cleanup, vb);
 			__vb2_buf_dmabuf_put(vb);
+			held = false;
 		}
 
 		for (plane = 0; plane < vb->num_planes; ++plane) {
@@ -1592,7 +1595,12 @@ err_put_planes:
 		if (!IS_ERR_OR_NULL(planes[plane].dbuf))
 			dma_buf_put(planes[plane].dbuf);
 	}
+	/* the buffer keeps no memory: what the driver has for it goes too */
+	if (held)
+		call_void_vb_qop(vb, buf_cleanup, vb);
 err_put_vb2_buf:
+	/* nor is it a reference any more */
+	vb->copied_timestamp = 0;
 	/* In case of errors, release planes that were already acquired */
 	__vb2_buf_dmabuf_put(vb);
 
