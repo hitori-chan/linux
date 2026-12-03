@@ -814,9 +814,10 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 	return 0;
 }
 
+/* Returns with the controls' lock held, whatever it returns. */
 static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 {
-	struct v4l2_ctrl *ctrl;
+	struct v4l2_ctrl *hdr, *frame;
 	const struct v4l2_ctrl_vp9_frame *dec_params;
 	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
 	unsigned int fctx_idx;
@@ -824,16 +825,17 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 
 	avd_run_preamble(ctx, &run->base);
 
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl,
-			      V4L2_CID_STATELESS_VP9_COMPRESSED_HDR);
-	if (WARN_ON(!ctrl))
-		return -EINVAL;
-	run->prob_updates = ctrl->p_cur.p;
+	/* looked up first: v4l2_ctrl_find() takes the lock */
+	hdr = v4l2_ctrl_find(&ctx->ctrl_hdl,
+			     V4L2_CID_STATELESS_VP9_COMPRESSED_HDR);
+	frame = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_VP9_FRAME);
 
-	ctrl = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_VP9_FRAME);
-	if (WARN_ON(!ctrl))
+	mutex_lock(ctx->ctrl_hdl.lock);
+
+	if (WARN_ON(!hdr || !frame))
 		return -EINVAL;
-	dec_params = ctrl->p_cur.p;
+	run->prob_updates = hdr->p_cur.p;
+	dec_params = frame->p_cur.p;
 
 	ret = validate_dec_params(ctx, dec_params);
 	if (ret)
@@ -869,10 +871,8 @@ static int avd_vp9_run(struct avd_ctx *ctx)
 	int ret;
 
 	ret = avd_vp9_run_preamble(ctx, &run);
-	if (ret) {
-		avd_run_postamble(ctx, &run.base);
-		return ret;
-	}
+	if (ret)
+		goto unlock;
 
 	ret = avd_init_job(
 		ctx, AVD_CODEC_VP9,
@@ -880,7 +880,7 @@ static int avd_vp9_run(struct avd_ctx *ctx)
 				(1 << run.decode_params->tile_cols_log2) +
 			1);
 	if (ret)
-		return ret;
+		goto unlock;
 
 	init_probs(ctx, &run);
 
@@ -892,9 +892,12 @@ static int avd_vp9_run(struct avd_ctx *ctx)
 	set_header(ctx, &run);
 	vp9_ctx->submit_num = 0;
 	set_tiles(ctx, &run);
+
+unlock:
+	mutex_unlock(ctx->ctrl_hdl.lock);
 	avd_run_postamble(ctx, &run.base);
 
-	return avd_submit_job(ctx);
+	return ret ? ret : avd_submit_job(ctx);
 }
 
 #define copy_tx_and_skip(p1, p2)                                    \
