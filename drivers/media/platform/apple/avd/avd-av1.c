@@ -1134,6 +1134,46 @@ static void update_dec_buf_info(struct avd_decoded_buffer *buf,
 		buf->av1.ref_frame_idx[i] = frame->ref_frame_idx[i];
 }
 
+static enum avd_image_fmt
+avd_av1_image_fmt(const struct v4l2_ctrl_av1_sequence *seq)
+{
+#define BIT_DEPTH(chroma)                                    \
+	(seq->bit_depth == 8 ? AVD_IMG_FMT_##chroma##_8BIT : \
+			       AVD_IMG_FMT_##chroma##_10BIT)
+
+	if (seq->bit_depth != 8 && seq->bit_depth != 10)
+		return AVD_IMG_FMT_ANY;
+	if (!(seq->flags & V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_X)) /* 4:4:4 */
+		return AVD_IMG_FMT_ANY;
+	if (!(seq->flags & V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_Y))
+		return BIT_DEPTH(422);
+	if (seq->flags & V4L2_AV1_SEQUENCE_FLAG_MONO_CHROME)
+		return AVD_IMG_FMT_ANY; /* 4:0:0 (not supported?) */
+
+	return BIT_DEPTH(420);
+#undef BIT_DEPTH
+}
+
+/*
+ * The capture buffers, and the colour buffer at their end, are sized from the
+ * coded format: a larger frame would be written past them, into whatever the
+ * DART maps there. A client hands one over when it keeps its buffers while a
+ * new sequence raises the size (FFmpeg keeps its VA-API context so).
+ */
+static int avd_av1_validate_frame(struct avd_ctx *ctx,
+				  const struct v4l2_ctrl_av1_frame *frame)
+{
+	const struct v4l2_pix_format_mplane *pix_mp = &ctx->coded_fmt.fmt.pix_mp;
+	u32 width = max_t(u32, frame->frame_width_minus_1 + 1,
+			  frame->upscaled_width);
+	u32 height = frame->frame_height_minus_1 + 1;
+
+	if (width > pix_mp->width || height > pix_mp->height)
+		return -EINVAL;
+
+	return 0;
+}
+
 static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	struct v4l2_ctrl *ctrl;
@@ -1162,6 +1202,11 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 	if (WARN_ON(!ctrl))
 		return -EINVAL;
 	run->grain = ctrl->p_cur.p;
+
+	/* again: the coded format may have been set since the controls were */
+	if (avd_av1_validate_frame(ctx, run->frame) ||
+	    !avd_image_fmt_fits(ctx, avd_av1_image_fmt(run->seq)))
+		return -EINVAL;
 
 	dst_len = avd_plane_end(&run->base.bufs.dst->vb2_buf);
 	tlb_len = avd_color_size(run->frame->frame_width_minus_1 + 1,
@@ -1393,24 +1438,10 @@ static void avd_av1_stop(struct avd_ctx *ctx)
 static enum avd_image_fmt avd_av1_get_image_fmt(struct avd_ctx *ctx,
 						struct v4l2_ctrl *ctrl)
 {
-#define BIT_DEPTH(chroma)                                    \
-	(seq->bit_depth == 8 ? AVD_IMG_FMT_##chroma##_8BIT : \
-			       AVD_IMG_FMT_##chroma##_10BIT)
-
-	const struct v4l2_ctrl_av1_sequence *seq = ctrl->p_new.p_av1_sequence;
-
 	if (ctrl->id != V4L2_CID_STATELESS_AV1_SEQUENCE)
 		return AVD_IMG_FMT_ANY;
 
-	if (!(seq->flags & V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_X)) /* 4:4:4 */
-		return AVD_IMG_FMT_ANY;
-	if (!(seq->flags & V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_Y))
-		return BIT_DEPTH(422);
-	if (seq->flags & V4L2_AV1_SEQUENCE_FLAG_MONO_CHROME)
-		return AVD_IMG_FMT_ANY; /* 4:0:0 (not supported?) */
-
-	return BIT_DEPTH(420);
-#undef BIT_DEPTH
+	return avd_av1_image_fmt(ctrl->p_new.p_av1_sequence);
 }
 
 static void avd_av1_submit(struct avd_ctx *ctx)
@@ -1452,6 +1483,8 @@ static int avd_av1_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)
 	if (ctrl->id == V4L2_CID_STATELESS_AV1_SEQUENCE)
 		return avd_av1_validate_sequence(ctx,
 						 ctrl->p_new.p_av1_sequence);
+	if (ctrl->id == V4L2_CID_STATELESS_AV1_FRAME)
+		return avd_av1_validate_frame(ctx, ctrl->p_new.p_av1_frame);
 	/* width should also be > 8 */
 	return 0;
 }
