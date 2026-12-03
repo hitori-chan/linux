@@ -116,7 +116,7 @@
 #define AV1_SEG_LF_Y_V(v)	FIELD_PREP(GENMASK(30, 24), v)
 #define AV1_SEG_LF_Y_V_EN(v)	FIELD_PREP(BIT(31), !!(v))
 
-#define AV1_SEG_UNK0(v)		FIELD_PREP(BIT(16), !!(v))
+#define AV1_SEG_LOSSLESS(v)	FIELD_PREP(BIT(16), !!(v))
 
 #define AV1_QP_U_AC(v)		FIELD_PREP(GENMASK(6, 0), v)
 #define AV1_QP_U_DC(v)		FIELD_PREP(GENMASK(13, 7), v)
@@ -214,6 +214,23 @@ struct avd_av1_run {
 	u32 num_tile_group;
 	const struct v4l2_ctrl_av1_film_grain *grain;
 };
+
+/* 5.9.2: LosslessArray */
+static bool avd_av1_seg_lossless(const struct v4l2_ctrl_av1_frame *frame,
+				 unsigned int segid)
+{
+	const struct v4l2_av1_segmentation *seg = &frame->segmentation;
+	const struct v4l2_av1_quantization *q = &frame->quantization;
+	int qidx = q->base_q_idx;
+
+	if (seg->flags & V4L2_AV1_SEGMENTATION_FLAG_ENABLED &&
+	    seg->feature_enabled[segid] &
+		    V4L2_AV1_SEGMENT_FEATURE_ENABLED(V4L2_AV1_SEG_LVL_ALT_Q))
+		qidx += seg->feature_data[segid][V4L2_AV1_SEG_LVL_ALT_Q];
+
+	return qidx <= 0 && !q->delta_q_y_dc && !q->delta_q_u_dc &&
+	       !q->delta_q_u_ac && !q->delta_q_v_dc && !q->delta_q_v_ac;
+}
 
 /*
  * The reference's timestamp, 0 (none) for an index past the table, which the
@@ -742,8 +759,9 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 		     AV1_FLAGS_INTRABC(frame->flags &
 				       V4L2_AV1_FRAME_FLAG_ALLOW_INTRABC) |
 		     AV1_FLAGS_INTEGER_MV(
+			     intra_only ||
 			     frame->flags &
-			     V4L2_AV1_FRAME_FLAG_FORCE_INTEGER_MV) |
+				     V4L2_AV1_FRAME_FLAG_FORCE_INTEGER_MV) |
 		     AV1_FLAGS_DISABLE_CDF_UPDATE(
 			     frame->flags &
 			     V4L2_AV1_FRAME_FLAG_DISABLE_CDF_UPDATE) |
@@ -784,9 +802,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 	for (segid = 0; segid < V4L2_AV1_MAX_SEGMENTS; segid++) {
 #define SEG_FEAT_EN(feat) \
 	(seg->feature_enabled[segid] & V4L2_AV1_SEGMENT_FEATURE_ENABLED(feat))
-		/* what? why? */
-		segval = AV1_SEG_UNK0(frame->tx_mode ==
-				      V4L2_AV1_TX_MODE_ONLY_4X4);
+		segval = AV1_SEG_LOSSLESS(avd_av1_seg_lossless(frame, segid));
 
 		segval |= AV1_SEG_ALT_Q(
 			seg->feature_data[segid][V4L2_AV1_SEG_LVL_ALT_Q]);
