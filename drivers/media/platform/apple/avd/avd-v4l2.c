@@ -1016,6 +1016,8 @@ void avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 
 	dst = vb2_to_avd_decoded_buf(&run->bufs.dst->vb2_buf);
 	memcpy(&dst->comp, &ctx->comp, sizeof(ctx->comp));
+	dst->addr = run->y_out;
+	dst->end = avd_plane_end(&run->bufs.dst->vb2_buf);
 
 	/* Apply request(s) controls if needed. */
 	src_req = run->bufs.src->vb2_buf.req_obj.req;
