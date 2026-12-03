@@ -1028,7 +1028,9 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
  * decoder's DART, which all its clients' buffers share, to bound the read;
  * set_tiles() indexes the entries by tile and the frame's tables by the
  * entries' rows and columns. The core validates none of the entries, nor the
- * tables: each tile is within the picture, which its buffers are sized for.
+ * tables: each tile is within the picture and starts where the one before
+ * ends, and entry i is tile i, as the work buffers are sized. The last may
+ * stop short of the edge: VA-API has no size for a 64th.
  */
 static int avd_av1_check_tiles(const struct avd_av1_run *run)
 {
@@ -1041,23 +1043,29 @@ static int avd_av1_check_tiles(const struct avd_av1_run *run)
 	/* tiles split the frame before super-resolution widens it */
 	u32 sb_cols = DIV_ROUND_UP(run->frame->frame_width_minus_1 + 1, sb);
 	u32 sb_rows = DIV_ROUND_UP(run->frame->frame_height_minus_1 + 1, sb);
+	u32 start;
 
 	if (!n || n > run->num_tile_group)
 		return -EINVAL;
-	for (i = 0; i < ti->tile_cols; i++)
-		if ((ti->mi_col_starts[i] >> mi_shift) >= sb_cols ||
-		    ti->width_in_sbs_minus_1[i] >=
-			    sb_cols - (ti->mi_col_starts[i] >> mi_shift))
+	for (i = 0, start = 0; i < ti->tile_cols; i++) {
+		if (start >= sb_cols ||
+		    ti->mi_col_starts[i] >> mi_shift != start ||
+		    ti->width_in_sbs_minus_1[i] >= sb_cols - start)
 			return -EINVAL;
-	for (i = 0; i < ti->tile_rows; i++)
-		if ((ti->mi_row_starts[i] >> mi_shift) >= sb_rows ||
-		    ti->height_in_sbs_minus_1[i] >=
-			    sb_rows - (ti->mi_row_starts[i] >> mi_shift))
+		start += ti->width_in_sbs_minus_1[i] + 1;
+	}
+	for (i = 0, start = 0; i < ti->tile_rows; i++) {
+		if (start >= sb_rows ||
+		    ti->mi_row_starts[i] >> mi_shift != start ||
+		    ti->height_in_sbs_minus_1[i] >= sb_rows - start)
 			return -EINVAL;
+		start += ti->height_in_sbs_minus_1[i] + 1;
+	}
 	for (i = 0; i < n; i++) {
 		const struct v4l2_ctrl_av1_tile_group_entry *t = &run->tile_group[i];
 
-		if (t->tile_row >= ti->tile_rows || t->tile_col >= ti->tile_cols ||
+		if (t->tile_row != i / ti->tile_cols ||
+		    t->tile_col != i % ti->tile_cols ||
 		    (u64)t->tile_offset + t->tile_size > len)
 			return -EINVAL;
 	}
@@ -1331,6 +1339,7 @@ static int avd_av1_validate_frame(struct avd_ctx *ctx,
 				  const struct v4l2_ctrl_av1_frame *frame)
 {
 	const struct v4l2_pix_format_mplane *pix_mp = &ctx->coded_fmt.fmt.pix_mp;
+	u32 denom = 8;
 
 	if (frame->frame_width_minus_1 >= pix_mp->width ||
 	    frame->frame_height_minus_1 >= pix_mp->height)
@@ -1341,10 +1350,14 @@ static int avd_av1_validate_frame(struct avd_ctx *ctx,
 	    frame->upscaled_width <= frame->frame_width_minus_1)
 		return -EINVAL;
 
-	/* 5.9.8: without super-resolution they are one, with it at most 16/8 */
-	if (frame->upscaled_width >
-	    (frame->flags & V4L2_AV1_FRAME_FLAG_USE_SUPERRES ? 2 : 1) *
-		    (frame->frame_width_minus_1 + 1))
+	/* 5.9.8: without super-resolution they are one, with it 9/8 to 16/8 */
+	if (frame->flags & V4L2_AV1_FRAME_FLAG_USE_SUPERRES) {
+		denom = frame->superres_denom;
+		if (denom < 9 || denom > 16)
+			return -EINVAL;
+	}
+	if (frame->frame_width_minus_1 + 1 !=
+	    (frame->upscaled_width * 8 + denom / 2) / denom)
 		return -EINVAL;
 
 	return 0;
@@ -1389,9 +1402,9 @@ static int avd_av1_validate_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	struct v4l2_ctrl *seq, *frame, *tiles, *grain;
-	int dst_len, tlb_len;
+	int dst_len, tlb_len, ret;
 
-	avd_run_preamble(ctx, &run->base);
+	ret = avd_run_preamble(ctx, &run->base);
 
 	/* no map until the job is sure */
 	vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf)->av1.has_seg_map =
@@ -1407,6 +1420,8 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 
 	mutex_lock(ctx->ctrl_hdl.lock);
 
+	if (ret)
+		return ret;
 	if (WARN_ON(!seq || !frame || !tiles || !grain))
 		return -EINVAL;
 	run->seq = seq->p_cur.p;
