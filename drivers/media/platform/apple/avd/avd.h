@@ -145,6 +145,14 @@ struct avd_decoded_buffer {
 	struct avd_comp comp;
 
 	/*
+	 * Its plane's address and avd_plane_end() when it was last decoded
+	 * into. A later frame's job reads these, not the plane's own: a QBUF
+	 * with another DMA-BUF frees those under it.
+	 */
+	dma_addr_t addr;
+	u32 end;
+
+	/*
 	 * AV1: the CDFs saved at the end of the frame decoded here, which a
 	 * later frame loads through its primary reference. The CPU copies
 	 * them, so they live in the driver's coherent memory: the capture
