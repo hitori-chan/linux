@@ -811,13 +811,17 @@ static int submit_slice_segment(struct avd_ctx *ctx, struct avd_hevc_run *run,
 	return last_tile_block;
 }
 
-static void compute_tiles_uniform(struct avd_hevc_run *run,
-				  u16 log2_min_cb_size, u16 width, u16 height,
-				  s32 pic_in_cts_width, s32 pic_in_cts_height,
-				  u16 *column_width, u16 *row_height)
+static int compute_tiles_uniform(struct avd_hevc_run *run,
+				 u16 log2_min_cb_size, u16 width, u16 height,
+				 s32 pic_in_cts_width, s32 pic_in_cts_height,
+				 u16 *column_width, u16 *row_height)
 {
 	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
 	int i;
+
+	if (pps->num_tile_columns_minus1 >= pic_in_cts_width ||
+	    pps->num_tile_rows_minus1 >= pic_in_cts_height)
+		return -EINVAL;
 
 	for (i = 0; i < pps->num_tile_columns_minus1 + 1; i++)
 		column_width[i] = ((i + 1) * pic_in_cts_width) /
@@ -830,13 +834,19 @@ static void compute_tiles_uniform(struct avd_hevc_run *run,
 					(pps->num_tile_rows_minus1 + 1) -
 				(i * pic_in_cts_height) /
 					(pps->num_tile_rows_minus1 + 1);
+
+	return 0;
 }
 
-static void compute_tiles_non_uniform(struct avd_hevc_run *run,
-				      u16 log2_min_cb_size, u16 width,
-				      u16 height, s32 pic_in_cts_width,
-				      s32 pic_in_cts_height, u16 *column_width,
-				      u16 *row_height)
+/*
+ * The last column and row are what the others leave of the picture, at least
+ * one CTB: past it, compute_tile_ids() would write past its table.
+ */
+static int compute_tiles_non_uniform(struct avd_hevc_run *run,
+				     u16 log2_min_cb_size, u16 width,
+				     u16 height, s32 pic_in_cts_width,
+				     s32 pic_in_cts_height, u16 *column_width,
+				     u16 *row_height)
 {
 	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
 	s32 sum = 0;
@@ -846,6 +856,8 @@ static void compute_tiles_non_uniform(struct avd_hevc_run *run,
 		column_width[i] = pps->column_width_minus1[i] + 1;
 		sum += column_width[i];
 	}
+	if (sum >= pic_in_cts_width)
+		return -EINVAL;
 	column_width[i] = pic_in_cts_width - sum;
 
 	sum = 0;
@@ -853,7 +865,11 @@ static void compute_tiles_non_uniform(struct avd_hevc_run *run,
 		row_height[i] = pps->row_height_minus1[i] + 1;
 		sum += row_height[i];
 	}
+	if (sum >= pic_in_cts_height)
+		return -EINVAL;
 	row_height[i] = pic_in_cts_height - sum;
+
+	return 0;
 }
 
 static void compute_bd(struct avd_hevc_run *run, u32 *col_bd, u32 *row_bd,
@@ -1031,6 +1047,11 @@ static int stream_slices(struct avd_ctx *ctx, struct avd_hevc_run *run)
 
 			vflip = false;
 			hflip = false;
+
+			/* a tile past the grid: row_bd[] ends with it */
+			if (slice_flag & NEW_TILE_ID && tiles_enabled &&
+			    pos >= num_cols * (pps->num_tile_rows_minus1 + 1))
+				return -EINVAL;
 
 			row = pos / num_cols;
 			col = pos % num_cols;
@@ -1272,6 +1293,7 @@ static int avd_hevc_compute_tiles(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	const struct v4l2_ctrl_hevc_sps *sps = run->sps;
 	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
 	bool tiles_enabled;
+	int ret;
 	struct avd_hevc_tile_info *tile_info = &run->tile_info;
 	u16 log2_min_cb_size, width, height;
 	s32 max_cu_width, pic_in_ctbs_width, pic_in_ctbs_height,
@@ -1303,18 +1325,20 @@ static int avd_hevc_compute_tiles(struct avd_ctx *ctx, struct avd_hevc_run *run)
 
 	if (tiles_enabled) {
 		if (pps->flags & V4L2_HEVC_PPS_FLAG_UNIFORM_SPACING) {
-			compute_tiles_uniform(run, log2_min_cb_size, width,
-					      height, pic_in_ctbs_width,
-					      pic_in_ctbs_height,
-					      tile_info->col_width,
-					      tile_info->row_height);
+			ret = compute_tiles_uniform(run, log2_min_cb_size, width,
+						    height, pic_in_ctbs_width,
+						    pic_in_ctbs_height,
+						    tile_info->col_width,
+						    tile_info->row_height);
 		} else {
-			compute_tiles_non_uniform(run, log2_min_cb_size, width,
-						  height, pic_in_ctbs_width,
-						  pic_in_ctbs_height,
-						  tile_info->col_width,
-						  tile_info->row_height);
+			ret = compute_tiles_non_uniform(run, log2_min_cb_size, width,
+							height, pic_in_ctbs_width,
+							pic_in_ctbs_height,
+							tile_info->col_width,
+							tile_info->row_height);
 		}
+		if (ret)
+			return ret;
 
 		compute_bd(run, tile_info->col_bd, tile_info->row_bd,
 			   tile_info->col_width, tile_info->row_height);
@@ -1379,7 +1403,7 @@ static int avd_hevc_get_ctrls(struct avd_ctx *ctx, struct avd_hevc_run *run)
 {
 	struct v4l2_ctrl_handler *hdl = &ctx->ctrl_hdl;
 	struct v4l2_ctrl *decode, *sl, *sps, *pps, *scaling, *ep;
-	u32 dst_len, mv_color_len;
+	u32 dst_len, mv_color_len, log2_min_cb, log2_ctb;
 
 	decode = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_HEVC_DECODE_PARAMS);
 	sl = v4l2_ctrl_find(hdl, V4L2_CID_STATELESS_HEVC_SLICE_PARAMS);
@@ -1404,6 +1428,15 @@ static int avd_hevc_get_ctrls(struct avd_ctx *ctx, struct avd_hevc_run *run)
 
 	/* again: the coded format may have been set since the SPS was */
 	if (!run->num_slices || avd_hevc_validate_sps(ctx, run->sps))
+		return -EINVAL;
+
+	/* not in validate_sps(): clients pick the format with these unset */
+	log2_min_cb = run->sps->log2_min_luma_coding_block_size_minus3 + 3;
+	log2_ctb = log2_min_cb +
+		   run->sps->log2_diff_max_min_luma_coding_block_size;
+	if (log2_min_cb > 6 || log2_ctb < 4 || log2_ctb > 6 ||
+	    !run->sps->pic_width_in_luma_samples ||
+	    !run->sps->pic_height_in_luma_samples)
 		return -EINVAL;
 
 	dst_len = avd_plane_end(&run->base.bufs.dst->vb2_buf);
