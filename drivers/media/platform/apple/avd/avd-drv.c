@@ -84,18 +84,17 @@ void fill_comp(struct avd_comp *comp, enum avd_image_fmt image_fmt, u32 width,
 
 int avd_buf_alloc(struct avd_dev *avd, struct avd_buf *buf, size_t size)
 {
-	if (!buf->cpu && size < buf->size)
-		return 0;
-	else if (buf->cpu)
-		avd_buf_free(avd, buf);
+	avd_buf_free(avd, buf);
 
-	if (size <= 0)
+	if (!size)
+		return -ENOMEM;
+
+	buf->cpu = dma_alloc_coherent(avd->dev, size, &buf->addr, GFP_KERNEL);
+	if (!buf->cpu)
 		return -ENOMEM;
 
 	buf->size = size;
-	buf->cpu =
-		dma_alloc_coherent(avd->dev, buf->size, &buf->addr, GFP_KERNEL);
-	return buf->cpu ? 0 : -ENOMEM;
+	return 0;
 }
 
 void avd_buf_free(struct avd_dev *avd, struct avd_buf *buf)
@@ -155,8 +154,8 @@ int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments)
 	 * with V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF) was never submitted: its
 	 * segments are dropped here rather than leaked.
 	 */
-	kfree(job->segments);
-	job->segments = kcalloc(segments, sizeof(*job->segments), GFP_KERNEL);
+	kvfree(job->segments);
+	job->segments = kvcalloc(segments, sizeof(*job->segments), GFP_KERNEL);
 	if (!job->segments)
 		ret = -ENOMEM;
 	return ret;
@@ -204,7 +203,7 @@ int avd_submit_job(struct avd_ctx *ctx)
 		       reg);
 	}
 
-	kfree(sub->segments);
+	kvfree(sub->segments);
 	sub->segments = NULL;
 	return 0;
 }
