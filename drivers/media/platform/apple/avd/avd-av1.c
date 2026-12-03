@@ -1041,20 +1041,21 @@ static int avd_av1_check_tiles(const struct avd_av1_run *run)
 	int mi_shift = run->seq->flags &
 			V4L2_AV1_SEQUENCE_FLAG_USE_128X128_SUPERBLOCK ? 5 : 4;
 	u32 sb = 4 << mi_shift;
-	u32 sb_cols = DIV_ROUND_UP(max_t(u32, run->frame->upscaled_width,
-					 run->frame->frame_width_minus_1 + 1),
-				   sb);
+	/* tiles split the frame before super-resolution widens it */
+	u32 sb_cols = DIV_ROUND_UP(run->frame->frame_width_minus_1 + 1, sb);
 	u32 sb_rows = DIV_ROUND_UP(run->frame->frame_height_minus_1 + 1, sb);
 
 	if (!n || n > run->num_tile_group)
 		return -EINVAL;
 	for (i = 0; i < ti->tile_cols; i++)
-		if ((ti->mi_col_starts[i] >> mi_shift) +
-		    ti->width_in_sbs_minus_1[i] >= sb_cols)
+		if ((ti->mi_col_starts[i] >> mi_shift) >= sb_cols ||
+		    ti->width_in_sbs_minus_1[i] >=
+			    sb_cols - (ti->mi_col_starts[i] >> mi_shift))
 			return -EINVAL;
 	for (i = 0; i < ti->tile_rows; i++)
-		if ((ti->mi_row_starts[i] >> mi_shift) +
-		    ti->height_in_sbs_minus_1[i] >= sb_rows)
+		if ((ti->mi_row_starts[i] >> mi_shift) >= sb_rows ||
+		    ti->height_in_sbs_minus_1[i] >=
+			    sb_rows - (ti->mi_row_starts[i] >> mi_shift))
 			return -EINVAL;
 	for (i = 0; i < n; i++) {
 		const struct v4l2_ctrl_av1_tile_group_entry *t = &run->tile_group[i];
@@ -1333,12 +1334,56 @@ static int avd_av1_validate_frame(struct avd_ctx *ctx,
 				  const struct v4l2_ctrl_av1_frame *frame)
 {
 	const struct v4l2_pix_format_mplane *pix_mp = &ctx->coded_fmt.fmt.pix_mp;
-	u32 width = max_t(u32, frame->frame_width_minus_1 + 1,
-			  frame->upscaled_width);
-	u32 height = frame->frame_height_minus_1 + 1;
 
-	if (width > pix_mp->width || height > pix_mp->height)
+	if (frame->frame_width_minus_1 >= pix_mp->width ||
+	    frame->frame_height_minus_1 >= pix_mp->height)
 		return -EINVAL;
+
+	/* never 0: the header takes it minus 1, in 16 bits */
+	if (frame->upscaled_width > pix_mp->width ||
+	    frame->upscaled_width <= frame->frame_width_minus_1)
+		return -EINVAL;
+
+	/* 5.9.8: without super-resolution they are one, with it at most 16/8 */
+	if (frame->upscaled_width >
+	    (frame->flags & V4L2_AV1_FRAME_FLAG_USE_SUPERRES ? 2 : 1) *
+		    (frame->frame_width_minus_1 + 1))
+		return -EINVAL;
+
+	return 0;
+}
+
+/*
+ * 6.8.6: a reference is at most twice the frame's size and at least a
+ * sixteenth of it. A buffer nothing was decoded into has no size: refused.
+ */
+static int avd_av1_validate_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
+{
+	const struct v4l2_ctrl_av1_frame *frame = run->frame;
+	struct avd_decoded_buffer *dst, *ref;
+	u32 w = frame->frame_width_minus_1 + 1;
+	u32 h = frame->frame_height_minus_1 + 1;
+	u32 ref_w, ref_h;
+	int i;
+
+	if (frame->frame_type == V4L2_AV1_KEY_FRAME ||
+	    frame->frame_type == V4L2_AV1_INTRA_ONLY_FRAME)
+		return 0;
+
+	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
+
+	for (i = 0; i < V4L2_AV1_REFS_PER_FRAME; i++) {
+		ref = avd_get_ref_buf(ctx, &dst->base.vb,
+				      avd_av1_ref_ts(frame, i));
+		if (ref == dst)
+			continue;
+
+		ref_w = ref->av1.upscaled_width;
+		ref_h = ref->av1.height + 1;
+		if (2 * w < ref_w || 2 * h < ref_h || w > 16 * ref_w ||
+		    h > 16 * ref_h)
+			return -EINVAL;
+	}
 
 	return 0;
 }
@@ -1376,6 +1421,9 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 	/* again: the coded format may have been set since the controls were */
 	if (avd_av1_validate_frame(ctx, run->frame) ||
 	    !avd_image_fmt_fits(ctx, avd_av1_image_fmt(run->seq)))
+		return -EINVAL;
+
+	if (avd_av1_validate_refs(ctx, run))
 		return -EINVAL;
 
 	dst_len = avd_plane_end(&run->base.bufs.dst->vb2_buf);
