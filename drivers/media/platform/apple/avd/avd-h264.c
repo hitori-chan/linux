@@ -312,7 +312,7 @@ static void stream_weights(struct avd_ctx *ctx, struct avd_h264_run *run)
 
 	bool pred_weight_req = V4L2_H264_CTRL_PRED_WEIGHTS_REQUIRED(pps, sl);
 	bool default_weights = pps->weighted_bipred_idc == 2 &&
-			       !pred_weight_req;
+			       sl->slice_type == V4L2_H264_SLICE_TYPE_B;
 
 	push(AVD_OP_WEIGHTS_HDR | AVD_OP_WEIGHTS_HDR_FLAG1(default_weights) |
 		     AVD_OP_WEIGHTS_HDR_FLAG0(pred_weight_req) |
