@@ -670,7 +670,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 	 * on most samples this is true
 	 */
 	push(AVD_HDR_HEIGHT(frame->frame_height_minus_1) |
-		     AVD_HDR_WIDTH(frame->frame_width_minus_1),
+		     AVD_HDR_WIDTH(frame->upscaled_width - 1),
 	     "height_width_1");
 	push(0, "");
 	push(AVD_HDR_HEIGHT(frame->frame_height_minus_1) |
