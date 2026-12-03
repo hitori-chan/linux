@@ -1038,20 +1038,21 @@ static int avd_av1_check_tiles(const struct avd_av1_run *run)
 	int mi_shift = run->seq->flags &
 			V4L2_AV1_SEQUENCE_FLAG_USE_128X128_SUPERBLOCK ? 5 : 4;
 	u32 sb = 4 << mi_shift;
-	u32 sb_cols = DIV_ROUND_UP(max_t(u32, run->frame->upscaled_width,
-					 run->frame->frame_width_minus_1 + 1),
-				   sb);
+	/* tiles split the frame before super-resolution widens it */
+	u32 sb_cols = DIV_ROUND_UP(run->frame->frame_width_minus_1 + 1, sb);
 	u32 sb_rows = DIV_ROUND_UP(run->frame->frame_height_minus_1 + 1, sb);
 
 	if (!n || n > run->num_tile_group)
 		return -EINVAL;
 	for (i = 0; i < ti->tile_cols; i++)
-		if ((ti->mi_col_starts[i] >> mi_shift) +
-		    ti->width_in_sbs_minus_1[i] >= sb_cols)
+		if ((ti->mi_col_starts[i] >> mi_shift) >= sb_cols ||
+		    ti->width_in_sbs_minus_1[i] >=
+			    sb_cols - (ti->mi_col_starts[i] >> mi_shift))
 			return -EINVAL;
 	for (i = 0; i < ti->tile_rows; i++)
-		if ((ti->mi_row_starts[i] >> mi_shift) +
-		    ti->height_in_sbs_minus_1[i] >= sb_rows)
+		if ((ti->mi_row_starts[i] >> mi_shift) >= sb_rows ||
+		    ti->height_in_sbs_minus_1[i] >=
+			    sb_rows - (ti->mi_row_starts[i] >> mi_shift))
 			return -EINVAL;
 	for (i = 0; i < n; i++) {
 		const struct v4l2_ctrl_av1_tile_group_entry *t = &run->tile_group[i];
@@ -1338,6 +1339,12 @@ static int avd_av1_validate_frame(struct avd_ctx *ctx,
 	/* never 0: the header takes it minus 1, in 16 bits */
 	if (frame->upscaled_width > pix_mp->width ||
 	    frame->upscaled_width <= frame->frame_width_minus_1)
+		return -EINVAL;
+
+	/* 5.9.8: without super-resolution they are one, with it at most 16/8 */
+	if (frame->upscaled_width >
+	    (frame->flags & V4L2_AV1_FRAME_FLAG_USE_SUPERRES ? 2 : 1) *
+		    (frame->frame_width_minus_1 + 1))
 		return -EINVAL;
 
 	return 0;
