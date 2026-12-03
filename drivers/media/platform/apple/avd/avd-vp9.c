@@ -271,9 +271,9 @@ static u32 make_flags1(struct avd_ctx *ctx, struct avd_vp9_run *run)
 						     VP9_GOLDEN_FRAME);
 	flags |= VP9_REF_BIAS_GOLDEN(frame->ref_frame_sign_bias &
 				     V4L2_VP9_SIGN_BIAS_GOLDEN);
-	flags |= VP9_REF_SEL_ALT(alt != golden ? VP9_ALTREF_FRAME :
-				 alt != last   ? VP9_GOLDEN_FRAME :
-						 VP9_LAST_FRAME);
+	flags |= VP9_REF_SEL_ALT(alt == last   ? VP9_LAST_FRAME :
+				 alt == golden ? VP9_GOLDEN_FRAME :
+						 VP9_ALTREF_FRAME);
 	flags |= VP9_REF_BIAS_ALT(frame->ref_frame_sign_bias &
 				  V4L2_VP9_SIGN_BIAS_ALT);
 
