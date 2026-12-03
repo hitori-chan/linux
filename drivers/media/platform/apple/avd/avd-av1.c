@@ -1303,12 +1303,50 @@ static int avd_av1_validate_frame(struct avd_ctx *ctx,
 				  const struct v4l2_ctrl_av1_frame *frame)
 {
 	const struct v4l2_pix_format_mplane *pix_mp = &ctx->coded_fmt.fmt.pix_mp;
-	u32 width = max_t(u32, frame->frame_width_minus_1 + 1,
-			  frame->upscaled_width);
-	u32 height = frame->frame_height_minus_1 + 1;
 
-	if (width > pix_mp->width || height > pix_mp->height)
+	if (frame->frame_width_minus_1 >= pix_mp->width ||
+	    frame->frame_height_minus_1 >= pix_mp->height)
 		return -EINVAL;
+
+	/* never 0: the header takes it minus 1, in 16 bits */
+	if (frame->upscaled_width > pix_mp->width ||
+	    frame->upscaled_width <= frame->frame_width_minus_1)
+		return -EINVAL;
+
+	return 0;
+}
+
+/*
+ * 6.8.6: a reference is at most twice the frame's size and at least a
+ * sixteenth of it. A buffer nothing was decoded into has no size: refused.
+ */
+static int avd_av1_validate_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
+{
+	const struct v4l2_ctrl_av1_frame *frame = run->frame;
+	struct avd_decoded_buffer *dst, *ref;
+	u32 w = frame->frame_width_minus_1 + 1;
+	u32 h = frame->frame_height_minus_1 + 1;
+	u32 ref_w, ref_h;
+	int i;
+
+	if (frame->frame_type == V4L2_AV1_KEY_FRAME ||
+	    frame->frame_type == V4L2_AV1_INTRA_ONLY_FRAME)
+		return 0;
+
+	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
+
+	for (i = 0; i < V4L2_AV1_REFS_PER_FRAME; i++) {
+		ref = avd_get_ref_buf(ctx, &dst->base.vb,
+				      avd_av1_ref_ts(frame, i));
+		if (ref == dst)
+			continue;
+
+		ref_w = ref->av1.upscaled_width;
+		ref_h = ref->av1.height + 1;
+		if (2 * w < ref_w || 2 * h < ref_h || w > 16 * ref_w ||
+		    h > 16 * ref_h)
+			return -EINVAL;
+	}
 
 	return 0;
 }
@@ -1342,6 +1380,9 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 	/* again: the coded format may have been set since the controls were */
 	if (avd_av1_validate_frame(ctx, run->frame) ||
 	    !avd_image_fmt_fits(ctx, avd_av1_image_fmt(run->seq)))
+		return -EINVAL;
+
+	if (avd_av1_validate_refs(ctx, run))
 		return -EINVAL;
 
 	dst_len = avd_plane_end(&run->base.bufs.dst->vb2_buf);
