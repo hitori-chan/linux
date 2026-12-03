@@ -1123,18 +1123,16 @@ static void avd_hevc_adjust_decoded_fmt(struct avd_ctx *ctx,
 		mv_color_size(pix_mp->width, pix_mp->height);
 }
 
-static enum avd_image_fmt avd_hevc_get_image_fmt(struct avd_ctx *ctx,
-						 struct v4l2_ctrl *ctrl)
+static enum avd_image_fmt
+avd_hevc_image_fmt(const struct v4l2_ctrl_hevc_sps *sps)
 {
-	const struct v4l2_ctrl_hevc_sps *sps = ctrl->p_new.p_hevc_sps;
-
-	if (ctrl->id != V4L2_CID_STATELESS_HEVC_SPS)
-		return AVD_IMG_FMT_ANY;
-
 	/*
 	 * TODO: we can do up to 4:4:4 12 bit
 	 * not sure if v4l2 supports RExt
 	 */
+	if (sps->chroma_format_idc > 2 ||
+	    sps->bit_depth_luma_minus8 != sps->bit_depth_chroma_minus8)
+		return AVD_IMG_FMT_ANY;
 
 	if (sps->bit_depth_luma_minus8 == 0) {
 		if (sps->chroma_format_idc == 2)
@@ -1149,6 +1147,15 @@ static enum avd_image_fmt avd_hevc_get_image_fmt(struct avd_ctx *ctx,
 	}
 
 	return AVD_IMG_FMT_ANY;
+}
+
+static enum avd_image_fmt avd_hevc_get_image_fmt(struct avd_ctx *ctx,
+						 struct v4l2_ctrl *ctrl)
+{
+	if (ctrl->id != V4L2_CID_STATELESS_HEVC_SPS)
+		return AVD_IMG_FMT_ANY;
+
+	return avd_hevc_image_fmt(ctrl->p_new.p_hevc_sps);
 }
 
 static int avd_hevc_validate_sps(struct avd_ctx *ctx,
@@ -1427,7 +1434,8 @@ static int avd_hevc_get_ctrls(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	run->num_entry_point_offsets = ep->elems;
 
 	/* again: the coded format may have been set since the SPS was */
-	if (!run->num_slices || avd_hevc_validate_sps(ctx, run->sps))
+	if (!run->num_slices || avd_hevc_validate_sps(ctx, run->sps) ||
+	    !avd_image_fmt_fits(ctx, avd_hevc_image_fmt(run->sps)))
 		return -EINVAL;
 
 	/* not in validate_sps(): clients pick the format with these unset */
