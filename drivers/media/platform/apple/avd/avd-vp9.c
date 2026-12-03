@@ -359,6 +359,7 @@ static u32 seg_features(struct avd_ctx *ctx, struct avd_vp9_run *run,
 
 static void set_header(struct avd_ctx *ctx, struct avd_vp9_run *run)
 {
+	u32 flags1;
 	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
 	const struct v4l2_ctrl_vp9_compressed_hdr *prob_updates =
 		run->prob_updates;
@@ -394,7 +395,9 @@ static void set_header(struct avd_ctx *ctx, struct avd_vp9_run *run)
 					  V4L2_VP9_TX_MODE_SELECT),
 	     "hdr_2c_txfm_mode");
 
-	push(make_flags1(ctx, run), "hdr_40_flags1_pt1");
+	/* once: it moves the map's state, and a debug push() reads twice */
+	flags1 = make_flags1(ctx, run);
+	push(flags1, "hdr_40_flags1_pt1");
 
 	for (int i = 0; i < 8; i++)
 		push(seg_features(ctx, run, i), "seg");
@@ -820,7 +823,8 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 	if (ret)
 		return ret;
 
-	ret = avd_buf_alloc(avd, &vp9_ctx->bufs.seg, DIV_ROUND_UP(w, 8) * 24);
+	ret = avd_buf_alloc(avd, &vp9_ctx->bufs.seg,
+			    DIV_ROUND_UP(w, 64) * DIV_ROUND_UP(h, 64) * 24);
 	if (ret)
 		return ret;
 
@@ -951,8 +955,10 @@ static void avd_vp9_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 	unsigned int fctx_idx;
 
 	/* v4l2-specific stuff */
-	if (result == VB2_BUF_STATE_ERROR)
+	if (result == VB2_BUF_STATE_ERROR) {
+		vp9_ctx->seg_map_valid = false;
 		goto out_update_last;
+	}
 
 	/*
 	 * vp9 stuff
