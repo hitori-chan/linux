@@ -1454,11 +1454,11 @@ static int avd_hevc_run(struct avd_ctx *ctx)
 {
 	struct avd_hevc_run run = {};
 	struct avd_decoded_buffer *dst;
-	int ret;
+	int ret, err;
 
-	avd_run_preamble(ctx, &run.base);
+	err = avd_run_preamble(ctx, &run.base);
 
-	ret = avd_hevc_get_ctrls(ctx, &run);
+	ret = avd_hevc_get_ctrls(ctx, &run) ?: err;
 	if (ret)
 		goto unlock;
 
