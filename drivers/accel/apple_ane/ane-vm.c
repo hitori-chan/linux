@@ -151,8 +151,8 @@ void ane_vm_put(struct ane_vm *vm)
 
 /*
  * The pages LLT's domain maps at [iova, iova + size) mapped again at the same addresses in vm's, physically
- * contiguous runs at once: a buffer has one address for the firmware and the engine. ane0 is not
- * dma-coherent, so the DMA API's own entries carry no IOMMU_CACHE either.
+ * contiguous runs at once: a buffer has one address for the firmware and the engine. Cached as the DMA
+ * API's own entries are (ane_cache_prot()).
  */
 int ane_vm_map(struct ane_vm *vm, dma_addr_t iova, size_t size, int prot)
 {
@@ -174,7 +174,8 @@ int ane_vm_map(struct ane_vm *vm, dma_addr_t iova, size_t size, int prot)
 		for (run = ANE_VM_PAGE; off + run < size; run += ANE_VM_PAGE)
 			if (iommu_iova_to_phys(ane->domain, iova + off + run) != phys + run)
 				break;
-		ret = iommu_map(vm->domain, iova + off, phys, run, prot, GFP_KERNEL);
+		ret = iommu_map(vm->domain, iova + off, phys, run, prot | ane_cache_prot(ane),
+				GFP_KERNEL);
 		if (ret)
 			goto fail;
 		off += run;

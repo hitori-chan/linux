@@ -713,6 +713,7 @@
 		iommus = <&ane_dart0 0 0x100 0x0 0x1 0x0>;
 		power-domains = <&ps_ane_sys>, <&ps_ane_cpu>, <&ps_ane_td>, <&ps_ane_base>;
 		power-domain-names = "sys", "cpu", "td", "base";
+		dma-coherent;
 		memory-region = <&ane0_window>;
 		/*
 		 * The firmware's tunables as iBoot writes them into its
