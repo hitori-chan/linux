@@ -215,8 +215,23 @@ struct avd_av1_run {
 	const struct v4l2_ctrl_av1_film_grain *grain;
 };
 
+/*
+ * The reference's timestamp, 0 (none) for an index past the table, which the
+ * core leaves unchecked.
+ */
+static u64 avd_av1_ref_ts(const struct v4l2_ctrl_av1_frame *frame,
+			  unsigned int i)
+{
+	int idx = frame->ref_frame_idx[i];
+
+	if (idx < 0 || idx >= V4L2_AV1_TOTAL_REFS_PER_FRAME)
+		return 0;
+
+	return frame->reference_frame_ts[idx];
+}
+
 struct avd_av1_ctx {
-	u8 submit_num;
+	u16 submit_num;
 	struct {
 		struct avd_buf inst;
 		struct avd_buf pipe_state;
@@ -356,10 +371,8 @@ static void set_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 			ref = dst;
 		} else {
 			ref_idx = i + V4L2_AV1_REF_LAST_FRAME;
-			ref = avd_get_ref_buf(
-				ctx, &dst->base.vb,
-				frame->reference_frame_ts
-					[frame->ref_frame_idx[i]]);
+			ref = avd_get_ref_buf(ctx, &dst->base.vb,
+					      avd_av1_ref_ts(frame, i));
 		}
 		addr = vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf, 0) +
 		       ref->comp.start_offset;
@@ -446,9 +459,7 @@ static bool is_valid_ref_frame(struct avd_ctx *ctx, struct avd_av1_run *run,
 	const struct v4l2_ctrl_av1_frame *frame = run->frame;
 	struct avd_decoded_buffer *ref = avd_get_ref_buf(
 		ctx, &dst->base.vb,
-		frame->reference_frame_ts
-			[frame->ref_frame_idx[ref_frame -
-					      V4L2_AV1_REF_LAST_FRAME]]);
+		avd_av1_ref_ts(frame, ref_frame - V4L2_AV1_REF_LAST_FRAME));
 	int ref_mi_cols = DIV_ROUND_UP(ref->av1.width + 1, 8);
 	int ref_mi_rows = DIV_ROUND_UP(ref->av1.height + 1, 8);
 	bool intra_only = ((ref->av1.frame_type == V4L2_AV1_KEY_FRAME) ||
@@ -576,8 +587,8 @@ static void set_ref_hdr(struct avd_ctx *ctx, struct avd_av1_run *run)
 	/* point to the first index where the frames equal */
 	for (i = 0; i < 6; i++) {
 		for (j = i + 1; j < 7; j++) {
-			if (frame->reference_frame_ts[frame->ref_frame_idx[i]] ==
-			    frame->reference_frame_ts[frame->ref_frame_idx[j]]) {
+			if (avd_av1_ref_ts(frame, i) ==
+			    avd_av1_ref_ts(frame, j)) {
 				ref_slots[j] = ref_slots[i];
 				break;
 			}
@@ -987,16 +998,32 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
  * tile at the buffer's address plus the entry's offset, with nothing but the
  * decoder's DART, which all its clients' buffers share, to bound the read;
  * set_tiles() indexes the entries by tile and the frame's tables by the
- * entries' rows and columns. The core validates none of the entries.
+ * entries' rows and columns. The core validates none of the entries, nor the
+ * tables: each tile is within the picture, which its buffers are sized for.
  */
 static int avd_av1_check_tiles(const struct avd_av1_run *run)
 {
 	const struct v4l2_av1_tile_info *ti = &run->frame->tile_info;
 	u32 n = (u32)ti->tile_cols * ti->tile_rows, i;
 	u32 len = vb2_get_plane_payload(&run->base.bufs.src->vb2_buf, 0);
+	int mi_shift = run->seq->flags &
+			V4L2_AV1_SEQUENCE_FLAG_USE_128X128_SUPERBLOCK ? 5 : 4;
+	u32 sb = 4 << mi_shift;
+	u32 sb_cols = DIV_ROUND_UP(max_t(u32, run->frame->upscaled_width,
+					 run->frame->frame_width_minus_1 + 1),
+				   sb);
+	u32 sb_rows = DIV_ROUND_UP(run->frame->frame_height_minus_1 + 1, sb);
 
 	if (!n || n > run->num_tile_group)
 		return -EINVAL;
+	for (i = 0; i < ti->tile_cols; i++)
+		if ((ti->mi_col_starts[i] >> mi_shift) +
+		    ti->width_in_sbs_minus_1[i] >= sb_cols)
+			return -EINVAL;
+	for (i = 0; i < ti->tile_rows; i++)
+		if ((ti->mi_row_starts[i] >> mi_shift) +
+		    ti->height_in_sbs_minus_1[i] >= sb_rows)
+			return -EINVAL;
 	for (i = 0; i < n; i++) {
 		const struct v4l2_ctrl_av1_tile_group_entry *t = &run->tile_group[i];
 
@@ -1100,12 +1127,11 @@ static int avd_av1_set_prob(struct avd_ctx *ctx, struct avd_av1_run *run)
 	}
 
 	if (!error_resilient_mode && !frame_is_intra &&
-	    run->frame->primary_ref_frame != 7) {
+	    run->frame->primary_ref_frame < V4L2_AV1_REFS_PER_FRAME) {
 		ref = avd_get_ref_buf(
 			ctx, &dst->base.vb,
-			run->frame->reference_frame_ts
-				[run->frame->ref_frame_idx
-					 [run->frame->primary_ref_frame]]);
+			avd_av1_ref_ts(run->frame,
+				       run->frame->primary_ref_frame));
 		if (ref == dst)
 			ref = NULL;
 	}
