@@ -35,6 +35,22 @@ static bool avd_image_fmt_changed(struct avd_ctx *ctx,
 	return ctx->image_fmt != image_fmt;
 }
 
+/*
+ * Whether the capture buffers are of the stream's format, which set their size
+ * and their reference copies': none that get_image_fmt() gives none for, nor
+ * 10-bit 4:2:2, which has no format (P010 is 4:2:0). ANY, as S_FMT leaves it,
+ * is sized as 8-bit 4:2:0.
+ */
+bool avd_image_fmt_fits(const struct avd_ctx *ctx, enum avd_image_fmt fmt)
+{
+	if (fmt == AVD_IMG_FMT_ANY || fmt == AVD_IMG_FMT_422_10BIT)
+		return false;
+	if (ctx->image_fmt == AVD_IMG_FMT_ANY)
+		return fmt == AVD_IMG_FMT_420_8BIT;
+
+	return fmt == ctx->image_fmt;
+}
+
 static u32 avd_enum_decoded_fmt(struct avd_ctx *ctx, int index,
 				enum avd_image_fmt image_fmt)
 {
@@ -74,14 +90,15 @@ static bool avd_is_valid_fmt(struct avd_ctx *ctx, u32 fourcc,
 }
 
 static void avd_fill_decoded_pixfmt(struct avd_ctx *ctx,
-				    struct v4l2_pix_format_mplane *pix_mp)
+				    struct v4l2_pix_format_mplane *pix_mp,
+				    struct avd_comp *comp)
 {
 	v4l2_fill_pixfmt_mp(pix_mp, pix_mp->pixelformat, pix_mp->width,
 			    pix_mp->height);
 
-	ctx->comp.start_offset = pix_mp->plane_fmt[0].sizeimage;
-	fill_comp(&ctx->comp, ctx->image_fmt, pix_mp->width, pix_mp->height);
-	pix_mp->plane_fmt[0].sizeimage += ctx->comp.size;
+	comp->start_offset = pix_mp->plane_fmt[0].sizeimage;
+	fill_comp(comp, ctx->image_fmt, pix_mp->width, pix_mp->height);
+	pix_mp->plane_fmt[0].sizeimage += comp->size;
 	/* what the codecs keep at the end starts on the hardware's alignment (avd_plane_end) */
 	pix_mp->plane_fmt[0].sizeimage = ALIGN(pix_mp->plane_fmt[0].sizeimage, AVD_ALIGN);
 	if (ctx->coded_fmt_desc->ops->adjust_decoded_fmt)
@@ -110,7 +127,7 @@ void avd_reset_decoded_fmt(struct avd_ctx *ctx)
 	f->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	f->fmt.pix_mp.width = ctx->coded_fmt.fmt.pix_mp.width;
 	f->fmt.pix_mp.height = ctx->coded_fmt.fmt.pix_mp.height;
-	avd_fill_decoded_pixfmt(ctx, &f->fmt.pix_mp);
+	avd_fill_decoded_pixfmt(ctx, &f->fmt.pix_mp, &ctx->comp);
 }
 
 static int avd_try_ctrl(struct v4l2_ctrl *ctrl)
@@ -548,8 +565,9 @@ static int avd_querycap(struct file *file, void *priv,
 	return 0;
 }
 
-static int avd_try_capture_fmt(struct file *file, void *priv,
-			       struct v4l2_format *f)
+/* TRY_FMT changes no state: the buffers' layout, comp, is the caller's. */
+static int avd_fill_capture_fmt(struct file *file, struct v4l2_format *f,
+				struct avd_comp *comp)
 {
 	struct v4l2_pix_format_mplane *pix_mp = &f->fmt.pix_mp;
 	struct avd_ctx *ctx = file_to_ctx(file);
@@ -576,10 +594,18 @@ static int avd_try_capture_fmt(struct file *file, void *priv,
 	v4l2_apply_frmsize_constraints(&pix_mp->width, &pix_mp->height,
 				       &coded_desc->frmsize);
 
-	avd_fill_decoded_pixfmt(ctx, pix_mp);
+	avd_fill_decoded_pixfmt(ctx, pix_mp, comp);
 	pix_mp->field = V4L2_FIELD_NONE;
 
 	return 0;
+}
+
+static int avd_try_capture_fmt(struct file *file, void *priv,
+			       struct v4l2_format *f)
+{
+	struct avd_comp comp = {};
+
+	return avd_fill_capture_fmt(file, f, &comp);
 }
 
 static int avd_try_output_fmt(struct file *file, void *priv,
@@ -622,7 +648,7 @@ static int avd_s_capture_fmt(struct file *file, void *priv,
 	if (vb2_is_busy(vq))
 		return -EBUSY;
 
-	ret = avd_try_capture_fmt(file, priv, f);
+	ret = avd_fill_capture_fmt(file, f, &ctx->comp);
 	if (ret)
 		return ret;
 
