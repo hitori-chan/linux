@@ -491,6 +491,7 @@ static int ane_handshake(struct apple_ane *ane)
 	u32 n, queue, heap, val;
 	u8 *block, *table;
 	u64 addr;
+	bool again = false;
 	int i, ret;
 
 	/* power_on_hardware: "LLT DART build params" +0x80 */
@@ -505,6 +506,11 @@ static int ane_handshake(struct apple_ane *ane)
 	 */
 	ane_write(ane, ANE_SCRATCH(6), 1);
 
+	/* [tr] did the write hold, and does it still at the run */
+	dev_info(ane->dev, "[tr] before run: scratch6 %08x scratch7 %08x rvbar %#llx status %#x\n",
+		 ane_read(ane, ANE_SCRATCH(6)), ane_read(ane, ANE_SCRATCH(7)),
+		 readq_relaxed(ane_reg(ane, ANE_RVBAR)), ane_read(ane, ANE_CPU_STATUS));
+retry:
 	/* Both writes as the kext does them; never read */
 	writel(0, ane_reg(ane, ANE_CPU_CONTROL));
 	writel(ANE_CPU_CONTROL_RUN, ane_reg(ane, ANE_CPU_CONTROL));
@@ -513,8 +519,15 @@ static int ane_handshake(struct apple_ane *ane)
 				ANE_HS_TIMEOUT_US, false, ane, ANE_SCRATCH(7));
 	if (ret) {
 		ane_dump(ane, "no first handshake");
-		return ret;
+		if (again)
+			return ret;
+		/* [tr] the same writes once more: a lost SCRATCH6 or a CPU that does not run */
+		again = true;
+		ane_write(ane, ANE_SCRATCH(6), 1);
+		dev_info(ane->dev, "[tr] again: scratch6 %08x\n", ane_read(ane, ANE_SCRATCH(6)));
+		goto retry;
 	}
+	dev_info(ane->dev, "[tr] first handshake%s\n", again ? ", second run" : "");
 
 	n = ane_read(ane, ANE_SCRATCH(0));
 	queue = ane_read(ane, ANE_SCRATCH(1)) + 1;
@@ -643,6 +656,12 @@ int ane_fw_boot(struct apple_ane *ane)
 	if (ret)
 		return ret;
 
+	/* [tr] what was off before this boot */
+	dev_info(ane->dev, "[tr] boot: ane %d engine %d\n", pm_runtime_status_suspended(ane->dev),
+		 ane->engine ? pm_runtime_status_suspended(ane->engine) : -1);
+	for (int i = 0; ane->pd_list && i < ane->pd_list->num_pds; i++)
+		dev_info(ane->dev, "[tr] boot: domain %d suspended %d\n", i,
+			 pm_runtime_status_suspended(ane->pd_list->pd_devs[i]));
 	ret = pm_runtime_resume_and_get(ane->dev);
 	if (ret)
 		return ret;
