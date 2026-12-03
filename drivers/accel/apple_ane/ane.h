@@ -12,6 +12,7 @@
 #include <drm/gpu_scheduler.h>
 #include <linux/completion.h>
 #include <linux/device.h>
+#include <linux/dma-map-ops.h>
 #include <linux/iommu.h>
 #include <linux/irqreturn.h>
 #include <linux/kref.h>
@@ -230,6 +231,12 @@ int ane_prog_call(struct apple_ane *ane, struct ane_prog *p, u32 proc, u64 cooki
 		  const dma_addr_t *dva, int n);
 
 int ane_fw_select(struct apple_ane *ane);
+/* the DART entries' cache bit, as the DMA API sets it for this device */
+static inline int ane_cache_prot(struct apple_ane *ane)
+{
+	return dev_is_dma_coherent(ane->dev) ? IOMMU_CACHE : 0;
+}
+
 int ane_fw_load(struct apple_ane *ane);
 void ane_fw_unload(struct apple_ane *ane);
 int ane_fw_boot(struct apple_ane *ane);

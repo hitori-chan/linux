@@ -398,7 +398,8 @@ static int ane_map_at(struct apple_ane *ane, struct ane_buf *buf, u64 iova)
 		phys_addr_t phys = iommu_iova_to_phys(ane->domain, buf->iova + off);
 
 		ret = phys ? iommu_map(ane->domain, iova + off, phys, SZ_16K,
-				       IOMMU_READ | IOMMU_WRITE, GFP_KERNEL) : -EFAULT;
+				       IOMMU_READ | IOMMU_WRITE | ane_cache_prot(ane),
+				       GFP_KERNEL) : -EFAULT;
 		if (ret) {
 			if (off)
 				iommu_unmap(ane->domain, iova, off);
