@@ -158,8 +158,9 @@ static int avd_s_ctrl(struct v4l2_ctrl *ctrl)
 	if (avd_image_fmt_changed(ctx, image_fmt)) {
 		vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
 				     V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+		/* buffers made before any depth was set are 8-bit 4:2:0's */
 		if (vb2_is_busy(vq))
-			return -EBUSY;
+			return avd_image_fmt_fits(ctx, image_fmt) ? 0 : -EBUSY;
 
 		ctx->image_fmt = image_fmt;
 		avd_reset_decoded_fmt(ctx);
@@ -994,10 +995,16 @@ void avd_job_finish(struct avd_ctx *ctx, enum vb2_buffer_state result)
 	avd_job_finish_no_pm(ctx, result);
 }
 
-void avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
+/*
+ * The job's buffers and, through the request, its controls. The error is of a
+ * control the driver refused (a new depth with CAPTURE's buffers made): it and
+ * those after it keep the last frame's values, so the frame must not decode.
+ */
+int avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 {
 	struct media_request *src_req;
 	struct avd_decoded_buffer *dst;
+	int ret = 0;
 
 	memset(run, 0, sizeof(*run));
 
@@ -1022,9 +1029,10 @@ void avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 	/* Apply request(s) controls if needed. */
 	src_req = run->bufs.src->vb2_buf.req_obj.req;
 	if (src_req)
-		v4l2_ctrl_request_setup(src_req, &ctx->ctrl_hdl);
+		ret = v4l2_ctrl_request_setup(src_req, &ctx->ctrl_hdl);
 
 	v4l2_m2m_buf_copy_metadata(run->bufs.src, run->bufs.dst);
+	return ret;
 }
 
 void avd_run_postamble(struct avd_ctx *ctx, struct avd_run *run)
