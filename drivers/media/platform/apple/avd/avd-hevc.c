@@ -605,17 +605,9 @@ static void stream_slice_dqtblk(struct avd_ctx *ctx, struct avd_hevc_run *run,
 			     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA) |
 		     AVD_OP_DBLK_OFF0(sl->slice_tc_offset_div2) |
 		     AVD_OP_DBLK_OFF1(sl->slice_beta_offset_div2) |
-		     /* i wonder what this should actually be */
 		     AVD_OP_DBLK_FLAG_EN(
 			     !(sl->flags &
-			       V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_DEBLOCKING_FILTER_DISABLED) &&
-			     (sps->flags &
-				      V4L2_HEVC_SPS_FLAG_STRONG_INTRA_SMOOTHING_ENABLED ||
-			      sl->flags &
-				      V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_SAO_LUMA ||
-			      pps->flags &
-				      (V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_OVERRIDE_ENABLED |
-				       V4L2_HEVC_PPS_FLAG_DEBLOCKING_FILTER_CONTROL_PRESENT))) |
+			       V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_DEBLOCKING_FILTER_DISABLED)) |
 		     AVD_OP_DBLK_FLAG_FULL_EN(
 			     sl->flags &
 			     V4L2_HEVC_SLICE_PARAMS_FLAG_SLICE_LOOP_FILTER_ACROSS_SLICES_ENABLED) |
