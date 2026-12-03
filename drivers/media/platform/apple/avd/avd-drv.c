@@ -50,7 +50,12 @@ void fill_comp(struct avd_comp *comp, enum avd_image_fmt image_fmt, u32 width,
 	       u32 height)
 {
 	u32 y_meta, y, uv_meta, uv;
+	u32 uv_height = height / 2;
 	int bit_depth;
+
+	if (image_fmt == AVD_IMG_FMT_422_8BIT ||
+	    image_fmt == AVD_IMG_FMT_422_10BIT)
+		uv_height = height;
 
 	switch (image_fmt) {
 	case AVD_IMG_FMT_420_10BIT:
@@ -65,7 +70,7 @@ void fill_comp(struct avd_comp *comp, enum avd_image_fmt image_fmt, u32 width,
 	/* y has 32x32 tiles and 32 bytes of metadata per tile */
 	calc_tile_meta(width, height, bit_depth, 32, 32, &y, &y_meta);
 	/* uv has 16x16 tiles and 8 bytes of metadata per tile */
-	calc_tile_meta(width / 2, height / 2, bit_depth * 2, 16, 8, &uv,
+	calc_tile_meta(width / 2, uv_height, bit_depth * 2, 16, 8, &uv,
 		       &uv_meta);
 
 	/* output like DCP driver expects */
