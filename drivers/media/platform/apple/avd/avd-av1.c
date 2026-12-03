@@ -483,11 +483,10 @@ static int avd_select_refs(struct avd_ctx *ctx, struct avd_av1_run *run,
 	int mi_rows = DIV_ROUND_UP(frame->frame_height_minus_1 + 1, 8);
 	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
 
-	int last_ref_idx = frame->ref_frame_idx[V4L2_AV1_REF_INTRA_FRAME];
 	if (seq->flags & (V4L2_AV1_SEQUENCE_FLAG_ENABLE_ORDER_HINT |
 			  V4L2_AV1_SEQUENCE_FLAG_ENABLE_REF_FRAME_MVS)) {
 		ref = avd_get_ref_buf(ctx, &dst->base.vb,
-				      frame->reference_frame_ts[last_ref_idx]);
+				      avd_av1_ref_ts(frame, 0));
 		if (dst != ref) {
 			use_last =
 				(ref->av1.order_hints[V4L2_AV1_REF_ALTREF_FRAME] !=
@@ -552,11 +551,9 @@ static void set_ref_hints(struct avd_ctx *ctx, struct avd_av1_run *run,
 			push(0, "");
 			push(0, "");
 		} else {
-			ref_idx = frame->ref_frame_idx[selected_refs[i] -
-						       V4L2_AV1_REF_LAST_FRAME];
-			ref = avd_get_ref_buf(
-				ctx, &dst->base.vb,
-				frame->reference_frame_ts[ref_idx]);
+			ref_idx = selected_refs[i] - V4L2_AV1_REF_LAST_FRAME;
+			ref = avd_get_ref_buf(ctx, &dst->base.vb,
+					      avd_av1_ref_ts(frame, ref_idx));
 
 			push(AV1_ORDER_HINT0(ref->av1.order_hints[3]) |
 				     AV1_ORDER_HINT1(ref->av1.order_hints[2]) |
@@ -830,11 +827,9 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 		if (selected_refs[i] < V4L2_AV1_REF_LAST_FRAME) {
 			pusha((dma_addr_t)0, "", 0);
 		} else {
-			ref_idx = frame->ref_frame_idx[selected_refs[i] -
-						       V4L2_AV1_REF_LAST_FRAME];
-			ref = avd_get_ref_buf(
-				ctx, &dst->base.vb,
-				frame->reference_frame_ts[ref_idx]);
+			ref_idx = selected_refs[i] - V4L2_AV1_REF_LAST_FRAME;
+			ref = avd_get_ref_buf(ctx, &dst->base.vb,
+					      avd_av1_ref_ts(frame, ref_idx));
 			ref_addr =
 				vb2_dma_contig_plane_dma_addr(
 					&ref->base.vb.vb2_buf, 0) +
@@ -1440,28 +1435,6 @@ static int avd_av1_alloc_bufs(struct avd_ctx *ctx)
 	return 0;
 }
 
-static int avd_av1_start(struct avd_ctx *ctx)
-{
-	struct avd_av1_ctx *av1_ctx;
-	int ret;
-
-	av1_ctx = kzalloc(sizeof(*av1_ctx), GFP_KERNEL);
-	if (!av1_ctx)
-		return -ENOMEM;
-
-	ctx->priv = av1_ctx;
-	ret = avd_av1_alloc_bufs(ctx);
-	if (ret)
-		goto err_free_ctx;
-
-	return 0;
-
-err_free_ctx:
-	kfree(av1_ctx);
-	ctx->priv = NULL;
-	return ret;
-}
-
 static void avd_av1_stop(struct avd_ctx *ctx)
 {
 	struct avd_av1_ctx *av1_ctx = ctx->priv;
@@ -1479,12 +1452,35 @@ static void avd_av1_stop(struct avd_ctx *ctx)
 	avd_buf_free(avd, &av1_ctx->bufs.rf_left_info);
 	avd_buf_free(avd, &av1_ctx->bufs.seg);
 	avd_buf_free(avd, &av1_ctx->bufs.mv_above_info);
+	avd_buf_free(avd, &av1_ctx->bufs.above_info);
 
 	avd_buf_free(avd, &av1_ctx->bufs.pipe_state);
 	avd_buf_free(avd, &av1_ctx->bufs.inst);
 	avd_buf_free(avd, &av1_ctx->bufs.probs);
 
 	kfree(av1_ctx);
+}
+
+static int avd_av1_start(struct avd_ctx *ctx)
+{
+	struct avd_av1_ctx *av1_ctx;
+	int ret;
+
+	av1_ctx = kzalloc(sizeof(*av1_ctx), GFP_KERNEL);
+	if (!av1_ctx)
+		return -ENOMEM;
+
+	ctx->priv = av1_ctx;
+	ret = avd_av1_alloc_bufs(ctx);
+	if (ret)
+		goto err_free_ctx;
+
+	return 0;
+
+err_free_ctx:
+	avd_av1_stop(ctx);
+	ctx->priv = NULL;
+	return ret;
 }
 
 static enum avd_image_fmt avd_av1_get_image_fmt(struct avd_ctx *ctx,
