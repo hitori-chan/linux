@@ -736,6 +736,24 @@ static int avd_h264_realloc_slices(struct avd_ctx *ctx)
 	return 0;
 }
 
+static enum avd_image_fmt
+avd_h264_image_fmt(const struct v4l2_ctrl_h264_sps *sps)
+{
+	if (sps->bit_depth_luma_minus8 == 0) {
+		if (sps->chroma_format_idc == 2)
+			return AVD_IMG_FMT_422_8BIT;
+		else
+			return AVD_IMG_FMT_420_8BIT;
+	} else if (sps->bit_depth_luma_minus8 == 2) {
+		if (sps->chroma_format_idc == 2)
+			return AVD_IMG_FMT_422_10BIT;
+		else
+			return AVD_IMG_FMT_420_10BIT;
+	}
+
+	return AVD_IMG_FMT_ANY;
+}
+
 /*
  * The picture, and the slice's place in it, are within the buffers, which are
  * sized from the coded format: the SPS may come from before it was set.
@@ -747,7 +765,8 @@ static bool avd_h264_fits(const struct avd_ctx *ctx,
 	u32 width = run->sps->pic_width_in_mbs_minus1 + 1;
 	u32 height = run->sps->pic_height_in_map_units_minus1 + 1;
 
-	return width * 16 <= fmt->width && height * 16 <= fmt->height &&
+	return avd_image_fmt_fits(ctx, avd_h264_image_fmt(run->sps)) &&
+	       width * 16 <= fmt->width && height * 16 <= fmt->height &&
 	       run->slice_params->first_mb_in_slice < width * height;
 }
 
@@ -852,24 +871,10 @@ static void avd_h264_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 static enum avd_image_fmt avd_h264_get_image_fmt(struct avd_ctx *ctx,
 						 struct v4l2_ctrl *ctrl)
 {
-	const struct v4l2_ctrl_h264_sps *sps = ctrl->p_new.p_h264_sps;
-
 	if (ctrl->id != V4L2_CID_STATELESS_H264_SPS)
 		return AVD_IMG_FMT_ANY;
 
-	if (sps->bit_depth_luma_minus8 == 0) {
-		if (sps->chroma_format_idc == 2)
-			return AVD_IMG_FMT_422_8BIT;
-		else
-			return AVD_IMG_FMT_420_8BIT;
-	} else if (sps->bit_depth_luma_minus8 == 2) {
-		if (sps->chroma_format_idc == 2)
-			return AVD_IMG_FMT_422_10BIT;
-		else
-			return AVD_IMG_FMT_420_10BIT;
-	}
-
-	return AVD_IMG_FMT_ANY;
+	return avd_h264_image_fmt(ctrl->p_new.p_h264_sps);
 }
 
 static void avd_h264_adjust_decoded_fmt(struct avd_ctx *ctx,
