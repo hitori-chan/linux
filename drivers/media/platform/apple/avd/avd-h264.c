@@ -591,6 +591,32 @@ static int avd_h264_validate_sps(struct avd_ctx *ctx,
 	return 0;
 }
 
+static void avd_h264_stop(struct avd_ctx *ctx)
+{
+	struct avd_h264_ctx *h264_ctx = ctx->priv;
+	struct avd_dev *dev = ctx->dev;
+	int i;
+
+	if (!h264_ctx)
+		return;
+
+	avd_buf_free(dev, &h264_ctx->bufs.pipe_state);
+	avd_buf_free(dev, &h264_ctx->bufs.inst);
+	avd_buf_free(dev, &h264_ctx->bufs.above_info);
+	avd_buf_free(dev, &h264_ctx->bufs.lf_above_info);
+	avd_buf_free(dev, &h264_ctx->bufs.lf_above);
+	avd_buf_free(dev, &h264_ctx->bufs.ip_above);
+	avd_buf_free(dev, &h264_ctx->bufs.mv_above_info);
+
+	for (i = 0; i < h264_ctx->slice_num; i++)
+		avd_buf_free(dev, &h264_ctx->slices[i]);
+	kfree(h264_ctx->slices);
+	/* a job held slices left open */
+	kvfree(ctx->job.segments);
+	ctx->job.segments = NULL;
+	kfree(h264_ctx);
+}
+
 static int avd_h264_start(struct avd_ctx *ctx)
 {
 	struct avd_h264_ctx *h264_ctx;
@@ -623,39 +649,14 @@ static int avd_h264_start(struct avd_ctx *ctx)
 
 	ret = avd_h264_alloc_bufs(ctx);
 	if (ret)
-		goto err_free_slices;
+		goto err_free_ctx;
 
 	return 0;
 
-err_free_slices:
-	kfree(h264_ctx->slices);
 err_free_ctx:
-	kfree(h264_ctx);
+	avd_h264_stop(ctx);
 	ctx->priv = NULL;
 	return ret;
-}
-
-static void avd_h264_stop(struct avd_ctx *ctx)
-{
-	struct avd_h264_ctx *h264_ctx = ctx->priv;
-	struct avd_dev *dev = ctx->dev;
-	int i;
-
-	if (!h264_ctx)
-		return;
-
-	avd_buf_free(dev, &h264_ctx->bufs.pipe_state);
-	avd_buf_free(dev, &h264_ctx->bufs.inst);
-	avd_buf_free(dev, &h264_ctx->bufs.above_info);
-	avd_buf_free(dev, &h264_ctx->bufs.lf_above_info);
-	avd_buf_free(dev, &h264_ctx->bufs.lf_above);
-	avd_buf_free(dev, &h264_ctx->bufs.ip_above);
-	avd_buf_free(dev, &h264_ctx->bufs.mv_above_info);
-
-	for (i = 0; i < h264_ctx->slice_num; i++)
-		avd_buf_free(dev, &h264_ctx->slices[i]);
-	kfree(h264_ctx->slices);
-	kfree(h264_ctx);
 }
 
 /* Returns with the controls' lock held, which v4l2_ctrl_find() takes too. */
@@ -722,8 +723,8 @@ static int avd_h264_realloc_slices(struct avd_ctx *ctx)
 		return 0;
 
 	tmp = ctx->job.segments;
-	ctx->job.segments = kcalloc(alloc_slice_num + 1,
-				    sizeof(*ctx->job.segments), GFP_KERNEL);
+	ctx->job.segments = kvcalloc(alloc_slice_num + 1,
+				     sizeof(*ctx->job.segments), GFP_KERNEL);
 	if (!ctx->job.segments) {
 		ctx->job.segments = tmp;
 		return -ENOMEM;
@@ -731,7 +732,7 @@ static int avd_h264_realloc_slices(struct avd_ctx *ctx)
 
 	memcpy(ctx->job.segments, tmp,
 	       sizeof(*ctx->job.segments) * (ctx->job.num + 1));
-	kfree(tmp);
+	kvfree(tmp);
 
 	return 0;
 }
@@ -848,7 +849,7 @@ static int avd_h264_run(struct avd_ctx *ctx)
 err_unlock:
 	mutex_unlock(ctx->ctrl_hdl.lock);
 	avd_run_postamble(ctx, &run.base);
-	kfree(ctx->job.segments);
+	kvfree(ctx->job.segments);
 	ctx->job.segments = NULL;
 	return ret;
 }
