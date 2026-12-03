@@ -783,10 +783,11 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 	int ret, w, h, bit_depth;
 	w = fmt_width(ctx);
 	h = fmt_height(ctx);
-	bit_depth = (ctx->image_fmt == AVD_IMG_FMT_420_10BIT ||
-		     ctx->image_fmt == AVD_IMG_FMT_422_10BIT) ?
-			    10 :
-			    8;
+	/*
+	 * Once a stream, at its start: the depth can still be set then (the
+	 * capture format is free until its buffers are), so for the larger.
+	 */
+	bit_depth = 10;
 
 	ret = avd_buf_alloc(avd, &vp9_ctx->bufs.inst, fifo_size());
 	if (ret)
@@ -819,7 +820,8 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 	if (ret)
 		return ret;
 	ret = avd_buf_alloc(avd, &vp9_ctx->bufs.lf_above,
-			    DIV_ROUND_UP(w, 8) * 16 * bit_depth);
+			    DIV_ROUND_UP(w, 8) * 16 * bit_depth +
+				    (VP9_MAX_TILE_COLS - 1) * 192);
 	if (ret)
 		return ret;
 
@@ -839,8 +841,7 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 		return ret;
 
 	ret = avd_buf_alloc(avd, &vp9_ctx->bufs.az_left,
-			    bit_depth * 36 * DIV_ROUND_UP(h, 8) +
-				    bit_depth * 18 * DIV_ROUND_UP(h, 16));
+			    avd_sw_left_size(h, bit_depth));
 	if (ret)
 		return ret;
 
