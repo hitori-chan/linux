@@ -193,6 +193,7 @@ struct avd_vp9_ctx {
 		struct avd_buf counts;
 		struct avd_buf probs;
 	} bufs;
+	bool seg_map_valid;
 	struct avd_vp9_frame_info cur;
 	struct avd_vp9_frame_info last;
 	/* the frame's tiles in the coded buffer (avd_vp9_check_tiles) */
@@ -247,6 +248,12 @@ static u32 make_flags1(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
 	const struct v4l2_ctrl_vp9_frame *frame = run->decode_params;
 	struct avd_decoded_buffer *dst, *last, *golden, *alt;
+	bool seg_enabled = frame->seg.flags &
+			   V4L2_VP9_SEGMENTATION_FLAG_ENABLED;
+	bool seg_update_map = seg_enabled &&
+			      frame->seg.flags &
+				      V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP;
+	bool seg_map_lost;
 
 	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
 	last = avd_get_ref_buf(ctx, &dst->base.vb, frame->last_frame_ts);
@@ -264,9 +271,9 @@ static u32 make_flags1(struct avd_ctx *ctx, struct avd_vp9_run *run)
 						     VP9_GOLDEN_FRAME);
 	flags |= VP9_REF_BIAS_GOLDEN(frame->ref_frame_sign_bias &
 				     V4L2_VP9_SIGN_BIAS_GOLDEN);
-	flags |= VP9_REF_SEL_ALT(alt != golden ? VP9_ALTREF_FRAME :
-				 alt != last   ? VP9_GOLDEN_FRAME :
-						 VP9_LAST_FRAME);
+	flags |= VP9_REF_SEL_ALT(alt == last   ? VP9_LAST_FRAME :
+				 alt == golden ? VP9_GOLDEN_FRAME :
+						 VP9_ALTREF_FRAME);
 	flags |= VP9_REF_BIAS_ALT(frame->ref_frame_sign_bias &
 				  V4L2_VP9_SIGN_BIAS_ALT);
 
@@ -283,15 +290,14 @@ static u32 make_flags1(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	flags |=
 		VP9_ERR_RES(frame->flags & V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT);
 
-	flags |= VP9_SEG_ABS(frame->seg.flags &
-			     V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE);
+	flags |= VP9_SEG_ABS(seg_enabled &&
+			     frame->seg.flags &
+				     V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE);
 	flags |= VP9_SEG_UDATA_TEMP(
-		frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_UPDATE_DATA &&
+		seg_update_map &&
 		frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE);
-	flags |= VP9_SEG_UPDATE_MAP(frame->seg.flags &
-				    V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP);
-	flags |= VP9_SEG_ENABLED(frame->seg.flags &
-				 V4L2_VP9_SEGMENTATION_FLAG_ENABLED);
+	flags |= VP9_SEG_UPDATE_MAP(seg_update_map);
+	flags |= VP9_SEG_ENABLED(seg_enabled);
 
 	/* the previous frame's motion vectors only serve a frame of its size */
 	flags |= VP9_HAS_REF(
@@ -303,14 +309,19 @@ static u32 make_flags1(struct avd_ctx *ctx, struct avd_vp9_run *run)
 		vp9_ctx->last.width == dst->vp9.width &&
 		vp9_ctx->last.height == dst->vp9.height);
 
-	flags |= VP9_SEG_RESET(
-		frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED &&
-		(frame->flags & V4L2_VP9_FRAME_FLAG_KEY_FRAME ||
-		 (vp9_ctx->last.valid &&
-		  !(vp9_ctx->last.seg.flags &
-		    V4L2_VP9_SEGMENTATION_FLAG_ENABLED) &&
-		  vp9_ctx->last.flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
-					 V4L2_VP9_FRAME_FLAG_INTRA_ONLY))));
+	/*
+	 * The segment map kept from frame to frame is cleared where it does not
+	 * serve the frame, and is there again once a frame codes it.
+	 */
+	seg_map_lost = !vp9_ctx->seg_map_valid ||
+		       frame->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
+				       V4L2_VP9_FRAME_FLAG_INTRA_ONLY |
+				       V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) ||
+		       !vp9_ctx->last.valid ||
+		       vp9_ctx->last.width != dst->vp9.width ||
+		       vp9_ctx->last.height != dst->vp9.height;
+	flags |= VP9_SEG_RESET(seg_enabled && seg_map_lost);
+	vp9_ctx->seg_map_valid = seg_update_map || !seg_map_lost;
 
 	return flags;
 }
@@ -348,6 +359,7 @@ static u32 seg_features(struct avd_ctx *ctx, struct avd_vp9_run *run,
 
 static void set_header(struct avd_ctx *ctx, struct avd_vp9_run *run)
 {
+	u32 flags1;
 	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
 	const struct v4l2_ctrl_vp9_compressed_hdr *prob_updates =
 		run->prob_updates;
@@ -383,7 +395,9 @@ static void set_header(struct avd_ctx *ctx, struct avd_vp9_run *run)
 					  V4L2_VP9_TX_MODE_SELECT),
 	     "hdr_2c_txfm_mode");
 
-	push(make_flags1(ctx, run), "hdr_40_flags1_pt1");
+	/* once: it moves the map's state, and a debug push() reads twice */
+	flags1 = make_flags1(ctx, run);
+	push(flags1, "hdr_40_flags1_pt1");
 
 	for (int i = 0; i < 8; i++)
 		push(seg_features(ctx, run, i), "seg");
@@ -809,7 +823,8 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 	if (ret)
 		return ret;
 
-	ret = avd_buf_alloc(avd, &vp9_ctx->bufs.seg, DIV_ROUND_UP(w, 8) * 24);
+	ret = avd_buf_alloc(avd, &vp9_ctx->bufs.seg,
+			    DIV_ROUND_UP(w, 64) * DIV_ROUND_UP(h, 64) * 24);
 	if (ret)
 		return ret;
 
@@ -940,8 +955,10 @@ static void avd_vp9_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 	unsigned int fctx_idx;
 
 	/* v4l2-specific stuff */
-	if (result == VB2_BUF_STATE_ERROR)
+	if (result == VB2_BUF_STATE_ERROR) {
+		vp9_ctx->seg_map_valid = false;
 		goto out_update_last;
+	}
 
 	/*
 	 * vp9 stuff
