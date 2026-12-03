@@ -354,6 +354,8 @@ static void set_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 	struct avd_decoded_buffer *dst, *ref;
 	bool intrabc = !!(frame->flags & V4L2_AV1_FRAME_FLAG_ALLOW_INTRABC);
 	int height, width, x_scale, y_scale;
+	u32 ref_height, ref_width;
+
 	height = frame->frame_height_minus_1 + 1;
 	width = frame->frame_width_minus_1 + 1;
 	dma_addr_t addr;
@@ -418,8 +420,14 @@ static void set_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 			     AV1_REF_ORDER_HINT(
 				     intrabc ? 0 : frame->order_hints[ref_idx]),
 		     "ref_flag");
-		push(AVD_HDR_HEIGHT(ref->av1.height) |
-			     AVD_HDR_WIDTH(ref->av1.upscaled_width - 1),
+		ref_height = ref->av1.height + 1;
+		ref_width = ref->av1.upscaled_width;
+		if (intrabc) {
+			ref_height = ALIGN(ref_height, 8);
+			ref_width = ALIGN(ref_width, 8);
+		}
+		push(AVD_HDR_HEIGHT(ref_height - 1) |
+			     AVD_HDR_WIDTH(ref_width - 1),
 		     "ref_height_width");
 
 		x_scale = ((ref->av1.upscaled_width << AV1_REF_SCALE_SHIFT) +
@@ -642,6 +650,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 	u32 bytesperline;
 	int i, segid, segval, ref_idx;
 	int step_x, initial_subpel_x;
+	u32 width, height;
 	u8 selected_refs[3] = { 0, 0, 0 };
 	bool coded_lossless = frame->tx_mode == V4L2_AV1_TX_MODE_ONLY_4X4;
 	bool intrabc = !!(frame->flags & V4L2_AV1_FRAME_FLAG_ALLOW_INTRABC);
@@ -669,8 +678,13 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 	 * TODO: height_width_* are kinda weird
 	 * on most samples this is true
 	 */
-	push(AVD_HDR_HEIGHT(frame->frame_height_minus_1) |
-		     AVD_HDR_WIDTH(frame->upscaled_width - 1),
+	height = frame->frame_height_minus_1 + 1;
+	width = frame->upscaled_width;
+	if (intrabc) {
+		height = ALIGN(height, 8);
+		width = ALIGN(width, 8);
+	}
+	push(AVD_HDR_HEIGHT(height - 1) | AVD_HDR_WIDTH(width - 1),
 	     "height_width_1");
 	push(0, "");
 	push(AVD_HDR_HEIGHT(frame->frame_height_minus_1) |
