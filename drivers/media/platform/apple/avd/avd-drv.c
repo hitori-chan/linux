@@ -111,6 +111,38 @@ void avd_buf_free(struct avd_dev *avd, struct avd_buf *buf)
 	memset(buf, 0, sizeof(*buf));
 }
 
+struct avd_shared_buf *avd_shared_buf_alloc(struct avd_dev *avd, size_t size)
+{
+	struct avd_shared_buf *buf = kzalloc(sizeof(*buf), GFP_KERNEL);
+
+	if (!buf)
+		return NULL;
+
+	if (avd_buf_alloc(avd, &buf->buf, size)) {
+		kfree(buf);
+		return NULL;
+	}
+
+	kref_init(&buf->ref);
+	buf->avd = avd;
+	return buf;
+}
+
+static void avd_shared_buf_release(struct kref *ref)
+{
+	struct avd_shared_buf *buf =
+		container_of(ref, struct avd_shared_buf, ref);
+
+	avd_buf_free(buf->avd, &buf->buf);
+	kfree(buf);
+}
+
+void avd_shared_buf_put(struct avd_shared_buf *buf)
+{
+	if (buf)
+		kref_put(&buf->ref, avd_shared_buf_release);
+}
+
 struct avd_decoded_buffer *
 avd_get_ref_buf(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst, u64 timestamp)
 {
@@ -427,6 +459,7 @@ static int avd_open(struct file *filp)
 		goto err_free_ctx;
 
 	INIT_DELAYED_WORK(&ctx->watchdog_work, avd_watchdog_func);
+	mutex_init(&ctx->ref_lock);
 
 	avd_reset_coded_fmt(ctx);
 	avd_reset_decoded_fmt(ctx);
