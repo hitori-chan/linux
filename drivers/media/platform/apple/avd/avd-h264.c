@@ -128,8 +128,10 @@ static void stream_refs(struct avd_ctx *ctx, struct avd_h264_run *run)
 			     AVD_REF_FLAG_LONG(
 				     dpb[i].flags &
 				     V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM) |
-			     AVD_REF_DELTA_POC(run->cur_poc -
-					       dpb[i].top_field_order_cnt),
+			     AVD_REF_DELTA_POC(clamp_t(s64,
+				     (s64)run->cur_poc -
+					     dpb[i].top_field_order_cnt,
+				     -0x8000, 0x7fff)),
 		     "hdr_d0_ref_hdr");
 
 		push_comp(ctx, addr, ctx->comp.offsets);
