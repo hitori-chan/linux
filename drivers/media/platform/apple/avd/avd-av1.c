@@ -210,6 +210,7 @@ struct avd_av1_run {
 		dma_addr_t seg_in;
 	} addresses;
 	bool seg_reset;
+	bool seg_valid;
 
 	const struct v4l2_ctrl_av1_sequence *seq;
 	const struct v4l2_ctrl_av1_frame *frame;
@@ -251,6 +252,9 @@ static u64 avd_av1_ref_ts(const struct v4l2_ctrl_av1_frame *frame,
 }
 
 struct avd_av1_ctx {
+	/* the map the decoder reads, held for the job */
+	struct avd_shared_buf *seg_in;
+
 	u16 submit_num;
 	struct {
 		struct avd_buf inst;
@@ -780,6 +784,8 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 		     AV1_FLAGS_SEG_TEMPORAL_UPDATE(
 			     seg_enabled &&
 			     frame->segmentation.flags &
+				     V4L2_AV1_SEGMENTATION_FLAG_UPDATE_MAP &&
+			     frame->segmentation.flags &
 				     V4L2_AV1_SEGMENTATION_FLAG_TEMPORAL_UPDATE) |
 		     AV1_FLAGS_SEG_UPDATE_MAP(
 			     seg_enabled &&
@@ -1162,10 +1168,15 @@ static int avd_av1_set_prob(struct avd_ctx *ctx, struct avd_av1_run *run)
 			ref = NULL;
 	}
 
-	if (ref && ref->av1_cdfs.cpu) {
+	mutex_lock(&ctx->ref_lock);
+	if (ref && ref->av1_cdfs.cpu)
 		memcpy(av1_ctx->bufs.probs.cpu, ref->av1_cdfs.cpu,
 		       sizeof(struct avd_av1_cdfs));
-	} else {
+	else
+		ref = NULL;
+	mutex_unlock(&ctx->ref_lock);
+
+	if (!ref) {
 		avd_av1_default_coeff_probs(run->frame->quantization.base_q_idx,
 					    av1_ctx->bufs.probs.cpu);
 		avd_av1_set_default_cdfs(av1_ctx->bufs.probs.cpu);
@@ -1192,7 +1203,9 @@ static int avd_av1_set_prob(struct avd_ctx *ctx, struct avd_av1_run *run)
 static int avd_av1_set_seg(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	const struct v4l2_ctrl_av1_frame *frame = run->frame;
-	struct avd_decoded_buffer *dst, *prev = NULL;
+	struct avd_av1_ctx *av1_ctx = ctx->priv;
+	struct avd_decoded_buffer *dst, *ref;
+	struct avd_shared_buf *prev = NULL;
 	u32 w = frame->frame_width_minus_1 + 1;
 	u32 h = frame->frame_height_minus_1 + 1;
 	u32 sb = run->seq->flags & V4L2_AV1_SEQUENCE_FLAG_USE_128X128_SUPERBLOCK ?
@@ -1200,44 +1213,61 @@ static int avd_av1_set_seg(struct avd_ctx *ctx, struct avd_av1_run *run)
 	size_t size = (size_t)ALIGN(w, sb) * ALIGN(h, sb) / 128 * 3;
 	bool update_map = !!(frame->segmentation.flags &
 			     V4L2_AV1_SEGMENTATION_FLAG_UPDATE_MAP);
-	int ret;
 
 	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
-	dst->av1.has_seg_map = false;
-	run->seg_reset = false;
-	run->addresses.seg_out = 0;
-	run->addresses.seg_in = 0;
+
+	/* the last job's, which the decoder is done with */
+	avd_shared_buf_put(av1_ctx->seg_in);
+	av1_ctx->seg_in = NULL;
 
 	if (!(frame->segmentation.flags & V4L2_AV1_SEGMENTATION_FLAG_ENABLED))
 		return 0;
-
-	ret = avd_buf_alloc(ctx->dev, &dst->av1_seg, size);
-	if (ret)
-		return ret;
 
 	if (frame->frame_type != V4L2_AV1_KEY_FRAME &&
 	    frame->frame_type != V4L2_AV1_INTRA_ONLY_FRAME &&
 	    !(frame->flags & V4L2_AV1_FRAME_FLAG_ERROR_RESILIENT_MODE) &&
 	    frame->primary_ref_frame < V4L2_AV1_REFS_PER_FRAME) {
-		prev = avd_get_ref_buf(ctx, &dst->base.vb,
-				       avd_av1_ref_ts(frame,
-						      frame->primary_ref_frame));
-		if (prev == dst || !prev->av1.has_seg_map ||
-		    !prev->av1_seg.cpu || prev->av1_seg.size < size ||
-		    prev->av1.width >> 3 != (w - 1) >> 3 ||
-		    prev->av1.height >> 3 != (h - 1) >> 3)
-			prev = NULL;
+		ref = avd_get_ref_buf(ctx, &dst->base.vb,
+				      avd_av1_ref_ts(frame,
+						     frame->primary_ref_frame));
+		mutex_lock(&ctx->ref_lock);
+		if (ref != dst && ref->av1.has_seg_map && ref->av1_seg &&
+		    ref->av1_seg->buf.size >= size &&
+		    ref->av1.width >> 3 == (w - 1) >> 3 &&
+		    ref->av1.height >> 3 == (h - 1) >> 3) {
+			prev = ref->av1_seg;
+			kref_get(&prev->ref);
+		}
+		mutex_unlock(&ctx->ref_lock);
 	}
 
+	/* held until the next job, whatever becomes of the reference */
+	av1_ctx->seg_in = prev;
 	run->seg_reset = !prev;
-	if (prev && !update_map)
-		memcpy(dst->av1_seg.cpu, prev->av1_seg.cpu, size);
-	else
-		memset(dst->av1_seg.cpu, 0, size);
+	run->seg_valid = prev || update_map;
+	run->addresses.seg_in = prev ? prev->buf.addr : 0;
 
-	dst->av1.has_seg_map = update_map || prev;
-	run->addresses.seg_out = dst->av1_seg.addr;
-	run->addresses.seg_in = prev ? prev->av1_seg.addr : dst->av1_seg.addr;
+	if (!update_map) {
+		avd_shared_buf_put(dst->av1_seg);
+		dst->av1_seg = prev;
+		if (prev)
+			kref_get(&prev->ref);
+		return 0;
+	}
+
+	/* its own, unless another picture has it too */
+	if (dst->av1_seg && (kref_read(&dst->av1_seg->ref) > 1 ||
+			     dst->av1_seg->buf.size < size)) {
+		avd_shared_buf_put(dst->av1_seg);
+		dst->av1_seg = NULL;
+	}
+	if (!dst->av1_seg) {
+		dst->av1_seg = avd_shared_buf_alloc(ctx->dev, size);
+		if (!dst->av1_seg)
+			return -ENOMEM;
+	}
+	memset(dst->av1_seg->buf.cpu, 0, size);
+	run->addresses.seg_out = dst->av1_seg->buf.addr;
 
 	return 0;
 }
@@ -1358,6 +1388,10 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 	int dst_len, tlb_len;
 
 	avd_run_preamble(ctx, &run->base);
+
+	/* no map until the job is sure */
+	vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf)->av1.has_seg_map =
+		false;
 
 	/* looked up first: v4l2_ctrl_find() takes the lock */
 	seq = v4l2_ctrl_find(&ctx->ctrl_hdl, V4L2_CID_STATELESS_AV1_SEQUENCE);
@@ -1500,7 +1534,7 @@ static int avd_av1_alloc_work_bufs(struct avd_ctx *ctx, struct avd_av1_run *run)
 
 static int avd_av1_run(struct avd_ctx *ctx)
 {
-	struct avd_av1_run run;
+	struct avd_av1_run run = {};
 	struct avd_decoded_buffer *dst;
 	int ret;
 
@@ -1525,6 +1559,7 @@ static int avd_av1_run(struct avd_ctx *ctx)
 
 	dst = vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf);
 	update_dec_buf_info(dst, run.seq, run.frame);
+	dst->av1.has_seg_map = run.seg_valid;
 
 	set_header(ctx, &run);
 	set_tiles(ctx, &run);
@@ -1580,6 +1615,7 @@ static void avd_av1_stop(struct avd_ctx *ctx)
 	avd_buf_free(avd, &av1_ctx->bufs.pipe_state);
 	avd_buf_free(avd, &av1_ctx->bufs.inst);
 	avd_buf_free(avd, &av1_ctx->bufs.probs);
+	avd_shared_buf_put(av1_ctx->seg_in);
 
 	kfree(av1_ctx);
 }
@@ -1649,6 +1685,16 @@ static int avd_av1_validate_sequence(struct avd_ctx *ctx,
 	return 0;
 }
 
+static void avd_av1_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
+			 struct vb2_v4l2_buffer *dst_buf,
+			 enum vb2_buffer_state result)
+{
+	/* its map may be half written */
+	if (result == VB2_BUF_STATE_ERROR && dst_buf)
+		vb2_to_avd_decoded_buf(&dst_buf->vb2_buf)->av1.has_seg_map =
+			false;
+}
+
 static int avd_av1_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
 	if (ctrl->id == V4L2_CID_STATELESS_AV1_SEQUENCE)
@@ -1665,6 +1711,7 @@ const struct avd_coded_fmt_ops avd_av1_fmt_ops = {
 	.start = avd_av1_start,
 	.stop = avd_av1_stop,
 	.run = avd_av1_run,
+	.done = avd_av1_done,
 	.submit = avd_av1_submit,
 	.try_ctrl = avd_av1_try_ctrl,
 	.get_image_fmt = avd_av1_get_image_fmt,
