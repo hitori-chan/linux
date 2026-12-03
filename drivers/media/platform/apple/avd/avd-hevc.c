@@ -1228,7 +1228,7 @@ static int avd_hevc_alloc_scratch(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	const struct v4l2_ctrl_hevc_sps *sps = run->sps;
 	const struct v4l2_ctrl_hevc_pps *pps = run->pps;
 	struct avd_hevc_tile_info *tile_info = &run->tile_info;
-	int i, ret, w, bit_depth, max_col = 0, max_row = 0, cols, rows;
+	int i, ret, w, h, bit_depth, max_col = 0, max_row = 0, cols, rows;
 	int log2_min_cb_size, max_cu_width;
 	cols = pps->num_tile_columns_minus1 + 1;
 	rows = pps->num_tile_rows_minus1 + 1;
@@ -1240,7 +1240,11 @@ static int avd_hevc_alloc_scratch(struct avd_ctx *ctx, struct avd_hevc_run *run)
 
 	bit_depth += 8;
 
+	/* AppleAVD's, for a depth of 8 or 10 */
+	bit_depth = ALIGN(bit_depth, 2);
+
 	w = sps->pic_width_in_luma_samples;
+	h = sps->pic_height_in_luma_samples;
 
 	log2_min_cb_size = sps->log2_min_luma_coding_block_size_minus3 + 3;
 	max_cu_width = 1 << (sps->log2_diff_max_min_luma_coding_block_size +
@@ -1267,36 +1271,37 @@ static int avd_hevc_alloc_scratch(struct avd_ctx *ctx, struct avd_hevc_run *run)
 		return ret;
 
 	ret = avd_buf_alloc(avd, &hevc_ctx->bufs.lf_above,
-			    DIV_ROUND_UP(w, 16) * bit_depth * (10 + 6) +
-				    (cols - 1) * 256);
+			    (DIV_ROUND_UP(w, 16) + cols - 1) * bit_depth * 16 +
+				    (cols - 1) * 128);
 	if (ret)
 		return ret;
 
 	ret = avd_buf_alloc(avd, &hevc_ctx->bufs.lf_above_info,
-			    DIV_ROUND_UP(w + 7, 16) * 36 + cols * 128);
+			    (DIV_ROUND_UP(w + 7, 16) + cols - 1) * 36 +
+				    cols * 128);
 	if (ret)
 		return ret;
 
 	if (pps->flags & V4L2_HEVC_PPS_FLAG_TILES_ENABLED) {
 		ret = avd_buf_alloc(avd, &hevc_ctx->bufs.lf_left,
-				    ((max_row * max_cu_width) / 4) * 36 +
-					    144 /* why? */);
+				    (DIV_ROUND_UP(max_row * max_cu_width, 16) +
+				     1) * ALIGN(18 * bit_depth, 8));
 		if (ret)
 			return ret;
 		ret = avd_buf_alloc(avd, &hevc_ctx->bufs.lf_left_info,
-				    ((max_row * max_cu_width) / 4) * 9);
+				    DIV_ROUND_UP(max_row * max_cu_width, 16) *
+					    36);
 		if (ret)
 			return ret;
 
 		ret = avd_buf_alloc(avd, &hevc_ctx->bufs.az_above,
-				    /* not sure if its cols or rows */
-				    DIV_ROUND_UP(w, 64) * 144 +
-					    (cols - 1) * 128);
+				    DIV_ROUND_UP(w, 16) * 4 * bit_depth +
+					    cols * (8 * bit_depth + 128));
 		if (ret)
 			return ret;
 
 		ret = avd_buf_alloc(avd, &hevc_ctx->bufs.sw_left,
-				    ((max_row * max_cu_width) / 4) * 216);
+				    avd_sw_left_size(h, bit_depth));
 		if (ret)
 			return ret;
 	} else {
