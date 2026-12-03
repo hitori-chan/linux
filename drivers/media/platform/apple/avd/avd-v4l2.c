@@ -158,8 +158,9 @@ static int avd_s_ctrl(struct v4l2_ctrl *ctrl)
 	if (avd_image_fmt_changed(ctx, image_fmt)) {
 		vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
 				     V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+		/* buffers made before any depth was set are 8-bit 4:2:0's */
 		if (vb2_is_busy(vq))
-			return -EBUSY;
+			return avd_image_fmt_fits(ctx, image_fmt) ? 0 : -EBUSY;
 
 		ctx->image_fmt = image_fmt;
 		avd_reset_decoded_fmt(ctx);
