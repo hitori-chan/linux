@@ -672,6 +672,27 @@ static void init_probs(struct avd_ctx *ctx, const struct avd_vp9_run *run)
 	       sizeof(avd_probs->seg.tree_probs));
 }
 
+static enum avd_image_fmt
+avd_vp9_image_fmt(const struct v4l2_ctrl_vp9_frame *frame)
+{
+#define BIT_DEPTH(chroma)                                      \
+	(frame->bit_depth == 8 ? AVD_IMG_FMT_##chroma##_8BIT : \
+				 AVD_IMG_FMT_##chroma##_10BIT)
+	if (frame->bit_depth != 8 && frame->bit_depth != 10)
+		return AVD_IMG_FMT_ANY;
+
+	/* 7.2.2 Color config semantics */
+	if (frame->flags & V4L2_VP9_FRAME_FLAG_X_SUBSAMPLING) {
+		if (frame->flags & V4L2_VP9_FRAME_FLAG_Y_SUBSAMPLING)
+			return BIT_DEPTH(420);
+		else
+			return BIT_DEPTH(422);
+	}
+
+	return AVD_IMG_FMT_ANY;
+#undef BIT_DEPTH
+}
+
 static int validate_dec_params(struct avd_ctx *ctx,
 			       const struct v4l2_ctrl_vp9_frame *dec_params)
 {
@@ -695,6 +716,9 @@ static int validate_dec_params(struct avd_ctx *ctx,
 			aligned_width, aligned_height);
 		return -EINVAL;
 	}
+
+	if (!avd_image_fmt_fits(ctx, avd_vp9_image_fmt(dec_params)))
+		return -EINVAL;
 
 	return 0;
 }
@@ -1125,24 +1149,10 @@ static void avd_vp9_stop(struct avd_ctx *ctx)
 static enum avd_image_fmt avd_vp9_get_image_fmt(struct avd_ctx *ctx,
 						struct v4l2_ctrl *ctrl)
 {
-#define BIT_DEPTH(chroma)                                      \
-	(frame->bit_depth == 8 ? AVD_IMG_FMT_##chroma##_8BIT : \
-				 AVD_IMG_FMT_##chroma##_10BIT)
-	const struct v4l2_ctrl_vp9_frame *frame = ctrl->p_new.p_vp9_frame;
-
 	if (ctrl->id != V4L2_CID_STATELESS_VP9_FRAME)
 		return AVD_IMG_FMT_ANY;
 
-	/* 7.2.2 Color config semantics */
-	if (frame->flags & V4L2_VP9_FRAME_FLAG_X_SUBSAMPLING) {
-		if (frame->flags & V4L2_VP9_FRAME_FLAG_Y_SUBSAMPLING)
-			return BIT_DEPTH(420);
-		else
-			return BIT_DEPTH(422);
-	}
-
-	return AVD_IMG_FMT_ANY;
-#undef BIT_DEPTH
+	return avd_vp9_image_fmt(ctrl->p_new.p_vp9_frame);
 }
 
 static void avd_vp9_submit(struct avd_ctx *ctx)
