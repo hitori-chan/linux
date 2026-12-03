@@ -93,6 +93,7 @@ struct avd_av1_decoded_buffer_info {
 	u32 order_hints[V4L2_AV1_TOTAL_REFS_PER_FRAME];
 	u8 ref_frame_idx[V4L2_AV1_REFS_PER_FRAME];
 	bool intrabc;
+	bool has_seg_map;
 	size_t color_size;
 };
 
@@ -145,6 +146,8 @@ struct avd_decoded_buffer {
 	 * Freed with the buffer (avd_buf_cleanup()).
 	 */
 	struct avd_buf av1_cdfs;
+	/* AV1: its segment map, the same way */
+	struct avd_buf av1_seg;
 
 	union {
 		struct avd_vp9_decoded_buffer_info vp9;

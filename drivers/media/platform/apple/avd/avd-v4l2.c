@@ -864,8 +864,10 @@ static void avd_buf_cleanup(struct vb2_buffer *vb)
 {
 	struct avd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 
-	if (V4L2_TYPE_IS_CAPTURE(vb->type))
+	if (V4L2_TYPE_IS_CAPTURE(vb->type)) {
 		avd_buf_free(ctx->dev, &vb2_to_avd_decoded_buf(vb)->av1_cdfs);
+		avd_buf_free(ctx->dev, &vb2_to_avd_decoded_buf(vb)->av1_seg);
+	}
 }
 
 static void avd_buf_queue(struct vb2_buffer *vb)

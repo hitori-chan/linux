@@ -88,7 +88,7 @@
 #define AV1_FLAGS_SEG_TEMPORAL_UPDATE(v)	FIELD_PREP(BIT(13), !!(v))
 #define AV1_FLAGS_SEG_UPDATE_MAP(v)		FIELD_PREP(BIT(14), !!(v))
 #define AV1_FLAGS_SEG_ENABLED(v)		FIELD_PREP(BIT(15), !!(v))
-#define AV1_FLAGS_SEG_UPDATE_DATA(v)		FIELD_PREP(BIT(16), !!(v))
+#define AV1_FLAGS_SEG_RESET(v)			FIELD_PREP(BIT(16), !!(v))
 #define AV1_FLAGS_INTRA(v)			FIELD_PREP(BIT(31), !!(v))
 #define AV1_FLAGS_SKIP_MODE1(v)			FIELD_PREP(GENMASK(19, 17), v)
 #define AV1_FLAGS_SKIP_MODE0(v)			FIELD_PREP(GENMASK(22, 20), v)
@@ -206,7 +206,10 @@ struct avd_av1_run {
 	struct {
 		dma_addr_t probs_out;
 		dma_addr_t color;
+		dma_addr_t seg_out;
+		dma_addr_t seg_in;
 	} addresses;
+	bool seg_reset;
 
 	const struct v4l2_ctrl_av1_sequence *seq;
 	const struct v4l2_ctrl_av1_frame *frame;
@@ -253,7 +256,6 @@ struct avd_av1_ctx {
 		struct avd_buf inst;
 		struct avd_buf pipe_state;
 		struct avd_buf probs;
-		struct avd_buf seg;
 		struct avd_buf above_info;
 		struct avd_buf rf_above_info;
 		struct avd_buf az_above;
@@ -670,6 +672,8 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 	u32 width, height;
 	u8 selected_refs[3] = { 0, 0, 0 };
 	bool coded_lossless = frame->tx_mode == V4L2_AV1_TX_MODE_ONLY_4X4;
+	bool seg_enabled = !!(frame->segmentation.flags &
+			      V4L2_AV1_SEGMENTATION_FLAG_ENABLED);
 	bool intrabc = !!(frame->flags & V4L2_AV1_FRAME_FLAG_ALLOW_INTRABC);
 	bool intra_only = !!((frame->frame_type == V4L2_AV1_KEY_FRAME ||
 			      frame->frame_type == V4L2_AV1_INTRA_ONLY_FRAME));
@@ -774,17 +778,15 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 			     frame->flags &
 			     V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS) |
 		     AV1_FLAGS_SEG_TEMPORAL_UPDATE(
+			     seg_enabled &&
 			     frame->segmentation.flags &
-			     V4L2_AV1_SEGMENTATION_FLAG_TEMPORAL_UPDATE) |
+				     V4L2_AV1_SEGMENTATION_FLAG_TEMPORAL_UPDATE) |
 		     AV1_FLAGS_SEG_UPDATE_MAP(
+			     seg_enabled &&
 			     frame->segmentation.flags &
-			     V4L2_AV1_SEGMENTATION_FLAG_UPDATE_MAP) |
-		     AV1_FLAGS_SEG_ENABLED(frame->segmentation.flags &
-					   V4L2_AV1_SEGMENTATION_FLAG_ENABLED) |
-		     /* im not sure this is correct */
-		     AV1_FLAGS_SEG_UPDATE_DATA(
-			     frame->segmentation.flags &
-			     V4L2_AV1_SEGMENTATION_FLAG_UPDATE_DATA) |
+				     V4L2_AV1_SEGMENTATION_FLAG_UPDATE_MAP) |
+		     AV1_FLAGS_SEG_ENABLED(seg_enabled) |
+		     AV1_FLAGS_SEG_RESET(run->seg_reset) |
 		     AV1_FLAGS_SKIP_MODE1(
 			     frame->flags & V4L2_AV1_FRAME_FLAG_SKIP_MODE_ALLOWED ?
 				     frame->skip_mode_frame[1] - 1 :
@@ -848,9 +850,8 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 	pusha(run->addresses.probs_out, "probs_out", 0);
 	pusha(av1_ctx->bufs.probs.addr, "probs", 1);
 	pusha(av1_ctx->bufs.above_info.addr, "col", 0);
-	pusha(av1_ctx->bufs.seg.addr, "seg", 0);
-	/* make it obvious if its used */
-	pusha((dma_addr_t)0xb0b0b0b0b0b0, "", 1);
+	pusha(run->addresses.seg_out, "seg_out", 0);
+	pusha(run->addresses.seg_in, "seg_in", 1);
 	pusha(run->addresses.color, "w_color", 0);
 
 	for (i = 0; i < 3; i++) {
@@ -1181,6 +1182,66 @@ static int avd_av1_set_prob(struct avd_ctx *ctx, struct avd_av1_run *run)
 	return 0;
 }
 
+/*
+ * The frame's segment map, one a picture as in AppleAVD: the decoder writes it
+ * when the frame updates it and reads the primary reference's, which a frame
+ * that does not update its map keeps. It starts from nothing (reset) when the
+ * frame is intra or error resilient, or its primary reference has no map of
+ * its size.
+ */
+static int avd_av1_set_seg(struct avd_ctx *ctx, struct avd_av1_run *run)
+{
+	const struct v4l2_ctrl_av1_frame *frame = run->frame;
+	struct avd_decoded_buffer *dst, *prev = NULL;
+	u32 w = frame->frame_width_minus_1 + 1;
+	u32 h = frame->frame_height_minus_1 + 1;
+	u32 sb = run->seq->flags & V4L2_AV1_SEQUENCE_FLAG_USE_128X128_SUPERBLOCK ?
+			 128 : 64;
+	size_t size = (size_t)ALIGN(w, sb) * ALIGN(h, sb) / 128 * 3;
+	bool update_map = !!(frame->segmentation.flags &
+			     V4L2_AV1_SEGMENTATION_FLAG_UPDATE_MAP);
+	int ret;
+
+	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
+	dst->av1.has_seg_map = false;
+	run->seg_reset = false;
+	run->addresses.seg_out = 0;
+	run->addresses.seg_in = 0;
+
+	if (!(frame->segmentation.flags & V4L2_AV1_SEGMENTATION_FLAG_ENABLED))
+		return 0;
+
+	ret = avd_buf_alloc(ctx->dev, &dst->av1_seg, size);
+	if (ret)
+		return ret;
+
+	if (frame->frame_type != V4L2_AV1_KEY_FRAME &&
+	    frame->frame_type != V4L2_AV1_INTRA_ONLY_FRAME &&
+	    !(frame->flags & V4L2_AV1_FRAME_FLAG_ERROR_RESILIENT_MODE) &&
+	    frame->primary_ref_frame < V4L2_AV1_REFS_PER_FRAME) {
+		prev = avd_get_ref_buf(ctx, &dst->base.vb,
+				       avd_av1_ref_ts(frame,
+						      frame->primary_ref_frame));
+		if (prev == dst || !prev->av1.has_seg_map ||
+		    !prev->av1_seg.cpu || prev->av1_seg.size < size ||
+		    prev->av1.width >> 3 != (w - 1) >> 3 ||
+		    prev->av1.height >> 3 != (h - 1) >> 3)
+			prev = NULL;
+	}
+
+	run->seg_reset = !prev;
+	if (prev && !update_map)
+		memcpy(dst->av1_seg.cpu, prev->av1_seg.cpu, size);
+	else
+		memset(dst->av1_seg.cpu, 0, size);
+
+	dst->av1.has_seg_map = update_map || prev;
+	run->addresses.seg_out = dst->av1_seg.addr;
+	run->addresses.seg_in = prev ? prev->av1_seg.addr : dst->av1_seg.addr;
+
+	return 0;
+}
+
 static int avd_color_size(int h, int w)
 {
 	/*
@@ -1305,7 +1366,6 @@ static int avd_av1_alloc_work_bufs(struct avd_ctx *ctx, struct avd_av1_run *run)
 		seq->flags & V4L2_AV1_SEQUENCE_FLAG_USE_128X128_SUPERBLOCK ? 1 :
 									     0;
 	int w = frame->frame_width_minus_1 + 1;
-	int h = frame->frame_height_minus_1 + 1;
 	int bit_depth = seq->bit_depth;
 
 	for (i = 0; i < tile_info->tile_cols; i++) {
@@ -1346,17 +1406,6 @@ static int avd_av1_alloc_work_bufs(struct avd_ctx *ctx, struct avd_av1_run *run)
 	ret = avd_buf_alloc(avd, &av1_ctx->bufs.rf_above_info, sb_cols2);
 	if (ret)
 		return ret;
-
-	if (frame->segmentation.flags & V4L2_AV1_SEGMENTATION_FLAG_UPDATE_MAP) {
-		/* the map: a new one is zeroes */
-		avd_buf_free(avd, &av1_ctx->bufs.seg);
-		ret = avd_buf_alloc(
-			avd, &av1_ctx->bufs.seg,
-			(ALIGN(h, 64 << sb_shift) * ALIGN(w, 64 << sb_shift)) /
-				128 * 3);
-		if (ret)
-			return ret;
-	}
 
 	/* this is not a mistake, but im not sure why */
 	if (tile_info->tile_cols > 1) {
@@ -1420,6 +1469,8 @@ static int avd_av1_run(struct avd_ctx *ctx)
 	if (!ret)
 		ret = avd_av1_set_prob(ctx, &run);
 	if (!ret)
+		ret = avd_av1_set_seg(ctx, &run);
+	if (!ret)
 		ret = avd_av1_alloc_work_bufs(ctx, &run);
 	if (ret)
 		goto unlock;
@@ -1482,7 +1533,6 @@ static void avd_av1_stop(struct avd_ctx *ctx)
 	avd_buf_free(avd, &av1_ctx->bufs.sr_left);
 	avd_buf_free(avd, &av1_ctx->bufs.rf_left);
 	avd_buf_free(avd, &av1_ctx->bufs.rf_left_info);
-	avd_buf_free(avd, &av1_ctx->bufs.seg);
 	avd_buf_free(avd, &av1_ctx->bufs.mv_above_info);
 	avd_buf_free(avd, &av1_ctx->bufs.above_info);
 
