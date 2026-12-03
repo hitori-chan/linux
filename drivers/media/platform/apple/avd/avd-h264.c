@@ -58,6 +58,7 @@ struct avd_h264_ctx {
 
 	struct avd_buf *slices;
 	struct avd_buf *active_slice;
+	u32 active_slice_len;
 	size_t slice_num;
 	size_t alloc_slice_num;
 
@@ -392,7 +393,7 @@ static int stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
 	const struct v4l2_ctrl_h264_sps *sps = run->sps;
 	const struct v4l2_ctrl_h264_slice_params *sl = run->slice_params;
 	struct avd_h264_ctx *h264_ctx = ctx->priv;
-	u32 payload_len = h264_ctx->active_slice->size;
+	u32 payload_len = h264_ctx->active_slice_len;
 	bool en_mode = (pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE) ==
 		       0;
 	const u8 *data = h264_ctx->active_slice->cpu;
@@ -608,8 +609,9 @@ static void avd_h264_stop(struct avd_ctx *ctx)
 	avd_buf_free(dev, &h264_ctx->bufs.ip_above);
 	avd_buf_free(dev, &h264_ctx->bufs.mv_above_info);
 
-	for (i = 0; i < h264_ctx->slice_num; i++)
-		avd_buf_free(dev, &h264_ctx->slices[i]);
+	if (h264_ctx->slices)
+		for (i = 0; i < h264_ctx->alloc_slice_num; i++)
+			avd_buf_free(dev, &h264_ctx->slices[i]);
 	kfree(h264_ctx->slices);
 	/* a job held slices left open */
 	kvfree(ctx->job.segments);
@@ -801,9 +803,12 @@ static int avd_h264_run(struct avd_ctx *ctx)
 		goto err_unlock;
 	}
 	h264_ctx->active_slice = &h264_ctx->slices[h264_ctx->slice_num];
-	ret = avd_buf_alloc(ctx->dev, h264_ctx->active_slice, payload_len);
+	/* kept for the next frames' slices, which vary in size */
+	ret = avd_buf_alloc(ctx->dev, h264_ctx->active_slice,
+			    roundup_pow_of_two(max_t(u32, payload_len, SZ_16K)));
 	if (ret)
 		goto err_unlock;
+	h264_ctx->active_slice_len = payload_len;
 	memcpy(h264_ctx->active_slice->cpu, data, payload_len);
 	h264_ctx->slice_num++;
 
@@ -858,15 +863,10 @@ static void avd_h264_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 			  struct vb2_v4l2_buffer *dst_buf,
 			  enum vb2_buffer_state result)
 {
-	struct avd_dev *avd = ctx->dev;
 	struct avd_h264_ctx *h264_ctx = ctx->priv;
-	int i;
 
-	if (!(src_buf->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF)) {
-		for (i = 0; i < h264_ctx->slice_num; i++)
-			avd_buf_free(avd, &h264_ctx->slices[i]);
+	if (!(src_buf->flags & V4L2_BUF_FLAG_M2M_HOLD_CAPTURE_BUF))
 		h264_ctx->slice_num = 0;
-	}
 }
 
 static enum avd_image_fmt avd_h264_get_image_fmt(struct avd_ctx *ctx,
