@@ -193,6 +193,7 @@ struct avd_vp9_ctx {
 		struct avd_buf counts;
 		struct avd_buf probs;
 	} bufs;
+	bool seg_map_valid;
 	struct avd_vp9_frame_info cur;
 	struct avd_vp9_frame_info last;
 	/* the frame's tiles in the coded buffer (avd_vp9_check_tiles) */
@@ -247,6 +248,12 @@ static u32 make_flags1(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
 	const struct v4l2_ctrl_vp9_frame *frame = run->decode_params;
 	struct avd_decoded_buffer *dst, *last, *golden, *alt;
+	bool seg_enabled = frame->seg.flags &
+			   V4L2_VP9_SEGMENTATION_FLAG_ENABLED;
+	bool seg_update_map = seg_enabled &&
+			      frame->seg.flags &
+				      V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP;
+	bool seg_map_lost;
 
 	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
 	last = avd_get_ref_buf(ctx, &dst->base.vb, frame->last_frame_ts);
@@ -283,15 +290,14 @@ static u32 make_flags1(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	flags |=
 		VP9_ERR_RES(frame->flags & V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT);
 
-	flags |= VP9_SEG_ABS(frame->seg.flags &
-			     V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE);
+	flags |= VP9_SEG_ABS(seg_enabled &&
+			     frame->seg.flags &
+				     V4L2_VP9_SEGMENTATION_FLAG_ABS_OR_DELTA_UPDATE);
 	flags |= VP9_SEG_UDATA_TEMP(
-		frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_UPDATE_DATA &&
+		seg_update_map &&
 		frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_TEMPORAL_UPDATE);
-	flags |= VP9_SEG_UPDATE_MAP(frame->seg.flags &
-				    V4L2_VP9_SEGMENTATION_FLAG_UPDATE_MAP);
-	flags |= VP9_SEG_ENABLED(frame->seg.flags &
-				 V4L2_VP9_SEGMENTATION_FLAG_ENABLED);
+	flags |= VP9_SEG_UPDATE_MAP(seg_update_map);
+	flags |= VP9_SEG_ENABLED(seg_enabled);
 
 	/* the previous frame's motion vectors only serve a frame of its size */
 	flags |= VP9_HAS_REF(
@@ -303,14 +309,19 @@ static u32 make_flags1(struct avd_ctx *ctx, struct avd_vp9_run *run)
 		vp9_ctx->last.width == dst->vp9.width &&
 		vp9_ctx->last.height == dst->vp9.height);
 
-	flags |= VP9_SEG_RESET(
-		frame->seg.flags & V4L2_VP9_SEGMENTATION_FLAG_ENABLED &&
-		(frame->flags & V4L2_VP9_FRAME_FLAG_KEY_FRAME ||
-		 (vp9_ctx->last.valid &&
-		  !(vp9_ctx->last.seg.flags &
-		    V4L2_VP9_SEGMENTATION_FLAG_ENABLED) &&
-		  vp9_ctx->last.flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
-					 V4L2_VP9_FRAME_FLAG_INTRA_ONLY))));
+	/*
+	 * The segment map kept from frame to frame is cleared where it does not
+	 * serve the frame, and is there again once a frame codes it.
+	 */
+	seg_map_lost = !vp9_ctx->seg_map_valid ||
+		       frame->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
+				       V4L2_VP9_FRAME_FLAG_INTRA_ONLY |
+				       V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) ||
+		       !vp9_ctx->last.valid ||
+		       vp9_ctx->last.width != dst->vp9.width ||
+		       vp9_ctx->last.height != dst->vp9.height;
+	flags |= VP9_SEG_RESET(seg_enabled && seg_map_lost);
+	vp9_ctx->seg_map_valid = seg_update_map || !seg_map_lost;
 
 	return flags;
 }
