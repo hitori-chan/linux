@@ -76,6 +76,9 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// debugfs `asahi/g15_poll_slow_ms`: the poller's slow tick
     /// (`gpu::G15_POLL_SLOW_MS`), read and set at runtime.
     _poll_slow: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_cl_pool_per_queue`: a compute pool per queue (1)
+    /// or per VM (0, `gpu::G15_CL_POOL_PER_QUEUE`), read and set at runtime.
+    _cl_pool: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
@@ -510,6 +513,36 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let cl_pool = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_cl_pool_per_queue",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    let v = gpu::G15_CL_POOL_PER_QUEUE.load(core::sync::atomic::Ordering::Relaxed);
+                    writeln!(f, "{v}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    gpu::G15_CL_POOL_PER_QUEUE.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let idle_release = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_idle_release_ms",
@@ -558,6 +591,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _perfctr: perfctr,
             _perfctr_rings: perfctr_rings,
             _poll_slow: poll_slow,
+            _cl_pool: cl_pool,
             _idle_release: idle_release,
             _cooling: cooling,
             _debugfs: debugfs,

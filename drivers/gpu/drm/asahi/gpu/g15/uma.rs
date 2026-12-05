@@ -132,6 +132,15 @@ pub(crate) const G15_UMA_DEVICE_BLOCKS: usize = 5;
 /// 128 MiB, the low end of the shared pools macOS gives each client (its
 /// compute pool for a stack-free kernel 128 to 160 MiB, uma.md, Sizes).
 pub(super) const G15_UMA_QUEUE_BLOCKS: usize = 4;
+/// 1: each queue gets a compute pool of its own, in place of its VM's
+/// (debugfs `asahi/g15_cl_pool_per_queue`, read at a queue's first compute
+/// command). A VM's pool is sized for one kick, but each of the VM's compute
+/// channels runs a kick on it at once; macOS sizes a client's shared compute
+/// pool for `getUMAMaxActiveCDMKicksPerMGPU` kicks, 2 or 3, each with its own
+/// ray-tracing state and self-reserve (`AGXUSCPrivMemPoolUMA::getIdealPoolSize`,
+/// `AGXG15C_272` 0xfffffe0008bfef18; `getMinPoolSize` 0xfffffe0008bff1bc).
+/// A channel runs its jobs one at a time, so a pool per queue holds one kick.
+pub(crate) static G15_CL_POOL_PER_QUEUE: AtomicU32 = AtomicU32::new(0);
 /// The render and compute pools held at once, those of gone queues included (4 GiB),
 /// before a new VM waits for a gone queue's pool to go: a pool per queue
 /// under dEQP-EGL at 8 jobs pinned 35 GB and ran the Mac out of memory
@@ -502,7 +511,8 @@ impl GpuManager::ver {
     /// the queues of a VM share one, as macOS gives each client a render
     /// pool apart from its compute one. A VM's compute queues share its
     /// compute pool, marked shared (`G15Uma::new`), as macOS's
-    /// (`AGXUMASharedPoolContainer`). With 0, or no memory or slot left,
+    /// (`AGXUMASharedPoolContainer`), or with `G15_CL_POOL_PER_QUEUE` each
+    /// queue its own, still marked shared. With 0, or no memory or slot left,
     /// None: its jobs take the device's pools.
     ///
     /// No other client's jobs may share the pool: the device's 3D pool lists
@@ -519,7 +529,9 @@ impl GpuManager::ver {
         blocks: usize,
     ) -> Option<Arc<G15Uma>> {
         let blocks = blocks.max(G15_UMA_QUEUE_BLOCKS);
+        let per_queue = G15_CL_POOL_PER_QUEUE.load(Ordering::Relaxed) != 0;
         let mode = match crate::module_parameters::g15_uma_pools.value() {
+            m if cl && m != 0 && per_queue => 1,
             m if cl && m != 0 => 2,
             m => m,
         };
