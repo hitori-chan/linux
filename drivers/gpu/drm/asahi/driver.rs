@@ -77,7 +77,8 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// (`gpu::G15_POLL_SLOW_MS`), read and set at runtime.
     _poll_slow: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_cl_pool_per_queue`: a compute pool per queue (1)
-    /// or per VM (0, `gpu::G15_CL_POOL_PER_QUEUE`), read and set at runtime.
+    /// or per VM (0, `gpu::G15_CL_POOL_PER_QUEUE`), set at runtime; read, it
+    /// gives the switch and the pools made a queue's own so far.
     _cl_pool: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
@@ -519,7 +520,8 @@ impl platform::Driver for AsahiPlatformDriver {
                 Ok::<_, Error>(()),
                 &|(): &(), f| {
                     let v = gpu::G15_CL_POOL_PER_QUEUE.load(core::sync::atomic::Ordering::Relaxed);
-                    writeln!(f, "{v}")
+                    let made = gpu::G15_CL_POOLS_MADE.load(core::sync::atomic::Ordering::Relaxed);
+                    writeln!(f, "{v} {made}")
                 },
                 &|(): &(), r| {
                     let mut buf = [0u8; 12];
