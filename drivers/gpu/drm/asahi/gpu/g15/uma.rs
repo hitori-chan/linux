@@ -141,6 +141,9 @@ pub(super) const G15_UMA_QUEUE_BLOCKS: usize = 4;
 /// `AGXG15C_272` 0xfffffe0008bfef18; `getMinPoolSize` 0xfffffe0008bff1bc).
 /// A channel runs its jobs one at a time, so a pool per queue holds one kick.
 pub(crate) static G15_CL_POOL_PER_QUEUE: AtomicU32 = AtomicU32::new(0);
+/// The compute pools made a queue's own under `G15_CL_POOL_PER_QUEUE` so far
+/// (read with the switch: the proof that a run's queues took them).
+pub(crate) static G15_CL_POOLS_MADE: AtomicU32 = AtomicU32::new(0);
 /// The render and compute pools held at once, those of gone queues included (4 GiB),
 /// before a new VM waits for a gone queue's pool to go: a pool per queue
 /// under dEQP-EGL at 8 jobs pinned 35 GB and ran the Mac out of memory
@@ -591,6 +594,9 @@ impl GpuManager::ver {
             .and_then(|u| Ok(Arc::new(u, GFP_KERNEL)?));
         match made {
             Ok(u) => {
+                if cl && per_queue && mode == 1 {
+                    G15_CL_POOLS_MADE.fetch_add(1, Ordering::Relaxed);
+                }
                 let e = G15UmaEntry {
                     uma: u.clone(),
                     vm: vm.clone(),
