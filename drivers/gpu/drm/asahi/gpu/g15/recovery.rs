@@ -136,6 +136,8 @@ impl GpuManager::ver {
             "G15:   job table: {n} non-empty entries, first (slot, flags, stamp) {:x?}\n",
             &first[..n.min(6)]
         );
+        // [tr]
+        let tr_slots = self.g15_tr_fw_state(e, rr);
         let mut cleared = 0;
         let mut pbs = 0u64;
         // Each logged buffer's first blocks, to place an MMU fault.
@@ -334,6 +336,8 @@ impl GpuManager::ver {
                 "G15:   {n} pending job(s) of pid {pid} on stamp index {idx}\n"
             );
         }
+        // [tr]
+        self.g15_tr_kinds(&tr_slots);
         if let Some((n, stamp, age, d3, ta)) = head {
             let name = if ta.is_some() { "3D" } else { "CL" };
             dev_err!(
@@ -723,6 +727,220 @@ impl GpuManager::ver {
             let _ = self.g15.resume_cv.wait_interruptible_timeout(
                 &mut resumes,
                 kernel::time::msecs_to_jiffies(left as u32),
+            );
+        }
+    }
+}
+
+/// [tr] A stamp index's oldest compute job: (index, n, stamp, kinds, CDM
+/// stream, (save area, its own, the channel's stage), age in ms).
+type TrHead = (u32, u32, u32, u16, u64, (u64, bool, usize), i64);
+
+/// [tr] The firmware's BSS page that holds its halt state (27.2).
+const G15_TR_FW_BSS: u64 = 0xFFFF_FC00_000C_4000;
+
+#[versions(AGX)]
+impl GpuManager::ver {
+    /// [tr] The firmware's state at its stop. First its own snapshot in the
+    /// restart record (`sub_FFFFFC000000772C`, 27.2, at the firmware's own
+    /// stops): +0x1C bit 0 its halt sequence running and bits 3:1 the
+    /// engine (`qword_C40A8`); +0x20 the engines' records, bits 0, 1, 2 TA's
+    /// +0x00, +0x04 and +0x28 != 0, bits 8, 9, 10 3D's, bits 16, 17, 18 CL's;
+    /// +0x28 on firmware words. Then its BSS page, which it cleaned from its
+    /// caches at the stop: `qword_C40A8` (bit 0 the halt sequence of the
+    /// stage machine's case 3, bits 32+ its engine), `qword_C40C0`,
+    /// `dword_C4308` (the recovery's escape from the spins) and the engine
+    /// records at `C4310 + 0x168 k` (k 0 3D, 1 TA, 2 CL): +0x00 and +0x04
+    /// flags, +0x08 halted (1 after the halt's ack), +0x0C the halt's kind,
+    /// +0x10 its holders (0x10 the stage machine's), +0x18 and +0x28 slot
+    /// masks, +0x20 the ray mask. Returns `qword_C4748[64]`, each hardware
+    /// slot's stamp entry (zero when free or unread).
+    pub(super) fn g15_tr_fw_state(&self, e: *mut u8, rr: usize) -> [u64; 64] {
+        let dev = self.dev.as_ref();
+        let mut slots = [0u64; 64];
+        // SAFETY: in-bounds u32 reads of the event page, which the dump
+        // cleaned (`EVP::dump_len`).
+        unsafe {
+            let r32 = |off: usize| (e.add(off) as *const u32).read_volatile();
+            let w: [u32; 38] = core::array::from_fn(|i| r32(rr + 0x28 + 4 * i));
+            let (h, g) = (r32(rr + 0x1C), r32(rr + 0x20));
+            dev_err!(
+                dev,
+                "G15:   [tr] fw snapshot: halt {:#x} (running {}, engine {}), records {:#x} (3D {:#x} TA {:#x} CL {:#x}); +0x28 {:x?}\n",
+                h,
+                h & 1,
+                (h >> 1) & 7,
+                g,
+                (g >> 8) & 7,
+                g & 7,
+                (g >> 16) & 7,
+                w
+            );
+        }
+        let Some(pa) = self.uat.fw_translate(G15_TR_FW_BSS) else {
+            dev_err!(dev, "G15:   [tr] fw BSS {G15_TR_FW_BSS:#x}: not mapped\n");
+            return slots;
+        };
+        // SAFETY: memremap() of the firmware's BSS page, RAM in its data
+        // segment as the crash log's (`shmem_map`), write-back as the
+        // firmware's own view; read, then memunmap().
+        let p = unsafe {
+            kernel::bindings::memremap(pa, mmu::UAT_PGSZ, kernel::bindings::MEMREMAP_WB as usize)
+        }
+        .cast::<u8>();
+        if p.is_null() {
+            dev_err!(dev, "G15:   [tr] fw BSS at {pa:#x}: no mapping\n");
+            return slots;
+        }
+        crate::mem::dc_civac(p.cast_const(), mmu::UAT_PGSZ);
+        // SAFETY: aligned in-bounds reads of the mapped page.
+        unsafe {
+            let r32 = |o: usize| (p.add(o) as *const u32).read_volatile();
+            let r64 = |o: usize| (p.add(o) as *const u64).read_volatile();
+            dev_err!(
+                dev,
+                "G15:   [tr] fw BSS at {pa:#x}: C40A8 {:#x}, C40C0 {:#x}, C4308 {:#x}\n",
+                r64(0xA8),
+                r64(0xC0),
+                r32(0x308)
+            );
+            for (k, name) in ["3D", "TA", "CL"].iter().enumerate() {
+                let b = 0x310 + 0x168 * k;
+                dev_err!(
+                    dev,
+                    "G15:   [tr] fw engine {k} {name}: flags {:#x} {:#x}, halted {:#x}, kind {:#x}, holders {:#x}, slots {:#x}, ray mask {:#x}, slots {:#x}, +0x30 {:#x} {:#x} {:#x} {:#x}\n",
+                    r32(b),
+                    r32(b + 4),
+                    r32(b + 8),
+                    r32(b + 0xC),
+                    r32(b + 0x10) & 0xFFFF,
+                    r64(b + 0x18),
+                    r64(b + 0x20),
+                    r64(b + 0x28),
+                    r32(b + 0x30),
+                    r32(b + 0x34),
+                    r32(b + 0x38),
+                    r32(b + 0x3C)
+                );
+            }
+            for (i, s) in slots.iter_mut().enumerate() {
+                *s = r64(0x748 + 8 * i);
+            }
+            kernel::bindings::memunmap(p.cast());
+        }
+        slots
+    }
+
+    /// [tr] What the unfinished jobs carry, by stamp index: the compute
+    /// jobs' count, their kinds together (`G15ClJob::tr_kinds`) and their
+    /// ray queries, the render passes' count, and the first three compute
+    /// jobs of each index in full, then each index's oldest compute job.
+    /// Then the hardware slots: the CL slot control record (`buf_0x228`,
+    /// channel table +0x264, 0x20 a slot: +0x00 the store's reason, +0x04
+    /// the kill scan's ticks, +0x08 killed, +0x0C the sub-state, +0x18 the
+    /// ticks since the kill), the slot's stuck record (+0x808, 0x18 a
+    /// slot), its stamp entry (`slots`, `qword_C4748`) and the pending job
+    /// whose entry it is.
+    pub(super) fn g15_tr_kinds(&self, slots: &[u64; 64]) {
+        let dev = self.dev.as_ref();
+        // (index, compute jobs, kinds, ray queries, render passes)
+        let mut sums: KVec<(u32, u32, u16, u32, u32)> = KVec::new();
+        // Each index's oldest compute job: (index, n, stamp, kinds, cdm, age).
+        let mut heads: KVec<TrHead> = KVec::new();
+        // Each slot's job: (n, stamp, index, kinds or u32::MAX for a pass).
+        let mut on: [Option<(u32, u32, u32, u32)>; 64] = [None; 64];
+        for p in self.g15.pending.lock().iter() {
+            if p.signaled {
+                continue;
+            }
+            let (idx, stamp_va, stage) = {
+                let c = p.chan.lock();
+                (c.stamp_index, c.stamp_table.gpu_va().get(), c.prio.row())
+            };
+            let entry = stamp_va + 0x48 * u64::from((p.stamp >> 8) & 0x7F);
+            let kinds = match &p.work {
+                G15Work::Rd(_) => u32::MAX,
+                G15Work::Cl(j) => u32::from(j.tr_kinds),
+            };
+            for (s, o) in slots.iter().zip(on.iter_mut()) {
+                if *s == entry {
+                    *o = Some((p.n, p.stamp, idx, kinds));
+                }
+            }
+            if let G15Work::Cl(j) = &p.work {
+                let age = p.since.elapsed().as_millis();
+                let save = (j.tr_save.0, j.tr_save.1, stage);
+                let head = (idx, p.n, p.stamp, j.tr_kinds, j.tr_cdm, save, age);
+                match heads.iter().position(|h| h.0 == idx) {
+                    Some(i) if heads[i].1 <= p.n => {}
+                    Some(i) => heads[i] = head,
+                    None => {
+                        let _ = heads.push(head, GFP_ATOMIC);
+                    }
+                }
+            }
+            let i = match sums.iter().position(|s| s.0 == idx) {
+                Some(i) => i,
+                None => {
+                    if sums.push((idx, 0, 0, 0, 0), GFP_ATOMIC).is_err() {
+                        continue;
+                    }
+                    sums.len() - 1
+                }
+            };
+            let s = &mut sums[i];
+            match &p.work {
+                G15Work::Rd(_) => s.4 += 1,
+                G15Work::Cl(j) => {
+                    s.1 += 1;
+                    s.2 |= j.tr_kinds;
+                    s.3 += u32::from(j.tr_kinds & 1);
+                    if s.1 <= 3 {
+                        dev_err!(
+                            dev,
+                            "G15:   [tr] CL n {} stamp {:#x} on index {idx}: kinds {:#x}, cdm {:#x}, waits (index, stamp, host) {:x?}, age {} ms, fw seen {}\n",
+                            p.n,
+                            p.stamp,
+                            j.tr_kinds,
+                            j.tr_cdm,
+                            j.tr_waits,
+                            p.since.elapsed().as_millis(),
+                            p.fw_at.is_some()
+                        );
+                    }
+                }
+            }
+        }
+        for (idx, n, kinds, rq, rd) in sums.iter() {
+            dev_err!(
+                dev,
+                "G15:   [tr] stamp index {idx}: {n} compute job(s), kinds {kinds:#x}, {rq} ray queries; {rd} render pass(es)\n"
+            );
+        }
+        for (idx, n, stamp, kinds, cdm, (save, own, stage), age) in heads.iter() {
+            let whose = if *own { "its own" } else { "the channel's" };
+            dev_err!(
+                dev,
+                "G15:   [tr] stamp index {idx}: oldest CL n {n} stamp {stamp:#x}, kinds {kinds:#x}, cdm {cdm:#x}, save area {save:#x} ({whose}), stage {stage}, age {age} ms\n"
+            );
+        }
+        let b = self.initdata.buf_0x228.raw_ptr();
+        crate::mem::dc_civac(b.cast_const(), 0xE10);
+        // SAFETY: in-bounds u32 reads of the 0xE10-byte record buffer.
+        let r32 = |o: usize| unsafe { (b.add(o) as *const u32).read_volatile() };
+        dev_err!(dev, "G15:   [tr] CL records +0xE08 {:#x}\n", r32(0xE08));
+        for (s, entry) in slots.iter().enumerate() {
+            let c: [u32; 8] = core::array::from_fn(|i| r32(0x20 * s + 4 * i));
+            let st: [u32; 6] = core::array::from_fn(|i| r32(0x808 + 0x18 * s + 4 * i));
+            if *entry == 0 && c.iter().all(|w| *w == 0) && st.iter().all(|w| *w == 0) {
+                continue;
+            }
+            dev_err!(
+                dev,
+                "G15:   [tr] slot {s}: CL record (reason, kill ticks, killed, state, +0x10, +0x14, since kill, +0x1C) {:x?}, stuck {:x?}, entry {entry:#x}, job (n, stamp, index, kinds) {:x?}\n",
+                c,
+                st,
+                on[s]
             );
         }
     }
