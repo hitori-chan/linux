@@ -61,14 +61,16 @@ pub(crate) use self::{
     channel::{G15After, G15ClChannel, G15Dead, G15Prio},
     completion::{G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS},
     compute::{
-        g15_ray_query, g15_rq_pool_blocks, G15ClJob, G15ClRq, G15RqStage, G15_RQ_MAX_THREAD_STACK,
+        g15_cl_pool_blocks, g15_cl_pool_kicks, g15_ray_query, g15_rq_pool_blocks, G15ClJob,
+        G15ClRq, G15RqStage, G15_RQ_MAX_THREAD_STACK,
     },
     debug::{g15_fwdump, G15_FWDUMP_CRASH},
     perf::G15Hold,
     render::{G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
     rt::G15Rt,
     uma::{
-        G15Uma, G15UmaMem, G15_CL_POOLS_MADE, G15_CL_POOL_PER_QUEUE, G15_UMA_DEVICE_BLOCKS, G15_UMA_POOLS,
+        G15Uma, G15UmaMem, G15_CL_KICK_POOLS_MADE, G15_CL_KICK_POOL_BLOCKS, G15_CL_POOLS_MADE,
+        G15_CL_POOL_KICKS, G15_CL_POOL_PER_QUEUE, G15_UMA_DEVICE_BLOCKS, G15_UMA_POOLS,
         G15_UMA_V27_2,
     },
 };

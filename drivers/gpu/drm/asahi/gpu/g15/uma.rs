@@ -144,6 +144,25 @@ pub(crate) static G15_CL_POOL_PER_QUEUE: AtomicU32 = AtomicU32::new(0);
 /// The compute pools made a queue's own under `G15_CL_POOL_PER_QUEUE` so far
 /// (read with the switch: the proof that a run's queues took them).
 pub(crate) static G15_CL_POOLS_MADE: AtomicU32 = AtomicU32::new(0);
+/// N (1 to 3): a VM's shared compute pool is sized for N kicks at once, as
+/// macOS sizes a client's (`g15_cl_pool_blocks`), and each of the VM's
+/// compute queues moves to the VM's largest compute pool at its next compute
+/// submission, so the VM's queues share one, as a macOS client's channels of
+/// one priority class share one pool that grows in place
+/// (`AGXAccelerator::createUMAPool` `AGXG15C_272` 0xfffffe0008b53448,
+/// `AGXUMASharedPoolContainer`). 0: one kick's pool, a queue keeping its own
+/// until it needs a larger one. Set at runtime (debugfs
+/// `asahi/g15_cl_pool_kicks`); `G15_CL_POOL_PER_QUEUE` overrides it.
+pub(crate) static G15_CL_POOL_KICKS: AtomicU32 = AtomicU32::new(0);
+/// The compute pools made under `G15_CL_POOL_KICKS` so far, and the last
+/// one's blocks (read with the switch: the proof that a run took them).
+pub(crate) static G15_CL_KICK_POOLS_MADE: AtomicU32 = AtomicU32::new(0);
+pub(crate) static G15_CL_KICK_POOL_BLOCKS: AtomicU32 = AtomicU32::new(0);
+/// A compute pool sized for several kicks at most (`g15_cl_pool_blocks`):
+/// three ray-query kicks at Mesa's layout with their stacks (237,750 pages
+/// and more), under macOS's page list of 0x200000 entries (uma.md, the page
+/// list).
+pub(super) const G15_UMA_KICKS_MAX_PAGES: usize = 0x40000;
 /// The render and compute pools held at once, those of gone queues included (4 GiB),
 /// before a new VM waits for a gone queue's pool to go: a pool per queue
 /// under dEQP-EGL at 8 jobs pinned 35 GB and ran the Mac out of memory
@@ -379,6 +398,25 @@ impl G15Uma {
         crate::mem::dc_civac(self.submits.raw_ptr().cast_const(), 8);
     }
 
+    /// Sets the pool state's kick limit (27.2 +0x94) to `n`, as
+    /// `AGXUSCPrivMemFList::populateInitialFirmwareState` (`AGXG15C_272`
+    /// 0xfffffe0008bf97c4) gives a shared compute pool
+    /// `getUMAMaxActiveCDMKicksPerMGPU`. The 27.2 firmware reads none of it
+    /// (`xref to '*($p + 0x94)'`: no pool function). Before the pool's first
+    /// job.
+    pub(super) fn set_kicks(&self, n: u32) {
+        // SAFETY: an in-bounds u32 store into the pool's own state, which no
+        // job has registered yet.
+        unsafe {
+            self.state
+                .raw_ptr()
+                .add(self.lay.kicks)
+                .cast::<u32>()
+                .write_volatile(n)
+        };
+        crate::mem::dc_civac(self.state.raw_ptr().cast_const(), self.lay.size);
+    }
+
     /// Whether the firmware has completed every job submitted on the pool:
     /// its completion count (state +0x50, 27.2 +0x54) has reached the submit
     /// count.
@@ -541,13 +579,25 @@ impl GpuManager::ver {
         if mode == 0 {
             return None;
         }
+        let kicks = if cl && mode == 2 {
+            G15_CL_POOL_KICKS.load(Ordering::Relaxed)
+        } else {
+            0
+        };
         let mut pools = self.g15.uma_pools.lock();
         Self::g15_uma_sweep(&mut pools);
         if mode == 2 {
-            if let Some(e) = pools
-                .iter_mut()
-                .find(|e| Arc::ptr_eq(&e.vm, vm) && e.cl == cl && e.uma.blocks() >= blocks)
-            {
+            // With `G15_CL_POOL_KICKS`, the VM's largest: its queues converge
+            // on one pool.
+            let fits = |e: &&mut G15UmaEntry| {
+                Arc::ptr_eq(&e.vm, vm) && e.cl == cl && e.uma.blocks() >= blocks
+            };
+            let found = if kicks != 0 {
+                pools.iter_mut().filter(fits).max_by_key(|e| e.uma.blocks())
+            } else {
+                pools.iter_mut().find(fits)
+            };
+            if let Some(e) = found {
                 e.users += 1;
                 e.gone = None;
                 return Some(e.uma.clone());
@@ -597,6 +647,11 @@ impl GpuManager::ver {
                 if cl && per_queue && mode == 1 {
                     G15_CL_POOLS_MADE.fetch_add(1, Ordering::Relaxed);
                 }
+                if kicks != 0 {
+                    u.set_kicks(kicks);
+                    G15_CL_KICK_POOLS_MADE.fetch_add(1, Ordering::Relaxed);
+                    G15_CL_KICK_POOL_BLOCKS.store(blocks as u32, Ordering::Relaxed);
+                }
                 let e = G15UmaEntry {
                     uma: u.clone(),
                     vm: vm.clone(),
@@ -615,6 +670,37 @@ impl GpuManager::ver {
                 None
             }
         }
+    }
+
+    /// With `G15_CL_POOL_KICKS`, the VM's largest compute pool when it has
+    /// more blocks than `cur`, the queue's, counted as one more user: the
+    /// queue takes it for its next jobs (its jobs in flight keep `cur`, which
+    /// the caller lets go with `g15_uma_put`). A macOS client's compute
+    /// channels of one priority class share one pool, which grows in place
+    /// (`AGXAsyncGrowEngine`); here a larger pool is a new one, which the
+    /// VM's other queues take this way. None with the switch off or a pool
+    /// per queue.
+    pub(crate) fn g15_uma_vm_cl(
+        &self,
+        vm: &Arc<Mutex<alloc::DefaultAllocator>>,
+        cur: &Arc<G15Uma>,
+    ) -> Option<Arc<G15Uma>> {
+        if G15_CL_POOL_KICKS.load(Ordering::Relaxed) == 0
+            || G15_CL_POOL_PER_QUEUE.load(Ordering::Relaxed) != 0
+        {
+            return None;
+        }
+        let mut pools = self.g15.uma_pools.lock();
+        let e = pools
+            .iter_mut()
+            .filter(|e| e.cl && Arc::ptr_eq(&e.vm, vm))
+            .max_by_key(|e| e.uma.blocks())?;
+        if e.uma.blocks() <= cur.blocks() {
+            return None;
+        }
+        e.users += 1;
+        e.gone = None;
+        Some(e.uma.clone())
     }
 
     /// Lets a queue's pool go with its queue. A pool with no queue left stays
