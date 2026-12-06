@@ -571,6 +571,10 @@ impl Queue::ver {
         // need (0: none).
         let mut rq_blocks = 0usize;
         let mut rd_rq_blocks = 0usize;
+        // The compute ray queries' largest state and stacks, in pages on
+        // every core, for a pool sized for several kicks
+        // (`gpu::G15_CL_POOL_KICKS`).
+        let (mut rq_rt, mut rq_stacks) = (0usize, 0usize);
         let cores = gpu.get_dyncfg().id.total_active_cores;
         // The fragment attachments for the next render command.
         let mut slc: Option<([gpu::G15SlcRange; gpu::G15_SLC_RANGES], u32)> = None;
@@ -615,6 +619,8 @@ impl Queue::ver {
                         cmdbuf.skip(size - csize - qsize);
                         let (rq, blocks) = self.g15_ray_query(&q, cores)?;
                         rq_blocks = rq_blocks.max(blocks);
+                        rq_rt = rq_rt.max(rq.pages(cores));
+                        rq_stacks = rq_stacks.max(rq.stack_pages(cores));
                         Some(rq)
                     } else {
                         // A longer command's tail is not the next header.
@@ -731,30 +737,61 @@ impl Queue::ver {
         let op_guard = None;
         let vm_bind = gpu.bind_vm(&self.vm)?;
         let ctx = vm_bind.slot();
+        // With `gpu::G15_CL_POOL_KICKS`, the compute pool is sized for that
+        // many kicks of the submission's largest ray query (or none), as
+        // macOS sizes a client's shared pool; else for one kick.
+        let kicks = gpu::g15_cl_pool_kicks();
+        let cl_blocks = if kicks == 0 {
+            rq_blocks
+        } else {
+            gpu::g15_cl_pool_blocks(kicks, rq_rt, rq_stacks).unwrap_or(rq_blocks)
+        };
         if n_cl > 0 && self.g15_chan.is_none() {
             self.g15_chan = Some(gpu.g15_cl_channel_get(self.g15_prio)?);
-            self.g15_cl_uma = gpu.g15_uma_queue(&self.inner.ualloc, true, rq_blocks);
+            self.g15_cl_uma = gpu.g15_uma_queue(&self.inner.ualloc, true, cl_blocks);
         }
         // A ray query's SCS and driver stacks come from the VM's compute
         // pool: a larger pool when the queue's cannot hold them (its jobs in
         // flight keep the old one), never the device's, which every client
         // shares.
-        if rq_blocks > 0
-            && self
-                .g15_cl_uma
-                .as_ref()
-                .is_none_or(|u| u.blocks() < rq_blocks)
-        {
-            let Some(u) = gpu.g15_uma_queue(&self.inner.ualloc, true, rq_blocks) else {
-                cls_pr_debug!(
-                    Errors,
-                    "G15 submit: no compute pool of {} blocks for a ray query\n",
-                    rq_blocks
-                );
-                return Err(ENOMEM);
-            };
-            if let Some(old) = self.g15_cl_uma.replace(u) {
-                gpu.g15_uma_put(&old);
+        // A pool sized for several kicks that cannot be made leaves the
+        // queue its pool when that holds one kick.
+        let grow = match self.g15_cl_uma.as_ref() {
+            None => rq_blocks > 0,
+            Some(u) => u.blocks() < cl_blocks,
+        };
+        if n_cl > 0 && grow {
+            match gpu.g15_uma_queue(&self.inner.ualloc, true, cl_blocks) {
+                Some(u) => {
+                    if let Some(old) = self.g15_cl_uma.replace(u) {
+                        gpu.g15_uma_put(&old);
+                    }
+                }
+                None if self
+                    .g15_cl_uma
+                    .as_ref()
+                    .map_or(rq_blocks > 0, |u| u.blocks() < rq_blocks) =>
+                {
+                    cls_pr_debug!(
+                        Errors,
+                        "G15 submit: no compute pool of {} blocks for a ray query\n",
+                        cl_blocks
+                    );
+                    return Err(ENOMEM);
+                }
+                None => {}
+            }
+        }
+        // With `gpu::G15_CL_POOL_KICKS`, the VM's largest compute pool, which
+        // another of its queues made for its ray queries: the VM's queues
+        // share one pool sized for their kicks together, as a macOS client's
+        // channels share theirs.
+        if n_cl > 0 && kicks > 0 {
+            if let Some(cur) = self.g15_cl_uma.clone() {
+                if let Some(u) = gpu.g15_uma_vm_cl(&self.inner.ualloc, &cur) {
+                    self.g15_cl_uma = Some(u);
+                    gpu.g15_uma_put(&cur);
+                }
             }
         }
         if n_rd > 0 && self.g15_rd.is_none() {

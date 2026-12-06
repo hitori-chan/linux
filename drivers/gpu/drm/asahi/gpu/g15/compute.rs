@@ -108,6 +108,55 @@ pub(crate) fn g15_rq_pool_blocks(pages: usize, stacks: usize) -> Option<usize> {
     })
 }
 
+/// Metal's ideal compute pool on this chip for a stack-free kernel, in pages
+/// of 4 KiB: a kick's request without its stacks and ray-unit state (uma.md,
+/// Sizes).
+const G15_UMA_CL_IDEAL_PAGES: usize = 24760;
+
+/// The pages each kick past the first adds to a shared pool:
+/// `getAgxCrUmaIdealConstantCount` (`AGXG15C_272` 0xfffffe0008bbd2a8), on this
+/// chip `(8 · 0x60 + 0x430) · 4`: per cluster its cores' PTC page reserves
+/// and the self-reserve (uma.md, Sizes).
+const G15_UMA_KICK_PAGES: usize = 7360;
+
+/// The kicks a VM's shared compute pool is sized for (`G15_CL_POOL_KICKS`):
+/// 0 with the switch off or a pool per queue (`G15_CL_POOL_PER_QUEUE`).
+pub(crate) fn g15_cl_pool_kicks() -> usize {
+    if G15_CL_POOL_PER_QUEUE.load(Ordering::Relaxed) != 0 {
+        return 0;
+    }
+    G15_CL_POOL_KICKS.load(Ordering::Relaxed) as usize
+}
+
+/// A compute pool's blocks for `kicks` kicks at once, each with `rt` pages of
+/// ray-unit state (0: none), and the programs' `stacks` pages, as macOS sizes
+/// a client's shared compute pool: `(request − RT − self-reserve) + (kicks −
+/// 1) · IdealConstant + kicks · (RT + self-reserve)`
+/// (`AGXUSCPrivMemPoolUMA::getIdealPoolSize`, `AGXG15C_272`
+/// 0xfffffe0008bfef18), the request being Metal's ideal for the kick (its
+/// stack-free ideal, the stacks and the state: `raw+0x158`, the state
+/// `raw+0x18C`), the self-reserve `raw+0x190`, which Metal leaves 0
+/// (metal-compute.md). The kext's minimum (`getMinPoolSize` 0xfffffe0008bff1bc)
+/// is the same sum from the request's minimum; with no grow engine here the
+/// pool is made at the ideal, as macOS's shared pool grows towards it. 0
+/// kicks: one kick's pool (`g15_rq_pool_blocks`). Never fewer blocks than one
+/// kick's, at most `G15_UMA_KICKS_MAX_PAGES`; None when one kick's state is
+/// past `G15_UMA_RQ_MAX_PAGES`.
+pub(crate) fn g15_cl_pool_blocks(kicks: usize, rt: usize, stacks: usize) -> Option<usize> {
+    let one = g15_rq_pool_blocks(rt, stacks)?;
+    if kicks == 0 {
+        return Some(one);
+    }
+    let pages =
+        G15_UMA_CL_IDEAL_PAGES + stacks + (kicks - 1) * G15_UMA_KICK_PAGES + kicks * rt;
+    Some(
+        pages
+            .div_ceil(G15_UMA_BLOCK_PAGES)
+            .min(G15_UMA_KICKS_MAX_PAGES / G15_UMA_BLOCK_PAGES)
+            .max(one),
+    )
+}
+
 impl G15ClRq {
     /// The pages this state takes on `cores` cores: every core's SCS, list
     /// and stack pages.

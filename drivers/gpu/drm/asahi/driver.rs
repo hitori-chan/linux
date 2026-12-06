@@ -80,6 +80,11 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// or per VM (0, `gpu::G15_CL_POOL_PER_QUEUE`), set at runtime; read, it
     /// gives the switch and the pools made a queue's own so far.
     _cl_pool: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_cl_pool_kicks`: the kicks a VM's shared compute
+    /// pool is sized for (1 to 3) or one kick's pool (0,
+    /// `gpu::G15_CL_POOL_KICKS`), set at runtime; read, it gives the switch,
+    /// the pools made under it so far and the last one's blocks.
+    _cl_kicks: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
@@ -545,6 +550,40 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let cl_kicks = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_cl_pool_kicks",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    let v = gpu::G15_CL_POOL_KICKS.load(core::sync::atomic::Ordering::Relaxed);
+                    let made =
+                        gpu::G15_CL_KICK_POOLS_MADE.load(core::sync::atomic::Ordering::Relaxed);
+                    let blocks =
+                        gpu::G15_CL_KICK_POOL_BLOCKS.load(core::sync::atomic::Ordering::Relaxed);
+                    writeln!(f, "{v} {made} {blocks}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 3 {
+                        return Err(EINVAL);
+                    }
+                    gpu::G15_CL_POOL_KICKS.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let idle_release = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_idle_release_ms",
@@ -594,6 +633,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _perfctr_rings: perfctr_rings,
             _poll_slow: poll_slow,
             _cl_pool: cl_pool,
+            _cl_kicks: cl_kicks,
             _idle_release: idle_release,
             _cooling: cooling,
             _debugfs: debugfs,
