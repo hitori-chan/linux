@@ -291,6 +291,41 @@ impl Default for Prot {
     }
 }
 
+/// [tr] The physical address of the firmware's own VA `va` under the root
+/// `ttb` (the kernel's, which the firmware built), or None: a read-only
+/// walk, each table mapped write-back on its own (a table may lie outside
+/// the linear map) and each entry cleaned and invalidated before it is read,
+/// as the firmware wrote it. Not for a VA under the shared L2
+/// (`FW_SHARED_L2_IDX`).
+pub(crate) fn fw_translate(ttb: PhysicalAddr, va: u64, oas: u32) -> Option<PhysicalAddr> {
+    let oas_mask = (1u64 << oas) - 1;
+    let iova = va & UAT_IASMSK;
+    let mut table = ttb;
+    for level in (0..UAT_LEVELS).rev() {
+        let idx = ((iova >> (UAT_PGBIT + level * UAT_LVBIT)) & UAT_LVMSK) as usize;
+        // SAFETY: memremap() of one page-table page in RAM, one aligned u64
+        // read inside it, then memunmap().
+        let pte = unsafe {
+            let p =
+                kernel::bindings::memremap(table, UAT_PGSZ, kernel::bindings::MEMREMAP_WB as usize)
+                    .cast::<u8>();
+            if p.is_null() {
+                return None;
+            }
+            let e = p.add(idx * PTE_SIZE);
+            crate::mem::dc_civac(e.cast_const(), PTE_SIZE);
+            let v = e.cast::<u64>().read_volatile();
+            kernel::bindings::memunmap(p.cast());
+            v
+        };
+        if pte & PTE_TYPE_BITS != PTE_TYPE_LEAF_TABLE {
+            return None;
+        }
+        table = pte & oas_mask & !(UAT_PGMSK as u64);
+    }
+    Some(table | (va & UAT_PGMSK as u64))
+}
+
 pub(crate) struct UatPageTable {
     ttb: PhysicalAddr,
     ttb_owned: bool,

@@ -225,6 +225,21 @@ pub(crate) struct G15ClJob {
     /// None for the channel's. Held until the job is complete: a stored
     /// job's state stays in it until its resume.
     pub(super) _save: Option<fw::types::GpuArray<u8>>,
+    /// [tr] What the job carries, for the stop dump: the kernel's flags in
+    /// the low byte (bit 0 a ray query, 1 waits for stores, 2 waits for
+    /// the render before it, 3 at its retire), Mesa's kinds in the high one
+    /// (`helper.cfg` >> 24: bit 0 a user dispatch, 1 a meta one, 2 an
+    /// acceleration structure's build, 3 its copy, 4 trace rays, 5 the ray
+    /// unit, 6 after the graphics, 7 tagged).
+    pub(crate) tr_kinds: u16,
+    /// [tr] The CDM control stream's GPU VA.
+    pub(crate) tr_cdm: u64,
+    /// [tr] The barriers the job waits on (stamp index, stamp, on the host
+    /// word), in `wait`'s order.
+    pub(crate) tr_waits: [Option<(u32, u32, bool)>; 2 + G15_CL_ORDER_MAX],
+    /// [tr] Its save area's GPU VA (register 0x1A510), and whether it is
+    /// the job's own (`G15_CL_SAVE`).
+    pub(crate) tr_save: (u64, bool),
 }
 
 #[versions(AGX)]
@@ -523,6 +538,10 @@ impl GpuManager::ver {
             ctx,
             uma: G15UmaRef::new(uma),
             _save: save,
+            tr_kinds: 0,
+            tr_cdm: cdm.map_or(0, |c| c.0),
+            tr_waits: [None; 2 + G15_CL_ORDER_MAX],
+            tr_save: (preempt_gva, own_save),
         })
     }
 
@@ -557,7 +576,13 @@ impl GpuManager::ver {
         let others = others.iter().copied().flatten().map(Some);
         // `Iterator::chain`: `pin_init::Init` has a `chain` for every type.
         let waits = Iterator::chain([after, prev].into_iter(), others);
-        for (w, a) in job.wait.iter_mut().zip(waits) {
+        for ((w, t), a) in job
+            .wait
+            .iter_mut()
+            .zip(job.tr_waits.iter_mut())
+            .zip(waits)
+        {
+            *t = a.map(|a| (a.index, a.stamp, a.host));
             *w = a
                 .map(|a| self.g15_barrier_rec(a, a.host, stamp, n))
                 .transpose()?;

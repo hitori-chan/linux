@@ -912,7 +912,7 @@ impl Queue::ver {
                         _ => None,
                     };
                     let uma = self.g15_cl_uma.clone();
-                    let job = gpu.g15_cl_job_new(
+                    let mut job = gpu.g15_cl_job_new(
                         &chan.lock(),
                         cdm,
                         ctx,
@@ -922,12 +922,20 @@ impl Queue::ver {
                         uma,
                         rq.as_ref(),
                     )?;
+                    let retire = c.flags
+                        & uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_BARRIER_RETIRE
+                        != 0;
+                    // [tr] Mesa's kinds ride in the helper's config, which
+                    // G15 has no use for.
+                    job.tr_kinds = ((c.helper.cfg >> 24) as u16) << 8
+                        | u16::from(rq.is_some())
+                        | u16::from(wait_stores) << 1
+                        | u16::from(*after) << 2
+                        | u16::from(retire) << 3;
                     G15Step::Cl {
                         job,
                         after: *after,
-                        retire: c.flags
-                            & uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_BARRIER_RETIRE
-                            != 0,
+                        retire,
                         wait_stores,
                         ts,
                     }

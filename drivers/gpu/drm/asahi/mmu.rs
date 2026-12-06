@@ -1994,6 +1994,12 @@ impl Uat {
         Ok(())
     }
 
+    /// [tr] The physical address of the firmware's VA `va` in its own
+    /// tables (`pgtable::fw_translate`).
+    pub(crate) fn fw_translate(&self, va: u64) -> Option<PhysicalAddr> {
+        pgtable::fw_translate(self.fw_tables[0].start, va, self.cfg.uat_oas)
+    }
+
     /// Returns a reference to the global kernel (upper half) `Vm`
     pub(crate) fn kernel_vm(&self) -> &Vm {
         &self.kernel_vm
