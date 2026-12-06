@@ -119,6 +119,17 @@ pub(crate) static G15_CL_ORDER_WAITS: AtomicU32 = AtomicU32::new(0);
 /// queue's own, the graphics queue's and up to four of the compute family's.
 pub(crate) const G15_CL_ORDER_MAX: usize = 5;
 
+/// 1: a MEDIUM queue's compute channel gets HIGH's form, stage 0, which the
+/// firmware never stores, in place of stage 2's time slices (debugfs
+/// `asahi/g15_cl_stage0`, read at a queue's first compute command): whether
+/// the store of a ray-query compute kick stops the GPU when two compute
+/// channels of one process run at once (cq-stall2.md). Its render channels
+/// keep the queue's.
+pub(crate) static G15_CL_STAGE0: AtomicU32 = AtomicU32::new(0);
+/// The compute channels handed to MEDIUM queues at stage 0 so far (read with
+/// the switch: the proof that a run's queues took them).
+pub(crate) static G15_CL_STAGE0_TAKEN: AtomicU32 = AtomicU32::new(0);
+
 pub(crate) struct G15ClChannel {
     /// The 0x24C0-byte state object (`_AGFIChannelState`, set up as
     /// `AGXChannel::resetChannelState` does), which a ring entry points to.
@@ -593,6 +604,12 @@ impl GpuManager::ver {
     /// that may serve it (`G15Prio::serves`). With none of them, the
     /// submission waits up to `G15_CL_WAIT_MS` for a pair to go idle.
     pub(crate) fn g15_cl_channel_get(&self, prio: G15Prio) -> Result<Arc<Mutex<G15ClChannel>>> {
+        let prio = if prio == G15Prio::Medium && G15_CL_STAGE0.load(Ordering::Relaxed) != 0 {
+            G15_CL_STAGE0_TAKEN.fetch_add(1, Ordering::Relaxed);
+            G15Prio::High
+        } else {
+            prio
+        };
         let start = Instant::<Monotonic>::now();
         loop {
             if let Some(ch) = self.g15_cl_pooled(|p| p == prio) {

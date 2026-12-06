@@ -100,8 +100,8 @@ use g15::{
 pub(crate) use g15::{
     g15_ray_query, g15_rq_pool_blocks, G15ClChannel, G15ClJob, G15ClRq, G15Hold, G15Prio, G15RdCmd,
     G15RdGeom, G15RdQueue, G15RdZls, G15Rt, G15SlcRange, G15Uma, G15_CL_ORDER, G15_CL_ORDER_WAITS,
-    G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS, G15_RQ_MAX_THREAD_STACK,
-    G15_SLC_RANGES, G15_UMA_POOLS,
+    G15_CL_STAGE0, G15_CL_STAGE0_TAKEN, G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS,
+    G15_RQ_MAX_THREAD_STACK, G15_SLC_RANGES, G15_UMA_POOLS,
 };
 
 /// Firmware endpoint for init & incoming notifications.
