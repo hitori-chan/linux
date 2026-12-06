@@ -58,7 +58,7 @@ use rt::*;
 use uma::*;
 
 pub(crate) use self::{
-    channel::{G15After, G15ClChannel, G15Dead, G15Prio},
+    channel::{G15After, G15ClChannel, G15Dead, G15Prio, G15_CL_STAGE0, G15_CL_STAGE0_TAKEN},
     completion::{G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS},
     compute::{
         g15_cl_pool_blocks, g15_cl_pool_kicks, g15_ray_query, g15_rq_pool_blocks, G15ClJob,
