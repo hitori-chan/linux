@@ -917,7 +917,7 @@ impl PwrConfig {
 }
 
 /// One entry of macOS 27.2's register-window table (`chip+0x740 + 0x438·j`,
-/// 60 entries; spec: fw272-windows.md), the half the firmware gets. A
+/// 60 entries; spec: spec/agx-g15c/mmio.md#the-window-table-on-272-60-entries), the half the firmware gets. A
 /// window with bases, a size and flag bit 0 clear is mapped for the
 /// firmware, and HwDataB's record j carries it.
 #[derive(Debug, Clone, Copy)]
