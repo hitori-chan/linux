@@ -20,8 +20,8 @@
 //!
 //! Static RE only: no 27.2 layout has run on the Mac.
 //!
-//! Spec: fw272-init.md (the FMC header, the channel table, the PB table,
-//! the sizes), fw272-hwdata.md (HwDataB, HwDataA, the power-control block,
+//! Spec: spec/agx-g15c/boot.md#272s-init-data-against-1483s (the FMC header, the channel table, the PB table,
+//! the sizes), spec/agx-g15c/README.md#272s-interface (HwDataB, HwDataA, the power-control block,
 //! the event page, the other buffers).
 
 use super::g15::{FmcHeader, RingEntry, RING_REGION2_OFF, RING_STRIDE};
@@ -36,13 +36,13 @@ use core::sync::atomic::AtomicU32;
 /// 16 bits are the channel table's size. 27.2's G15S magic is unknown.
 pub(crate) const FMC_MAGIC_V27_2: u64 = 0x0c8a_836f_0496_04b8;
 
-/// TA slot records (`buf_0x218`), 0xc10 → 0xc18, zeroed (fw272-hwdata.md
+/// TA slot records (`buf_0x218`), 0xc10 → 0xc18, zeroed (spec/agx-g15c/README.md#272s-interface
 /// §1.8, T).
 pub(crate) const TA_RECORDS_SIZE: usize = 0xc18;
 /// The control ring's storage: 256 entries of 0x40 (was 0x38;
 /// `submitDeviceControl` 0xfffffe0008b7f15c, T).
 pub(crate) const CONTROL_RING_SIZE: usize = 0x4000;
-/// The event page, 0xc3d0 → 0xede0 (fw272-init.md §2, T).
+/// The event page, 0xc3d0 → 0xede0 (spec/agx-g15c/alloc.md#sizes-on-272, T).
 pub(crate) const EVENT_PAGE_SIZE: usize = 0xede0;
 /// The event page's word set to 1 by the base `initFirmwareData` (`MOV
 /// W9,#0x51B4` at 0xfffffe0008b81668; was +0x45c4, T).
@@ -53,7 +53,7 @@ pub(crate) const EVENT_PAGE_MEMDESC_HEAD: usize = 0x5168;
 pub(crate) const EVENT_PAGE_MEMDESC_RING: usize = 0x5170;
 /// Where the driver places the zeroed memory-descriptor head and ring in
 /// the event page, clear of the firmware's reads at +0x8 and +0xcfb8
-/// (fw272-hwdata.md §1.7; I).
+/// (spec/agx-g15c/faults.md#the-event-page-on-272-0xede0-b; I).
 pub(crate) const EVENT_PAGE_MEMDESC_AT: usize = 0xed00;
 /// Where the performance counters' area starts in the event page
 /// (perf-counters.md, T).
@@ -136,7 +136,7 @@ pub(crate) struct PerfAreaV27_2 {
     /// +0x4294…+0x4297, up to the job table
     pad_0x4294: Pad<4>,
 }
-/// The power-control block, 0x238 → 0x6a0 (fw272-init.md §2, T).
+/// The power-control block, 0x238 → 0x6a0 (spec/agx-g15c/alloc.md#sizes-on-272, T).
 pub(crate) const PWR_CTL_SIZE: usize = 0x6a0;
 /// The new 0x60 block-2 buffer (`this+0x350/0x358`, FMC header +0xc0), not
 /// written by the kext after allocation (T).
@@ -154,11 +154,11 @@ pub(crate) const AONPTD_SIZE: usize = AONPTD_ROWS * 12;
 /// 0xfffffe0008b90340, T). The driver keeps it in the ring area, the
 /// scratch's stand-in, past region 1's 13 rings (I: whether the firmware
 /// accepts it outside the SRAM is not verified). The host increments it
-/// per asserting device-control command (fw272-control.md §2.2).
+/// per asserting device-control command (spec/agx-g15c/submission.md#the-power-assertion-counter).
 pub(crate) const PWR_ASSERT_CTR_OFF: usize = RING_REGION2_OFF - 0x40;
 const _: () = assert!(13 * RING_STRIDE <= PWR_ASSERT_CTR_OFF);
 
-/// The firmware-to-host rings of 27.2 (fw272-hwdata.md §1.8): the four ring
+/// The firmware-to-host rings of 27.2 (spec/agx-g15c/alloc.md#the-other-buffers-on-272): the four ring
 /// state and storage pairs (event, log, trace, stats), then the log text.
 /// The state sizes are T; the log's 9 sub-rings (was 6) are I.
 pub(crate) const FW_RINGS: [(usize, &[u8; 4]); 9] = [
@@ -173,7 +173,7 @@ pub(crate) const FW_RINGS: [(usize, &[u8; 4]); 9] = [
     (0x79800, b"B900"),
 ];
 
-/// FMC channel header, 0xc0 → 0xc8 (fw272-init.md §1.1). The firmware's
+/// FMC channel header, 0xc0 → 0xc8 (spec/agx-g15c/channel-table.md#the-fmc-header-on-272-0xc8-b). The firmware's
 /// grab copies 0xc8 bytes (`LDR X10,[X8,#0xC0]` at 0xfffffc0000032d28).
 #[derive(Debug)]
 #[repr(C)]
@@ -191,7 +191,7 @@ pub(crate) struct FmcHeaderV27_2 {
     pub(crate) buf_0x358_fwva: U64,
 }
 
-/// Channel info table, 0x490 → 0x4b8 (fw272-init.md §1.2): everything after
+/// Channel info table, 0x490 → 0x4b8 (spec/agx-g15c/channel-table.md#the-channel-table-on-272-0x4b8-b): everything after
 /// +0x18 moves by +8 … +0x38. Writers: the base `initFirmwareData`
 /// (0xfffffe0008b81008), `initFirmwareSharedData` (0xfffffe0008b970cc), the
 /// Arm `initFirmwareData` and `AGXArmFirmware::init`.
@@ -272,7 +272,7 @@ pub(crate) struct ChannelTableV27_2 {
 /// `ChannelTableV27_2::tail_0x3d8`'s HwDataA address (abs +0x479).
 pub(crate) const CHANNEL_TAIL_HWDATA_A: usize = 0xa1;
 
-/// The PB table (power block), 0x1208 → 0x1258 (fw272-init.md §1.3): it
+/// The PB table (power block), 0x1208 → 0x1258 (spec/agx-g15c/power-block.md#the-power-block-on-272-0x1258-b): it
 /// shifts at about ten points (+4 … +0x34), with 17 new fields. Writers:
 /// the base and Arm `initFirmwareData`, the base (0xfffffe0008b80418) and
 /// Arm (0xfffffe0008ba45ac) `initPowerAndPerformanceData`, the Arm
@@ -451,7 +451,7 @@ pub(crate) struct PBTableV27_2 {
     tail_0x1249: [u8; 0xf],
 }
 
-/// One 0x28 register-window record of HwDataB (was 0x20; fw272-hwdata.md
+/// One 0x28 register-window record of HwDataB (was 0x20; spec/agx-g15c/README.md#272s-interface
 /// §1.4). Source entry: the chip window table `chip+0x740 + 0x438·j`. The
 /// Arm overlay skips windows with flag bit 0 and forces record 41's fwva
 /// to 0; the firmware takes its RGX base from record 17 (was 3) (T).
@@ -477,7 +477,7 @@ pub(crate) struct WindowRecordV27_2 {
 /// The register-window records: 60, was 31 (Arm loop 0x648…0xfa8, T).
 pub(crate) const WINDOWS: usize = 60;
 
-/// HwDataB, 0x1868 → 0x2790 (fw272-hwdata.md §1.4). Offsets move at about
+/// HwDataB, 0x1868 → 0x2790 (spec/agx-g15c/hwdata-b.md#hwdatab-on-272-0x2790-b). Offsets move at about
 /// ten points after 0x640; 5 fields go, about 25 are new; the volt tables
 /// and the AFR table double. Writers: the base and Arm `initFirmwareData`,
 /// the Arm `setupConfig`, the base and Arm P&P and `setAbsTimeOffset`
@@ -738,7 +738,7 @@ pub(crate) struct HwDataBV27_2 {
     pad_0x278e: Pad<2>,
 }
 
-/// HwDataA, 0x6e48 → 0x9c68 (fw272-hwdata.md §1.5; size: the base P&P bzero
+/// HwDataA, 0x6e48 → 0x9c68 (spec/agx-g15c/hwdata-a.md#hwdataa-on-272-0x9c68-b; size: the base P&P bzero
 /// 0xfffffe0008b80418; writer: the Arm P&P 0xfffffe0008ba45ac). Only the
 /// head (0x00–0x37) keeps its offsets.
 ///
@@ -973,7 +973,7 @@ pub(crate) struct HwDataAV27_2 {
 }
 
 /// The 14.8.3 HwDataA blocks 27.2 keeps: (14.8.3 start, 14.8.3 end, 27.2
-/// start), fw272-hwdata.md §1.5's shifts. The fields 27.2 changes inside
+/// start), spec/agx-g15c/hwdata-a.md#hwdataa-on-272-0x9c68-b's shifts. The fields 27.2 changes inside
 /// them are written after the moves.
 pub(crate) const HWDATA_A_MOVES: &[(usize, usize, usize)] = &[
     // the head, the Arm override, 100, the P&E block
@@ -1089,7 +1089,7 @@ default_zeroed!(ChannelTableV27_2);
 default_zeroed!(PBTableV27_2);
 default_zeroed!(FmcHeaderV27_2);
 
-// Compile-time layout checks against fw272-init.md and fw272-hwdata.md: a
+// Compile-time layout checks against spec/agx-g15c/boot.md#272s-init-data-against-1483s and spec/agx-g15c/README.md#272s-interface: a
 // mismatch fails the build.
 macro_rules! at {
     ($t:ty, $f:ident, $off:expr) => {
@@ -1437,7 +1437,7 @@ at!(HwDataAV27_2, fw_0x9bd4, 0x9bd4);
 // The AON PTD state ends at +0x940b.
 const _: () = assert!(core::mem::offset_of!(HwDataAV27_2, fw_0x940c) == 0x940c);
 // The traced 14.8.3 → 27.2 points of the two-shift blocks
-// (fw272-hwdata.md §1.5): the perf controller's +0x3b0 run (base P&P
+// (spec/agx-g15c/hwdata-a.md#hwdataa-on-272-0x9c68-b): the perf controller's +0x3b0 run (base P&P
 // +0xb38, +0xb54, +0xb9c; Arm P&P's +0xb40 and +0xb50) and its +0x3b4 tail
 // (+0xbcc, +0xbd0); the zones' +0x1c68 run (+0x2cf0, the records at
 // +0x2d24, +0x2e38) and +0x1c6c run (+0x2e44, +0x2e4c, +0x2e70).

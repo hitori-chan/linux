@@ -608,7 +608,7 @@ impl GpuManager::ver {
 
     // 27.2: maps the chip's 60 register windows into the MMIO range and
     // fills HwDataB's records, as the Arm `allocFirmwareData` and the base
-    // and Arm `initFirmwareData` do (fw272-windows.md). A window with a
+    // and Arm `initFirmwareData` do (spec/agx-g15c/mmio.md#the-window-table-on-272-60-entries). A window with a
     // base and a size is mapped unless its flag's bit 0 keeps it the
     // kext's, and record 41's never: a kind-1 window page-aligned, its
     // address adding the sub-page offset; a kind-n one (MCache) as one
@@ -962,7 +962,7 @@ impl GpuManager::ver {
     /// word (`updateSubmitInProgress`), which the firmware's idle loop reads
     /// uncached: the line goes back to memory at once. Under 27.2 a start
     /// also counts in the monotonic submit counter after it (+0x84,
-    /// fw272-control.md §4), in the same line. Returns the old count.
+    /// spec/agx-g15c/submission.md#kick-type-7-0x87-272), in the same line. Returns the old count.
     pub(crate) fn g15_submit_in_progress(&self, start: bool) -> u32 {
         self.initdata.pb_table.with(|raw, _| {
             let w = &raw.submit_in_progress;
