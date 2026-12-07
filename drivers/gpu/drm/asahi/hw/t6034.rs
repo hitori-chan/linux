@@ -246,7 +246,7 @@ pub(super) const WINDOWS: [G15Window; 31] = [
 /// DT's sgx reg[0], the GPU's register base; the twelve windows
 /// `getPIORelativeOffsetTable` places in it carry their offset. The names
 /// are the kext's, the firmware's region type in brackets where it differs
-/// (spec: fw272-windows.md).
+/// (spec: spec/agx-g15c/mmio.md#the-window-table-on-272-60-entries).
 pub(super) const WINDOWS_272: [G15Window272; 60] = {
     const MAIN: u64 = 0x408000000;
     // A reserved entry: named, flag 2, no window.
