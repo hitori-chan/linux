@@ -732,7 +732,11 @@ impl Queue::ver {
         let vm_bind = gpu.bind_vm(&self.vm)?;
         let ctx = vm_bind.slot();
         if n_cl > 0 && self.g15_chan.is_none() {
-            self.g15_chan = Some(gpu.g15_cl_channel_get(self.g15_prio)?);
+            let ch = gpu.g15_cl_channel_get(self.g15_prio)?;
+            // Its VM's other compute channels, for `gpu::G15_CL_ORDER`; a
+            // channel not listed waits for none.
+            let _ = gpu.g15_cl_vm_add(Arc::as_ptr(&self.inner.ualloc) as usize, &ch);
+            self.g15_chan = Some(ch);
             self.g15_cl_uma = gpu.g15_uma_queue(&self.inner.ualloc, true, rq_blocks);
         }
         // A ray query's SCS and driver stacks come from the VM's compute

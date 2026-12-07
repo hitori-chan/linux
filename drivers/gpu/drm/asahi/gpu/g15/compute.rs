@@ -194,8 +194,9 @@ pub(crate) struct G15ClJob {
     /// register list points the CDM at it.
     pub(super) _cdm_stream: Option<fw::types::GpuArray<u8>>,
     /// The stamp barrier records published ahead of the job: on its queue's
-    /// last render pass, then on its channel's last job.
-    pub(super) wait: [Option<fw::types::GpuArray<u8>>; 2],
+    /// last render pass, on its channel's last job, then on its VM's other
+    /// compute channels' last jobs (`G15_CL_ORDER`).
+    pub(super) wait: [Option<fw::types::GpuArray<u8>>; 2 + G15_CL_ORDER_MAX],
     /// The job's number on its channel (from 1; 0 until submitted).
     pub(crate) n: u32,
     /// The job's stamp: n * 0x100.
@@ -470,7 +471,7 @@ impl GpuManager::ver {
             stream,
             notifier,
             _cdm_stream: cdm_stream,
-            wait: [None, None],
+            wait: [const { None }; 2 + G15_CL_ORDER_MAX],
             n: 0,
             stamp: 0,
             kicks: 0,
@@ -481,8 +482,8 @@ impl GpuManager::ver {
 
     /// Submits `job` on `ch` as its next job n: the per-job numbers (stamp
     /// n * 0x100, job ID and counters n), the device's next notifier key,
-    /// the records at the channel's slot cursor (stamp barriers on `after`
-    /// and, when `prev`, on the channel's last job first), one more
+    /// the records at the channel's slot cursor (stamp barriers on `after`,
+    /// when `prev` on the channel's last job, and on `others` first), one more
     /// submission on the UMA pool, the compute ring's entry and write index,
     /// then the doorbell. Returns the submission in transit, for
     /// `g15_track`.
@@ -492,6 +493,7 @@ impl GpuManager::ver {
         job: &mut G15ClJob,
         after: Option<G15After>,
         prev: bool,
+        others: &[Option<G15After>],
     ) -> Result<G15Transit<'_>> {
         let row = ch.prio.row();
         let cl_ring = fw::g15::ring(row, 2);
@@ -506,7 +508,10 @@ impl GpuManager::ver {
         // job's end timestamps land later, in its post-process: a job that
         // reads them waits for the host word.
         let prev = if prev { self.g15_chan_after(ch) } else { None };
-        for (w, a) in job.wait.iter_mut().zip([after, prev]) {
+        let others = others.iter().copied().flatten().map(Some);
+        // `Iterator::chain`: `pin_init::Init` has a `chain` for every type.
+        let waits = Iterator::chain([after, prev].into_iter(), others);
+        for (w, a) in job.wait.iter_mut().zip(waits) {
             *w = a
                 .map(|a| self.g15_barrier_rec(a, a.host, stamp, n))
                 .transpose()?;
@@ -608,8 +613,9 @@ impl GpuManager::ver {
 
     /// Submits `job` on `chan` and tracks it: `done` runs once the job is
     /// complete. The job first waits for `after`, its queue's last render
-    /// pass, and when `prev` for its channel's last job's post-process, on
-    /// stamp barriers.
+    /// pass, when `prev` for its channel's last job's post-process, and
+    /// under `G15_CL_ORDER` for the post-process of the last job of each of
+    /// its VM's other compute channels, on stamp barriers.
     pub(crate) fn g15_cl_run(
         &self,
         chan: &Arc<Mutex<G15ClChannel>>,
@@ -623,16 +629,34 @@ impl GpuManager::ver {
         // without the channel lock, then submits again (`g15_ring_room`
         // takes no ring entry and writes nothing before it returns
         // `EAGAIN`).
+        // Under `G15_CL_ORDER`, the order lock is held from reading the
+        // other channels' last jobs until this one is rung: two of the VM's
+        // jobs rung at once would each wait only for the other's
+        // predecessor and run together. It is dropped before any wait for
+        // a resume; the ring's own wait (`g15_ring_room`) is bounded and
+        // takes no lock a submission waits on.
+        let order = G15_CL_ORDER.load(Ordering::Relaxed) != 0;
         let (gen, pid, transit) = loop {
             self.g15_wait_stamp_room(&[chan])?;
+            let held = order.then(|| self.g15.cl_order.lock());
+            let others = if order {
+                self.g15_cl_vm_after(chan)
+            } else {
+                [None; G15_CL_ORDER_MAX]
+            };
             let mut ch = chan.lock();
-            match self.g15_cl_submit(&mut ch, &mut job, after, prev) {
+            match self.g15_cl_submit(&mut ch, &mut job, after, prev, &others) {
                 Err(e) if e == EAGAIN => {
                     drop(ch);
+                    drop(held);
                     self.g15_wait_resume()?;
                 }
                 r => {
                     let transit = r?;
+                    let waits = others.iter().flatten().count() as u32;
+                    if waits != 0 {
+                        G15_CL_ORDER_WAITS.fetch_add(waits, Ordering::Relaxed);
+                    }
                     break (ch.gen, Self::g15_chan_pid(&ch), transit);
                 }
             }
