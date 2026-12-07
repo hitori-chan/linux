@@ -76,6 +76,11 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// debugfs `asahi/g15_poll_slow_ms`: the poller's slow tick
     /// (`gpu::G15_POLL_SLOW_MS`), read and set at runtime.
     _poll_slow: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_cl_order`: each compute job also waits for its
+    /// VM's other compute channels' last jobs (1, the default) or not (0,
+    /// `gpu::G15_CL_ORDER`), set at runtime; read, it gives the switch and
+    /// the barriers it added so far.
+    _cl_order: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
@@ -510,6 +515,37 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let cl_order = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_cl_order",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    let v = gpu::G15_CL_ORDER.load(core::sync::atomic::Ordering::Relaxed);
+                    let waits = gpu::G15_CL_ORDER_WAITS.load(core::sync::atomic::Ordering::Relaxed);
+                    writeln!(f, "{v} {waits}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    gpu::G15_CL_ORDER.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let idle_release = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_idle_release_ms",
@@ -558,6 +594,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _perfctr: perfctr,
             _perfctr_rings: perfctr_rings,
             _poll_slow: poll_slow,
+            _cl_order: cl_order,
             _idle_release: idle_release,
             _cooling: cooling,
             _debugfs: debugfs,
