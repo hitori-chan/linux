@@ -230,7 +230,7 @@ impl QueueJob::ver {
         // on macOS, whose `AGXWorkQueue::didSubmitCommands` counts it out once
         // IOGPU has submitted the commands. 27.2's firmware holds the GPU on
         // for the early-wake timeout (PB +0x9c4, 5 ms) at every idle that
-        // finds the word raised (spec: fw272-control.md), so a count held
+        // finds the word raised (spec: spec/agx-g15c/README.md#272s-interface), so a count held
         // to the job's free kept the GPU on 5 ms after every job.
         let sip = {
             if gpu.is_crashed() {
