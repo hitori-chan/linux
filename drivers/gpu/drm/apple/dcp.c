@@ -129,9 +129,9 @@ static void dcp_nap_work(struct work_struct *work)
 		dev_warn(dcp->dev, "keep-awake reference not dropped: %d\n", ret);
 }
 
-static bool sleep_when_off;
+static bool sleep_when_off = true;
 module_param_named(dcp_sleep, sleep_when_off, bool, 0644);
-MODULE_PARM_DESC(dcp_sleep, "Put the internal DCP to sleep at display off, as macOS 27.2 does: its RTKit at 0x201, its CPU stopped, then DISP_FE, DISP_CPU and DISP_SYS off; read at each display off (default false: it stays up)");
+MODULE_PARM_DESC(dcp_sleep, "Put the internal DCP to sleep at display off, as macOS 27.2 does: its RTKit at 0x201, its CPU stopped, then DISP_FE, DISP_CPU and DISP_SYS off; read at each display off (default true; false keeps it up)");
 
 static unsigned int sleep_after_ms = 1000;
 module_param(sleep_after_ms, uint, 0444);
