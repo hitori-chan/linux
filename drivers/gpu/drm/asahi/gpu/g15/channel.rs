@@ -117,6 +117,35 @@ impl G15Prio {
     }
 }
 
+/// The order of a VM's compute channels' jobs against each other, on stamp
+/// barriers (debugfs `asahi/g15_cl_order`, read at each compute job's ring):
+/// - 0: none.
+/// - 1: each compute job waits for the last job of each of its VM's other
+///   compute channels, so a process's compute kicks run one at a time.
+/// - 2 (the default): only a ray query runs alone. A job with a ray query
+///   waits for the other channels' last jobs, and any other job for their
+///   last job with a ray query.
+///
+/// Two compute kicks of one process at once, one of them a ray query, stop
+/// the GPU: the firmware kills the ray query's slot when its context store
+/// does not land, and the GCPMS poll follows (cl-kill.md). With ray queries
+/// on the graphics queue's compute channel and a compute queue beside it,
+/// every RT run without an order stopped and every run with 1 ran clean.
+/// But 1 also waits each of the graphics queue's compute jobs for the
+/// compute queue's last one, which runs beside the graphics queue's renders,
+/// and that cost the compute queue more than it gained: in raster, which
+/// has no ray query, 2 orders nothing. macOS keeps its long ray-query jobs
+/// apart from other compute too (0.004 ms a frame beside another, in RT
+/// Ultra), and runs its compute queue's jobs beside the graphics queue's
+/// compute at times (0.13-0.56 ms a frame in raster).
+pub(crate) static G15_CL_ORDER: AtomicU32 = AtomicU32::new(2);
+/// The barriers the switch added so far (read with the switch: the proof
+/// that a run's compute jobs waited for another channel's).
+pub(crate) static G15_CL_ORDER_WAITS: AtomicU32 = AtomicU32::new(0);
+/// The most of its VM's other compute channels a compute job waits for: a
+/// queue's own, the graphics queue's and up to four of the compute family's.
+pub(crate) const G15_CL_ORDER_MAX: usize = 5;
+
 pub(crate) struct G15ClChannel {
     /// The 0x24C0-byte state object (`_AGFIChannelState`, set up as
     /// `AGXChannel::resetChannelState` does), which a ring entry points to.
@@ -178,6 +207,9 @@ pub(crate) struct G15ClChannel {
     pub(crate) submitted: u32,
     /// The stamp of the last job whose fence completed (`g15_cl_retire`).
     pub(crate) completed: u32,
+    /// The number of the channel's last job with a ray query, 0 for none
+    /// (`G15_CL_ORDER` 2).
+    pub(crate) rq_last: u32,
     /// A TA channel's: the count of its pair's 3D jobs its last job waited
     /// for (`g15_rd_pass_run`). A later TA waits for no fewer.
     pub(crate) ta_floor: u32,
@@ -370,6 +402,7 @@ impl GpuManager::ver {
             submitted: 0,
             ta_floor: 0,
             completed: 0,
+            rq_last: 0,
             submitted_records: 0,
             stamp_index,
             stamp_ids: Some(self.g15.stamp_ids.clone()),
@@ -1092,6 +1125,7 @@ impl GpuManager::ver {
     /// never finished: such a channel is set aside until it has, or until
     /// the host stop `G15_DEAD_MS` later fails the job.
     pub(crate) fn g15_cl_channel_put(&self, ch: Arc<Mutex<G15ClChannel>>) {
+        self.g15_cl_vm_del(&ch);
         if Self::g15_chan_idle(&ch.lock()) {
             self.g15_chans_retire(G15Dead::Cl(ch));
             return;
@@ -1241,6 +1275,78 @@ impl GpuManager::ver {
             stamp: ch.submitted << 8,
             host: true,
         })
+    }
+
+    /// Lists `ch` as a compute channel of the VM `vm` (its user allocator's
+    /// address) until `g15_cl_channel_put`, for `G15_CL_ORDER`.
+    pub(crate) fn g15_cl_vm_add(&self, vm: usize, ch: &Arc<Mutex<G15ClChannel>>) -> Result {
+        let mut list = self.g15.cl_vm.lock();
+        if !list.iter().any(|e| Arc::ptr_eq(&e.1, ch)) {
+            list.push((vm, ch.clone()), GFP_KERNEL)?;
+        }
+        Ok(())
+    }
+
+    /// Takes `ch` off its VM's list.
+    fn g15_cl_vm_del(&self, ch: &Arc<Mutex<G15ClChannel>>) {
+        let mut list = self.g15.cl_vm.lock();
+        if let Some(i) = list.iter().position(|e| Arc::ptr_eq(&e.1, ch)) {
+            drop(list.swap_remove(i));
+        }
+    }
+
+    /// The last job with a ray query submitted on `ch`, for a stamp barrier
+    /// on another channel, or None with none or once it has completed. One
+    /// 128 jobs or more back has: a job registers only once the one 128
+    /// before it was post-processed (`g15_wait_stamp_room`), and the stamps
+    /// compare wrapping, so an old one must not be compared.
+    pub(crate) fn g15_chan_after_rq(&self, ch: &G15ClChannel) -> Option<G15After> {
+        let last = ch.rq_last << 8;
+        let done = ch.rq_last == 0
+            || ch.submitted.wrapping_sub(ch.rq_last) >= 128
+            || self.g15_cl_host_done(ch, last)
+            || reached(ch.completed, last);
+        (!done).then(|| G15After {
+            word: ch.fw_word_va(),
+            host_word: va(&ch.words),
+            index: ch.stamp_index,
+            stamp: last,
+            host: true,
+        })
+    }
+
+    /// The last jobs not yet complete of the other compute channels of
+    /// `ch`'s VM, for stamp barriers (`G15_CL_ORDER`): with `rq_only`, their
+    /// last jobs with a ray query. The caller holds `cl_order` from here
+    /// until its job is rung, so no two of the VM's compute jobs both wait
+    /// only for each other's predecessors. Each channel's lock is taken
+    /// alone.
+    pub(super) fn g15_cl_vm_after(
+        &self,
+        ch: &Arc<Mutex<G15ClChannel>>,
+        rq_only: bool,
+    ) -> [Option<G15After>; G15_CL_ORDER_MAX] {
+        let mut others: [Option<Arc<Mutex<G15ClChannel>>>; G15_CL_ORDER_MAX] =
+            [const { None }; G15_CL_ORDER_MAX];
+        {
+            let list = self.g15.cl_vm.lock();
+            if let Some(vm) = list.iter().find(|e| Arc::ptr_eq(&e.1, ch)).map(|e| e.0) {
+                let same = list.iter().filter(|e| e.0 == vm && !Arc::ptr_eq(&e.1, ch));
+                for (o, e) in others.iter_mut().zip(same) {
+                    *o = Some(e.1.clone());
+                }
+            }
+        }
+        let mut after = [None; G15_CL_ORDER_MAX];
+        for (a, c) in after.iter_mut().zip(others.iter().flatten()) {
+            let c = c.lock();
+            *a = if rq_only {
+                self.g15_chan_after_rq(&c)
+            } else {
+                self.g15_chan_after(&c)
+            };
+        }
+        after
     }
 
     /// Sends a device-control command: its 0x38 bytes (27.2: 0x40) into the
