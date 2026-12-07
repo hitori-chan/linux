@@ -48,7 +48,7 @@ mod ta;
 mod uma;
 
 use abi::*;
-use channel::{reached, G15Notifier, G15_CL_PREEMPT_SLOTS};
+use channel::{reached, G15Notifier, G15_CL_ORDER_MAX, G15_CL_PREEMPT_SLOTS};
 use completion::*;
 use pb::*;
 use perf::*;
@@ -58,7 +58,7 @@ use rt::*;
 use uma::*;
 
 pub(crate) use self::{
-    channel::{G15After, G15ClChannel, G15Dead, G15Prio},
+    channel::{G15After, G15ClChannel, G15Dead, G15Prio, G15_CL_ORDER, G15_CL_ORDER_WAITS},
     completion::{G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS},
     compute::{
         g15_ray_query, g15_rq_pool_blocks, G15ClJob, G15ClRq, G15RqStage, G15_RQ_MAX_THREAD_STACK,
@@ -202,6 +202,14 @@ pub(crate) struct G15State {
     /// after a release (`asahi.g15_chan_release`, `g15_chans_retire`).
     #[pin]
     free_chans: Mutex<KVec<Arc<Mutex<G15ClChannel>>>>,
+    /// The compute channels the live queues hold, with their VM (its user
+    /// allocator's address), for `G15_CL_ORDER`.
+    #[pin]
+    cl_vm: Mutex<KVec<(usize, Arc<Mutex<G15ClChannel>>)>>,
+    /// Held under `G15_CL_ORDER` from reading a VM's other compute channels'
+    /// last jobs until the compute job that waits for them is rung.
+    #[pin]
+    cl_order: Mutex<()>,
     /// Channels returned with a job still unfinished, and since when: not
     /// reused, since later jobs would queue behind it, until idle.
     #[pin]
@@ -354,6 +362,8 @@ impl G15State {
             deferred <- new_mutex!(KVec::new(), "g15_deferred"),
             ring_stall <- new_mutex!([(None, 0, None); fw::g15::RINGS], "g15_ring_stall"),
             free_chans <- new_mutex!(KVec::new(), "g15_free_chans"),
+            cl_vm <- new_mutex!(KVec::new(), "g15_cl_vm"),
+            cl_order <- new_mutex!((), "g15_cl_order"),
             dead_chans <- new_mutex!(KVec::new(), "g15_dead_chans"),
             releasing <- new_mutex!(KVec::new(), "g15_releasing"),
             uma,
