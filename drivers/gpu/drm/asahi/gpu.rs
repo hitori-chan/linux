@@ -93,7 +93,7 @@ const DEBUG_CLASS: DebugFlags = DebugFlags::Gpu;
 
 mod g15;
 use g15::{
-    g15_fwdump, G15UmaMem, G15_FWDUMP_CRASH, G15_FW_NC_RECYCLE_CAP, G15_FW_NC_RECYCLE_KEEP,
+    G15UmaMem, G15_FW_NC_RECYCLE_CAP, G15_FW_NC_RECYCLE_KEEP,
     G15_FW_WORDS, G15_FW_WORD_STRIDE, G15_JOB_HOLD_HIGH, G15_JOB_HOLD_KEEP, G15_JOB_RECYCLE_CAP,
     G15_JOB_RECYCLE_KEEP, G15_UMA_DEVICE_BLOCKS, G15_UMA_V27_2,
 };
@@ -540,8 +540,6 @@ impl rtkit::Operations for GpuManager::ver {
         let dev = &data.dev;
 
         data.crashed.store(true, Ordering::Relaxed);
-        // Under the m1n1 hypervisor, dump the firmware and its crash log.
-        g15_fwdump(G15_FWDUMP_CRASH);
 
         if debug_enabled(DebugFlags::OopsOnGpuCrash) {
             panic!("GPU firmware crashed");
