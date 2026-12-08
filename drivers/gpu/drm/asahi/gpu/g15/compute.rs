@@ -20,6 +20,22 @@ pub(crate) const G15_RQ_MAX_THREAD_STACK: u32 = ((1 << 12) - 1 - 4) * 4;
 /// `0x24c077094`: 96 over a threadgroup's simdgroups, its threadgroups).
 const G15_RQ_SIMDGROUPS_A_CORE: usize = 96;
 
+/// 1: each compute job gets a CDM save area and four cells of its own, as
+/// Metal gives each compute pass (`ContextSwitcherGen3::setupComputeCommand`,
+/// `AGXMetalG15X_M1_272` `0x24bee9ecc`: `0x700 * MGPUs + 0xD80` bytes,
+/// 128-byte aligned, the cells right after it, `beginComputePass`
+/// `0x24be95f98`), in place of the channel's one (`G15ClChannel::preempt`).
+/// The firmware kicks a chain of one channel's jobs into several GPU slots
+/// and stores a queue's slots together (QoS billing, store reason 1): with
+/// one area a channel, two stored jobs save into the same bytes. Debugfs
+/// `asahi/g15_cl_save`, read as each compute job is built: whether the ray
+/// job's store that never lands (cq-save.md) is such an overlap. Off (0)
+/// by default.
+pub(crate) static G15_CL_SAVE: AtomicU32 = AtomicU32::new(0);
+/// The jobs given their own save area so far (read with the switch: the
+/// proof that a run's jobs took it).
+pub(crate) static G15_CL_SAVE_JOBS: AtomicU32 = AtomicU32::new(0);
+
 /// The data master a ray-unit state is for. Each has its own copy of the
 /// unit's registers, which the 27.2 kext's list builders write from its
 /// descriptors: `AGXCLChannelG15::generateRegisterList` (`AGXG15C_272`
@@ -205,6 +221,10 @@ pub(crate) struct G15ClJob {
     pub(crate) ctx: u32,
     /// The UMA pool the job registers.
     pub(crate) uma: G15UmaRef,
+    /// The job's own CDM save area and its four cells (`G15_CL_SAVE`), or
+    /// None for the channel's. Held until the job is complete: a stored
+    /// job's state stays in it until its resume.
+    pub(super) _save: Option<fw::types::GpuArray<u8>>,
 }
 
 #[versions(AGX)]
@@ -238,7 +258,11 @@ impl GpuManager::ver {
             Some(n) => n,
             None => Arc::new(self.g15_notifier_new(0, 0)?, GFP_KERNEL)?,
         };
-        let (job_state, times, cdm_stream, stream) = {
+        // Metal's save area on this chip, `0x700 * MGPUs + 0xD80` (4
+        // clusters: 0x2980), the four 8-byte cells after it.
+        let save_size = 0x700 * self.dyncfg.id.num_clusters as usize + 0xD80;
+        let own_save = G15_CL_SAVE.load(Ordering::Relaxed) != 0;
+        let (job_state, times, cdm_stream, stream, save) = {
             let mut guard = self.alloc.lock();
             let job_state = guard
                 .job
@@ -249,7 +273,16 @@ impl GpuManager::ver {
                 None => Some(guard.gpu.array_empty_tagged::<u8>(0x80, b"CDMS")?),
             };
             let stream = guard.job_fw.array_empty_tagged::<u8>(0x400, b"STRM")?;
-            (job_state, times, cdm_stream, stream)
+            // The `gpu` heap aligns to 128 bytes, as Metal's area.
+            let save = match own_save {
+                true => Some(
+                    guard
+                        .gpu
+                        .array_empty_tagged::<u8>(save_size + 0x20, b"CSAV")?,
+                ),
+                false => None,
+            };
+            (job_state, times, cdm_stream, stream, save)
         };
         let (cdm_gva, cdm_end) = match (&cdm_stream, cdm) {
             (Some(c), _) => {
@@ -280,7 +313,19 @@ impl GpuManager::ver {
         let metrics_va = uma.metrics_slot();
         let words_va = ch.words.gpu_va().get();
         let fw_word_va = ch.fw_word_va();
-        let preempt_gva = ch.preempt.gpu_va().get() & G15_GPU_VA_MASK;
+        let (preempt_gva, cells_gva) = match &save {
+            Some(b) => {
+                let va = b.gpu_va().get() & G15_GPU_VA_MASK;
+                (va, va + save_size as u64)
+            }
+            None => {
+                let va = ch.preempt.gpu_va().get() & G15_GPU_VA_MASK;
+                (va, va + G15_CL_PREEMPT_SLOTS)
+            }
+        };
+        if save.is_some() {
+            G15_CL_SAVE_JOBS.fetch_add(1, Ordering::Relaxed);
+        }
         let stats_va = self.initdata.buf_0x228.gpu_va().get();
         let o = &CL_JS::ver;
         let c = &o.c;
@@ -301,10 +346,10 @@ impl GpuManager::ver {
         let mut entries: [(u32, u64); 22] = [
             (0x1A510, preempt_gva),
             (0x1A420, cdm_gva),
-            (0x1A4D0, preempt_gva + G15_CL_PREEMPT_SLOTS),
-            (0x1A4D8, preempt_gva + G15_CL_PREEMPT_SLOTS + 8),
-            (0x1A4E0, preempt_gva + G15_CL_PREEMPT_SLOTS + 0x10),
-            (0x1A4E8, preempt_gva + G15_CL_PREEMPT_SLOTS + 0x18),
+            (0x1A4D0, cells_gva),
+            (0x1A4D8, cells_gva + 8),
+            (0x1A4E0, cells_gva + 0x10),
+            (0x1A4E8, cells_gva + 0x18),
             (0x1A440, 0x154024201),
             (0x1A458, 0x10C08860),
             // Metal's 0x1C (beginComputePass).
@@ -477,6 +522,7 @@ impl GpuManager::ver {
             kicks: 0,
             ctx,
             uma: G15UmaRef::new(uma),
+            _save: save,
         })
     }
 
@@ -613,9 +659,13 @@ impl GpuManager::ver {
 
     /// Submits `job` on `chan` and tracks it: `done` runs once the job is
     /// complete. The job first waits for `after`, its queue's last render
-    /// pass, when `prev` for its channel's last job's post-process, and
-    /// under `G15_CL_ORDER` for the post-process of the last job of each of
-    /// its VM's other compute channels, on stamp barriers.
+    /// pass, when `prev` for its channel's last job's post-process, under
+    /// `G15_CL_ORDER` for the post-process of the last job of each of its
+    /// VM's other compute channels, and for `also`, its queue's previous
+    /// compute channel's last job (`G15_CL_RQ_STAGE0`), on stamp barriers.
+    /// `also` takes the first barrier the order left free; with all of them
+    /// taken the order already waits for that channel.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn g15_cl_run(
         &self,
         chan: &Arc<Mutex<G15ClChannel>>,
@@ -623,6 +673,7 @@ impl GpuManager::ver {
         vm: mmu::VmBind,
         after: Option<G15After>,
         prev: bool,
+        also: Option<G15After>,
         done: KBox<dyn FnMut(Option<Error>) + Send>,
     ) -> Result {
         // A submission that meets a firmware stop waits for the resume
@@ -639,11 +690,15 @@ impl GpuManager::ver {
         let (gen, pid, transit) = loop {
             self.g15_wait_stamp_room(&[chan])?;
             let held = order.then(|| self.g15.cl_order.lock());
-            let others = if order {
+            let mut others = if order {
                 self.g15_cl_vm_after(chan)
             } else {
                 [None; G15_CL_ORDER_MAX]
             };
+            let waits = others.iter().flatten().count() as u32;
+            if let Some(o) = others.iter_mut().find(|o| o.is_none()) {
+                *o = also;
+            }
             let mut ch = chan.lock();
             match self.g15_cl_submit(&mut ch, &mut job, after, prev, &others) {
                 Err(e) if e == EAGAIN => {
@@ -653,7 +708,6 @@ impl GpuManager::ver {
                 }
                 r => {
                     let transit = r?;
-                    let waits = others.iter().flatten().count() as u32;
                     if waits != 0 {
                         G15_CL_ORDER_WAITS.fetch_add(waits, Ordering::Relaxed);
                     }
