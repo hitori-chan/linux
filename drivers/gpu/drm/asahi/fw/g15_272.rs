@@ -376,7 +376,9 @@ pub(crate) struct PBTableV27_2 {
     /// (T offsets; zero as on 14.8.3, the dead zone's t6034 value not
     /// verified)
     pub(crate) fw_util: [u8; 0x40],
-    /// +0xe8/+0xec `updateDeadlineControllerOverride` (was +0xc8, T)
+    /// +0xe8 CLPC's deadline control effort (`setCLPCDeadlineControlEffort`,
+    /// the kext's override first; 0 floors the clock at state 1), +0xec
+    /// `updateDeadlineControllerOverride`'s (was +0xc8, T)
     pub(crate) deadline_override: [u32; 2],
     /// +0xf0…+0x7c7 the DPEPPT mirror of HwDataA +0x8bec… (was +0xd0, T)
     pub(crate) dpeppt: [u8; 0x6d8],
