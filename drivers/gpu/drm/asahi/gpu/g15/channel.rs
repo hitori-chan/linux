@@ -130,6 +130,23 @@ pub(crate) static G15_CL_STAGE0: AtomicU32 = AtomicU32::new(0);
 /// the switch: the proof that a run's queues took them).
 pub(crate) static G15_CL_STAGE0_TAKEN: AtomicU32 = AtomicU32::new(0);
 
+/// 1: a queue with a ray-unit compute job (`DRM_ASAHI_COMPUTE_RAY_QUERY`)
+/// runs its compute jobs on a stage-0 channel (HIGH's form), which the
+/// firmware's tick never bills (QoS billing marks only a queue at a nonzero
+/// stage, power-block.md) and never kills (`sub_39F30`'s kill scan skips
+/// stage 0): a queue whose channel is at a nonzero stage moves to one at the
+/// first such submission, once. Phase one still stores it with every
+/// engine's busy slots once another compute store pends past a tick
+/// (store reason 0xE, `armfw_g15c_272` `0xfffffc000003a86c`). Debugfs
+/// `asahi/g15_cl_rq_stage0`, read as each submission is built: whether the
+/// ray job's store that never lands (cq-save.md) goes away when QoS billing
+/// leaves it alone. The stage is a channel's (state +0x30, its ring row),
+/// not a job's. Off (0) by default.
+pub(crate) static G15_CL_RQ_STAGE0: AtomicU32 = AtomicU32::new(0);
+/// The queues moved to a stage-0 channel so far (read with the switch: the
+/// proof that a run's ray-query queues took one).
+pub(crate) static G15_CL_RQ_STAGE0_MOVES: AtomicU32 = AtomicU32::new(0);
+
 /// 1: a queue's compute channel at a nonzero stage gets the relaxed context
 /// store timeout (state +0x60 = 1, `AGXCLChannel::init`'s
 /// `AGX_RELAX_CDM_CTXSTORE_TIMEOUT`, 27.2 0xfffffe0008b5d620), so the

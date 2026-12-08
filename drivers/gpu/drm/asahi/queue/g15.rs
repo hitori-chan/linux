@@ -62,6 +62,10 @@ pub(super) struct G15Held {
 pub(super) struct G15Run {
     gpu: Arc<gpu::GpuManager::ver>,
     chan: Option<Arc<Mutex<gpu::G15ClChannel>>>,
+    /// The queue's compute channel before its move to stage 0
+    /// (`gpu::G15_CL_RQ_STAGE0`): a compute job waits for its last job, as
+    /// does a render pass that waits for compute while `chan` holds none.
+    chan_old: Option<Arc<Mutex<gpu::G15ClChannel>>>,
     rd: Option<Arc<Mutex<gpu::G15RdQueue>>>,
     vm: mmu::VmBind,
     fence: UserFence<JobFence::ver>,
@@ -132,12 +136,17 @@ impl G15Run::ver {
                         .and_then(|d3| self.gpu.g15_chan_after(&d3.lock()))
                         .map(|a| a.at_retire(retire))
                 });
+                let also = self
+                    .chan_old
+                    .as_ref()
+                    .and_then(|o| self.gpu.g15_chan_after(&o.lock()));
                 self.gpu.g15_cl_run(
                     self.chan.as_ref().ok_or(EIO)?,
                     job,
                     self.vm.clone(),
                     after,
                     wait_stores,
+                    also,
                     self.done(ts)?,
                 )
             }
@@ -148,11 +157,14 @@ impl G15Run::ver {
                 join,
                 ts,
             } => {
-                let after = self
-                    .chan
-                    .as_ref()
+                // The new channel's first job waits for the old one's last
+                // (`chan_old`): while the new one holds none, the old one's
+                // is the queue's last compute job.
+                let after = [&self.chan, &self.chan_old]
+                    .into_iter()
                     .filter(|_| after)
-                    .and_then(|ch| self.gpu.g15_chan_after(&ch.lock()))
+                    .flatten()
+                    .find_map(|ch| self.gpu.g15_chan_after(&ch.lock()))
                     .map(|a| a.at_retire(cmd.barrier_retire));
                 let rd = self.rd.as_ref().ok_or(EIO)?;
                 self.gpu.g15_rd_pass_run(
@@ -243,6 +255,7 @@ impl QueueJob::ver {
         let mut run = G15Run::ver {
             gpu: gpu.clone(),
             chan: job.g15_chan.clone(),
+            chan_old: job.g15_chan_old.clone(),
             rd: job.g15_rd.clone(),
             vm: job.vm_bind.clone(),
             fence: job.fence.clone(),
@@ -463,6 +476,54 @@ impl Queue::ver {
         Ok((va[0], va[1]))
     }
 
+    /// Moves the queue's compute jobs to a stage-0 channel at its first
+    /// ray-unit job (`gpu::G15_CL_RQ_STAGE0`), when its channel is at a
+    /// nonzero stage. The old channel stays the queue's until its teardown:
+    /// its held-back and running jobs keep it, and the new channel's first
+    /// job waits for its last (`G15Run::chan_old`). With no stage-0 channel
+    /// to be had, the queue keeps its own.
+    fn g15_cl_move_stage0(&mut self, gpu: &Arc<gpu::GpuManager::ver>) {
+        let Some(old) = self.g15_chan.as_ref() else {
+            return;
+        };
+        let (row, from) = {
+            let c = old.lock();
+            (c.prio.row(), c.stamp_index)
+        };
+        if row != 0 {
+            let ch = match gpu.g15_cl_channel_get(gpu::G15Prio::High) {
+                Ok(ch) => ch,
+                Err(e) => {
+                    dev_warn!(
+                        self.dev.as_ref(),
+                        "G15: no stage-0 compute channel for a ray-query queue ({:?})\n",
+                        e
+                    );
+                    return;
+                }
+            };
+            let (row, to) = {
+                let c = ch.lock();
+                (c.prio.row(), c.stamp_index)
+            };
+            // Out of stamp indices, `g15_cl_channel_get` may give a channel
+            // of another stage.
+            if row != 0 {
+                gpu.g15_cl_channel_put(ch);
+                return;
+            }
+            let _ = gpu.g15_cl_vm_add(Arc::as_ptr(&self.inner.ualloc) as usize, &ch);
+            self.g15_chan_old = self.g15_chan.replace(ch);
+            gpu::G15_CL_RQ_STAGE0_MOVES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            dev_info!(
+                self.dev.as_ref(),
+                "G15: a ray-query queue's compute jobs move to stage 0: stamp index {} -> {}\n",
+                from,
+                to
+            );
+        }
+    }
+
     /// Checks a command's ray-unit state (`DRM_ASAHI_COMPUTE_RAY_QUERY`, or
     /// a render stage's) against what is traced and what the queue's VM can
     /// back. macOS's kext checks none of it
@@ -571,6 +632,8 @@ impl Queue::ver {
         // need (0: none).
         let mut rq_blocks = 0usize;
         let mut rd_rq_blocks = 0usize;
+        // The submission's ray-unit compute jobs (`gpu::G15_CL_RQ_STAGE0`).
+        let mut n_rq = 0usize;
         let cores = gpu.get_dyncfg().id.total_active_cores;
         // The fragment attachments for the next render command.
         let mut slc: Option<([gpu::G15SlcRange; gpu::G15_SLC_RANGES], u32)> = None;
@@ -615,6 +678,7 @@ impl Queue::ver {
                         cmdbuf.skip(size - csize - qsize);
                         let (rq, blocks) = self.g15_ray_query(&q, cores)?;
                         rq_blocks = rq_blocks.max(blocks);
+                        n_rq += 1;
                         Some(rq)
                     } else {
                         // A longer command's tail is not the next header.
@@ -731,13 +795,37 @@ impl Queue::ver {
         let op_guard = None;
         let vm_bind = gpu.bind_vm(&self.vm)?;
         let ctx = vm_bind.slot();
+        // `gpu::G15_CL_RQ_STAGE0`: a queue with a ray-unit compute job runs
+        // its compute jobs at stage 0.
+        let rq_stage0 =
+            n_rq > 0 && gpu::G15_CL_RQ_STAGE0.load(core::sync::atomic::Ordering::Relaxed) != 0;
         if n_cl > 0 && self.g15_chan.is_none() {
-            let ch = gpu.g15_cl_channel_get(self.g15_prio)?;
+            let prio = match rq_stage0 && self.g15_prio.row() != 0 {
+                true => gpu::G15Prio::High,
+                false => self.g15_prio,
+            };
+            let ch = gpu.g15_cl_channel_get(prio)?;
+            if prio != self.g15_prio {
+                let (row, to) = {
+                    let c = ch.lock();
+                    (c.prio.row(), c.stamp_index)
+                };
+                if row == 0 {
+                    gpu::G15_CL_RQ_STAGE0_MOVES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    dev_info!(
+                        self.dev.as_ref(),
+                        "G15: a ray-query queue's compute jobs start at stage 0: stamp index {}\n",
+                        to
+                    );
+                }
+            }
             // Its VM's other compute channels, for `gpu::G15_CL_ORDER`; a
             // channel not listed waits for none.
             let _ = gpu.g15_cl_vm_add(Arc::as_ptr(&self.inner.ualloc) as usize, &ch);
             self.g15_chan = Some(ch);
             self.g15_cl_uma = gpu.g15_uma_queue(&self.inner.ualloc, true, rq_blocks);
+        } else if rq_stage0 && self.g15_chan_old.is_none() {
+            self.g15_cl_move_stage0(gpu);
         }
         // A ray query's SCS and driver stacks come from the VM's compute
         // pool: a larger pool when the queue's cannot hold them (its jobs in
@@ -875,6 +963,7 @@ impl Queue::ver {
                 did_run: false,
                 id,
                 g15_chan: self.g15_chan.clone(),
+                g15_chan_old: self.g15_chan_old.clone(),
                 g15_rd: self.g15_rd.clone(),
                 g15_held: Some(self.g15_held.clone()),
                 g15_steps: steps,

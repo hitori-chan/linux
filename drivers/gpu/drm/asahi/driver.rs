@@ -90,6 +90,15 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// set at runtime; read, it gives the switch and the channels so set so
     /// far.
     _cl_relax: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_cl_save`: each compute job takes a CDM save area
+    /// of its own (1) or its channel's (0, `gpu::G15_CL_SAVE`), set at
+    /// runtime; read, it gives the switch and the jobs so built so far.
+    _cl_save: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_cl_rq_stage0`: a queue with a ray-unit compute job
+    /// runs its compute jobs at stage 0 (1) or at its own stage (0,
+    /// `gpu::G15_CL_RQ_STAGE0`), set at runtime; read, it gives the switch
+    /// and the queues so moved so far.
+    _cl_rq_stage0: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
@@ -618,6 +627,69 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let cl_save = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_cl_save",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    let v = gpu::G15_CL_SAVE.load(core::sync::atomic::Ordering::Relaxed);
+                    let set = gpu::G15_CL_SAVE_JOBS.load(core::sync::atomic::Ordering::Relaxed);
+                    writeln!(f, "{v} {set}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    gpu::G15_CL_SAVE.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
+        let cl_rq_stage0 = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_cl_rq_stage0",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    let v = gpu::G15_CL_RQ_STAGE0.load(core::sync::atomic::Ordering::Relaxed);
+                    let set =
+                        gpu::G15_CL_RQ_STAGE0_MOVES.load(core::sync::atomic::Ordering::Relaxed);
+                    writeln!(f, "{v} {set}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    gpu::G15_CL_RQ_STAGE0.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let idle_release = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_idle_release_ms",
@@ -669,6 +741,8 @@ impl platform::Driver for AsahiPlatformDriver {
             _cl_order: cl_order,
             _cl_stage0: cl_stage0,
             _cl_relax: cl_relax,
+            _cl_save: cl_save,
+            _cl_rq_stage0: cl_rq_stage0,
             _idle_release: idle_release,
             _cooling: cooling,
             _debugfs: debugfs,

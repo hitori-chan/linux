@@ -146,6 +146,10 @@ pub(crate) struct Queue {
     /// The G15 compute channel, created at the queue's first compute
     /// command.
     g15_chan: Option<Arc<Mutex<gpu::G15ClChannel>>>,
+    /// The G15 compute channel the queue left for a stage-0 one
+    /// (`gpu::G15_CL_RQ_STAGE0`), kept until the queue's teardown: its jobs
+    /// may still run, and the new channel's first jobs wait for its last.
+    g15_chan_old: Option<Arc<Mutex<gpu::G15ClChannel>>>,
     /// The G15 render state, created at the queue's first render command.
     g15_rd: Option<Arc<Mutex<gpu::G15RdQueue>>>,
     /// The G15 render pool the queue's TA and 3D jobs register
@@ -238,6 +242,7 @@ pub(crate) struct QueueJob {
     /// The queue's G15 compute channel, render state and held-back
     /// submissions.
     g15_chan: Option<Arc<Mutex<gpu::G15ClChannel>>>,
+    g15_chan_old: Option<Arc<Mutex<gpu::G15ClChannel>>>,
     g15_rd: Option<Arc<Mutex<gpu::G15RdQueue>>>,
     g15_held: Option<Arc<Mutex<g15::G15Held::ver>>>,
     /// The G15 commands, in order: built at the ioctl, rung when the job
@@ -591,6 +596,7 @@ impl Queue::ver {
             q_comp: None,
             fence_ctx: FenceContexts::new(1, QUEUE_NAME, QUEUE_CLASS_KEY)?,
             g15_chan: None,
+            g15_chan_old: None,
             // `priority` counts down from REALTIME (`queue_create`).
             g15_prio: gpu::G15Prio::from_uapi(
                 uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME.saturating_sub(priority),
@@ -887,6 +893,7 @@ impl Queue for Queue::ver {
                 did_run: false,
                 id,
                 g15_chan: None,
+                g15_chan_old: None,
                 g15_rd: None,
                 g15_held: None,
                 g15_steps: KVec::new(),
@@ -1150,6 +1157,9 @@ impl Drop for Queue::ver {
         }
         if let Some(gpu) = gpu {
             if let Some(ch) = self.g15_chan.take() {
+                gpu.g15_cl_channel_put(ch);
+            }
+            if let Some(ch) = self.g15_chan_old.take() {
                 gpu.g15_cl_channel_put(ch);
             }
             if let Some(rd) = self.g15_rd.take() {
