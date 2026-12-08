@@ -63,7 +63,6 @@ pub(crate) use self::{
     compute::{
         g15_ray_query, g15_rq_pool_blocks, G15ClJob, G15ClRq, G15RqStage, G15_RQ_MAX_THREAD_STACK,
     },
-    debug::{g15_fwdump, G15_FWDUMP_CRASH},
     perf::G15Hold,
     render::{G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
     rt::G15Rt,
