@@ -130,6 +130,22 @@ pub(crate) static G15_CL_STAGE0: AtomicU32 = AtomicU32::new(0);
 /// the switch: the proof that a run's queues took them).
 pub(crate) static G15_CL_STAGE0_TAKEN: AtomicU32 = AtomicU32::new(0);
 
+/// 1: a queue's compute channel at a nonzero stage gets the relaxed context
+/// store timeout (state +0x60 = 1, `AGXCLChannel::init`'s
+/// `AGX_RELAX_CDM_CTXSTORE_TIMEOUT`, 27.2 0xfffffe0008b5d620), so the
+/// firmware's kill scan kills a slot whose context store has not landed
+/// after max(PB +0x24, +0x9CC) = 3000 ticks in place of 40 (`armfw_g15c_272`
+/// `sub_FFFFFC0000039F30` 0xfffffc000003a7d8). Debugfs `asahi/g15_cl_relax`,
+/// read each time a queue takes a compute channel: whether the stops with
+/// a second compute queue are the kill of a ray-unit job whose store is
+/// slow, or a job that no longer runs (cq-stall4.md). Off by default.
+pub(crate) static G15_CL_RELAX: AtomicU32 = AtomicU32::new(0);
+/// The compute channels given the relaxed timeout so far (read with the
+/// switch: the proof that a run's queues took it).
+pub(crate) static G15_CL_RELAX_SET: AtomicU32 = AtomicU32::new(0);
+/// The channel state's relaxed context store flag (27.2).
+const G15_CHAN_RELAX: usize = 0x60;
+
 pub(crate) struct G15ClChannel {
     /// The 0x24C0-byte state object (`_AGFIChannelState`, set up as
     /// `AGXChannel::resetChannelState` does), which a ring entry points to.
@@ -502,8 +518,10 @@ impl GpuManager::ver {
     /// `forceCompleteAllStamps` does. The owner stays.
     pub(super) fn g15_chan_reset(&self, ch: &mut G15ClChannel) {
         let pid_at = ch.state.raw_ptr().wrapping_add(CHAN::ver.pid).cast::<u32>();
-        // SAFETY: an in-bounds u32 read of the channel's state block.
-        let pid = unsafe { pid_at.read_volatile() };
+        // The relaxed context store flag stays with the queue's channel.
+        let relax_at = ch.state.raw_ptr().wrapping_add(G15_CHAN_RELAX).cast::<u32>();
+        // SAFETY: in-bounds u32 reads of the channel's state block.
+        let (pid, relax) = unsafe { (pid_at.read_volatile(), relax_at.read_volatile()) };
         let bufs = [
             &ch.state,
             &ch.chan_uncached,
@@ -531,6 +549,7 @@ impl GpuManager::ver {
         // its two stamp words.
         unsafe {
             pid_at.write_volatile(pid);
+            relax_at.write_volatile(relax);
             ch.words.raw_ptr().cast::<u32>().write_volatile(stamp);
             ch.fw_word_ptr().write_volatile(stamp);
         }
@@ -604,6 +623,32 @@ impl GpuManager::ver {
     /// that may serve it (`G15Prio::serves`). With none of them, the
     /// submission waits up to `G15_CL_WAIT_MS` for a pair to go idle.
     pub(crate) fn g15_cl_channel_get(&self, prio: G15Prio) -> Result<Arc<Mutex<G15ClChannel>>> {
+        let ch = self.g15_cl_channel_find(prio)?;
+        Self::g15_chan_relax(&ch.lock());
+        Ok(ch)
+    }
+
+    /// Sets a queue's compute channel's relaxed context store flag (state
+    /// +0x60) from `G15_CL_RELAX`, 1 only at a nonzero stage, as
+    /// `AGXCLChannel::init` sets it for a priority other than 0 and 5. A
+    /// pooled channel may come from a run with the other setting, so both
+    /// values are written. The firmware takes it from memory: it cleans and
+    /// invalidates its whole data cache at each queue's release (device
+    /// control 0x13) and at each stop.
+    fn g15_chan_relax(ch: &G15ClChannel) {
+        let on = G15_CL_RELAX.load(Ordering::Relaxed) != 0 && ch.prio.row() != 0;
+        let at = ch.state.raw_ptr().wrapping_add(G15_CHAN_RELAX);
+        // SAFETY: an in-bounds u32 store into the channel's 0x24C0-byte state
+        // block.
+        unsafe { at.cast::<u32>().write_volatile(u32::from(on)) };
+        crate::mem::dc_civac(at.cast_const(), 4);
+        if on {
+            G15_CL_RELAX_SET.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// `g15_cl_channel_get`'s search.
+    fn g15_cl_channel_find(&self, prio: G15Prio) -> Result<Arc<Mutex<G15ClChannel>>> {
         let prio = if prio == G15Prio::Medium && G15_CL_STAGE0.load(Ordering::Relaxed) != 0 {
             G15_CL_STAGE0_TAKEN.fetch_add(1, Ordering::Relaxed);
             G15Prio::High

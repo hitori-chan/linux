@@ -59,8 +59,8 @@ use uma::*;
 
 pub(crate) use self::{
     channel::{
-        G15After, G15ClChannel, G15Dead, G15Prio, G15_CL_ORDER, G15_CL_ORDER_WAITS, G15_CL_STAGE0,
-        G15_CL_STAGE0_TAKEN,
+        G15After, G15ClChannel, G15Dead, G15Prio, G15_CL_ORDER, G15_CL_ORDER_WAITS, G15_CL_RELAX,
+        G15_CL_RELAX_SET, G15_CL_STAGE0, G15_CL_STAGE0_TAKEN,
     },
     completion::{G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS},
     compute::{
