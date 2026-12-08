@@ -117,7 +117,6 @@ impl GpuManager::ver {
                 // GPU's idle power-down, where a doorbell can be missed and
                 // the job runs on the doorbell sent again.
                 kernel::time::delay::fsleep(Delta::from_millis(100));
-                g15_fwdump(0);
             }
             let js = job.job_state.gpu_va().get();
             // A submission in progress (`updateSubmitInProgress` on macOS):
@@ -149,9 +148,6 @@ impl GpuManager::ver {
                         break;
                     }
                 }
-                if job.n == 1 && waited == 100 {
-                    g15_fwdump(2);
-                }
             }
             self.g15_submit_in_progress(false);
             let (host, fwst) = ch.words();
@@ -176,9 +172,8 @@ impl GpuManager::ver {
                 break;
             }
         }
-        // Let late notifications land before the dump.
+        // Let late notifications land before the drain.
         kernel::time::delay::fsleep(Delta::from_millis(100));
-        g15_fwdump(1);
         self.g15_drain_fw_rings();
         // Keep the channel and the jobs alive: the firmware's DAG root and
         // the notifier list reference them.
