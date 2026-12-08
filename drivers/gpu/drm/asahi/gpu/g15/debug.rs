@@ -1,40 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! G15 diagnostics: state dumps for stalls and recoveries, and a firmware
-//! dump through the m1n1 hypervisor for development.
+//! G15 diagnostics: state dumps for stalls and recoveries.
 //!
 //! Spec: channel-table.md, ring-races.md, submit-races.md.
 
 use super::*;
-
-/// The m1n1 hypervisor call (`brk #0x4242`, x0 = the call, x1 = a tag) that
-/// dumps the firmware's data segments and the GPU's job registers on the
-/// host side; read-only. The tag `G15_FWDUMP_CRASH` also saves the
-/// coprocessor's crash log.
-pub(super) const HVC_G15_FWDUMP: u64 = 0x1503;
-/// The dump tag of a firmware crash.
-pub(crate) const G15_FWDUMP_CRASH: u64 = 0xc;
-
-/// Has the m1n1 hypervisor dump the firmware's data segments and the GPU's
-/// job registers (`tag` names the dump). Only with the `G15LabHv` debug
-/// flag, under the hypervisor.
-pub(crate) fn g15_fwdump(tag: u64) {
-    if !debug_enabled(DebugFlags::G15LabHv) {
-        return;
-    }
-    // SAFETY: the hypervisor reads x0 and x1, writes x0 and resumes after
-    // the brk; nothing else in the guest's state changes. The `dsb sy`
-    // completes the guest's writes before the dump.
-    unsafe {
-        core::arch::asm!(
-            "dsb sy",
-            "brk #0x4242",
-            inout("x0") HVC_G15_FWDUMP => _,
-            in("x1") tag,
-            options(nostack),
-        );
-    }
-}
 
 #[versions(AGX)]
 impl GpuManager::ver {
@@ -103,7 +73,6 @@ impl GpuManager::ver {
             rd,
             wr
         );
-        g15_fwdump(3);
     }
 
     /// Logs the last `last` records of the firmware's trace ring.
