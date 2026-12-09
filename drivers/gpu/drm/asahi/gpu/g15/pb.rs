@@ -34,6 +34,51 @@ pub(super) fn pb_cap() -> usize {
     ((ram / 20).div_ceil(0x102_0000) * 129).max(1536)
 }
 
+/// 1: a buffer's host 3D count runs one past the 3D jobs submitted on it, so
+/// the firmware's 3D post-process never finds them all done and skips its
+/// cleanup (`AGFParameterBufferCleanup`, `armfw_g15c_272`
+/// 0xfffffc000000f778, called at 0xfffffc00000233d8 when `**(info+0x60) ==
+/// info+0x00`). The cleanup selects, saves and deselects the buffer on the
+/// GPU once per entry of the TA and 3D slot maps, 128 times, each with two
+/// polls, before the post-process that sends the command buffer's
+/// completion: a 176 us gap at every command buffer's end in a firmware
+/// trace. What it does once is not needed at an idle buffer's end: the
+/// firmware saves every buffer's descriptor (`0x1C870` = 3) and resets the
+/// slot maps before the GPU powers down (`sub_F288`, from the idle loop
+/// `sub_38A58`); the registry keeps the info, which the driver keeps for the
+/// ID's lifetime ([`G15PbState`]); the info's clean and invalidate is done
+/// before the ID's next buffer (`g15_pb_new`); and after a firmware stop the
+/// walk (`sub_3C770`) gates the buffer, whose next TA rebuilds it once its
+/// 3D completions equal its TA's. The kext keeps the count exact and sets
+/// `info+0x08` to -1 once the buffer's last bound TA has completed
+/// (`AGXTACommandDescriptor::complete`), which skips the flushes only where
+/// the firmware reads it before the last 3D's post-process (not verified).
+///
+/// What the cleanup does that an ID's next buffer needs is its
+/// select-save-deselect of the ID on the GPU (`0x1C860`, `0x1C870`): the
+/// GPU keeps the ID's parameter-manager state, the descriptor's free-page
+/// ring and the free pages it took from the page list, until it is saved
+/// (inferred: with the count ahead and the GPU never idle, a new buffer's
+/// first TA wrote Unmapped at a page of the ID's last buffer's blocks, in
+/// another VM, or its 3D hung; 10 stops in four dEQP-VK tenths at eight
+/// jobs, none without). The first TA job on such an ID's next buffer
+/// carries a PMRebuild record with a head of 0 ([`G15Pm::Full`]), so the
+/// firmware runs its full rebuild there (`sub_2FBC4`, from the TA can-kick
+/// `sub_21BE0`): the same select-save-deselect once, then the page list and
+/// the descriptor written again from the info, as after a firmware stop.
+/// With it, the same dEQP-VK runs at eight jobs stopped the GPU no time in
+/// four, and 17 times without it (#841).
+///
+/// Read at each render pass (debugfs `asahi/g15_pb_ahead`): 1 ahead (the
+/// default), 0 the count exact.
+pub(crate) static G15_PB_AHEAD: AtomicU32 = AtomicU32::new(1);
+/// The counts raised past their jobs so far (read with the switch: the proof
+/// that a run's buffers were ahead).
+pub(crate) static G15_PB_AHEAD_SET: AtomicU32 = AtomicU32::new(0);
+/// The full rebuilds asked for so far ([`G15Pm::Full`]): a reused ID's first
+/// TA job after a buffer whose end skipped the cleanup.
+pub(crate) static G15_PB_FULL: AtomicU32 = AtomicU32::new(0);
+
 /// How often a queue's parameter buffer may grow, as the kext's
 /// `checkUsage` reads the statistics at most every 4 ms.
 pub(super) const PB_CHECK_MS: i64 = 4;
@@ -82,6 +127,10 @@ pub(crate) struct G15Pb {
     /// The blocks the buffer grew by, kept as long as it: a buffer never
     /// shrinks on G15 (`checkForShrink` only checks for idle).
     pub(super) more: Arc<Mutex<KVec<fw::types::GpuOnlyArray<u8>>>>,
+    /// The ID's last buffer ended without the firmware's cleanup
+    /// ([`G15_PB_AHEAD`]): the first TA job carries [`G15Pm::Full`] until
+    /// one is submitted.
+    pub(super) full: AtomicBool,
 }
 
 /// The parameter-manager record a TA job carries ahead of its job state.
@@ -89,8 +138,14 @@ pub(crate) struct G15Pb {
 pub(super) enum G15Pm {
     None,
     /// PMRebuild (type 6): the first TA job on a buffer, and the first after
-    /// a host stop.
+    /// a host stop. Its head is the published count, which the firmware's
+    /// append (`sub_3023C`) finds already appended and returns at once.
     Rebuild,
+    /// PMRebuild with a head of 0: the firmware's full rebuild (`sub_2FBC4`)
+    /// instead, which selects, saves and deselects the ID on the GPU before
+    /// it writes the page list and the descriptor from the info: the first
+    /// TA job on a buffer whose ID's last buffer skipped the cleanup.
+    Full,
     /// PMGrow (type 5): the first after the buffer grew.
     Grow,
 }
@@ -143,6 +198,8 @@ pub(crate) struct G15PbState {
     pub(crate) slots: fw::types::GpuArray<u8>,
     /// The blocks the host has published: block control `[0]` and `[1]`.
     pub(crate) published: AtomicU32,
+    /// The host's 3D count holds one more than its jobs ([`G15_PB_AHEAD`]).
+    pub(super) ahead: AtomicBool,
 }
 
 impl Drop for G15Pb {
@@ -223,6 +280,7 @@ impl G15PbState {
             // SAFETY: the whole of a buffer this state owns.
             unsafe { core::ptr::write_bytes(a.raw_ptr(), 0, a.len()) };
         }
+        self.ahead.store(false, Ordering::Relaxed);
     }
 
     /// The lists' state for a recovery's log: the info's page count, start
@@ -280,13 +338,29 @@ impl G15PbState {
     /// published (`incrementPMSubmittedOperations`). The firmware
     /// unregisters the buffer when its 3D completions reach the count, and
     /// its post-recovery walk rebuilds a buffer whose counts differ at the
-    /// next TA job.
+    /// next TA job. Under [`G15_PB_AHEAD`] the count stays one past the
+    /// jobs, taken back at the first job after the switch goes off.
     pub(super) fn count_3d(&self) {
+        let on = G15_PB_AHEAD.load(Ordering::Relaxed) != 0;
+        let n = match (on, self.ahead.swap(on, Ordering::Relaxed)) {
+            (true, false) => {
+                G15_PB_AHEAD_SET.fetch_add(1, Ordering::Relaxed);
+                2
+            }
+            (false, true) => 0,
+            _ => 1,
+        };
         let c = self.counter.raw_ptr().cast::<u32>();
         // SAFETY: the buffer's own u32 counter, which only the host writes,
         // from the submitting queue.
-        unsafe { c.write_volatile(c.read_volatile().wrapping_add(1)) };
+        unsafe { c.write_volatile(c.read_volatile().wrapping_add(n)) };
         crate::mem::dc_civac(c as *const u8, 4);
+    }
+
+    /// The host's 3D count less the extra one of [`G15_PB_AHEAD`]: the jobs
+    /// submitted.
+    pub(super) fn submitted_3d(&self, count: u32) -> u32 {
+        count.wrapping_sub(u32::from(self.ahead.load(Ordering::Relaxed)))
     }
 
     /// Starts the buffer again after a host stop, as the kext's
@@ -333,6 +407,7 @@ impl G15PbState {
             core::ptr::write_bytes(self.block_ctl.raw_ptr().add(0x40), 0, 0x40);
             bc.u32(0x60, 1);
             self.counter.raw_ptr().cast::<u32>().write_volatile(0);
+            self.ahead.store(false, Ordering::Relaxed);
             let w = pb_desc_words(va(&self.page_list), pages);
             let d = W(desc);
             d.u32(0, w[0]);
@@ -425,14 +500,29 @@ impl GpuManager::ver {
         // The info's fields from +0x24 sit 8 bytes on, past the page list's
         // GPU address (`G15PbState::shift`).
         let pb_shift = 8;
-        let old = {
-            let states = self.g15.pb_states.lock();
-            let slot = states.get(id as usize).ok_or(EINVAL)?;
-            if let Some(st) = slot {
-                st.clear();
+        let old = self
+            .g15
+            .pb_states
+            .lock()
+            .get(id as usize)
+            .ok_or(EINVAL)?
+            .clone();
+        // The last buffer with this ID ended without the firmware's cleanup
+        // ([`G15_PB_AHEAD`]).
+        let skipped = old
+            .as_ref()
+            .is_some_and(|st| st.ahead.load(Ordering::Relaxed));
+        if let Some(st) = &old {
+            // The cleanup's clean and invalidate of the info (`sub_22D94`),
+            // which the writes below rely on: the firmware's cache may still
+            // hold dirty lines of it, which the next TA kick's clean
+            // (`sub_21790`) would write back over them. With the firmware
+            // stopped (EBUSY) the pass waits for its resources.
+            if skipped {
+                self.g15_fw_flush()?;
             }
-            slot.clone()
-        };
+            st.clear();
+        }
         // Mapped for the GPU and the firmware, as on macOS: the GPU reads the
         // page metrics and lists. The ID is the caller's alone, so no other
         // state for it can appear meanwhile.
@@ -463,6 +553,7 @@ impl GpuManager::ver {
                             slots: g
                                 .array_empty_tagged::<u8>(PB_SLOTS * PB_SLOT_STRIDE, b"PBSL")?,
                             published: AtomicU32::new(0),
+                            ahead: AtomicBool::new(false),
                         },
                         GFP_KERNEL,
                     )?
@@ -477,6 +568,9 @@ impl GpuManager::ver {
             st,
             blocks,
             more,
+            // And the cleanup's save of the ID on the GPU, which the
+            // firmware's full rebuild does at the first TA job.
+            full: AtomicBool::new(skipped),
         };
         let n = PB_BLOCKS as u32;
         pb.published.store(n, Ordering::Relaxed);
