@@ -390,7 +390,7 @@ impl G15RdPass {
 
     /// The pass's parameter-buffer counters, for diagnostics: the buffer's
     /// ID, then the firmware's 3D completions, TA completions, TA jobs in
-    /// flight and post-recovery gate, and the host's 3D count.
+    /// flight and post-recovery gate, and the 3D jobs the host submitted.
     pub(super) fn pb_counts(&self) -> (u32, [u32; 5]) {
         let pb = &self.pb;
         crate::mem::dc_civac(pb.info.raw_ptr().cast_const(), 0x20);
@@ -403,7 +403,7 @@ impl G15RdPass {
                 i.add(4).read_volatile(),
                 i.add(5).read_volatile(),
                 i.add(6).read_volatile(),
-                (pb.counter.raw_ptr() as *const u32).read_volatile(),
+                pb.submitted_3d((pb.counter.raw_ptr() as *const u32).read_volatile()),
             ]
         };
         (pb.id, c)
@@ -863,7 +863,9 @@ impl GpuManager::ver {
                 self.g15_pb_id_take()
             }
         };
-        // g15_pb_new leaves the ID taken on an error.
+        // g15_pb_new leaves the ID taken on an error; its EBUSY is a stopped
+        // firmware's.
+        let ids_out = id.is_err();
         let pb = id.and_then(|id| {
             self.g15_pb_new(&q.valloc, id, Some(self.g15.pb_ids.clone()))
                 .inspect_err(|_| *self.g15.pb_ids.lock() &= !(1u64 << id))
@@ -871,7 +873,7 @@ impl GpuManager::ver {
         let pb = match pb.and_then(|pb| Ok(Arc::new(pb, GFP_KERNEL)?)) {
             Ok(pb) => pb,
             Err(e) => {
-                if e == EBUSY {
+                if e == EBUSY && ids_out {
                     self.g15_rd_busy("63 parameter buffer IDs");
                 }
                 self.g15_rd_chans_keep((ta, d3));
