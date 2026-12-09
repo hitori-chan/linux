@@ -12,7 +12,7 @@ use kernel::{
     bindings,
     device,
     prelude::*,
-    soc::apple::aop::FakehidListener,
+    soc::apple::aop::{EPICService, FakehidListener, AOP},
     sync::{
         aref::ARef,
         Arc, //
@@ -59,6 +59,32 @@ impl<T: MessageProcessor> FakehidListener for AopSensorData<T> {
         let v = self.msg_proc.process(data).ok_or(EIO)?;
         self.value.store(v, Ordering::Relaxed);
         Ok(())
+    }
+}
+
+/// A sensor's report listener on the AOP, removed when this is dropped: the AOP calls the
+/// listener's code, which goes with the sensor's module.
+pub struct ListenerGuard {
+    aop: Arc<dyn AOP>,
+    svc: EPICService,
+}
+
+impl ListenerGuard {
+    /// Adds `listener` for `svc`'s reports.
+    pub fn new(
+        aop: Arc<dyn AOP>,
+        svc: EPICService,
+        listener: Arc<dyn FakehidListener>,
+    ) -> Result<Self> {
+        aop.add_fakehid_listener(svc, listener)?;
+        Ok(ListenerGuard { aop, svc })
+    }
+}
+
+impl Drop for ListenerGuard {
+    fn drop(&mut self) {
+        // Under the AOP's listener lock, so no report is being handed to it after this
+        self.aop.remove_fakehid_listener(&self.svc);
     }
 }
 
