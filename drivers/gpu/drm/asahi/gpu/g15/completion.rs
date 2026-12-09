@@ -273,8 +273,16 @@ impl GpuManager::ver {
 
     /// Starts the poller if it is idle; `soon` also brings a queued pass
     /// forward to the next jiffy, for work that should not wait for the
-    /// slow tick (`asahi.g15_poll_ms`).
+    /// slow tick (`asahi.g15_poll_ms`). A poller parked for the idle
+    /// release's spell (up to `G15_IDLE_RELEASE_MS` away) is always brought
+    /// forward: otherwise the work that came waited out the spell unpolled,
+    /// and with no compute job's kick to bring it forward (render passes
+    /// alone, each completion by its interrupt) the held-back buffers went
+    /// uncollected (27 passes in 7 s of `BENCH_CLOCK=wall fill hold` R = 32:
+    /// the rt heap grew from 7 to 422 MB, 4311 freed buffers held, each
+    /// submission 640 us against 118 with the passes).
     pub(super) fn g15_kick(&self, soon: bool) {
+        let soon = soon || self.g15.poll_parked.swap(false, Ordering::Relaxed);
         if let Some(kick) = self.g15.kick.lock().as_ref() {
             kick(soon);
         }
@@ -726,6 +734,7 @@ impl GpuManager::ver {
             // Work again: an idle release's spell starts over.
             self.g15.poll.lock().idle_since = None;
         }
+        self.g15.poll_parked.store(false, Ordering::Relaxed);
         if urgent {
             // A gone queue's pool alone (`reaping`, G15_DEAD_MS after its
             // queue went) is no work for the firmware: the post-process of
@@ -744,7 +753,9 @@ impl GpuManager::ver {
             };
             Some(kernel::time::msecs_to_jiffies(ms))
         } else {
-            self.g15_idle_release()
+            let next = self.g15_idle_release();
+            self.g15.poll_parked.store(next.is_some(), Ordering::Relaxed);
+            next
         }
     }
 
