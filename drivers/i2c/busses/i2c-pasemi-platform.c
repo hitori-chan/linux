@@ -11,6 +11,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/types.h>
 
 #include "i2c-pasemi-core.h"
@@ -19,6 +20,15 @@ struct pasemi_platform_i2c_data {
 	struct pasemi_smbus smbus;
 	struct clk *clk_ref;
 };
+
+/*
+ * macOS powers an idle controller off: AppleS5L8940XI2CController::setIICControllerActive(false) arms a timer of the
+ * ADT's idle-off-delay-us (absent on t6034, so 1,000,000 us) whose callback turns the device's PMGR clock off, and the
+ * next transfer turns it on and sets the registers up again (rda AppleS5L8940XI2C_272 0xfffffe0009d05348,
+ * _powerOffTimerCallback 0xfffffe0009d04e00, start 0xfffffe0009d07098). Here runtime PM with that delay.
+ */
+
+#define PASEMI_IDLE_OFF_MS	1000
 
 static int
 pasemi_platform_i2c_calc_clk_div(struct pasemi_platform_i2c_data *data,
@@ -74,6 +84,17 @@ static int pasemi_platform_i2c_probe(struct platform_device *pdev)
 	if (error)
 		return error;
 
+	platform_set_drvdata(pdev, data);
+
+	/* powered and set up for the probe's transfers, gated once idle */
+	pm_runtime_set_autosuspend_delay(dev, PASEMI_IDLE_OFF_MS);
+	pm_runtime_use_autosuspend(dev);
+	pm_runtime_set_active(dev);
+	error = devm_pm_runtime_enable(dev);
+	if (error)
+		return error;
+	smbus->use_rpm = true;
+
 	smbus->adapter.dev.of_node = pdev->dev.of_node;
 	error = pasemi_i2c_common_probe(smbus);
 	if (error)
@@ -84,12 +105,29 @@ static int pasemi_platform_i2c_probe(struct platform_device *pdev)
 
 	if (!error)
 		smbus->use_irq = 1;
-	platform_set_drvdata(pdev, data);
 
 	return 0;
 }
 
 static void pasemi_platform_i2c_remove(struct platform_device *pdev) { }
+
+static int pasemi_platform_i2c_runtime_resume(struct device *dev)
+{
+	struct pasemi_platform_i2c_data *data = dev_get_drvdata(dev);
+
+	pasemi_i2c_reinit(&data->smbus);
+	return 0;
+}
+
+/*
+ * Across a system sleep the domain goes off with the controller active or not: forced into runtime suspend on the
+ * way down, a controller in use before is resumed (set up again) on the way up, and one idle before is set up at
+ * its next transfer, as after an idle spell.
+ */
+static const struct dev_pm_ops pasemi_platform_i2c_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	RUNTIME_PM_OPS(NULL, pasemi_platform_i2c_runtime_resume, NULL)
+};
 
 static const struct of_device_id pasemi_platform_i2c_of_match[] = {
 	{ .compatible = "apple,t8103-i2c" },
@@ -102,6 +140,7 @@ static struct platform_driver pasemi_platform_i2c_driver = {
 	.driver	= {
 		.name			= "i2c-apple",
 		.of_match_table		= pasemi_platform_i2c_of_match,
+		.pm			= pm_ptr(&pasemi_platform_i2c_pm_ops),
 	},
 	.probe	= pasemi_platform_i2c_probe,
 	.remove = pasemi_platform_i2c_remove,
