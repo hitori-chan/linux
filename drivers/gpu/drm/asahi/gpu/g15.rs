@@ -254,6 +254,10 @@ pub(crate) struct G15State {
     /// Set by a DRM scheduler timeout: the next progress check stops the
     /// firmware.
     stop_asked: AtomicBool,
+    /// Set while the poller waits out the idle release's spell, its last
+    /// pass having found nothing pending: the next kick brings its pass
+    /// forward (`g15_kick`).
+    poll_parked: AtomicBool,
     /// Set while the idle release has dropped the keep-awake reference
     /// `g15_start` takes: `g15_send` takes it again before its message.
     /// Changed only under the RTKit lock.
@@ -384,6 +388,7 @@ impl G15State {
                 "g15_poll"
             ),
             stop_asked: AtomicBool::new(false),
+            poll_parked: AtomicBool::new(false),
             awake_released: AtomicBool::new(false),
             perf <- G15Perf::new(),
             perfctr,
