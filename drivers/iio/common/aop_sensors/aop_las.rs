@@ -7,7 +7,9 @@
 use kernel::{
     bindings, c_str,
     device::Core,
-    iio::common::aop_sensors::{AopSensorData, IIORegistration, MessageProcessor},
+    iio::common::aop_sensors::{
+        AopSensorData, IIORegistration, ListenerGuard, MessageProcessor, //
+    },
     module, module_platform_driver, of, platform,
     prelude::*,
     soc::apple::aop::{EPICService, AOP},
@@ -23,8 +25,10 @@ impl MessageProcessor for MsgProc {
     }
 }
 
-#[repr(transparent)]
-struct IIOAopLasDriver(IIORegistration<MsgProc>);
+struct IIOAopLasDriver {
+    _reg: IIORegistration<MsgProc>,
+    _listener: ListenerGuard,
+}
 
 kernel::of_device_table!(
     OF_TABLE,
@@ -52,15 +56,18 @@ impl platform::Driver for IIOAopLasDriver {
 
         let ty = bindings::BINDINGS_IIO_ANGL;
         let data = AopSensorData::new(dev.into(), ty, MsgProc)?;
-        adata.add_fakehid_listener(service, data.clone())?;
+        let listener = ListenerGuard::new(adata, service, data.clone())?;
         let info_mask = 1 << bindings::BINDINGS_IIO_CHAN_INFO_RAW;
-        Ok(IIOAopLasDriver(IIORegistration::<MsgProc>::new(
-            data,
-            c"aop-sensors-las",
-            ty,
-            info_mask,
-            module::this_module::<crate::LocalModule>(),
-        )?))
+        Ok(IIOAopLasDriver {
+            _reg: IIORegistration::<MsgProc>::new(
+                data,
+                c"aop-sensors-las",
+                ty,
+                info_mask,
+                module::this_module::<crate::LocalModule>(),
+            )?,
+            _listener: listener,
+        })
     }
 }
 

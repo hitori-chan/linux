@@ -8,7 +8,9 @@ use kernel::{
     bindings, c_str,
     device::Core,
     firmware::Firmware,
-    iio::common::aop_sensors::{AopSensorData, IIORegistration, MessageProcessor},
+    iio::common::aop_sensors::{
+        AopSensorData, IIORegistration, ListenerGuard, MessageProcessor, //
+    },
     module, module_platform_driver, of, platform,
     prelude::*,
     soc::apple::aop::{EPICService, AOP},
@@ -130,6 +132,7 @@ impl MessageProcessor for MsgProc {
 
 struct IIOAopAlsDriver {
     _reg: IIORegistration<MsgProc>,
+    _listener: ListenerGuard,
     aop: Arc<dyn AOP>,
     svc: EPICService,
 }
@@ -184,7 +187,7 @@ impl platform::Driver for IIOAopAlsDriver {
         let ty = bindings::BINDINGS_IIO_LIGHT;
         let offset = get_lux_offset(adata.as_ref(), pdev, &service)?;
         let data = AopSensorData::new(dev.into(), ty, MsgProc(offset))?;
-        adata.add_fakehid_listener(service, data.clone())?;
+        let listener = ListenerGuard::new(adata.clone(), service, data.clone())?;
         enable_als(adata.as_ref(), pdev, &service)?;
         let info_mask = 1 << bindings::BINDINGS_IIO_CHAN_INFO_PROCESSED;
         Ok(IIOAopAlsDriver {
@@ -195,6 +198,7 @@ impl platform::Driver for IIOAopAlsDriver {
                 info_mask,
                 module::this_module::<crate::LocalModule>(),
             )?,
+            _listener: listener,
             aop: adata,
             svc: service,
         })
