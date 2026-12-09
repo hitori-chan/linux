@@ -13,6 +13,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/stddef.h>
@@ -238,8 +239,23 @@ static int pasemi_i2c_xfer_msg(struct i2c_adapter *adapter,
 	return err;
 }
 
-static int pasemi_i2c_xfer(struct i2c_adapter *adapter,
-			   struct i2c_msg *msgs, int num)
+/*
+ * With runtime PM (the platform driver's), the controller is powered around each transfer and gated an idle spell
+ * after it, its registers set up again at each power-up (pasemi_i2c_reinit).
+ */
+static int pasemi_pm_get(struct pasemi_smbus *smbus)
+{
+	return smbus->use_rpm ? pm_runtime_resume_and_get(smbus->dev) : 0;
+}
+
+static void pasemi_pm_put(struct pasemi_smbus *smbus)
+{
+	if (smbus->use_rpm)
+		pm_runtime_put_autosuspend(smbus->dev);
+}
+
+static int __pasemi_i2c_xfer(struct i2c_adapter *adapter,
+			     struct i2c_msg *msgs, int num)
 {
 	struct pasemi_smbus *smbus = adapter->algo_data;
 	int ret, i;
@@ -254,7 +270,21 @@ static int pasemi_i2c_xfer(struct i2c_adapter *adapter,
 	return ret ? ret : num;
 }
 
-static int pasemi_smb_xfer(struct i2c_adapter *adapter,
+static int pasemi_i2c_xfer(struct i2c_adapter *adapter,
+			   struct i2c_msg *msgs, int num)
+{
+	struct pasemi_smbus *smbus = adapter->algo_data;
+	int ret;
+
+	ret = pasemi_pm_get(smbus);
+	if (ret)
+		return ret;
+	ret = __pasemi_i2c_xfer(adapter, msgs, num);
+	pasemi_pm_put(smbus);
+	return ret;
+}
+
+static int __pasemi_smb_xfer(struct i2c_adapter *adapter,
 		u16 addr, unsigned short flags, char read_write, u8 command,
 		int size, union i2c_smbus_data *data)
 {
@@ -406,6 +436,21 @@ static int pasemi_smb_xfer(struct i2c_adapter *adapter,
 	return err;
 }
 
+static int pasemi_smb_xfer(struct i2c_adapter *adapter,
+		u16 addr, unsigned short flags, char read_write, u8 command,
+		int size, union i2c_smbus_data *data)
+{
+	struct pasemi_smbus *smbus = adapter->algo_data;
+	int ret;
+
+	ret = pasemi_pm_get(smbus);
+	if (ret)
+		return ret;
+	ret = __pasemi_smb_xfer(adapter, addr, flags, read_write, command, size, data);
+	pasemi_pm_put(smbus);
+	return ret;
+}
+
 static u32 pasemi_smb_func(struct i2c_adapter *adapter)
 {
 	return I2C_FUNC_SMBUS_QUICK | I2C_FUNC_SMBUS_BYTE |
@@ -438,9 +483,7 @@ int pasemi_i2c_common_probe(struct pasemi_smbus *smbus)
 	if (smbus->hw_rev != PASEMI_HW_REV_PCI)
 		smbus->hw_rev = reg_read(smbus, REG_REV);
 
-	reg_write(smbus, REG_IMASK, 0);
-
-	pasemi_reset(smbus);
+	pasemi_i2c_reinit(smbus);
 
 	error = devm_i2c_add_adapter(smbus->dev, &smbus->adapter);
 	if (error)
@@ -449,6 +492,14 @@ int pasemi_i2c_common_probe(struct pasemi_smbus *smbus)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(pasemi_i2c_common_probe);
+
+/* the controller's setup after a power-up: interrupts masked, the FIFOs reset, the clock divider */
+void pasemi_i2c_reinit(struct pasemi_smbus *smbus)
+{
+	reg_write(smbus, REG_IMASK, 0);
+	pasemi_reset(smbus);
+}
+EXPORT_SYMBOL_GPL(pasemi_i2c_reinit);
 
 irqreturn_t pasemi_irq_handler(int irq, void *dev_id)
 {
