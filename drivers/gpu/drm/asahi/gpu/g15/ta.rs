@@ -11,10 +11,11 @@ use super::*;
 impl GpuManager::ver {
     /// Builds a render pass's TA job on the TA channel `ch`, as the next job
     /// on it. `pm` is the parameter-manager record it carries: PMRebuild
-    /// for the first TA job of a parameter buffer, PMGrow for the first after
-    /// the buffer grew. `uma` is the queue's UMA pool, `pw` the counters'
-    /// words (`g15_perf_pass`): the range words, PPP_CTRL's batch bit and
-    /// the kick IDs.
+    /// for the first TA job of a parameter buffer (with a head of 0 for the
+    /// firmware's full rebuild), PMGrow for the first after the buffer grew.
+    /// `uma` is the queue's UMA pool, `pw` the counters' words
+    /// (`g15_perf_pass`): the range words, PPP_CTRL's batch bit and the kick
+    /// IDs.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn g15_ta_job_new(
         &self,
@@ -360,10 +361,18 @@ impl GpuManager::ver {
                 r.u32(0x00, 6);
                 r.u32(0x04, ctx);
                 r.u32(0x08, pb.id);
-                // The PM's start and head: a head of 0 would send the
-                // firmware into its full rebuild.
+                // The PM's start and head: a head of 0 sends the firmware
+                // into its full rebuild (`G15Pm::Full`), which rebuilds the
+                // page list from block `start` to the published count.
                 r.u32(0x0C, 0);
-                r.u32(0x10, pb.published.load(Ordering::Relaxed));
+                r.u32(
+                    0x10,
+                    if pm == G15Pm::Full {
+                        0
+                    } else {
+                        pb.published.load(Ordering::Relaxed)
+                    },
+                );
                 r.u64(0x14, info);
                 r.u32(0x1C, stamp);
             }
