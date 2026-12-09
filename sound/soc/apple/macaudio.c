@@ -286,7 +286,8 @@ static void macaudio_vlimit_unlock(struct macaudio_snd_data *ma, bool unlock)
  * The volume limit's locks are taken in one order: the card's controls_rwsem
  * for write (the core holds it around a control's put, macaudio_slk_put),
  * then volume_lock_mutex. The workers take both; macaudio_vlimit_unlock walks
- * and writes the kcontrols under the first.
+ * and writes the kcontrols under the first. Neither is taken under
+ * be_link_mutex (macaudio_vlimit_update_work).
  */
 static void macaudio_vlimit_update(struct macaudio_snd_data *ma)
 {
@@ -387,9 +388,19 @@ static void macaudio_vlimit_update_work(struct work_struct *wrk)
 	struct macaudio_snd_data *ma = container_of(wrk,
 						    struct macaudio_snd_data, lock_update_work);
 
-	guard(mutex)(&ma->be_link_mutex);
+	bool active;
 
-	if (ma->bes_active)
+	/*
+	 * Only the links' state is read under be_link_mutex. The trigger takes
+	 * it under the card's pcm_mutex, which a control's put (DAPM's runtime
+	 * update) takes under controls_rwsem, so the timeout's controls_rwsem
+	 * may not be taken inside it. A trigger after the read queues this work
+	 * again.
+	 */
+	scoped_guard(mutex, &ma->be_link_mutex)
+		active = ma->bes_active;
+
+	if (active)
 		macaudio_vlimit_enable_timeout(ma);
 	else
 		macaudio_vlimit_disable_timeout(ma);
