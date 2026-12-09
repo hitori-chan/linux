@@ -1093,6 +1093,10 @@ static void dchid_handle_event(struct dockchannel_hid *dchid, void *data, size_t
 		schedule_delayed_work(&dchid->handshake_work, msecs_to_jiffies(100));
 	}
 
+	/* An event with no payload has no type to read (KASAN, #838: at the MTP's start) */
+	if (!length)
+		return;
+
 	switch (*p) {
 	case EVENT_INIT:
 		dchid_handle_init(dchid, data, length);
