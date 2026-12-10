@@ -77,9 +77,10 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// (`gpu::G15_POLL_SLOW_MS`), read and set at runtime.
     _poll_slow: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_cl_order`: each compute job also waits for its
-    /// VM's other compute channels' last jobs (1, the default) or not (0,
-    /// `gpu::G15_CL_ORDER`), set at runtime; read, it gives the switch and
-    /// the barriers it added so far.
+    /// VM's other compute channels' last jobs (1), a ray query alone does
+    /// and the others wait for their last ray queries (2, the default), or
+    /// none (0) (`gpu::G15_CL_ORDER`), set at runtime; read, it gives the
+    /// switch and the barriers it added so far.
     _cl_order: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_pb_ahead`: each parameter buffer's host 3D count
     /// runs one past its jobs, so the firmware skips its cleanup at a command
@@ -542,7 +543,7 @@ impl platform::Driver for AsahiPlatformDriver {
                         .trim()
                         .parse::<u32>()
                         .map_err(|_| EINVAL)?;
-                    if v > 1 {
+                    if v > 2 {
                         return Err(EINVAL);
                     }
                     gpu::G15_CL_ORDER.store(v, core::sync::atomic::Ordering::Relaxed);
