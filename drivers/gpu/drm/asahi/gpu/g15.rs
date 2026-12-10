@@ -976,6 +976,21 @@ impl GpuManager::ver {
         }
     }
 
+    /// Sets CLPC's deadline control effort, PB +0xE8, when `ce` is given, as
+    /// `setCLPCDeadlineControlEffort` stores it (0xfffffe0008b906a4); the
+    /// firmware's arbitration raises the clock's demand to CE / 65536 of the
+    /// top clock (perf-policy.md, the DVFS controller). Returns the word.
+    pub(crate) fn g15_clpc_ce(&self, ce: Option<u32>) -> u32 {
+        self.initdata.pb_table.with(|raw, _| {
+            let w = &raw.deadline_ce;
+            if let Some(v) = ce {
+                w.store(v, Ordering::Release);
+                crate::mem::dc_civac(core::ptr::from_ref(w).cast(), 4);
+            }
+            w.load(Ordering::Relaxed)
+        })
+    }
+
     /// Counts a submission in or out of the PB table's submit-in-progress
     /// word (`updateSubmitInProgress`), which the firmware's idle loop reads
     /// uncached: the line goes back to memory at once. Under 27.2 a start

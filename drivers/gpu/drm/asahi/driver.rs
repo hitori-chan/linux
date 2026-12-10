@@ -94,6 +94,10 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// takes its first pass's channels; read, it gives the switch and the
     /// queues it moved so far.
     _rd_stage0: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_clpc_ce`: CLPC's deadline control effort, PB
+    /// +0xE8, 0 to 65536 (0, the default, floors the clock at state 1;
+    /// 65536 at the top), as macOS's CLPC sets it; read, the word.
+    _clpc_ce: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
     /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
@@ -624,6 +628,33 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let clpc_ce = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_clpc_ce",
+                Ok::<_, Error>(gpu.clone()),
+                &|g: &Arc<dyn gpu::GpuManager>, f| writeln!(f, "{}", g.g15_clpc_ce(None)),
+                &|g: &Arc<dyn gpu::GpuManager>, r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 65536 {
+                        return Err(EINVAL);
+                    }
+                    g.g15_clpc_ce(Some(v));
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let idle_release = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_idle_release_ms",
@@ -675,6 +706,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _cl_order: cl_order,
             _pb_ahead: pb_ahead,
             _rd_stage0: rd_stage0,
+            _clpc_ce: clpc_ce,
             _idle_release: idle_release,
             _cooling: cooling,
             _debugfs: debugfs,

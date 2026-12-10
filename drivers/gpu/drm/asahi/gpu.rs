@@ -420,6 +420,9 @@ pub(crate) trait GpuManager: Send + Sync {
     /// `asahi/g15_idle_release_ms`); 0 takes a dropped keep-awake
     /// reference again at once.
     fn g15_idle_release_set(&self, ms: u32) -> Result;
+    /// Sets CLPC's deadline control effort (PB +0xE8) when given; returns it
+    /// (debugfs `asahi/g15_clpc_ce`).
+    fn g15_clpc_ce(&self, ce: Option<u32>) -> u32;
     /// Sets the firmware's target for the GPU's power, in mW.
     fn ppm_target(&self, mw: u32);
     /// The GPU's energy since its firmware started, by the firmware's measure, in nJ.
@@ -2078,6 +2081,10 @@ impl GpuManager for GpuManager::ver {
 
     fn g15_idle_release_set(&self, ms: u32) -> Result {
         self.g15_idle_release_set(ms)
+    }
+
+    fn g15_clpc_ce(&self, ce: Option<u32>) -> u32 {
+        self.g15_clpc_ce(ce)
     }
 
     fn ppm_target(&self, mw: u32) {
