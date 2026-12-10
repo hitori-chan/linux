@@ -341,13 +341,13 @@
 		apple,cs-opp = <&cs_opp>;
 		apple,afr-opp = <&afr_opp>;
 		apple,csafr-min-sram-microvolt = <815000>;
-		/* placeholders, like core/sram-leak-coef: one per die */
+		/* placeholders, like core/sram-leak-coef (m1n1's): one per die */
 		apple,cs-leak-coef = <0>;
 		apple,afr-leak-coef = <0>;
 
 		/* Power/perf PID properties: live ADT (L2) gpu-* values; f32 cells
 		 * are the bit patterns. apple,core/sram-leak-coef are placeholders
-		 * (m1n1 computes them for M1/M2; M3 source undecoded); the driver
+		 * (m1n1 fills t6034's from the fuses 27.2 reads); the driver
 		 * checks their length is max_num_clusters (4, one per cluster).
 		 */
 		apple,perf-base-pstate = <1>;
