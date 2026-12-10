@@ -44,6 +44,7 @@ mod recovery;
 mod render;
 mod rt;
 mod selftest;
+mod sleep;
 mod ta;
 mod uma;
 
@@ -67,6 +68,7 @@ pub(crate) use self::{
     perf::G15Hold,
     render::{G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
     rt::G15Rt,
+    sleep::G15_SLEEP_MODE,
     uma::{G15Uma, G15UmaMem, G15_UMA_DEVICE_BLOCKS, G15_UMA_POOLS, G15_UMA_V27_2},
 };
 
@@ -133,6 +135,23 @@ pub(crate) struct G15State {
     resumes: Mutex<u64>,
     #[pin]
     resume_cv: CondVar,
+    /// A system sleep closed submission (`g15_run_gate`): set from
+    /// `g15_sleep_enter` until the wake or a refused sleep.
+    asleep: AtomicBool,
+    /// Runs past `g15_run_gate` and not yet back.
+    running: AtomicU32,
+    /// The firmware is asleep and its CPU stopped, for the wake to restart.
+    fw_asleep: AtomicBool,
+    /// A sleep found the firmware idle: no device-control command goes into
+    /// the ring until the wake or a refused sleep (`g15_ctl_send`, the
+    /// release pass of `g15_reclaim_dead`). Set under `releasing` and
+    /// `ctl_next`, so a pass or a send in progress ends before it.
+    ctl_quiet: AtomicBool,
+    /// Taken around `sleep_cv`'s waits and its signal.
+    #[pin]
+    sleep_lock: Mutex<()>,
+    #[pin]
+    sleep_cv: CondVar,
     /// Channel stamp indices in use (bit i: index i).
     stamp_ids: Arc<Mutex<u128>>,
     /// The firmware stamp words, mapped firmware-cached as macOS's firmware
@@ -275,9 +294,9 @@ pub(crate) struct G15State {
     /// The hardware counters' session memory, allocated at probe when
     /// `perfctr` is set (`g15_perfctr_init`).
     perfctr_mem: kernel::sync::SetOnce<KBox<G15PerfCtr>>,
-    /// The Fender scratch SRAM's CPU mapping and the rows whose TA, 3D and CL
-    /// rings live in it (`asahi.g15_scratch_rows`), set at probe before the
-    /// firmware boots.
+    /// The Fender scratch SRAM's CPU mapping, its DRAM copy and the rows
+    /// whose TA, 3D and CL rings live in it (`asahi.g15_scratch_rows`), set
+    /// at probe before the firmware boots.
     pub(super) scratch: G15Scratch,
 }
 
@@ -291,36 +310,150 @@ pub(crate) struct G15State {
 /// with no cache maintenance: about 15 uncached loads an entry, from the
 /// GPU's own SRAM on macOS, from DRAM in the fork's ring area. The rows in
 /// `rows` take the kext's offsets in it, the same as the ring area's.
+///
+/// Both sides save it around a system sleep, which takes the GPU's domain
+/// off (`asahi.g15_sleep_mode` 1): region 1 (the first 0x14000 bytes: the
+/// doorbell words and storages) is the host's, region 2 (the read and CFI
+/// words) the firmware's (`save`, `back`).
 pub(crate) struct G15Scratch {
-    /// The CPU mapping (`ioremap_np`), or null.
+    /// Where the host's ring paths find the region: the SRAM's mapping, or
+    /// `copy` from a system sleep's save to its wake (`save`, `back`); null
+    /// with no ring in the scratch.
     host: core::sync::atomic::AtomicPtr<u8>,
     /// Bit r: row r's TA, 3D and CL rings live here.
     rows: AtomicU32,
+    /// The SRAM's CPU mapping (`ioremap_np`), or null.
+    sram: core::sync::atomic::AtomicPtr<u8>,
+    /// The DRAM copy of the region (`ScratchCopy`, the region's layout), made
+    /// with the mapping: a system sleep saves the rings' words into it.
+    copy: core::sync::atomic::AtomicPtr<u64>,
 }
+
+/// The region's DRAM copy, as macOS's `AGXFenderScratchRAM::initWithRegion`
+/// allocates its backup buffer with the region (+0x80, its CPU address
+/// +0xA8).
+type ScratchCopy = [u64; fw::g15::RING_REGION_SIZE / 8];
 
 impl G15Scratch {
     const fn new() -> Self {
         Self {
             host: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
             rows: AtomicU32::new(0),
+            sram: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            copy: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
         }
     }
 
-    /// The CPU mapping of the region if ring `k` lives in it.
+    /// Where ring `k`'s words are if it lives in the region: the SRAM's
+    /// mapping, or its DRAM copy while a system sleep has the domain off.
     pub(super) fn ring(&self, k: usize) -> Option<*mut u8> {
-        let host = self.host.load(Ordering::Relaxed);
+        // Acquire: the copy's words, stored before `save` points the host at
+        // it, are seen through it.
+        let host = self.host.load(Ordering::Acquire);
         let rows = self.rows.load(Ordering::Relaxed);
         (!host.is_null() && k < fw::g15::RINGS && rows & (1 << (k % fw::g15::ROWS)) != 0).then_some(host)
+    }
+
+    /// The region's bytes the rings in `rows` use, as (offset, length), both
+    /// multiples of 8: each ring's slot in region 1 (its doorbell word, the
+    /// write index, then its storage) and its read and CFI words in region
+    /// 2 (`fw::g15::RING_REGION_SIZE`'s layout).
+    pub(super) fn spans(rows: u32) -> impl Iterator<Item = (usize, usize)> {
+        (0..fw::g15::RINGS)
+            .filter(move |k| rows & (1 << (k % fw::g15::ROWS)) != 0)
+            .flat_map(|k| {
+                [
+                    (k * fw::g15::RING_STRIDE, fw::g15::RING_STRIDE),
+                    (fw::g15::RING_REGION2_OFF + 16 * k, 16),
+                ]
+            })
+    }
+
+    /// The SRAM's mapping and the copy, if the region holds rings.
+    pub(super) fn sram_and_copy(&self) -> Option<(*mut u8, *mut u64)> {
+        let (sram, copy) = (self.sram.load(Ordering::Relaxed), self.copy.load(Ordering::Relaxed));
+        (!sram.is_null() && !copy.is_null()).then_some((sram, copy))
+    }
+
+    /// A system sleep's save, before the firmware's sleep: the rings' words
+    /// copied from the SRAM into the copy, and the host's ring paths pointed
+    /// at the copy, so that none reaches the SRAM while its domain is off.
+    /// macOS's power hook does the same before the IOP's sleep
+    /// (`AGXArmFirmware::backupFenderScratchRAM`, AGXG15C_272
+    /// 0xfffffe0008b8f350: both regions copied 8 bytes at a time into the
+    /// backup buffer, the scratch object's two CPU addresses and every ring's
+    /// host pointers rebased onto it). The caller excludes the ring paths.
+    /// Returns the words copied: 0 with no ring here, or already saved.
+    pub(super) fn save(&self) -> usize {
+        let Some((sram, copy)) = self.sram_and_copy() else {
+            return 0;
+        };
+        if self.host.load(Ordering::Relaxed) != sram {
+            return 0;
+        }
+        let mut n = 0;
+        for (off, len) in Self::spans(self.rows.load(Ordering::Relaxed)) {
+            for i in (off..off + len).step_by(8) {
+                // SAFETY: aligned u64 accesses inside the region's mapping
+                // and its copy, both `RING_REGION_SIZE` bytes.
+                unsafe { copy.add(i / 8).write_volatile(sram.add(i).cast::<u64>().read_volatile()) };
+                n += 1;
+            }
+        }
+        self.host.store(copy.cast(), Ordering::Release);
+        n
+    }
+
+    /// The host's ring paths pointed at the SRAM again: at the wake, with
+    /// `write`, the copy's words written back first, before the firmware's
+    /// CPU runs (macOS's `restoreFenderScratchRAM`, 0xfffffe0008b8ec2c, in
+    /// the power hook's phase before the IOP's power-on); for a refused
+    /// sleep, whose domain never went off, without. macOS writes back region
+    /// 1 alone: region 2 is the firmware's, which copies its 0xC000 bytes to
+    /// its own DRAM on 0x21 -> 8 and back on 8 -> 0x21 (`armfw_g15c_272`
+    /// `sub_FFFFFC0000037DC8`, 0xfffffc00000383d0 and 0xfffffc0000037e84;
+    /// the base is HwDataB +0xFA0, or window 37 + 0x14000 when it is 0, as
+    /// here: `sub_FFFFFC00000366AC`). Here the rings' read and CFI words are
+    /// written back too, the same values, so that the host's own reads see
+    /// them before the firmware has resumed. The caller excludes the ring
+    /// paths. Returns the words written.
+    pub(super) fn back(&self, write: bool) -> usize {
+        let Some((sram, copy)) = self.sram_and_copy() else {
+            return 0;
+        };
+        if self.host.load(Ordering::Relaxed) != copy.cast() {
+            return 0;
+        }
+        let mut n = 0;
+        if write {
+            for (off, len) in Self::spans(self.rows.load(Ordering::Relaxed)) {
+                for i in (off..off + len).step_by(8) {
+                    // SAFETY: as in `save`.
+                    unsafe { sram.add(i).cast::<u64>().write_volatile(copy.add(i / 8).read_volatile()) };
+                    n += 1;
+                }
+            }
+            // The writes complete before the pointer moves and the core runs.
+            crate::mem::sync();
+        }
+        self.host.store(sram, Ordering::Release);
+        n
     }
 }
 
 impl Drop for G15Scratch {
     fn drop(&mut self) {
-        let p = *self.host.get_mut();
+        let p = *self.sram.get_mut();
         if !p.is_null() {
             // SAFETY: `p` is the region's `ioremap_np` mapping, unused once
             // the device's state goes.
             unsafe { kernel::bindings::iounmap(p.cast()) };
+        }
+        let c = *self.copy.get_mut();
+        if !c.is_null() {
+            // SAFETY: `c` is `g15_scratch_rings`'s `VBox::into_raw`, unused
+            // once the device's state goes.
+            drop(unsafe { VBox::<ScratchCopy>::from_raw(c.cast()) });
         }
     }
 }
@@ -351,6 +484,12 @@ impl G15State {
             irq_lines: [const { fw_rings::G15IrqLine::new() }; 2],
             resumes <- new_mutex!(0, "g15_resumes"),
             resume_cv <- kernel::new_condvar!("g15_resume_cv"),
+            asleep: AtomicBool::new(false),
+            running: AtomicU32::new(0),
+            fw_asleep: AtomicBool::new(false),
+            ctl_quiet: AtomicBool::new(false),
+            sleep_lock <- new_mutex!((), "g15_sleep_lock"),
+            sleep_cv <- kernel::new_condvar!("g15_sleep_cv"),
             stamp_ids: Arc::pin_init(new_mutex!(1u128, "g15_stamp_ids"), GFP_KERNEL)?,
             fw_words,
             fw_words_next: AtomicU32::new(0),
@@ -734,12 +873,18 @@ impl GpuManager::ver {
         if (w.size as usize) < fw::g15::RING_REGION_SIZE {
             return Err(EINVAL);
         }
+        // The DRAM copy a system sleep saves the rings' words into
+        // (`G15Scratch::save`), freed with the device's state.
+        let copy = VBox::into_raw(VBox::<ScratchCopy>::zeroed(GFP_KERNEL)?);
+        this.g15.scratch.copy.store(copy.cast(), Ordering::Relaxed);
         // SAFETY: the window's physical range, the GPU's own SRAM.
         let host = unsafe { kernel::bindings::ioremap_np(pa, fw::g15::RING_REGION_SIZE) }
             .cast::<u8>();
         if host.is_null() {
             return Err(ENOMEM);
         }
+        // Unmapped with the device's state from here on.
+        this.g15.scratch.sram.store(host, Ordering::Relaxed);
         let base = fwva[SCRATCH];
         let zero = |off: usize, len: usize| {
             for i in (0..len).step_by(4) {
@@ -925,6 +1070,7 @@ impl GpuManager::ver {
         let ms = G15_IDLE_RELEASE_MS.load(Ordering::Relaxed);
         if ms == 0
             || self.g15.awake_released.load(Ordering::Relaxed)
+            || self.g15.asleep.load(Ordering::Relaxed)
             || self.is_crashed()
             || self.g15_fw_stopped()
         {
@@ -951,7 +1097,11 @@ impl GpuManager::ver {
         let Some(rtk) = guard.as_mut().as_pin_mut() else {
             return None;
         };
-        if self.g15.awake_released.load(Ordering::Relaxed) {
+        // A system sleep that began since the check above sent its 0x201
+        // under this lock, the reference held for it (`g15_sleep_enter`).
+        if self.g15.awake_released.load(Ordering::Relaxed)
+            || self.g15.asleep.load(Ordering::Relaxed)
+        {
             return None;
         }
         match rtk.release_awake() {

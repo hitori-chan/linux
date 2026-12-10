@@ -1312,6 +1312,20 @@ int apple_rtkit_prepare_resume(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_prepare_resume);
 
+/* The application endpoints the AP had started, started again after a hello */
+static int apple_rtkit_restart_eps(struct apple_rtkit *rtk)
+{
+	unsigned int ep = APPLE_RTKIT_APP_ENDPOINT_START;
+	int ret;
+
+	for_each_set_bit_from(ep, rtk->started, APPLE_RTKIT_MAX_ENDPOINTS) {
+		ret = apple_rtkit_send_start_ep(rtk, ep);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+
 /*
  * The second half, once the CPU runs: the firmware resumes on the context it
  * saved at 0x201 and acks the IOP's 0x20 unasked; macOS sends no 0x220 from
@@ -1324,7 +1338,6 @@ EXPORT_SYMBOL_GPL(apple_rtkit_prepare_resume);
  */
 int apple_rtkit_resume(struct apple_rtkit *rtk)
 {
-	unsigned int ep;
 	int ret;
 
 	ret = apple_rtkit_wait_for_completion_nosig(rtk,
@@ -1346,12 +1359,9 @@ int apple_rtkit_resume(struct apple_rtkit *rtk)
 	 * the AP's 0x20, whose handlers may send.
 	 */
 	if (rtk->warm_hello) {
-		ep = APPLE_RTKIT_APP_ENDPOINT_START;
-		for_each_set_bit_from(ep, rtk->started, APPLE_RTKIT_MAX_ENDPOINTS) {
-			ret = apple_rtkit_send_start_ep(rtk, ep);
-			if (ret)
-				goto err_stop;
-		}
+		ret = apple_rtkit_restart_eps(rtk);
+		if (ret)
+			goto err_stop;
 	}
 
 	if (rtk->ap_power_state != APPLE_RTKIT_PWR_STATE_ON) {
@@ -1382,6 +1392,92 @@ err_stop:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_resume);
+
+/*
+ * A co-processor whose client sleeps it in steps, its own lock dropped
+ * between them, as the G15 GPU's: its endpoint handlers take locks that a
+ * thread waiting on the client's lock may hold. macOS's RTBuddy sleeps the
+ * GPU's IOP with the IOP's 0x201 alone, the AP's state left as it is
+ * (RTBuddy::_performPowerStateChangeGated, RTBuddy_272 0xfffffe000b78cab4),
+ * and its firmware aborts on a SetAPPower that repeats its state ("Invalid
+ * AP power", armfw_g15c_272 0xfffffc000004bcb4), so these send no AP state
+ * either way. The firmware saves its core's context in DRAM and acks before
+ * its last wfi.
+ */
+int apple_rtkit_send_iop_sleep(struct apple_rtkit *rtk)
+{
+	u64 msg = FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, APPLE_RTKIT_PWR_STATE_IDLE);
+
+	if (rtk->crashed)
+		return -EINVAL;
+	reinit_completion(&rtk->iop_pwr_ack_completion);
+	return apple_rtkit_management_send(rtk, APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE,
+					   msg);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_send_iop_sleep);
+
+/* The mailbox polled: 1 once the ack is a sleep's, 0 before it, or -EINVAL */
+int apple_rtkit_iop_sleep_acked(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	ret = apple_rtkit_poll(rtk);
+	if (ret < 0)
+		return ret;
+	if (!completion_done(&rtk->iop_pwr_ack_completion))
+		return 0;
+	if (apple_rtkit_iop_asleep(rtk))
+		return 1;
+	dev_err(rtk->dev, "RTKit: IOP sleep acked with state 0x%x\n",
+		rtk->iop_power_state);
+	return -EINVAL;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_iop_sleep_acked);
+
+/*
+ * After the sleep's ack, before the client stops the CPU: the mailbox stopped
+ * and every message received handled, as apple_rtkit_sleep() ends. It waits
+ * for the endpoint handlers, so the caller holds none of their locks.
+ */
+void apple_rtkit_rx_stop(struct apple_rtkit *rtk)
+{
+	WRITE_ONCE(rtk->slept, true);
+	apple_mbox_stop(rtk->mbox);
+	flush_workqueue(rtk->wq);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_rx_stop);
+
+/*
+ * The wake's second half for such a client, after apple_rtkit_prepare_resume()
+ * and the CPU's start, polled: 0 while the firmware's own 0x20 ack has not
+ * come (RTBuddy's _iopValidate waits for it), 1 back in place, 2 back through
+ * a hello, its started endpoints started again, or an error. The AP's state
+ * is not sent: the firmware kept it.
+ */
+int apple_rtkit_iop_resumed(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	ret = apple_rtkit_poll(rtk);
+	if (ret < 0)
+		return ret;
+	if (!completion_done(&rtk->iop_pwr_ack_completion))
+		return 0;
+	/* the ack ends the restart: the messages before it are handled */
+	WRITE_ONCE(rtk->warm_restart, false);
+	if (rtk->crashed)
+		return -EIO;
+	if ((rtk->iop_power_state & 0xff) != APPLE_RTKIT_PWR_STATE_ON) {
+		dev_err(rtk->dev, "RTKit: IOP back with state 0x%x\n",
+			rtk->iop_power_state);
+		return -EINVAL;
+	}
+	if (!rtk->warm_hello)
+		return 1;
+	ret = apple_rtkit_restart_eps(rtk);
+	return ret ? ret : 2;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_iop_resumed);
 
 int apple_rtkit_wake(struct apple_rtkit *rtk)
 {

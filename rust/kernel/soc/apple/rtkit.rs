@@ -303,6 +303,51 @@ impl<T: Operations> RtKit<T> {
         Ok(ret > 0)
     }
 
+    /// Sends the co-processor's sleep with its state kept (IOP power state 0x201, as macOS's
+    /// RTBuddy for a co-processor it power-manages), its ack not waited for:
+    /// [`RtKit::iop_sleep_acked`] looks for it, as [`RtKit::send_ap_asleep`]'s.
+    pub fn send_iop_sleep(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_send_iop_sleep(self.rtk) })
+    }
+
+    /// Whether the ack of [`RtKit::send_iop_sleep`] came with a sleeping state, the mailbox
+    /// polled first; `EINVAL` when it came with another.
+    pub fn iop_sleep_acked(self: Pin<&mut Self>) -> Result<bool> {
+        // SAFETY: `rtk` is valid per the type invariant.
+        let ret = unsafe { bindings::apple_rtkit_iop_sleep_acked(self.rtk) };
+        to_result(ret)?;
+        Ok(ret > 0)
+    }
+
+    /// The receive side, to stop with [`RxSide::stop`] without the lock that guards this
+    /// [`RtKit`]: the stop waits for the endpoint handlers, which may take that lock.
+    pub fn rx_side(&self) -> RxSide {
+        RxSide(self.rtk)
+    }
+
+    /// Before the co-processor's CPU starts again after its sleep: the mailbox back up and the
+    /// restart's handshake expected, its buffers kept.
+    pub fn prepare_resume(self: Pin<&mut Self>) -> Result {
+        // SAFETY: `rtk` is valid per the type invariant.
+        to_result(unsafe { bindings::apple_rtkit_prepare_resume(self.rtk) })
+    }
+
+    /// Whether the restarted co-processor acked on, the mailbox polled first: `None` while
+    /// not yet, `Some(false)` back in place, `Some(true)` back through a hello, whose
+    /// started endpoints were started again. The AP's power state is the co-processor's own,
+    /// kept, and is not sent again.
+    pub fn iop_resumed(self: Pin<&mut Self>) -> Result<Option<bool>> {
+        // SAFETY: `rtk` is valid per the type invariant.
+        let ret = unsafe { bindings::apple_rtkit_iop_resumed(self.rtk) };
+        to_result(ret)?;
+        Ok(match ret {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
+        })
+    }
+
     /// Waits for the RTKit coprocessor to finish booting.
     pub fn boot(self: Pin<&mut Self>) -> Result {
         // SAFETY: `rtk` is valid per the type invariant.
@@ -328,6 +373,28 @@ impl<T: Operations> RtKit<T> {
         unsafe { bindings::apple_rtkit_has_endpoint(self.rtk, endpoint) }
     }
 }
+
+/// An [`RtKit`]'s receive side ([`RtKit::rx_side`]), used without the lock that guards it.
+#[derive(Clone, Copy)]
+pub struct RxSide(*mut bindings::apple_rtkit);
+
+impl RxSide {
+    /// Stops the mailbox, refuses later sends and waits until every message already received
+    /// has been handled.
+    ///
+    /// # Safety
+    ///
+    /// The [`RtKit`] this came from is not dropped before this returns. The caller holds no
+    /// lock its endpoint handlers take.
+    pub unsafe fn stop(self) {
+        // SAFETY: the pointer is valid while its `RtKit` lives, per the safety requirements;
+        // `apple_rtkit_rx_stop` takes the mailbox's own locks only.
+        unsafe { bindings::apple_rtkit_rx_stop(self.0) }
+    }
+}
+
+// SAFETY: `RxSide::stop` may run on any thread: the C function serialises on its own.
+unsafe impl Send for RxSide {}
 
 // SAFETY: `RtKit` operations require a mutable reference
 unsafe impl<T: Operations> Sync for RtKit<T> {}
