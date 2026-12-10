@@ -529,6 +529,7 @@ static int apple_smc_s2r_pmvc(struct apple_smc *smc, u32 val)
 		dev_warn(smc->dev, "s2r: pmVC = %#x: %d\n", val, ret);
 	smc->s2r_pmvc = true;
 	smc->s2r_pmvc_at = ktime_get();
+	apple_s2ram_socd(0x194, val, (u32)ret);	/* [tr] */
 	return ret;
 }
 
