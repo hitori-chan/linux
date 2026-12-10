@@ -174,6 +174,8 @@ extern void (*apple_s2ram_mark_fn)(u8 stage);
 void apple_s2ram_mark(u8 stage);
 /* [tr] a mark in the SMC's push buffer only (SOCD, outlives the SMC's reset): step, two values */
 void apple_s2ram_socd(u64 step, u64 a2, u64 a3);
+/* build 46: pmVC's value as macOS's syncVddCioState: 0x101 while any ATC's usb_aon is on, else 0x100 */
+u32 apple_s2ram_vdd_cio(void);
 
 /*
  * apple_rtkit_set_ap_asleep() in two halves, for a client that sends under a

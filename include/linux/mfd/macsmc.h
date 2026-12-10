@@ -8,6 +8,7 @@
 #ifndef _LINUX_MFD_MACSMC_H
 #define _LINUX_MFD_MACSMC_H
 
+#include <linux/ktime.h>
 #include <linux/soc/apple/rtkit.h>
 
 /**
@@ -130,6 +131,8 @@ struct apple_smc {
 	bool s2r_told;
 	bool s2r_asleep;
 	bool s2r_ap_told;
+	bool s2r_pmvc;		/* build 46: pmVC written for this sleep */
+	ktime_t s2r_pmvc_at;
 	struct completion cmd_done;
 	u64 cmd_ret;
 
