@@ -589,11 +589,16 @@ impl Queue::ver {
             // The flag is the hardware bit (as on G13). Bit 0: at most four
             // primitives, as Metal sets it (`endRenderPassCommon`,
             // AGXMetalG15X_M1_272 0x24c3ebf0c: the pass's primitive count
-            // at most 4, no indirect, mesh or tessellated draw).
+            // at most 4, no indirect, mesh or tessellated draw), and only
+            // with the TA on one cluster, which Metal's rule implies: bit 0
+            // alone hangs the 3D job (#849, every pass).
             isp_ctl: 0xC000
                 | u64::from(flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_DBIAS_IS_INT)
                 | u64::from(
-                    flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES != 0,
+                    flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_FEW_PRIMITIVES != 0
+                        && flags
+                            & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING
+                            != 0,
                 ),
             merge_x: r.isp_merge_upper_x,
             merge_y: r.isp_merge_upper_y,
