@@ -200,6 +200,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
 #define S2RAM_CLK_QUIESCE	BIT(18)
 #define S2RAM_SPMI_NOTIFY	BIT(19)
 #define S2RAM_SEP_DISABLE	BIT(20)
+#define S2RAM_PMP_SLEEP	BIT(9)	/* apple_pmp's (pmp.rs): the PMP slept (SetIOPPower 0x201) */
 #define S2RAM_PMP_STOP	BIT(21)	/* apple_pmp's (pmp.rs): the PMP's CPU stopped after its 0x201 */
 #define S2RAM_GPU_STOP	BIT(22)
 #define S2RAM_PERF_ROWS	BIT(23)
@@ -223,18 +224,36 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
  *      word 0x0f0f00ff then 0x0f0f03f0 and, 10.68 ms later, its SRAM's 0x0000000f then 0x00000300, before slpa
  *      (Aurora's capture of macOS, sleep-t6030.h t6030_lowered_macos). Here only from the values build 45 read there
  *      (PMP 0x0f0f00ff, PMS_SRAM 0x0f0000ff, #843; PMS_SRAM read after the wait), each waited for its actual
- *      state 0 (10 ms). macOS's PMS_SRAM writes clear PS_AUTO (27:24), inert with AUTO_ENABLE (bit 28) clear. iBoot 27.2's S2R
- *      program for this SoC writes the same PMP word after the AON engine's first wait (0x292800550 = 0xf00024f,
+ *      state 0 (10 ms). macOS's PMS_SRAM writes clear PS_AUTO (27:24), inert with AUTO_ENABLE (bit 28) clear.
+ *      iBoot 27.2's S2R program for this SoC writes the same PMP word after the AON engine's first wait
+ *      (0x292800550 = 0xf00024f,
  *      then its reset: iBoot_272 0x10071d2a8d8). Never put back: Linux does not power the PMP on (power.md § rules);
  *      an entry whose WFIs return is left to the deadline.
  *   2  KeepAlive: all 35 entries of both windows (0x2929dc000, 0x2922d0000, 0x44 apart) to 0 just before the S2R
  *      timer, as quiesceHW's _enableKeepAlive(0) after its clocks (AppleT6031PMGR_272 0xfffffe0009f86d54, from
  *      quiesceHW+0x370); apple-pmgr-misc clears entries 29-31 in its noirq suspend. Read first, put back if the WFIs
  *      return.
+ *   Build 47:
+ *   4  the PMP's device requests (PTD SOC-DEV-PS-REQ, read 0x2903c2000, write 0x2903d1000) without the CPU
+ *      clusters' bits (EACC0 10, PACC0 11, PACC1 12) and, once the display's step will run, DISPINT's (16): macOS's
+ *      quiesceHW clears each cluster's request in quiesceACC (rda KC_PMGR_272 ApplePMGR::quiesceHW+0xd0 ->
+ *      AppleT6031PMGR::quiesceACC -> ApplePMGR::quiesceACC -> _sendACCStateChangeNotificationGated(cluster, 0) ->
+ *      _sendPMPCommand(0xE) -> _pmpWriteDashBoardSetDeviceState 0xfffffe0009bce938: read, clear the bit, write),
+ *      and DISP_FE's power-off clears DISPINT's the same way; Linux keeps PACC0, PACC1 and DISPINT requested always
+ *      (pmp-report's always-on entries). Needs 512 and 2097152: the PMP is asleep and stopped, so nothing acks
+ *      (macOS's ack wait ends at once when PMP-STATUS reads 0). Before the PMP's domain goes off (1), where macOS
+ *      writes it after: the PTD's power is not traced. Put back if the WFIs return and the PMP's domain is on.
+ *   8  quiesceSOCDPE: bit 0 cleared at +0x300, +0 and +0x200 of the 14 SoC power-estimator channels at
+ *      0x290202400 + 0x400 * n (pmgr reg 0x30 = regmap slot 0x4E; kSocDpeOffsetList), after the clusters and before
+ *      the clocks, as quiesceHW (AppleT6031PMGR_272 0xfffffe0009f8c4a4, under the ADT's soc-dpe). Read first, put
+ *      back as restoreSOCDPE (+0x200, +0, +0x300) if the WFIs return.
  * The third step of build 46 is macsmc.s2r_handshake 64: pmVC, the VDD_CIO rail's request, at macOS's spacings.
  */
 #define S2RAM_B46_PMP_OFF	BIT(0)
 #define S2RAM_B46_KEEPALIVE	BIT(1)
+#define S2RAM_B46_PSREQ		BIT(2)
+#define S2RAM_B46_SOCDPE	BIT(3)
+#define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE)
 static unsigned int apple_s2ram_b46;
 core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -506,6 +525,27 @@ static void __iomem *apple_s2ram_ka[ARRAY_SIZE(apple_s2ram_ka_pa)];
 static u32 apple_s2ram_ka_saved[ARRAY_SIZE(apple_s2ram_ka_pa)][APPLE_S2RAM_KA_N];
 static u32 apple_s2ram_ka_nonzero;	/* entries read not 0 before the write */
 static bool apple_s2ram_ka_set;
+
+/* b47 4: the PTD (pmgr reg 50): PMP-STATUS +0x10, SOC-DEV-PS-REQ read +0x2000 and write +0x11000 (pmp.md) */
+#define APPLE_S2RAM_PTD_PA	0x2903c0000ULL
+#define APPLE_S2RAM_PTD_STATUS	0x10
+#define APPLE_S2RAM_PSREQ_RD	0x2000
+#define APPLE_S2RAM_PSREQ_WR	0x11000
+#define APPLE_S2RAM_PSREQ_CLU	(BIT_ULL(10) | BIT_ULL(11) | BIT_ULL(12))
+#define APPLE_S2RAM_PSREQ_DISP	BIT_ULL(16)
+static void __iomem *apple_s2ram_ptd;
+static u64 apple_s2ram_psreq[3];	/* PS-REQ before, after; PMP-STATUS then */
+static bool apple_s2ram_psreq_set;
+
+/* b47 8: the SoC power estimator's channels, pmgr reg 0x30 */
+#define APPLE_S2RAM_SOCDPE_PA	0x290200000ULL
+#define APPLE_S2RAM_SOCDPE_N	14
+#define APPLE_S2RAM_SOCDPE_OFF(n)	(0x2400 + 0x400 * (n))
+static const u16 apple_s2ram_socdpe_reg[] = { 0x300, 0x0, 0x200 };	/* quiesceSOCDPE's order */
+static void __iomem *apple_s2ram_socdpe;
+static u32 apple_s2ram_socdpe_saved[APPLE_S2RAM_SOCDPE_N][ARRAY_SIZE(apple_s2ram_socdpe_reg)];
+static u32 apple_s2ram_socdpe_on;	/* words read with bit 0 set */
+static bool apple_s2ram_socdpe_set;
 
 /* pmVC's value as macOS's syncVddCioState computes it: the ATC usb_aon words (AON PMGR + 0xd0..0xe8, 8 apart) */
 #define APPLE_S2RAM_USBAON_PA	0x2a02800d0ULL
@@ -1655,6 +1695,47 @@ static void apple_s2ram_keepalive(bool on)
 	apple_s2ram_ka_set = !on;
 }
 
+/* b47 4: the CPU clusters' (and DISPINT's) device requests off, as quiesceACC; @on puts back what it found */
+static void apple_s2ram_psreq_sleep(bool on, bool disp)
+{
+	if (on) {
+		writeq(apple_s2ram_psreq[0], apple_s2ram_ptd + APPLE_S2RAM_PSREQ_WR);
+		apple_s2ram_psreq_set = false;
+		return;
+	}
+	apple_s2ram_psreq[2] = readq(apple_s2ram_ptd + APPLE_S2RAM_PTD_STATUS);
+	apple_s2ram_psreq[0] = readq(apple_s2ram_ptd + APPLE_S2RAM_PSREQ_RD);
+	writeq(apple_s2ram_psreq[0] & ~(APPLE_S2RAM_PSREQ_CLU | (disp ? APPLE_S2RAM_PSREQ_DISP : 0)),
+	       apple_s2ram_ptd + APPLE_S2RAM_PSREQ_WR);
+	apple_s2ram_psreq[1] = readq(apple_s2ram_ptd + APPLE_S2RAM_PSREQ_RD);
+	apple_s2ram_psreq_set = true;
+}
+
+/* b47 8: quiesceSOCDPE's bit 0 off at each channel's three words; @on puts them back as restoreSOCDPE */
+static void apple_s2ram_socdpe_quiesce(bool on)
+{
+	unsigned int n, i;
+
+	if (!on)
+		apple_s2ram_socdpe_on = 0;
+	for (n = 0; n < APPLE_S2RAM_SOCDPE_N; n++) {
+		for (i = 0; i < ARRAY_SIZE(apple_s2ram_socdpe_reg); i++) {
+			unsigned int k = on ? ARRAY_SIZE(apple_s2ram_socdpe_reg) - 1 - i : i;
+			void __iomem *r = apple_s2ram_socdpe + APPLE_S2RAM_SOCDPE_OFF(n) + apple_s2ram_socdpe_reg[k];
+
+			if (on) {
+				writel(apple_s2ram_socdpe_saved[n][k], r);
+				continue;
+			}
+			apple_s2ram_socdpe_saved[n][k] = readl(r);
+			if (apple_s2ram_socdpe_saved[n][k] & 1)
+				apple_s2ram_socdpe_on++;
+			writel(apple_s2ram_socdpe_saved[n][k] & ~1U, r);
+		}
+	}
+	apple_s2ram_socdpe_set = !on;
+}
+
 /* exported for macsmc (build 46): pmVC as syncVddCioState: 0x101 while any ATC's usb_aon target is 0xF, else 0x100 */
 u32 apple_s2ram_vdd_cio(void)
 {
@@ -1704,6 +1785,11 @@ static int apple_s2ram_down(unsigned long unused)
 			writel(0x2000001, apple_s2ram_spmi + 0x40);
 			apple_s2ram_spmi_set = true;
 		}
+		/* b47 4: the clusters' and DISPINT's device requests off (macOS: quiesceACC, after; here before the PMP's
+		 * domain) */
+		if ((apple_s2ram_b46 & S2RAM_B46_PSREQ) && (apple_s2ram & S2RAM_PMP_STOP) && own && apple_s2ram_ptd)
+			apple_s2ram_psreq_sleep(false, (apple_s2ram & S2RAM_DISP_OFF) &&
+						READ_ONCE(apple_s2ram_disp_stopped));
 		/* b46 1: the PMP's domain and its SRAM's off, as macOS after the PMP's sleep (before slpa there) */
 		if ((apple_s2ram_b46 & S2RAM_B46_PMP_OFF) && (apple_s2ram & S2RAM_PMP_STOP) && own && apple_s2ram_pmpps)
 			apple_s2ram_pmp_off();
@@ -1737,6 +1823,9 @@ static int apple_s2ram_down(unsigned long unused)
 		if ((apple_s2ram & S2RAM_CLU_OFF) && own && apple_s2ram_clu)
 			apple_s2ram_clusters_off();
 		APPLE_S2RAM_STEP(8);
+		/* b47 8: quiesceSOCDPE, after the clusters and before the clocks */
+		if ((apple_s2ram_b46 & S2RAM_B46_SOCDPE) && own && apple_s2ram_socdpe)
+			apple_s2ram_socdpe_quiesce(false);
 		if ((apple_s2ram & S2RAM_CLK_QUIESCE) && apple_s2ram_soce && apple_s2ram_ckg)
 			apple_s2ram_clk_quiesce();
 		/* b46 2: quiesceHW's KeepAlive off, after its clocks and before its S2R timer */
@@ -1916,13 +2005,17 @@ static int apple_s2ram_begin(suspend_state_t state)
 		/* build 46's steps run in macOS's order only, the PMP's after its CPU's stop */
 		if (!(apple_s2ram & S2RAM_MACOS_ORDER) || (apple_s2ram & S2RAM_BOOT_AWAKE) ||
 		    ((apple_s2ram_b46 & S2RAM_B46_PMP_OFF) && !(apple_s2ram & S2RAM_PMP_STOP)) ||
-		    (apple_s2ram_b46 & ~(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE))) {
-			pr_err("apple_s2ram: b46 %#x refused with flags %#x (needs 131072, and 2097152 for the PMP's step)\n",
+		    ((apple_s2ram_b46 & S2RAM_B46_PSREQ) &&
+		     (apple_s2ram & (S2RAM_PMP_STOP | S2RAM_PMP_SLEEP)) != (S2RAM_PMP_STOP | S2RAM_PMP_SLEEP)) ||
+		    (apple_s2ram_b46 & ~S2RAM_B46_ALL)) {
+			pr_err("apple_s2ram: b46 %#x refused with flags %#x (needs 131072, 2097152 for the PMP's step, 512 and 2097152 for the requests)\n",
 			       apple_s2ram_b46, apple_s2ram);
 			return -EINVAL;
 		}
-		pr_info("apple_s2ram: build 46's steps %#x: the PMP's domain off %s, KeepAlive off %s\n", apple_s2ram_b46,
-			str_yes_no(apple_s2ram_b46 & S2RAM_B46_PMP_OFF), str_yes_no(apple_s2ram_b46 & S2RAM_B46_KEEPALIVE));
+		pr_info("apple_s2ram: build 46-47's steps %#x: the PMP's domain off %s, KeepAlive off %s, the clusters' requests off %s, the SoC estimator off %s\n",
+			apple_s2ram_b46, str_yes_no(apple_s2ram_b46 & S2RAM_B46_PMP_OFF),
+			str_yes_no(apple_s2ram_b46 & S2RAM_B46_KEEPALIVE), str_yes_no(apple_s2ram_b46 & S2RAM_B46_PSREQ),
+			str_yes_no(apple_s2ram_b46 & S2RAM_B46_SOCDPE));
 	}
 	apple_s2ram_socd_begin();
 	apple_s2ram_socd_vals(0x180);
@@ -1953,6 +2046,8 @@ static int apple_s2ram_prepare(void)
 	apple_s2ram_nlooks = 0;
 	memset(apple_s2ram_pmp_seen, 0xff, sizeof(apple_s2ram_pmp_seen));
 	apple_s2ram_ka_nonzero = 0;
+	memset(apple_s2ram_psreq, 0xff, sizeof(apple_s2ram_psreq));
+	apple_s2ram_socdpe_on = 0;
 	apple_s2ram_obs_done = false;
 	if (!(apple_s2ram_dbg & 1))
 		apple_s2ram_wdt_arm();
@@ -2010,6 +2105,18 @@ static int apple_s2ram_enter(suspend_state_t state)
 			apple_s2ram_sep_enable();
 		pr_info("apple_s2ram: the SEP's PS %#010x, %s %#010x, cleared %#010x\n", apple_s2ram_sep_seen[0],
 			set ? "DEV_DISABLE set" : "left (not off)", apple_s2ram_sep_seen[1], apple_s2ram_sep_seen[2]);
+	}
+	if (apple_s2ram_socdpe_set) {
+		apple_s2ram_socdpe_quiesce(true);
+		pr_info("apple_s2ram: the SoC estimator: %u of %u words had bit 0; put back\n", apple_s2ram_socdpe_on,
+			(u32)(APPLE_S2RAM_SOCDPE_N * ARRAY_SIZE(apple_s2ram_socdpe_reg)));
+	}
+	if (apple_s2ram_psreq_set) {
+		pr_info("apple_s2ram: the PMP's device requests %#llx, then %#llx (PMP-STATUS %#llx)%s\n",
+			apple_s2ram_psreq[0], apple_s2ram_psreq[1], apple_s2ram_psreq[2],
+			apple_s2ram_pmp_lowered ? "; not put back, the PMP's domain is off" : "; put back");
+		if (!apple_s2ram_pmp_lowered)
+			apple_s2ram_psreq_sleep(true, false);
 	}
 	if (apple_s2ram_ka_set) {
 		apple_s2ram_keepalive(true);
@@ -2463,6 +2570,8 @@ static int __init apple_s2ram_init(void)
 	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_ka_pa); cpu++)
 		apple_s2ram_ka[cpu] = ioremap_np(apple_s2ram_ka_pa[cpu], APPLE_S2RAM_KA_N * APPLE_S2RAM_KA_STRIDE);
 	apple_s2ram_usbaon = ioremap_np(APPLE_S2RAM_USBAON_PA, 0x1c);
+	apple_s2ram_ptd = ioremap_np(APPLE_S2RAM_PTD_PA, APPLE_S2RAM_PSREQ_WR + 8);
+	apple_s2ram_socdpe = ioremap_np(APPLE_S2RAM_SOCDPE_PA, APPLE_S2RAM_SOCDPE_OFF(APPLE_S2RAM_SOCDPE_N - 1) + 0x304);
 	apple_s2ram_mpmgr = ioremap_np(APPLE_S2RAM_MPMGR_PA, 0x404);
 	/* [tr] the observer's reads and the SPMI controller (the flags are set per entry, so always) */
 	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_obs_pa); cpu++)
