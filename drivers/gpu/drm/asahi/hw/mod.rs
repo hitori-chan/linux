@@ -728,6 +728,10 @@ impl PwrConfig {
                 }
                 None => None,
             };
+            let mut leak_q30 = [0u64; 8];
+            for (l, c) in leak_q30.iter_mut().zip(core_leak_coef.iter()) {
+                *l = g15_pstates::f32_q30(c.to_bits());
+            }
             let built = map.ok_or(EINVAL).and_then(|map| {
                 let (a, b) = g15_pstates::build(
                     &raw,
@@ -737,7 +741,7 @@ impl PwrConfig {
                     &map,
                     id,
                     csafr.as_ref(),
-                    g15_pstates::f32_q30(core_leak_coef.first().map_or(0, |c| c.to_bits())),
+                    &leak_q30,
                 )?;
                 Ok((a, b, map))
             });
