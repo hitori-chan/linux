@@ -882,6 +882,7 @@ static void apple_s2ram_look(struct apple_s2ram_look *l)
 /*
  * [tr] a look in two marks: @step: arg2 +0x44 | +0x120 << 32, arg3 the master's +0x4008 | +0x114 << 32 | +0x118 << 48 |
  * +0x40 << 56; @step + 8: arg2 cores on | us slept << 32, arg3 clusters | WFIs that lost the registers << 24 | WFIs << 32
+ * | the PMP's word's low byte << 48 | PMS_SRAM's << 56 (build 46)
  */
 static void apple_s2ram_look_mark(u64 step, const struct apple_s2ram_look *l)
 {
@@ -889,7 +890,8 @@ static void apple_s2ram_look_mark(u64 step, const struct apple_s2ram_look *l)
 			      l->m4008 | (u64)(l->w114 & 0xffff) << 32 | (u64)(l->w118 & 0xff) << 48 |
 			      (u64)(l->w40 & 0xff) << 56);
 	apple_s2ram_socd_mark(step + 8, l->on | (u64)l->slept_us << 32,
-			      (l->clu & 0xffffff) | (u64)min(l->lost, 0xffU) << 24 | (u64)min(l->wfis, 0xffffU) << 32);
+			      (l->clu & 0xffffff) | (u64)min(l->lost, 0xffU) << 24 | (u64)min(l->wfis, 0xffffU) << 32 |
+			      (u64)l->pmp << 48 | (u64)l->pms << 56);
 }
 
 static struct apple_s2ram_look *apple_s2ram_look_next(void)
@@ -1784,6 +1786,11 @@ static int apple_s2ram_down(unsigned long unused)
 	end = read_sysreg(cntvct_el0) + (((apple_s2ram_dbg >> 20) & 0xf) ?: 3) * read_sysreg(cntfrq_el0);
 	apple_s2ram_wfis = 0;
 	apple_s2ram_lost = 0;
+	/* [tr] build 46's steps: the PMP's word before | after << 32; PMS_SRAM's low halves, KeepAlive's count and flag */
+	if (apple_s2ram_b46)
+		apple_s2ram_socd_mark(0x10f, apple_s2ram_pmp_seen[0] | (u64)apple_s2ram_pmp_seen[1] << 32,
+				      (apple_s2ram_pmp_seen[2] & 0xffff) | (apple_s2ram_pmp_seen[3] & 0xffff) << 16 |
+				      (u64)apple_s2ram_ka_nonzero << 32 | (u64)apple_s2ram_ka_set << 48);
 	apple_s2ram_socd_vals(0x10d);
 	if (apple_s2ram_dry()) {
 		/* until the observer's IPI; were it never to wake, this core's own timer ends the wait after 10 s */
