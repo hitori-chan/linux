@@ -505,10 +505,32 @@ static int apple_smc_probe(struct platform_device *pdev)
 #define SMC_S2R_STAGE	BIT(4)	/* macsmc-reboot's boot stage 0x50 */
 /* [tr] iBoot's halt word, slps, in place of slpa (pmu-sleep.md §2): an attended entry only */
 #define SMC_S2R_SLPS	BIT(5)
+/*
+ * Build 46: pmVC, the VDD_CIO rail's request, as macOS 27.2's PMGR writes it at each sleep (syncVddCioState, rda
+ * AppleT6031PMGR_272 0xfffffe0009f8c904; 0x101 while any ATC's usb_aon is on, else 0x100: IDLE-SOC.md), at the
+ * spacings macOS keeps on the M3 Pro (Aurora's capture, t6030.dtsi apple,smc-sleep-policy, minimums): 286.3 ms after
+ * slpw, again in the late suspend, 4.446 s before slpa, and the AP power state 560 us after slpa. At the wake again,
+ * after waka, by the same rule (macOS writes it at each wake; Aurora's waka_to_pmvc is 0).
+ */
+#define SMC_S2R_PMVC	BIT(6)
+#define SMC_S2R_SLPW_PMVC_US	286300
+#define SMC_S2R_PMVC_SLPA_MS	4446
+#define SMC_S2R_SLPA_IDLE_US	560
 unsigned int apple_smc_s2r_handshake = 0x1f;
 EXPORT_SYMBOL_GPL(apple_smc_s2r_handshake);
 module_param_named(s2r_handshake, apple_smc_s2r_handshake, uint, 0644);
-MODULE_PARM_DESC(s2r_handshake, "Tell the SMC of a suspend to RAM as macOS does: 1 slpw, 2 WKTP, 4 slpa, 8 AP power, 16 boot stage; 32 [tr] slps for slpa");
+MODULE_PARM_DESC(s2r_handshake, "Tell the SMC of a suspend to RAM as macOS does: 1 slpw, 2 WKTP, 4 slpa, 8 AP power, 16 boot stage; 32 [tr] slps for slpa; 64 pmVC at macOS's spacings");
+
+static int apple_smc_s2r_pmvc(struct apple_smc *smc, u32 val)
+{
+	int ret = apple_smc_write_u32(smc, SMC_KEY(pmVC), val);
+
+	if (ret)
+		dev_warn(smc->dev, "s2r: pmVC = %#x: %d\n", val, ret);
+	smc->s2r_pmvc = true;
+	smc->s2r_pmvc_at = ktime_get();
+	return ret;
+}
 
 static int apple_smc_prepare(struct device *dev)
 {
@@ -518,6 +540,7 @@ static int apple_smc_prepare(struct device *dev)
 	smc->s2r = apple_smc_s2r_handshake && pm_suspend_target_state == PM_SUSPEND_MEM;
 	if (!smc->s2r)
 		return 0;
+	smc->s2r_pmvc = false;
 	dev_info(dev, "s2r: handshake %#x\n", apple_smc_s2r_handshake);
 	if (!(apple_smc_s2r_handshake & SMC_S2R_SLPW))
 		return 0;
@@ -526,6 +549,10 @@ static int apple_smc_prepare(struct device *dev)
 		dev_warn(dev, "s2r: MBSE = slpw: %d\n", ret);
 	apple_s2ram_socd(0x190, (u32)ret, 0);	/* [tr] */
 	smc->s2r_told = true;
+	if (apple_smc_s2r_handshake & SMC_S2R_PMVC) {
+		fsleep(SMC_S2R_SLPW_PMVC_US);
+		apple_smc_s2r_pmvc(smc, apple_s2ram_vdd_cio());
+	}
 	return 0;
 }
 
@@ -550,6 +577,15 @@ static int apple_smc_suspend_late(struct device *dev)
 
 	if (!smc->s2r || !(apple_smc_s2r_handshake & (SMC_S2R_SLPA | SMC_S2R_APPWR)))
 		return 0;
+	if (apple_smc_s2r_handshake & SMC_S2R_PMVC) {
+		s64 left;
+
+		/* again after the other devices' suspend (macOS's after ANS's stop), then its wait before slpa */
+		apple_smc_s2r_pmvc(smc, apple_s2ram_vdd_cio());
+		left = SMC_S2R_PMVC_SLPA_MS - ktime_ms_delta(ktime_get(), smc->s2r_pmvc_at);
+		if (left > 0)
+			msleep(left);
+	}
 	if (apple_smc_s2r_handshake & SMC_S2R_SLPA) {
 		bool slps = apple_smc_s2r_handshake & SMC_S2R_SLPS;
 
@@ -560,6 +596,8 @@ static int apple_smc_suspend_late(struct device *dev)
 			return ret;
 		}
 		smc->s2r_told = true;
+		if (apple_smc_s2r_handshake & SMC_S2R_PMVC)
+			fsleep(SMC_S2R_SLPA_IDLE_US);
 	}
 	mutex_lock(&smc->mutex);
 	smc->s2r_asleep = true;
@@ -596,6 +634,10 @@ static void apple_smc_s2r_wake(struct apple_smc *smc)
 	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
 	if (ret)
 		dev_warn(smc->dev, "s2r: MBSE = waka: %d\n", ret);
+	if (smc->s2r_pmvc) {
+		apple_smc_s2r_pmvc(smc, apple_s2ram_vdd_cio());
+		smc->s2r_pmvc = false;
+	}
 	smc->s2r_told = false;
 }
 
