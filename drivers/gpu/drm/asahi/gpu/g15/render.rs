@@ -176,6 +176,10 @@ pub(crate) struct G15RdCmd {
     /// TA job names the queue's payload buffer
     /// (`DRM_ASAHI_RENDER_MESH_PAYLOAD`).
     pub(crate) mesh_payload: bool,
+    /// The TA runs on one cluster at a time, rotating
+    /// (`DRM_ASAHI_RENDER_NO_VERTEX_CLUSTERING`): the TA context record's
+    /// `+0x1C0`, which macOS sets for a render of fewer than 63 primitives.
+    pub(crate) ta_one_cluster: bool,
     pub(crate) multisamplectl: u64,
     pub(crate) zls_pixels: u64,
     pub(crate) zls_ctrl: u64,
@@ -187,7 +191,7 @@ pub(crate) struct G15RdCmd {
     pub(crate) dbias: u64,
     pub(crate) oclqry: u64,
     /// The ISP control word (`0x15020`): `0xC000`, with bit 18 for integer
-    /// depth bias.
+    /// depth bias and bit 0 for a render of at most four primitives.
     pub(crate) isp_ctl: u64,
     pub(crate) merge_x: u32,
     pub(crate) merge_y: u32,

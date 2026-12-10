@@ -317,6 +317,14 @@ impl GpuManager::ver {
         if let Some(a) = st.ctx_stamp_index {
             s.u32(p(a), ch.stamp_index);
         }
+        // `desc+0x1019`: the TA on one cluster at a time. The kick then
+        // writes `0x1C8E0` = `0xFF << 8k` (k rotating per parameter
+        // buffer) and `0x1C8E8` = 0 for both all-ones
+        // (`armfw_g15c_272` `sub_FFFFFC0000018020` 0xfffffc000001a5d8);
+        // macOS sets it for a render of fewer than 63 primitives
+        // (`processRenderSetup` 0xfffffe0008b6d44c, from Metal's
+        // `raw+0x247`).
+        s.u32(p(0x1C0), u32::from(cmd.ta_one_cluster));
         // Type 3: the TA timestamps, around the WFI (`TS_REC`).
         for (off, first) in [(st.ts1, true), (st.ts2, false)] {
             // The first points at the start twice, the second at the end.
