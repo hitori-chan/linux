@@ -205,6 +205,9 @@ pub(crate) struct G15ClJob {
     pub(crate) ctx: u32,
     /// The UMA pool the job registers.
     pub(crate) uma: G15UmaRef,
+    /// The job runs a ray query (`DRM_ASAHI_COMPUTE_RAY_QUERY`), so under
+    /// `G15_CL_ORDER` 2 it runs alone among its VM's compute channels.
+    pub(crate) rq: bool,
 }
 
 #[versions(AGX)]
@@ -477,6 +480,7 @@ impl GpuManager::ver {
             kicks: 0,
             ctx,
             uma: G15UmaRef::new(uma),
+            rq: rq.is_some(),
         })
     }
 
@@ -606,6 +610,9 @@ impl GpuManager::ver {
         }
         drop(rings);
         ch.submitted = job.n;
+        if job.rq {
+            ch.rq_last = job.n;
+        }
         ch.submitted_records = slot.wrapping_add(records);
         self.g15_bell(row, 2);
         Ok(transit)
@@ -614,8 +621,9 @@ impl GpuManager::ver {
     /// Submits `job` on `chan` and tracks it: `done` runs once the job is
     /// complete. The job first waits for `after`, its queue's last render
     /// pass, when `prev` for its channel's last job's post-process, and
-    /// under `G15_CL_ORDER` for the post-process of the last job of each of
-    /// its VM's other compute channels, on stamp barriers.
+    /// under `G15_CL_ORDER` for the post-process of the last job (2: for a
+    /// job without a ray query, the last job with one) of each of its VM's
+    /// other compute channels, on stamp barriers.
     pub(crate) fn g15_cl_run(
         &self,
         chan: &Arc<Mutex<G15ClChannel>>,
@@ -635,12 +643,14 @@ impl GpuManager::ver {
         // predecessor and run together. It is dropped before any wait for
         // a resume; the ring's own wait (`g15_ring_room`) is bounded and
         // takes no lock a submission waits on.
-        let order = G15_CL_ORDER.load(Ordering::Relaxed) != 0;
+        let mode = G15_CL_ORDER.load(Ordering::Relaxed);
+        let order = mode != 0;
+        let rq_only = mode == 2 && !job.rq;
         let (gen, pid, transit) = loop {
             self.g15_wait_stamp_room(&[chan])?;
             let held = order.then(|| self.g15.cl_order.lock());
             let others = if order {
-                self.g15_cl_vm_after(chan)
+                self.g15_cl_vm_after(chan, rq_only)
             } else {
                 [None; G15_CL_ORDER_MAX]
             };
