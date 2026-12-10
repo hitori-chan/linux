@@ -325,6 +325,20 @@ impl GpuManager::ver {
         // (`processRenderSetup` 0xfffffe0008b6d44c, from Metal's
         // `raw+0x247`).
         s.u32(p(0x1C0), u32::from(cmd.ta_one_cluster));
+        {
+            // [tr] the first small renders, the job's proof that it ran
+            static SMALL: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            if (cmd.ta_one_cluster || cmd.isp_ctl & 1 != 0)
+                && SMALL.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 4
+            {
+                dev_info!(
+                    self.dev.as_ref(),
+                    "[tr] G15 small render: TA +0x1C0 {} isp_ctl {:#x}\n",
+                    u32::from(cmd.ta_one_cluster),
+                    cmd.isp_ctl
+                );
+            }
+        }
         // Type 3: the TA timestamps, around the WFI (`TS_REC`).
         for (off, first) in [(st.ts1, true), (st.ts2, false)] {
             // The first points at the start twice, the second at the end.
