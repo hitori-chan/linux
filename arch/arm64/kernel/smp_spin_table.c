@@ -2154,6 +2154,13 @@ static int apple_s2ram_down(unsigned long unused)
 		apple_s2ram_socd_mark(0x10f, apple_s2ram_pmp_seen[0] | (u64)apple_s2ram_pmp_seen[1] << 32,
 				      (apple_s2ram_pmp_seen[2] & 0xffff) | (apple_s2ram_pmp_seen[3] & 0xffff) << 16 |
 				      (u64)apple_s2ram_ka_nonzero << 32 | (u64)apple_s2ram_ka_set << 48);
+	/* [tr] build 47's steps: the PMP's device requests before, and after | PMP-STATUS's low byte << 40 | the SoC
+	 * estimator's words with bit 0 << 48 | requests written << 56 | estimator written << 57 */
+	if (apple_s2ram_b46 & (S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE))
+		apple_s2ram_socd_mark(0x1a0, apple_s2ram_psreq[0],
+				      (apple_s2ram_psreq[1] & GENMASK_ULL(39, 0)) | (apple_s2ram_psreq[2] & 0xff) << 40 |
+				      (u64)(apple_s2ram_socdpe_on & 0xff) << 48 | (u64)apple_s2ram_psreq_set << 56 |
+				      (u64)apple_s2ram_socdpe_set << 57);
 	apple_s2ram_socd_vals(0x10d);
 	if (apple_s2ram_dry()) {
 		/* until the observer's IPI; were it never to wake, this core's own timer ends the wait after 10 s */
