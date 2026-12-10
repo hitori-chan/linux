@@ -763,7 +763,19 @@ impl PwrConfig {
                     } else if g15_pstates::same(&a, &perf_states)
                         && g15_pstates::same(&b, &perf_states_2)
                     {
-                        dev_info!(dev, "GPU perf states: the live ADT's are the DT's\n");
+                        // The same states: their power is the built one,
+                        // which has the chip's fused leakage (the DT's is
+                        // computed without, as 27.2 does not).
+                        let dt_mw = perf_states.last().map_or(0, |p| p.pwr_mw);
+                        for (p, q) in perf_states.iter_mut().zip(a.iter()) {
+                            p.pwr_mw = q.pwr_mw;
+                        }
+                        dev_info!(
+                            dev,
+                            "GPU perf states: the live ADT's are the DT's; the top state's power {} mW (the DT's {})\n",
+                            perf_states.last().map_or(0, |p| p.pwr_mw),
+                            dt_mw
+                        );
                     } else {
                         dev_warn!(
                             dev,

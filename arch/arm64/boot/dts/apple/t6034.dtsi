@@ -22,7 +22,9 @@
 	 * populateMaximumPerformancePower's per-state power (the clusters'
 	 * V * min(V^1.2 * 19.9 * MHz * nUSC/10, 34000) + CS/4, summed;
 	 * computed offline, no FPU in the kernel); the top state's is P,
-	 * the GPU max power (84539).
+	 * the GPU max power (84539), without the chip's fused leakage, which
+	 * 27.2 adds: where m1n1's tables are these states, the driver takes
+	 * the power it builds with m1n1's leakage coefficients.
 	 */
 	gpu_opp: opp-table {
 		compatible = "operating-points-v2";

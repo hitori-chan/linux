@@ -318,10 +318,12 @@ pub(super) fn build(
     Ok((a, b))
 }
 
-/// Whether two tables have the same clocks, volts and power.
+/// Whether two tables have the same clocks and volts (their power may
+/// differ: the DT's has no leakage, which is the chip's fuses').
 pub(super) fn same(x: &[PState], y: &[PState]) -> bool {
     x.len() == y.len()
-        && x.iter().zip(y.iter()).all(|(p, q)| {
-            p.freq_hz == q.freq_hz && p.pwr_mw == q.pwr_mw && p.volt_mv[..] == q.volt_mv[..]
-        })
+        && x
+            .iter()
+            .zip(y.iter())
+            .all(|(p, q)| p.freq_hz == q.freq_hz && p.volt_mv[..] == q.volt_mv[..])
 }
