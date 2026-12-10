@@ -40,6 +40,31 @@
 use super::*;
 use core::sync::atomic::AtomicI64;
 use kernel::fmt;
+use kernel::time::{ClockSource, Monotonic};
+
+/// The deadline floor's hold in ms (debugfs `asahi/g15_deadline_ms`; 0
+/// turns it off). A deadline set on a job's fence (`dma_fence_set_deadline`:
+/// a syncobj wait's, a display's next vblank) that comes within
+/// `G15_DEADLINE_LEAD_NS` while work is pending raises CLPC's deadline
+/// control effort (PB +0xE8) to its top, and it stays there until this long
+/// after the last such deadline. macOS's CLPC sets the word from its thread
+/// groups' GPU work (`clpc::CLPC::sampleThreadGroups` →
+/// `AGXSetCLPCDeadlineControlEffort` → `updateCLPCDeadlineInterfaceCE`), and
+/// holds the GPU's top state down to 64 x 64 passes; the firmware takes it as
+/// a floor at each power sample (8.33 ms), so the hold outlasts one.
+pub(crate) static G15_DEADLINE_MS: AtomicU32 = AtomicU32::new(10);
+/// The earliest deadline set on a pending job's fence, in `CLOCK_MONOTONIC`
+/// ns (`i64::MAX`: none), taken by the poller.
+pub(crate) static G15_DEADLINE_NEXT: AtomicI64 = AtomicI64::new(i64::MAX);
+/// The times the floor went up (read with the switch: the proof that a
+/// run's deadlines raised it).
+pub(crate) static G15_DEADLINE_BOOSTS: AtomicU32 = AtomicU32::new(0);
+/// When the floor was last raised or renewed, in ns; 0 while it is down.
+static G15_DEADLINE_AT: AtomicI64 = AtomicI64::new(0);
+/// How long before a deadline the floor goes up (msm's boost lead).
+const G15_DEADLINE_LEAD_NS: i64 = 3_000_000;
+/// CLPC's top control effort: 1.0 in 16.16.
+pub(crate) const G15_CE_TOP: u32 = 0x10000;
 
 /// A job's times: the GPU start and end, which the firmware writes, then the
 /// host's submit time, for the timeline. In a non-cacheable block of their
@@ -550,6 +575,59 @@ impl GpuManager::ver {
         // SAFETY: as above.
         unsafe { bell.write_volatile(1) };
         crate::mem::dc_civac(bell.cast::<u8>().cast_const(), 4);
+    }
+
+    /// Sets CLPC's deadline control effort, PB +0xE8, when `ce` is given, as
+    /// `setCLPCDeadlineControlEffort` stores it; the firmware's arbitration
+    /// raises the clock's demand to CE / 65536 of the top clock
+    /// (perf-policy.md, the DVFS controller). The table is in `fw_nc`, as
+    /// for `g15_ppm_target`. Returns the word.
+    pub(crate) fn g15_clpc_ce(&self, ce: Option<u32>) -> u32 {
+        self.initdata.pb_table.with(|raw, _| {
+            let w = &raw.deadline_ce;
+            if let Some(v) = ce {
+                crate::mem::dc_civac(core::ptr::from_ref(w).cast(), 4);
+                w.store(v, Ordering::Release);
+                crate::mem::dc_civac(core::ptr::from_ref(w).cast(), 4);
+            }
+            w.load(Ordering::Relaxed)
+        })
+    }
+
+    /// The deadline floor's step at each poller pass (`G15_DEADLINE_MS`):
+    /// takes the earliest deadline once it is within the lead and raises the
+    /// floor if work is `pending` (a deadline left by work that has all
+    /// completed goes), and drops the floor once its hold has passed.
+    /// Returns what is left of the hold while the floor is up.
+    pub(super) fn g15_deadline_poll(&self, pending: bool) -> Option<Delta> {
+        let hold = i64::from(G15_DEADLINE_MS.load(Ordering::Relaxed)) * 1_000_000;
+        let now = Monotonic::ktime_get();
+        let next = G15_DEADLINE_NEXT.load(Ordering::Relaxed);
+        let due = now >= next.saturating_sub(G15_DEADLINE_LEAD_NS);
+        if next != i64::MAX
+            && (hold == 0 || !pending || due)
+            // An earlier deadline set meanwhile stays for the next pass.
+            && G15_DEADLINE_NEXT
+                .compare_exchange(next, i64::MAX, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            && hold != 0
+            && pending
+            && G15_DEADLINE_AT.swap(now, Ordering::Relaxed) == 0
+        {
+            self.g15_clpc_ce(Some(G15_CE_TOP));
+            G15_DEADLINE_BOOSTS.fetch_add(1, Ordering::Relaxed);
+        }
+        let at = G15_DEADLINE_AT.load(Ordering::Relaxed);
+        if at == 0 {
+            return None;
+        }
+        let left = at.saturating_add(hold) - now;
+        if left <= 0 {
+            G15_DEADLINE_AT.store(0, Ordering::Relaxed);
+            self.g15_clpc_ce(Some(0));
+            return None;
+        }
+        Some(Delta::from_nanos(left))
     }
 
     /// The firmware's energy counter, power-control block +0x1d8 (27.2:

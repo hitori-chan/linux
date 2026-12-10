@@ -728,6 +728,14 @@ impl GpuManager::ver {
             || !self.g15.pb_grow_reqs.lock().is_empty()
             || !self.g15.chan_errs.lock().is_empty()
             || self.g15.restarting.load(Ordering::Relaxed);
+        // The deadline floor: up while a near deadline's work is pending, down
+        // once its hold has passed; a poller that would park first wakes at
+        // the hold's end.
+        let hold = self.g15_deadline_poll(pending);
+        let hold_min = |j: kernel::time::Jiffies| match hold {
+            Some(d) => j.min(kernel::time::msecs_to_jiffies(d.as_millis_ceil() as u32)),
+            None => j,
+        };
         let urgent = owed || reaping;
         let busy = owed || pending;
         if busy {
@@ -751,9 +759,14 @@ impl GpuManager::ver {
                 0 => crate::module_parameters::g15_poll_ms.value().max(1),
                 slow => slow,
             };
-            Some(kernel::time::msecs_to_jiffies(ms))
+            Some(hold_min(kernel::time::msecs_to_jiffies(ms)))
         } else {
             let next = self.g15_idle_release();
+            let next = match (next, hold) {
+                (Some(n), _) => Some(hold_min(n)),
+                (None, Some(_)) => Some(hold_min(kernel::time::Jiffies::MAX)),
+                (None, None) => None,
+            };
             self.g15.poll_parked.store(next.is_some(), Ordering::Relaxed);
             next
         }

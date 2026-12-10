@@ -88,6 +88,10 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// runtime; read, it gives the switch, the counts it raised and the full
     /// rebuilds it asked for so far.
     _pb_ahead: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_deadline_ms`: the deadline floor's hold in ms
+    /// (`gpu::G15_DEADLINE_MS`, 0 off), set at runtime; read, the hold, the
+    /// times the floor went up and CLPC's control effort now.
+    _deadline: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
     /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
@@ -504,7 +508,7 @@ impl platform::Driver for AsahiPlatformDriver {
                     writeln!(f, "{ms}")
                 },
                 &|(): &(), r| {
-                    let mut buf = [0u8; 12];
+                    let mut buf = [0u8; 32];
                     let n = r.len();
                     if n > buf.len() {
                         return Err(EINVAL);
@@ -586,6 +590,41 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let deadline = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_deadline_ms",
+                Ok::<_, Error>(gpu.clone()),
+                &|g: &Arc<dyn gpu::GpuManager>, f| {
+                    use core::sync::atomic::Ordering;
+                    let ms = gpu::G15_DEADLINE_MS.load(Ordering::Relaxed);
+                    let n = gpu::G15_DEADLINE_BOOSTS.load(Ordering::Relaxed);
+                    writeln!(f, "{ms} {n} {}", g.g15_clpc_ce())
+                },
+                &|_: &Arc<dyn gpu::GpuManager>, r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    // The first word: a read's whole line written back sets its hold.
+                    let ms = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .split_whitespace()
+                        .next()
+                        .ok_or(EINVAL)?
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if ms > 1000 {
+                        return Err(EINVAL);
+                    }
+                    gpu::G15_DEADLINE_MS.store(ms, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let idle_release = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_idle_release_ms",
@@ -636,6 +675,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _poll_slow: poll_slow,
             _cl_order: cl_order,
             _pb_ahead: pb_ahead,
+            _deadline: deadline,
             _idle_release: idle_release,
             _cooling: cooling,
             _debugfs: debugfs,

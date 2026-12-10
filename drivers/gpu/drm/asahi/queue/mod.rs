@@ -220,6 +220,14 @@ impl dma_fence::FenceOps for JobFence::ver {
     fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
         c_str!("queue")
     }
+
+    /// A waiter's or the display's deadline: the earliest one goes to the
+    /// poller, which raises the GPU's clock floor near it while work is
+    /// pending (`gpu::G15_DEADLINE_MS`). drm_sched passes its finished
+    /// fence's deadline on to this one.
+    fn set_deadline(self: &FenceObject<Self>, deadline: i64) {
+        gpu::G15_DEADLINE_NEXT.fetch_min(deadline, Ordering::Relaxed);
+    }
 }
 
 #[versions(AGX)]

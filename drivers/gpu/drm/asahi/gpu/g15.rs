@@ -64,7 +64,7 @@ pub(crate) use self::{
         g15_ray_query, g15_rq_pool_blocks, G15ClJob, G15ClRq, G15RqStage, G15_RQ_MAX_THREAD_STACK,
     },
     pb::{G15_PB_AHEAD, G15_PB_AHEAD_SET, G15_PB_FULL},
-    perf::G15Hold,
+    perf::{G15Hold, G15_DEADLINE_BOOSTS, G15_DEADLINE_MS, G15_DEADLINE_NEXT},
     render::{G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
     rt::G15Rt,
     uma::{G15Uma, G15UmaMem, G15_UMA_DEVICE_BLOCKS, G15_UMA_POOLS, G15_UMA_V27_2},
