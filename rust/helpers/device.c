@@ -30,3 +30,8 @@ __rust_helper const char *rust_helper_dev_name(const struct device *dev)
 {
 	return dev_name(dev);
 }
+
+__rust_helper bool rust_helper_device_may_wakeup(struct device *dev)
+{
+	return device_may_wakeup(dev);
+}

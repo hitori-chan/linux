@@ -61,6 +61,11 @@ kernel::module_platform_driver! {
             // permissions: 0,
             description: "G15: a render UMA pool per queue (1) or per VM (2), with a compute pool per VM, or the device's pools (0)",
         },
+        g15_sleep_mode: u32 {
+            default: 0,
+            // permissions: 0,
+            description: "G15: the firmware through a system sleep: runs through it (0), or sleeps, its CPU stopped and the GPU's power domain off, and restarts from its state in DRAM, as macOS (1); debugfs asahi/g15_sleep_mode sets it at runtime",
+        },
         g15_fw_nc: u32 {
             default: 0,
             // permissions: 0,

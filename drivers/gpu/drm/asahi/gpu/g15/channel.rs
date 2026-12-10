@@ -799,13 +799,16 @@ impl GpuManager::ver {
             self.g15_chans_retire(d);
         }
         // A channel is released once its last job is post-processed, and
-        // goes once the firmware has consumed the release.
+        // goes once the firmware has consumed the release. None from a
+        // sleep's idle to its wake: a render pair's two releases go into the
+        // ring together or not at all.
         let mut rel = self.g15.releasing.lock();
+        let quiet = self.g15.ctl_quiet.load(Ordering::Relaxed);
         let mut i = 0;
         while i < rel.len() {
             let (d, end) = &mut rel[i];
             match end {
-                None if d.chans().all(|c| self.g15_chan_drained(&c.lock())) => {
+                None if !quiet && d.chans().all(|c| self.g15_chan_drained(&c.lock())) => {
                     // 27.2: a killed channel waits until every kill sent has
                     // posted its event, as the firmware's worker writes the
                     // job-slot object until then (`g15_kill_queue`). The
@@ -1333,7 +1336,8 @@ impl GpuManager::ver {
     /// counter (channel table +0x18), as
     /// `incrementSchedulerGPUCorePwrAssertCounter`. The firmware consumes it
     /// at its own pace; returns the write index past it, for
-    /// `g15_ctl_consumed`.
+    /// `g15_ctl_consumed`. EBUSY, with nothing written, for a full ring or
+    /// from a sleep's idle to its wake (`ctl_quiet`): tried again later.
     pub(super) fn g15_ctl_send(&self, words: &[u32; CTL::ver.words]) -> Result<u32> {
         let storage = self.initdata.special_ring.raw_ptr();
         let ring = self.initdata.ring_area.raw_ptr();
@@ -1341,6 +1345,9 @@ impl GpuManager::ver {
             .wrapping_add(fw::g15::RING_REGION2_OFF + 0xC0)
             .cast_const();
         let mut next = self.g15.ctl_next.lock();
+        if self.g15.ctl_quiet.load(Ordering::Relaxed) {
+            return Err(EBUSY);
+        }
         crate::mem::dc_civac(rp, 4);
         // SAFETY: an in-bounds u32 read of the ring region.
         let read = unsafe { rp.cast::<u32>().read_volatile() };

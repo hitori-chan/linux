@@ -102,7 +102,7 @@ pub(crate) use g15::{
     g15_ray_query, g15_rq_pool_blocks, G15ClChannel, G15ClJob, G15ClRq, G15Hold, G15Prio, G15RdCmd,
     G15RdGeom, G15RdQueue, G15RdZls, G15Rt, G15SlcRange, G15Uma, G15_CL_ORDER, G15_CL_ORDER_WAITS,
     G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_PB_AHEAD, G15_PB_AHEAD_SET, G15_PB_FULL,
-    G15_POLL_SLOW_MS, G15_RQ_MAX_THREAD_STACK, G15_SLC_RANGES, G15_UMA_POOLS,
+    G15_POLL_SLOW_MS, G15_RQ_MAX_THREAD_STACK, G15_SLC_RANGES, G15_SLEEP_MODE, G15_UMA_POOLS,
 };
 
 /// Firmware endpoint for init & incoming notifications.
@@ -444,6 +444,18 @@ pub(crate) trait GpuManager: Send + Sync {
     fn get_dyncfg(&self) -> &hw::DynConfig;
     /// Register an unused context as garbage
     fn free_context(&self, data: KBox<fw::types::GpuObject<fw::workqueue::GpuContextData>>);
+    /// G15 on 27.2: puts the firmware to sleep for a system sleep
+    /// (`asahi.g15_sleep_mode` 1), `stop_cpu` stopping the
+    /// coprocessor's CPU. An error refuses the sleep.
+    fn sleep_enter(&self, stop_cpu: &dyn Fn() -> Result<(u32, bool)>) -> Result;
+    /// Starts the firmware again after `sleep_enter`, `start_cpu` setting
+    /// the coprocessor's RUN; nothing when it was not put to sleep. One that
+    /// does not answer stays asleep, `stop_cpu` clearing RUN again.
+    fn sleep_wake(
+        &self,
+        start_cpu: &dyn Fn() -> Result,
+        stop_cpu: &dyn Fn() -> Result<(u32, bool)>,
+    ) -> Result;
     /// Check whether the GPU is crashed
     fn is_crashed(&self) -> bool;
     /// Map a BO as a timestamp buffer
@@ -2129,6 +2141,18 @@ impl GpuManager for GpuManager::ver {
                 "Failed to reserve space for freed context, deadlock possible.\n"
             );
         }
+    }
+
+    fn sleep_enter(&self, stop_cpu: &dyn Fn() -> Result<(u32, bool)>) -> Result {
+        self.g15_sleep_enter(stop_cpu)
+    }
+
+    fn sleep_wake(
+        &self,
+        start_cpu: &dyn Fn() -> Result,
+        stop_cpu: &dyn Fn() -> Result<(u32, bool)>,
+    ) -> Result {
+        self.g15_sleep_wake(start_cpu, stop_cpu)
     }
 
     fn is_crashed(&self) -> bool {
