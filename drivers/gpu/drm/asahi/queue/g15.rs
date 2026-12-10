@@ -763,7 +763,11 @@ impl Queue::ver {
         }
         if n_rd > 0 && self.g15_rd.is_none() {
             self.g15_uma = gpu.g15_uma_queue(&self.inner.ualloc, false, rd_rq_blocks);
-            let q = gpu.g15_rd_queue_new(&self.inner.ualloc, self.g15_uma.clone(), self.g15_prio);
+            let q = gpu.g15_rd_queue_new(
+                &self.inner.ualloc,
+                self.g15_uma.clone(),
+                self.g15_prio.render(),
+            );
             let rd = Arc::pin_init(new_mutex!(q, "g15_rd_queue"), GFP_KERNEL)?;
             gpu.g15_rd_queue_add(&rd)?;
             self.g15_rd = Some(rd);

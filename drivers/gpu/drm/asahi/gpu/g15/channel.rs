@@ -60,7 +60,23 @@ pub(crate) enum G15Prio {
     /// `DRM_ASAHI_PRIORITY_REALTIME`: `MTLGPUPriorityRealTime` (5), which
     /// IOGPU gives only an entitled process (`set_priority_and_background`).
     Realtime,
+    /// A MEDIUM queue's render channels under `G15_RD_STAGE0` 2: stage 0,
+    /// with Medium's mask, flag, sub-level and ring row.
+    MediumStage0,
 }
+
+/// The stage of a MEDIUM queue's render channels, read when the queue
+/// takes its first pass's (debugfs `asahi/g15_rd_stage0`): 0 Medium's
+/// stage 2 (the default, Metal's Normal), 1 High's form, 2 stage 0 with
+/// Medium's other fields ([`G15Prio::MediumStage0`]). Stage 2's executor
+/// wakes every 8 registrations, so after 27.2's idle power cycle a command
+/// buffer's first job waits for the consumer to register up to 8 entries;
+/// stage 0's wakes at each (job-graph.md, the scheduler). A queue's compute
+/// channel keeps its priority's form: a stage-0 compute kick runs to its end.
+pub(crate) static G15_RD_STAGE0: AtomicU32 = AtomicU32::new(0);
+/// The render queues given a stage-0 form by `G15_RD_STAGE0` so far (read
+/// with the switch: the proof that a run's queue took it).
+pub(crate) static G15_RD_STAGE0_QUEUES: AtomicU32 = AtomicU32::new(0);
 
 impl G15Prio {
     /// The priority of a `drm_asahi_priority` value, checked by the ioctl.
@@ -84,8 +100,23 @@ impl G15Prio {
             G15Prio::Realtime => (0, 0xFFFF_FFFF_FFFF_0000, 1, 0),
             G15Prio::High => (0, 0xFFFF_FFFF_FFFF_0000, 1, 1),
             G15Prio::Medium => (2, 0xFFFF_0000_0000_0000, 0, 2),
+            G15Prio::MediumStage0 => (0, 0xFFFF_0000_0000_0000, 0, 2),
             G15Prio::Low => (3, 0, 0, 0),
         }
+    }
+
+    /// The priority of a queue's render channels: its own, or for a MEDIUM
+    /// queue the form `G15_RD_STAGE0` picks.
+    pub(crate) fn render(self) -> G15Prio {
+        let p = match (self, G15_RD_STAGE0.load(Ordering::Relaxed)) {
+            (G15Prio::Medium, 1) => G15Prio::High,
+            (G15Prio::Medium, 2) => G15Prio::MediumStage0,
+            (p, _) => p,
+        };
+        if p != self {
+            G15_RD_STAGE0_QUEUES.fetch_add(1, Ordering::Relaxed);
+        }
+        p
     }
 
     /// Whether a channel made for `self` may serve a queue of `want` once
@@ -93,14 +124,17 @@ impl G15Prio {
     /// stage-0 channel for a LOW or MEDIUM queue, whose compute kicks would
     /// run to their end. The queue then runs at the channel's priority.
     pub(crate) fn serves(self, want: G15Prio) -> bool {
-        self == want || self.row() != 0 || want.row() == 0
+        self == want || self.form().0 != 0 || want.form().0 == 0
     }
 
     /// The ring row of the channel's jobs: its stage, as on macOS, so the
     /// firmware's per-row checks (a row walk's end, a doorbell on a lower
     /// row mid-walk: `sub_391C8`) read the counts of the stage they serve.
     pub(crate) const fn row(self) -> usize {
-        self.form().0 as usize
+        match self {
+            G15Prio::MediumStage0 => G15Prio::Medium.row(),
+            p => p.form().0 as usize,
+        }
     }
 }
 
