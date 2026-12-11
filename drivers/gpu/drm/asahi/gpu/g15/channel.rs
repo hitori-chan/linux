@@ -36,6 +36,32 @@ impl G15After {
             ..self
         }
     }
+
+    /// As three words for a job fence to keep (`queue::G15XqMarks`): the
+    /// firmware word's VA, the host word's, the index above the stamp. A
+    /// stamp index is never 0.
+    pub(crate) fn to_words(self) -> [u64; 3] {
+        [
+            self.word,
+            self.host_word,
+            (u64::from(self.index) << 32) | u64::from(self.stamp),
+        ]
+    }
+
+    /// Back from `to_words`, on the host word: a barrier across queues, whose
+    /// channels may sit on other ring rows, where the firmware-word variant
+    /// could link the waiter to a stale node; the host word also says the
+    /// stores have landed. None for an index of 0.
+    pub(crate) fn from_words(w: [u64; 3]) -> Option<Self> {
+        let index = (w[2] >> 32) as u32;
+        (index != 0).then_some(Self {
+            word: w[0],
+            host_word: w[1],
+            index,
+            stamp: w[2] as u32,
+            host: true,
+        })
+    }
 }
 
 /// A firmware channel: the state object and the buffers every job of the
@@ -132,6 +158,9 @@ pub(crate) static G15_CL_ORDER_WAITS: AtomicU32 = AtomicU32::new(0);
 /// The most of its VM's other compute channels a compute job waits for: a
 /// queue's own, the graphics queue's and up to four of the compute family's.
 pub(crate) const G15_CL_ORDER_MAX: usize = 5;
+/// The most stamp barriers on other queues' jobs a command takes
+/// (`queue::G15_XQ`): two channels each for two awaited jobs.
+pub(crate) const G15_XQ_MAX: usize = 4;
 
 pub(crate) struct G15ClChannel {
     /// The 0x24C0-byte state object (`_AGFIChannelState`, set up as

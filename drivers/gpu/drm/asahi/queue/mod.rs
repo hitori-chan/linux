@@ -88,6 +88,32 @@ pub(crate) static G15_IN_OWNED: AtomicU32 = AtomicU32::new(0);
 pub(crate) static G15_FENCE_ORDER: AtomicU32 = AtomicU32::new(1);
 /// The fences held back for an earlier one so far.
 pub(crate) static G15_FENCE_HELD: AtomicU32 = AtomicU32::new(0);
+/// G15: an in-sync that is another queue's job of the same VM is waited for in
+/// the firmware (1, the default) instead of in the scheduler (0): the job waits
+/// only until that job's commands are rung, then its first command of each
+/// kind takes stamp barriers on the host words of that job's channels, as a
+/// Metal queue waits for another's event. Through the scheduler, a job that
+/// waits for another queue is rung only once that one has completed, and a
+/// command rung just in time waits its 0.2-1 ms of the firmware's ring and
+/// kick with the GPU idle (Cyberpunk 2077 RT with the compute queue: 2.5 % of
+/// the time, none without it). A job not all rung yet is waited for whole.
+/// Set at runtime (debugfs `asahi/g15_xq`); read, the switch and the counts.
+pub(crate) static G15_XQ: AtomicU32 = AtomicU32::new(1);
+/// The in-syncs taken as other queues' jobs, those met with stamp barriers,
+/// and those waited for whole after all.
+pub(crate) static G15_XQ_SEEN: AtomicU32 = AtomicU32::new(0);
+pub(crate) static G15_XQ_FW: AtomicU32 = AtomicU32::new(0);
+pub(crate) static G15_XQ_WAITED: AtomicU32 = AtomicU32::new(0);
+
+/// G15: the stamps a job's commands left on its queue's channels once all
+/// were rung (`G15_XQ`): its compute channel's last job then and its 3D
+/// channel's, each as `G15After::to_words` (index 0: none, or complete).
+/// Written once by the job's run, then `set`; read by other queues' jobs.
+#[derive(Default)]
+pub(crate) struct G15XqMarks {
+    set: AtomicU32,
+    w: [AtomicU64; 6],
+}
 
 mod common;
 mod compute;
@@ -221,10 +247,35 @@ pub(crate) struct JobFence {
     /// G15: the queue's fences in their jobs' order, which this one signals
     /// through (`G15_FENCE_ORDER`).
     order: Option<Arc<Mutex<g15::G15Order::ver>>>,
+    /// G15: the queue's VM (its user allocator's address), and the stamps the
+    /// job left on its channels, for other queues' jobs (`G15_XQ`).
+    g15_vm: usize,
+    g15_marks: G15XqMarks,
 }
 
 #[versions(AGX)]
 impl JobFence::ver {
+    /// Publishes the stamps its commands left on its channels (`G15_XQ`).
+    fn g15_mark(&self, a: [Option<gpu::G15After>; 2]) {
+        for (i, a) in a.iter().enumerate() {
+            let w = a.map(|a| a.to_words()).unwrap_or([0; 3]);
+            for (k, v) in w.iter().enumerate() {
+                self.g15_marks.w[i * 3 + k].store(*v, Ordering::Relaxed);
+            }
+        }
+        self.g15_marks.set.store(1, Ordering::Release);
+    }
+
+    /// The stamp barriers a job of the VM `vm` waits for this one on, once all
+    /// its commands are rung; None before, or for another VM's job.
+    fn g15_marks(&self, vm: usize) -> Option<[Option<gpu::G15After>; 2]> {
+        if self.g15_vm != vm || self.g15_marks.set.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let w = |i: usize| core::array::from_fn(|k| self.g15_marks.w[i * 3 + k].load(Ordering::Relaxed));
+        Some([gpu::G15After::from_words(w(0)), gpu::G15After::from_words(w(1))])
+    }
+
     fn add_command(self: &FenceObject<Self>) {
         self.pending.fetch_add(1, Ordering::Relaxed);
     }
@@ -278,6 +329,12 @@ pub(crate) struct QueueJob {
     /// The G15 commands, in order: built at the ioctl, rung when the job
     /// runs.
     g15_steps: KVec<Option<g15::G15Step>>,
+    /// G15: its VM, the finished fences of other queues' jobs it waits for
+    /// in the firmware, and the stamp barriers `prepare` found for them
+    /// (`G15_XQ`).
+    g15_vm: usize,
+    g15_xq: KVec<Fence>,
+    g15_xq_after: KVec<gpu::G15After>,
 }
 
 #[versions(AGX)]
@@ -326,6 +383,10 @@ impl QueueJob::ver {
 impl sched::JobImpl for QueueJob::ver {
     fn prepare(job: &mut sched::Job<Self>) -> Option<Fence> {
         mod_dev_dbg!(job.dev, "QueueJob {}: Checking runnability\n", job.id);
+
+        if let Some(f) = Self::g15_xq_prepare(job) {
+            return Some(f);
+        }
 
         if let Some(sj) = job.sj_vtx.as_ref() {
             if let Some(fence) = sj.can_submit() {
@@ -860,6 +921,8 @@ impl Queue for Queue::ver {
                     id,
                     pending: Default::default(),
                     order: None,
+                    g15_vm: 0,
+                    g15_marks: Default::default(),
                 },
             )?
             .into();
@@ -930,6 +993,9 @@ impl Queue for Queue::ver {
                 g15_rd: None,
                 g15_held: None,
                 g15_steps: KVec::new(),
+                g15_vm: 0,
+                g15_xq: KVec::new(),
+                g15_xq_after: KVec::new(),
             },
         )?;
 

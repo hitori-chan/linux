@@ -99,6 +99,13 @@ pub trait RawDmaFence: private::Sealed {
         unsafe { bindings::dma_fence_signal(self.raw()) };
     }
 
+    /// Whether the fence has signalled (`dma_fence_is_signaled`, which also asks the fence's
+    /// own `signaled` op).
+    fn is_signaled(&self) -> bool {
+        // SAFETY: Safe to call on any valid dma_fence object
+        unsafe { bindings::dma_fence_is_signaled(self.raw()) }
+    }
+
     /// Set the error flag on this fence
     fn set_error(&self, err: Error) {
         // SAFETY: Safe to call on any valid dma_fence object
@@ -372,6 +379,27 @@ impl<T: FenceOps> Deref for UserFence<T> {
     fn deref(&self) -> &FenceObject<T> {
         // SAFETY: The pointer is always valid for UserFence objects
         unsafe { &*self.0 }
+    }
+}
+
+impl<T: FenceOps> UserFence<T> {
+    /// `fence` as a `FenceObject<T>` with a reference of its own, when it is one: its ops
+    /// release it through `T`'s callback.
+    pub fn try_from_fence(fence: &Fence) -> Option<Self> {
+        let raw = fence.raw();
+        // SAFETY: `raw` is a valid fence we hold a reference to; its ops are static.
+        let release = unsafe { (*(*raw).ops).release };
+        // A second copy of the callback could only make this miss, never match another type.
+        #[allow(unpredictable_function_pointer_comparisons)]
+        if release != Some(release_cb::<T> as unsafe extern "C" fn(*mut bindings::dma_fence)) {
+            return None;
+        }
+        // SAFETY: Our fences are FenceObject<T>, as its release callback says; the reference
+        // taken here is the new UserFence's.
+        unsafe {
+            bindings::dma_fence_get(raw);
+            Some(Self(crate::container_of!(raw, FenceObject<T>, fence) as *mut FenceObject<T>))
+        }
     }
 }
 

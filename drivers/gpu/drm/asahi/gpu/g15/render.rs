@@ -222,6 +222,8 @@ pub(crate) struct G15RdJob {
     pub(super) _notifier: Option<G15Notifier>,
     pub(crate) wait: Option<fw::types::GpuArray<u8>>,
     pub(crate) after: Option<fw::types::GpuArray<u8>>,
+    /// A TA's stamp barriers on other queues' jobs (`queue::G15_XQ`).
+    pub(crate) xq: [Option<fw::types::GpuArray<u8>>; G15_XQ_MAX],
     pub(crate) pre: Option<fw::types::GpuArray<u8>>,
     pub(crate) stamp: u32,
     /// The UMA pool the job registers.
@@ -233,6 +235,7 @@ impl G15RdJob {
     pub(super) fn records(&self) -> u32 {
         1 + u32::from(self.wait.is_some())
             + u32::from(self.after.is_some())
+            + self.xq.iter().flatten().count() as u32
             + u32::from(self.pre.is_some())
     }
 }
@@ -521,15 +524,18 @@ impl GpuManager::ver {
         class: u32,
     ) -> u32 {
         let mut slot = ch.submitted_records;
-        let records = [
-            job.wait.as_ref().map(va),
-            job.after.as_ref().map(va),
-            job.pre.as_ref().map(va),
-            Some(va(&job.job_state)),
-        ];
-        for r in records.iter().flatten() {
+        // `Iterator::chain`: `pin_init::Init` has a `chain` for every type.
+        let barriers = Iterator::chain(
+            Iterator::chain(
+                [job.wait.as_ref(), job.after.as_ref()].into_iter(),
+                job.xq.iter().map(|x| x.as_ref()),
+            ),
+            [job.pre.as_ref()],
+        );
+        let records = Iterator::chain(barriers.flatten().map(va), [va(&job.job_state)]);
+        for r in records {
             // SAFETY: an in-bounds u64 store into the 256 record slots.
-            unsafe { W(ch.chan_cached.raw_ptr()).u64((slot % 256) as usize * 8, *r) };
+            unsafe { W(ch.chan_cached.raw_ptr()).u64((slot % 256) as usize * 8, r) };
             slot = slot.wrapping_add(1);
         }
         // Both wrap (`g15_cl_submit`).
@@ -541,14 +547,17 @@ impl GpuManager::ver {
         crate::mem::dc_civac(job.times.raw_ptr().cast_const(), TIMES_SIZE);
         // The firmware invalidates the job state, stream and records before
         // it reads them: clean them to memory.
-        for a in [
-            Some(&job.job_state),
-            Some(&job._stream),
-            job.wait.as_ref(),
-            job.after.as_ref(),
-            job.pre.as_ref(),
-        ]
-        .into_iter()
+        for a in Iterator::chain(
+            [
+                Some(&job.job_state),
+                Some(&job._stream),
+                job.wait.as_ref(),
+                job.after.as_ref(),
+                job.pre.as_ref(),
+            ]
+            .into_iter(),
+            job.xq.iter().map(|x| x.as_ref()),
+        )
         .flatten()
         {
             crate::mem::dc_civac(a.raw_ptr().cast_const(), a.len());
@@ -947,7 +956,8 @@ impl GpuManager::ver {
     /// (`AGXTACommandDescriptor::prepare`), so that a parameter buffer has
     /// one TA job in flight at most. With none, Firefox's passes put 19 to 21
     /// TA jobs in flight on one buffer, and they stopped finishing. It also
-    /// waits for `after`, the queue's last compute job, on a second barrier.
+    /// waits for `after`, the queue's last compute job, on a second barrier,
+    /// and for `xq`, other queues' jobs (`queue::G15_XQ`), on more.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn g15_rd_pass_run(
         &self,
@@ -956,6 +966,7 @@ impl GpuManager::ver {
         cmd: &G15RdCmd,
         rt: G15Rt,
         after: Option<G15After>,
+        xq: &[G15After],
         join: bool,
         done: KBox<dyn FnMut(Option<Error>) + Send>,
     ) -> Result {
@@ -1124,6 +1135,9 @@ impl GpuManager::ver {
             tj.after = after
                 .map(|a| self.g15_barrier_rec(a, a.host, ta_stamp, id + 1))
                 .transpose()?;
+            for (r, a) in tj.xq.iter_mut().zip(xq) {
+                *r = Some(self.g15_barrier_rec(*a, true, ta_stamp, id + 1)?);
+            }
             self.g15_submit_in_progress(true);
             let r = self.g15_rd_submit_pass(&pb, &mut d3, &dj, &mut ta, &tj, &ntf, rt_gen);
             self.g15_submit_in_progress(false);
