@@ -79,6 +79,9 @@ struct G15Times {
     t: [[u64; 3]; 2],
     /// The stamp barriers the job (a pass's TA) waited behind (`G15_WAIT_*`).
     w: u8,
+    /// Its channel's stamp index (a pass's TA's), which tells a process's
+    /// compute channels apart.
+    c: u8,
 }
 
 /// A job's stamp barriers, as `asahi/jobs` gives them (`w=`, hex): on the
@@ -318,11 +321,13 @@ impl G15Perf {
             G15Work::Cl(j) => {
                 e.cl = true;
                 e.w = j.waits;
+                e.c = j.idx;
                 e.t[0] = Self::job_times(&j.times);
                 count(DM_CL, self.job_retired(DM_CL, &e.t[0]));
             }
             G15Work::Rd(p) => {
                 e.w = p.ta.waits;
+                e.c = p.ta.idx;
                 e.t = [Self::job_times(&p.ta.times), Self::job_times(&p.d3.times)];
                 count(DM_TA, self.job_retired(DM_TA, &e.t[0]));
                 count(DM_3D, self.job_retired(DM_3D, &e.t[1]));
@@ -356,7 +361,7 @@ impl G15Perf {
             .filter(|&t| t != 0)
             .min()
             .unwrap_or(0);
-        writeln!(f, "# pid kind (submit start end) per job, ns; w= the stamp barriers (hex, G15_WAIT_*)")?;
+        writeln!(f, "# pid kind (submit start end) per job, ns; w= the stamp barriers (G15_WAIT_*), c= the channel's stamp index")?;
         for i in 0..len {
             let e = &v[(first + i) % len];
             write!(f, "{} {}", e.pid, if e.cl { "cl" } else { "rd" })?;
@@ -369,7 +374,7 @@ impl G15Perf {
                     }
                 }
             }
-            writeln!(f, " w={:#x}", e.w)?;
+            writeln!(f, " w={:#x} c={}", e.w, e.c)?;
         }
         Ok(())
     }
