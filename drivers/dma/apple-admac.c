@@ -49,8 +49,25 @@
 
 /* [tr] A/B: the FIFO's limit and threshold in bytes for every channel (macOS's speakers: 1152, 576); 0: the driver's */
 static unsigned int tr_fifo_limit, tr_fifo_thr;
-module_param(tr_fifo_limit, uint, 0644);
-module_param(tr_fifo_thr, uint, 0644);
+static LIST_HEAD(tr_admacs);
+static DEFINE_MUTEX(tr_lock);
+static int tr_fifo_set(const char *val, const struct kernel_param *kp);
+static const struct kernel_param_ops tr_fifo_ops = {
+	.set = tr_fifo_set,
+	.get = param_get_uint,
+};
+module_param_cb(tr_fifo_limit, &tr_fifo_ops, &tr_fifo_limit, 0644);
+module_param_cb(tr_fifo_thr, &tr_fifo_ops, &tr_fifo_thr, 0644);
+
+static void admac_tr_fifo_vals(unsigned int wordsize, u32 *limit, u32 *thr)
+{
+	*limit = 0x30 * wordsize;
+	*thr = 0x18 * wordsize;
+	if (tr_fifo_limit && tr_fifo_limit <= SRAM_BLOCK && tr_fifo_thr && tr_fifo_thr < tr_fifo_limit) {
+		*limit = tr_fifo_limit;
+		*thr = tr_fifo_thr;
+	}
+}
 
 #define REG_TX_START		0x0000
 #define REG_TX_STOP		0x0004
@@ -107,6 +124,7 @@ struct admac_chan {
 	struct tasklet_struct tasklet;
 
 	u32 carveout;
+	unsigned int tr_wordsize;	/* [tr] set by a config, cleared when freed */
 
 	spinlock_t lock;
 	struct admac_tx *current_tx;
@@ -135,6 +153,7 @@ struct admac_sram {
 
 struct admac_data {
 	struct dma_device dma;
+	struct list_head tr_node;	/* [tr] */
 	struct device *dev;
 	__iomem void *base;
 	struct reset_control *rstc;
@@ -597,6 +616,7 @@ static void admac_free_chan_resources(struct dma_chan *chan)
 
 	admac_terminate_all(chan);
 	admac_synchronize(chan);
+	WRITE_ONCE(adchan->tr_wordsize, 0);
 	admac_free_sram_carveout(adchan->host, admac_chan_direction(adchan->no),
 				 adchan->carveout);
 }
@@ -815,12 +835,8 @@ static int admac_device_config(struct dma_chan *chan,
 
 	writel_relaxed(bus_width, ad->base + REG_BUS_WIDTH(adchan->no));
 
-	limit = 0x30 * wordsize;
-	thr = 0x18 * wordsize;
-	if (tr_fifo_limit && tr_fifo_limit <= SRAM_BLOCK && tr_fifo_thr && tr_fifo_thr < tr_fifo_limit) {
-		limit = tr_fifo_limit;
-		thr = tr_fifo_thr;
-	}
+	admac_tr_fifo_vals(wordsize, &limit, &thr);
+	WRITE_ONCE(adchan->tr_wordsize, wordsize);
 	dev_info(ad->dev, "ch%d fifo %u/%u [tr]\n", adchan->no, limit, thr);
 
 	/*
@@ -834,6 +850,36 @@ static int admac_device_config(struct dma_chan *chan,
 		       | FIELD_PREP(CHAN_FIFOCTL_THRESHOLD, thr),
 		       ad->base + REG_CHAN_FIFOCTL(adchan->no));
 
+	return 0;
+}
+
+/* [tr] a write of either parameter rewrites every configured channel's FIFO at once: no stream has to reopen */
+static int tr_fifo_set(const char *val, const struct kernel_param *kp)
+{
+	struct admac_data *ad;
+	int ret, i;
+
+	ret = param_set_uint(val, kp);
+	if (ret)
+		return ret;
+
+	mutex_lock(&tr_lock);
+	list_for_each_entry(ad, &tr_admacs, tr_node) {
+		for (i = 0; i < ad->nchannels; i++) {
+			struct admac_chan *adchan = &ad->channels[i];
+			unsigned int wordsize = READ_ONCE(adchan->tr_wordsize);
+			u32 limit, thr;
+
+			if (!wordsize)
+				continue;
+			admac_tr_fifo_vals(wordsize, &limit, &thr);
+			writel_relaxed(FIELD_PREP(CHAN_FIFOCTL_LIMIT, limit)
+				       | FIELD_PREP(CHAN_FIFOCTL_THRESHOLD, thr),
+				       ad->base + REG_CHAN_FIFOCTL(adchan->no));
+			dev_info(ad->dev, "ch%d fifo %u/%u [tr] live\n", adchan->no, limit, thr);
+		}
+	}
+	mutex_unlock(&tr_lock);
 	return 0;
 }
 
@@ -957,6 +1003,10 @@ static int admac_probe(struct platform_device *pdev)
 	}
 
 	dev_info(&pdev->dev, "Audio DMA Controller\n");
+
+	mutex_lock(&tr_lock);
+	list_add_tail(&ad->tr_node, &tr_admacs);	/* [tr] never removed: built in */
+	mutex_unlock(&tr_lock);
 
 	return 0;
 
