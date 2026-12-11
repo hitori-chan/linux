@@ -58,6 +58,9 @@ const BUSY_LOW: i64 = 6554;
 const BUSY_HIGH: i64 = 16384;
 /// The frames' target share of their interval (`coremedia-target`, 0.9).
 const FRAME_TARGET: i64 = 58982;
+/// The shortest deadline after a submission taken as a frame: 1 ms, a
+/// 1 kHz panel's.
+const FRAME_MIN_NS: i64 = 1_000_000;
 /// The deadline effort is dropped this long after a group's last frame
 /// (ours: macOS holds it while the work interval lives).
 const FRAME_HOLD_NS: i64 = 100_000_000;
@@ -426,7 +429,10 @@ impl GpuManager::ver {
             }
             let deadline = f.deadline.load(Ordering::Relaxed);
             let interval = deadline - f.submit;
-            if deadline != i64::MAX && interval > 0 {
+            // A deadline under `FRAME_MIN_NS` after the submission is no
+            // frame (no panel runs that fast): a hint any fence holder can
+            // set (`SYNC_IOC_SET_DEADLINE`), not counted.
+            if deadline != i64::MAX && interval >= FRAME_MIN_NS {
                 // `multiAgentErrorDistribute`: a job alone is a GPU-only
                 // instance, which takes the whole error; 0.32 of it rising,
                 // 0.16 falling.
@@ -471,7 +477,7 @@ impl GpuManager::ver {
             if ce.sent != 0 {
                 let held = (now - ce.sent_at).max(0) as u64;
                 ce.on_ns += held;
-                ce.ce_us = ce.ce_us.saturating_add(held / 1000 * u64::from(ce.sent));
+                ce.ce_us = ce.ce_us.saturating_add((held / 1000).saturating_mul(u64::from(ce.sent)));
             }
             ce.sent_at = now;
             self.g15_clpc_ce(Some(v));
@@ -543,6 +549,10 @@ impl GpuManager::ver {
             g.publish(&g.state.lock(), now);
         }
         self.g15_ce_send_locked(&mut ce);
+        drop(ce);
+        // The samples that decay an effort run in the poller's passes, parked
+        // on an idle GPU: one now, so a value sent here does not stay.
+        self.g15_kick(true);
         Ok(())
     }
 
@@ -559,7 +569,7 @@ impl GpuManager::ver {
         if ce.sent != 0 {
             let held = (now_ns() - ce.sent_at).max(0) as u64;
             on += held;
-            int = int.saturating_add(held / 1000 * u64::from(ce.sent));
+            int = int.saturating_add((held / 1000).saturating_mul(u64::from(ce.sent)));
         }
         writeln!(
             f,
