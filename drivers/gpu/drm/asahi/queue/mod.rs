@@ -73,6 +73,21 @@ pub(crate) static G15_IN_UNWRAP: AtomicU32 = AtomicU32::new(1);
 /// The in-syncs unwrapped so far (read with the switch: the proof that a
 /// run's waits took that path).
 pub(crate) static G15_IN_UNWRAPPED: AtomicU32 = AtomicU32::new(0);
+/// G15: a submission that waits for a fence of its queue's own jobs, which
+/// the scheduler skips, has its first command of each kind wait for the
+/// queue's work of the other kind (1, the default), or only as its barriers
+/// say (0). Set at runtime; read, it gives the switch and the submissions it
+/// ordered so far.
+pub(crate) static G15_IN_OWN: AtomicU32 = AtomicU32::new(1);
+/// The submissions ordered so far.
+pub(crate) static G15_IN_OWNED: AtomicU32 = AtomicU32::new(0);
+/// G15: a queue's job fences signal in the order their jobs ran (1, the
+/// default), or each once its commands are complete (0), which a job of one
+/// kind can be before an earlier one of the other kind. Set at runtime; read,
+/// it gives the switch and the fences held back for an earlier one so far.
+pub(crate) static G15_FENCE_ORDER: AtomicU32 = AtomicU32::new(1);
+/// The fences held back for an earlier one so far.
+pub(crate) static G15_FENCE_HELD: AtomicU32 = AtomicU32::new(0);
 
 mod common;
 mod compute;
@@ -167,6 +182,8 @@ pub(crate) struct Queue {
     g15_cl_uma: Option<Arc<gpu::G15Uma>>,
     /// The G15 submissions held back, oldest first.
     g15_held: Arc<Mutex<g15::G15Held::ver>>,
+    /// The G15 job fences not signalled yet, in their jobs' order.
+    g15_order: Arc<Mutex<g15::G15Order::ver>>,
     /// The queue's priority: its G15 channels' form and ring row.
     g15_prio: gpu::G15Prio,
     /// The finished fences of the submissions that may still be running;
@@ -201,6 +218,9 @@ pub(crate) struct QueueInner {
 pub(crate) struct JobFence {
     id: u64,
     pending: AtomicU64,
+    /// G15: the queue's fences in their jobs' order, which this one signals
+    /// through (`G15_FENCE_ORDER`).
+    order: Option<Arc<Mutex<g15::G15Order::ver>>>,
 }
 
 #[versions(AGX)]
@@ -218,7 +238,10 @@ impl JobFence::ver {
         );
         if remain == 0 {
             mod_pr_debug!("JobFence[{}]: Signaling\n", self.id);
-            self.signal();
+            match &self.order {
+                Some(order) => order.lock().complete(self),
+                None => self.signal(),
+            }
         }
     }
 }
@@ -620,6 +643,10 @@ impl Queue::ver {
                 ),
                 GFP_KERNEL,
             )?,
+            g15_order: Arc::pin_init(
+                new_mutex!(g15::G15Order::ver::default(), "g15_order"),
+                GFP_KERNEL,
+            )?,
             inflight: KVec::new(),
             inner: QueueInner::ver {
                 dev: dev.clone(),
@@ -832,6 +859,7 @@ impl Queue for Queue::ver {
                 JobFence::ver {
                     id,
                     pending: Default::default(),
+                    order: None,
                 },
             )?
             .into();
