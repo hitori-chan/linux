@@ -877,8 +877,9 @@ impl Queue::ver {
                 }
             }
         }
+        let own = own && G15_IN_OWN.load(Ordering::Relaxed) != 0;
         if own {
-            G15_IN_OWN.fetch_add(1, Ordering::Relaxed);
+            G15_IN_OWNED.fetch_add(1, Ordering::Relaxed);
         }
         let (mut cl_first, mut rd_first) = (own, own);
 
