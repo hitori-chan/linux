@@ -112,6 +112,8 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     _sleep_mode: Pin<KBox<debugfs::File<SleepKnob>>>,
     /// The GPU, for the system sleep callbacks.
     gpu: Arc<dyn gpu::GpuManager>,
+    /// The GPU's power cycle after a sleep that left the firmware held asleep.
+    pd_cycle: PdCycle,
     _debugfs: debugfs::Dir,
     /// The GPU as a thermal cooling device, when it could register.
     _cooling: Option<crate::cooling::Cooling>,
@@ -145,6 +147,78 @@ const INFO: drm::driver::DriverInfo = drm::driver::DriverInfo {
     name: c"asahi",
     desc: c"Apple AGX Graphics",
 };
+
+/// A power cycle of the GPU's domains after a system sleep that left the
+/// firmware held asleep, one aborted before genpd's power-off
+/// (`drivers/soc/apple/pd-cycle.c`); then the wake runs again.
+struct PdCycle {
+    handle: *mut bindings::apple_pd_cycle,
+    _ctx: KBox<PdCycleCtx>,
+}
+
+struct PdCycleCtx {
+    pdev: *mut bindings::platform_device,
+    gpu: Arc<dyn gpu::GpuManager>,
+}
+
+// SAFETY: The context is written before the registration and only read after
+// it; the helper's functions may be called from any thread.
+unsafe impl Send for PdCycle {}
+// SAFETY: As for `Send`.
+unsafe impl Sync for PdCycle {}
+
+impl PdCycle {
+    fn new(pdev: &platform::Device<Core<'_>>, gpu: Arc<dyn gpu::GpuManager>) -> Result<Self> {
+        let dev = pdev.as_ref().as_raw();
+        // SAFETY: A platform device's `struct device` is embedded in its
+        // `struct platform_device`.
+        let raw = unsafe { kernel::container_of!(dev, bindings::platform_device, dev) };
+        let ctx = KBox::new(
+            PdCycleCtx {
+                pdev: raw,
+                gpu,
+            },
+            GFP_KERNEL,
+        )?;
+        let data = core::ptr::from_ref::<PdCycleCtx>(&ctx).cast_mut().cast();
+        // SAFETY: `dev` is bound for the call; `data` lives in `_ctx`, which
+        // outlives the registration.
+        let handle = kernel::error::from_err_ptr(unsafe {
+            bindings::apple_pd_cycle_register(dev, Some(Self::after), data)
+        })?;
+        Ok(Self { handle, _ctx: ctx })
+    }
+
+    /// A cycle at the end of the system sleep this is called in.
+    fn request(&self) {
+        // SAFETY: The handle is registered until `drop`.
+        unsafe { bindings::apple_pd_cycle_request(self.handle) }
+    }
+
+    /// # Safety
+    ///
+    /// `data` is the [`PdCycleCtx`] given to the registration, and the caller
+    /// holds the device's lock.
+    unsafe extern "C" fn after(data: *mut core::ffi::c_void) {
+        // SAFETY: `data` is the context, alive until the unregistration.
+        let ctx = unsafe { &*data.cast::<PdCycleCtx>() };
+        // SAFETY: The device is bound while this is registered, and the helper
+        // holds its lock.
+        let dev = unsafe { &*ctx.pdev.cast::<platform::Device<Core<'_>>>() };
+        // The failures are logged where they happen.
+        let _ = ctx.gpu.sleep_wake(
+            &|| regs::Resources::start_cpu(dev),
+            &|| regs::Resources::stop_cpu(dev, 50),
+        );
+    }
+}
+
+impl Drop for PdCycle {
+    fn drop(&mut self) {
+        // SAFETY: Registered in `new`, unregistered once.
+        unsafe { bindings::apple_pd_cycle_unregister(self.handle) }
+    }
+}
 
 /// A G15 GPU interrupt, by index, whose thread drains the firmware rings
 /// (`GpuManager::g15_irq`, which also masks a line that stays asserted).
@@ -806,6 +880,7 @@ impl platform::Driver for AsahiPlatformDriver {
         };
 
         let sleep_gpu = gpu.clone();
+        let pd_cycle = PdCycle::new(pdev, gpu.clone())?;
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
 
         // SAFETY: `reg` is stored in `AsahiPlatformDriverData` and dropped when the driver is
@@ -826,6 +901,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _idle_release: idle_release,
             _sleep_mode: sleep_mode_file,
             gpu: sleep_gpu,
+            pd_cycle,
             _cooling: cooling,
             _debugfs: debugfs,
             _device: reg.device().into(),
@@ -874,9 +950,15 @@ impl platform::Driver for AsahiPlatformDriver {
         dev: &'bound platform::Device<Core<'_>>,
         this: Pin<&Self::Data<'bound>>,
     ) -> Result {
-        this.gpu.sleep_wake(
+        let woke = this.gpu.sleep_wake(
             &|| regs::Resources::start_cpu(dev),
             &|| regs::Resources::stop_cpu(dev, 50),
-        )
+        );
+        // A sleep aborted before the domain went off: cycle it once the system
+        // is awake, and wake again.
+        if this.gpu.sleep_held() {
+            this.pd_cycle.request();
+        }
+        woke
     }
 }

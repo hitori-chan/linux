@@ -255,4 +255,13 @@ int apple_rtkit_poll(struct apple_rtkit *rtk);
  */
 bool apple_rtkit_has_endpoint(struct apple_rtkit *rtk, u8 ep);
 
+/* pd-cycle.c: a power cycle of a device's domains after a system sleep */
+struct apple_pd_cycle;
+
+struct apple_pd_cycle *apple_pd_cycle_register(struct device *dev,
+					       void (*after)(void *data),
+					       void *data);
+void apple_pd_cycle_unregister(struct apple_pd_cycle *c);
+void apple_pd_cycle_request(struct apple_pd_cycle *c);
+
 #endif /* _LINUX_APPLE_RTKIT_H_ */
