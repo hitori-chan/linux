@@ -73,10 +73,14 @@ pub(crate) static G15_IN_UNWRAP: AtomicU32 = AtomicU32::new(1);
 /// The in-syncs unwrapped so far (read with the switch: the proof that a
 /// run's waits took that path).
 pub(crate) static G15_IN_UNWRAPPED: AtomicU32 = AtomicU32::new(0);
-/// The submissions so far that waited for a fence of their queue's own jobs,
-/// which the scheduler skips: their first command of each kind waits for the
-/// queue's work of the other kind.
-pub(crate) static G15_IN_OWN: AtomicU32 = AtomicU32::new(0);
+/// G15: a submission that waits for a fence of its queue's own jobs, which
+/// the scheduler skips, has its first command of each kind wait for the
+/// queue's work of the other kind (1, the default), or only as its barriers
+/// say (0). Set at runtime; read, it gives the switch and the submissions it
+/// ordered so far.
+pub(crate) static G15_IN_OWN: AtomicU32 = AtomicU32::new(1);
+/// The submissions ordered so far.
+pub(crate) static G15_IN_OWNED: AtomicU32 = AtomicU32::new(0);
 /// G15: a queue's job fences signal in the order their jobs ran (1, the
 /// default), or each once its commands are complete (0), which a job of one
 /// kind can be before an earlier one of the other kind. Set at runtime; read,
