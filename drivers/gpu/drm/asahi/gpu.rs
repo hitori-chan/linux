@@ -99,7 +99,8 @@ use g15::{
     G15_JOB_RECYCLE_KEEP, G15_UMA_DEVICE_BLOCKS, G15_UMA_V27_2,
 };
 pub(crate) use g15::{
-    g15_ray_query, g15_rq_pool_blocks, G15ClChannel, G15ClJob, G15ClRq, G15Hold, G15Prio, G15RdCmd,
+    g15_ray_query, g15_rq_pool_blocks, G15CeFence, G15CeGroup, G15ClChannel, G15ClJob, G15ClRq,
+    G15Hold, G15Prio, G15RdCmd,
     G15RdGeom, G15RdQueue, G15RdZls, G15Rt, G15SlcRange, G15Uma, G15_CL_ORDER, G15_CL_ORDER_WAITS,
     G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_PB_AHEAD, G15_PB_AHEAD_SET, G15_PB_FULL,
     G15_POLL_SLOW_MS, G15_RQ_MAX_THREAD_STACK, G15_SLC_RANGES, G15_UMA_POOLS,
@@ -420,6 +421,10 @@ pub(crate) trait GpuManager: Send + Sync {
     /// `asahi/g15_idle_release_ms`); 0 takes a dropped keep-awake
     /// reference again at once.
     fn g15_idle_release_set(&self, ms: u32) -> Result;
+    /// Sets CLPC's GPU effort's mode (debugfs `asahi/g15_ce`, `asahi.g15_ce`).
+    fn g15_ce_set(&self, mode: u32) -> Result;
+    /// debugfs `asahi/g15_ce`: the mode, the effort sent and each queue's.
+    fn g15_ce_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
     /// Sets the firmware's target for the GPU's power, in mW.
     fn ppm_target(&self, mw: u32);
     /// The GPU's energy since its firmware started, by the firmware's measure, in nJ.
@@ -2086,6 +2091,14 @@ impl GpuManager for GpuManager::ver {
 
     fn energy_nj(&self) -> u64 {
         self.g15_energy_nj()
+    }
+
+    fn g15_ce_set(&self, mode: u32) -> Result {
+        self.g15_ce_set(mode)
+    }
+
+    fn g15_ce_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
+        self.g15_ce_show(f)
     }
 
     fn perf_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {

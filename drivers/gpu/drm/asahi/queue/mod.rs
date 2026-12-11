@@ -184,6 +184,9 @@ pub(crate) struct Queue {
     g15_held: Arc<Mutex<g15::G15Held::ver>>,
     /// The G15 job fences not signalled yet, in their jobs' order.
     g15_order: Arc<Mutex<g15::G15Order::ver>>,
+    /// The queue's group for CLPC's GPU effort, made at its first G15
+    /// submission.
+    g15_ce: Option<Arc<gpu::G15CeGroup>>,
     /// The queue's priority: its G15 channels' form and ring row.
     g15_prio: gpu::G15Prio,
     /// The finished fences of the submissions that may still be running;
@@ -221,6 +224,10 @@ pub(crate) struct JobFence {
     /// G15: the queue's fences in their jobs' order, which this one signals
     /// through (`G15_FENCE_ORDER`).
     order: Option<Arc<Mutex<g15::G15Order::ver>>>,
+    /// G15: its queue's group for CLPC's GPU effort, and the job's times
+    /// for it.
+    ce: Option<Arc<gpu::G15CeGroup>>,
+    ce_at: gpu::G15CeFence,
 }
 
 #[versions(AGX)]
@@ -229,7 +236,8 @@ impl JobFence::ver {
         self.pending.fetch_add(1, Ordering::Relaxed);
     }
 
-    fn command_complete(self: &FenceObject<Self>) {
+    /// Completes one command. Returns whether that signaled the fence.
+    fn command_complete(self: &FenceObject<Self>) -> bool {
         let remain = self.pending.fetch_sub(1, Ordering::Relaxed) - 1;
         mod_pr_debug!(
             "JobFence[{}]: Command complete (remain: {})\n",
@@ -243,6 +251,7 @@ impl JobFence::ver {
                 None => self.signal(),
             }
         }
+        remain == 0
     }
 }
 
@@ -254,6 +263,11 @@ impl dma_fence::FenceOps for JobFence::ver {
     }
     fn get_timeline_name<'a>(self: &'a FenceObject<Self>) -> &'a CStr {
         c_str!("queue")
+    }
+    fn set_deadline(self: &FenceObject<Self>, deadline: i64) {
+        if let Some(g) = self.ce.as_ref() {
+            g.set_deadline(&self.ce_at, deadline);
+        }
     }
 }
 
@@ -647,6 +661,7 @@ impl Queue::ver {
                 new_mutex!(g15::G15Order::ver::default(), "g15_order"),
                 GFP_KERNEL,
             )?,
+            g15_ce: None,
             inflight: KVec::new(),
             inner: QueueInner::ver {
                 dev: dev.clone(),
@@ -858,8 +873,8 @@ impl Queue for Queue::ver {
                 0,
                 JobFence::ver {
                     id,
-                    pending: Default::default(),
                     order: None,
+                    ..Default::default()
                 },
             )?
             .into();
@@ -1200,6 +1215,9 @@ impl Drop for Queue::ver {
             }
             if let Some(uma) = self.g15_cl_uma.take() {
                 gpu.g15_uma_put(&uma);
+            }
+            if let Some(g) = self.g15_ce.take() {
+                gpu.g15_ce_put(&g);
             }
         }
     }

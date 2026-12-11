@@ -210,6 +210,11 @@ pub trait FenceOps: Sized + Send + Sync {
     fn signaled(self: &FenceObject<Self>) -> bool {
         false
     }
+
+    /// Hint that the fence should signal by `deadline`, a `CLOCK_MONOTONIC` time in nanoseconds
+    /// (`dma_fence_set_deadline()`: a waiter's, a display's next vblank). Called for an unsignaled
+    /// fence, possibly in atomic context.
+    fn set_deadline(self: &FenceObject<Self>, _deadline: i64) {}
 }
 
 unsafe extern "C" fn get_driver_name_cb<T: FenceOps>(
@@ -246,6 +251,17 @@ unsafe extern "C" fn signaled_cb<T: FenceOps>(fence: *mut bindings::dma_fence) -
 
     // SAFETY: The caller is responsible for passing a valid dma_fence subtype
     T::signaled(unsafe { &mut *p })
+}
+
+unsafe extern "C" fn set_deadline_cb<T: FenceOps>(
+    fence: *mut bindings::dma_fence,
+    deadline: bindings::ktime_t,
+) {
+    // SAFETY: All of our fences are FenceObject<T>.
+    let p = unsafe { crate::container_of!(fence, FenceObject<T>, fence) as *mut FenceObject<T> };
+
+    // SAFETY: The caller is responsible for passing a valid dma_fence subtype
+    T::set_deadline(unsafe { &*p }, deadline)
 }
 
 unsafe extern "C" fn release_cb<T: FenceOps>(fence: *mut bindings::dma_fence) {
@@ -290,7 +306,11 @@ impl<T: FenceOps> FenceObject<T> {
         },
         wait: None, // Deprecated
         release: Some(release_cb::<T>),
-        set_deadline: None,
+        set_deadline: if T::HAS_SET_DEADLINE {
+            Some(set_deadline_cb::<T>)
+        } else {
+            None
+        },
     };
 }
 

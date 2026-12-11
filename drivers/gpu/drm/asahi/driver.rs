@@ -107,6 +107,9 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
     _idle_release: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
+    /// debugfs `asahi/g15_ce`: CLPC's GPU effort, its mode and each
+    /// queue's (`asahi.g15_ce`).
+    _ce: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
     _debugfs: debugfs::Dir,
     /// The GPU as a thermal cooling device, when it could register.
     _cooling: Option<crate::cooling::Cooling>,
@@ -725,6 +728,29 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let ce = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_ce",
+                Ok::<_, Error>(gpu.clone()),
+                &|g: &Arc<dyn gpu::GpuManager>, f| g.g15_ce_show(f),
+                &|g: &Arc<dyn gpu::GpuManager>, r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let mode = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    g.g15_ce_set(mode)
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let cooling = match crate::cooling::Cooling::new(pdev.as_ref().as_raw(), gpu.clone()) {
             Ok(c) => Some(c),
             Err(e) => {
@@ -751,6 +777,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _fence_order: fence_order,
             _in_own: in_own,
             _idle_release: idle_release,
+            _ce: ce,
             _cooling: cooling,
             _debugfs: debugfs,
             _device: reg.device().into(),
