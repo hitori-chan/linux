@@ -29,16 +29,38 @@ static int apple_pd_cycle_notify(struct notifier_block *nb, unsigned long action
 {
 	struct apple_pd_cycle *c = container_of(nb, struct apple_pd_cycle, nb);
 
+	int ret;
+
 	if (action != PM_POST_SUSPEND || !READ_ONCE(c->wanted))
 		return NOTIFY_DONE;
 	WRITE_ONCE(c->wanted, false);
 
-	device_lock(c->dev);
-	pm_runtime_put_sync(c->dev);
-	/* the parent domain's power-off is queued on pm_wq */
+	/*
+	 * The chain holds pm_notifier_lock for reading, and an unbind holds the
+	 * device lock while it unregisters (the write side): a bind or unbind
+	 * now leaves the cycle to the next sleep.
+	 */
+	if (!device_trylock(c->dev)) {
+		dev_info(c->dev, "power cycle skipped: the device is busy\n");
+		return NOTIFY_DONE;
+	}
+	ret = pm_runtime_put_sync(c->dev);
+	if (ret < 0) {
+		/* the domain did not go off: the reference back, no cycle */
+		dev_warn(c->dev, "power cycle: the domain stayed on (%d)\n", ret);
+		pm_runtime_get_noresume(c->dev);
+		goto out;
+	}
+	/* off for a while before it comes back (whether the reset needs it: not measured) */
 	msleep(20);
-	pm_runtime_get_sync(c->dev);
+	ret = pm_runtime_get_sync(c->dev);
+	if (ret < 0) {
+		/* nothing touches a domain that may be off; the reference stays held */
+		dev_err(c->dev, "power cycle: the domain did not come back on (%d)\n", ret);
+		goto out;
+	}
 	c->after(c->data);
+out:
 	device_unlock(c->dev);
 
 	return NOTIFY_OK;

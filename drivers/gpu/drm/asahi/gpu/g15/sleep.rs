@@ -423,9 +423,9 @@ impl GpuManager::ver {
         let ms = t0.elapsed().as_millis();
         if matches!(r, Err(e) if e == ETIME) {
             // No answer at all: the mailbox stopped again (no lock held
-            // here) and RUN cleared, the domain left on, the host on the
-            // SRAM; the RTKit state stays the sleep's, so the next wake
-            // takes the same path.
+            // here) and RUN cleared, the domain left on, the host back on
+            // the copy, which the power cycle does not lose; the RTKit
+            // state stays the sleep's, so the next wake takes the same path.
             let rx = self.rtkit.lock().as_ref().map(|rtk| rtk.rx_side());
             if let Some(rx) = rx {
                 // SAFETY: as in `g15_sleep_enter`: the manager's RTKit lives
@@ -433,6 +433,10 @@ impl GpuManager::ver {
                 unsafe { rx.stop() };
             }
             let status = stop_cpu().map(|(status, _)| status);
+            {
+                let _scan = self.g15.ring_stall.lock();
+                self.g15.scratch.to_copy();
+            }
             dev_err!(
                 dev,
                 "G15: the firmware did not answer in {ms} ms after RUN (CPU_STATUS {status:x?}): its domain did not power-cycle; held asleep until a power cycle\n"
