@@ -880,9 +880,23 @@ impl Queue::ver {
                 g15_steps: steps,
             },
         )?;
+        // A timeline point's fence is a chain, which the scheduler waits for
+        // whole: it skips a fence of this queue's own jobs only bare. So the
+        // chain's fences go in one by one (G15_IN_UNWRAP), and a wait on this
+        // queue's earlier work holds the job back only as the queue's order
+        // does (each kind in order on its channel, a command's barriers on
+        // the other kind), without a round trip through the CPU.
+        let unwrap = G15_IN_UNWRAP.load(Ordering::Relaxed) != 0;
         for sync in syncs.drain(0..in_sync_count) {
-            if let Some(fence) = sync.fence {
-                job.add_dependency(fence)?;
+            let Some(fence) = sync.fence else { continue };
+            match unwrap.then(|| fence.leaves().ok()).flatten() {
+                Some(leaves) if leaves.len() != 1 || leaves[0].raw() != fence.raw() => {
+                    G15_IN_UNWRAPPED.fetch_add(1, Ordering::Relaxed);
+                    for leaf in leaves {
+                        job.add_dependency(leaf)?;
+                    }
+                }
+                _ => job.add_dependency(fence)?,
             }
         }
         let mut job = job.arm();
