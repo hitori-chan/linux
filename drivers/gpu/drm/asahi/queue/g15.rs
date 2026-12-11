@@ -337,6 +337,14 @@ impl QueueJob::ver {
     }
 }
 
+/// Whether a VA a command names is in the user half (region 0), or 0 for
+/// none. Every user context maps the kernel half (`map_kernel_to_user`),
+/// whose GPU-shared heaps hold every client's job states and render scratch:
+/// a fixed-function unit pointed there would read or write another client's.
+fn g15_user_va(va: u64) -> bool {
+    va < mmu::IOVA_USER_TOP
+}
+
 #[versions(AGX)]
 impl Queue::ver {
     /// Converts a render command into a pass's inputs. The VDM stream must
@@ -372,6 +380,23 @@ impl Queue::ver {
                 "G15 render: VDM stream at {:#x}\n",
                 r.vdm_ctrl_stream_base
             );
+            return Err(EINVAL);
+        }
+        let vas = [
+            ("depth", r.depth.base),
+            ("depth metadata", r.depth.comp_base),
+            ("stencil", r.stencil.base),
+            ("stencil metadata", r.stencil.comp_base),
+            ("scissor", r.isp_scissor_base),
+            ("depth bias", r.isp_dbias_base),
+            ("occlusion query", r.isp_oclqry_base),
+            ("background program", g.bg[1]),
+            ("end-of-tile program", g.eot[1]),
+            ("partial background program", g.partial_bg[1]),
+            ("partial end-of-tile program", g.partial_eot[1]),
+        ];
+        if let Some((what, va)) = vas.iter().find(|(_, va)| !g15_user_va(*va)) {
+            cls_pr_debug!(Errors, "G15 render: the {} at {:#x}\n", what, va);
             return Err(EINVAL);
         }
         let zls = |b: &uapi::drm_asahi_zls_buffer| gpu::G15RdZls {
@@ -645,6 +670,16 @@ impl Queue::ver {
                 uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE => {
                     let csize = core::mem::size_of::<uapi::drm_asahi_cmd_compute>();
                     let c: uapi::drm_asahi_cmd_compute = cmdbuf.read_up_to(size)?;
+                    if !g15_user_va(c.cdm_ctrl_stream_base) || !g15_user_va(c.cdm_ctrl_stream_end)
+                    {
+                        cls_pr_debug!(
+                            Errors,
+                            "G15 compute: the CDM stream at {:#x}..{:#x}\n",
+                            c.cdm_ctrl_stream_base,
+                            c.cdm_ctrl_stream_end
+                        );
+                        return Err(EINVAL);
+                    }
                     let rq_flag = uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_RAY_QUERY;
                     let rq = if c.flags & rq_flag != 0 {
                         let qsize = core::mem::size_of::<uapi::drm_asahi_cmd_compute_ray_query>();
