@@ -287,6 +287,12 @@ impl<T: JobImpl> Entity<T> {
         Ok(Self(Pin::from(unsafe { entity.assume_init() })))
     }
 
+    /// The entity's fence context: its jobs' scheduled fences have it, their finished fences the
+    /// next one.
+    pub fn fence_context(&self) -> u64 {
+        self.0.entity.fence_context
+    }
+
     /// Create a new job on this entity.
     ///
     /// The entity must outlive the pending job until it transitions into the submitted state,
