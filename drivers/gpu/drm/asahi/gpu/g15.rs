@@ -192,6 +192,10 @@ pub(crate) struct G15State {
     /// advances them.
     #[pin]
     deferred: Mutex<KVec<KBox<dyn FnMut() -> bool + Send>>>,
+    /// How many of `deferred` the poller has taken out to run, set under its
+    /// lock: `g15_defer` leaves room for them, so they come back without an
+    /// allocation.
+    deferred_out: AtomicUsize,
     /// Since when each ring class (TA, 3D, CL) holds entries the firmware
     /// has not consumed, how often it was rung again since without the
     /// firmware's read index moving, and that index.
@@ -364,6 +368,7 @@ impl G15State {
             rd_live <- new_mutex!(KVec::new(), "g15_rd_live"),
             kick <- new_mutex!(None, "g15_kick"),
             deferred <- new_mutex!(KVec::new(), "g15_deferred"),
+            deferred_out: AtomicUsize::new(0),
             ring_stall <- new_mutex!([(None, 0, None); fw::g15::RINGS], "g15_ring_stall"),
             free_chans <- new_mutex!(KVec::new(), "g15_free_chans"),
             cl_vm <- new_mutex!(KVec::new(), "g15_cl_vm"),
