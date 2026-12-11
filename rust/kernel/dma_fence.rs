@@ -64,6 +64,29 @@ pub trait RawDmaFence: private::Sealed {
         }
     }
 
+    /// The fences a chain or an array holds (a chain's earlier links not yet signaled
+    /// included), or the fence itself: what a wait on it waits for.
+    fn leaves(&self) -> Result<KVec<Fence>> {
+        let mut out = KVec::new();
+        let mut cursor = core::mem::MaybeUninit::<bindings::dma_fence_unwrap>::zeroed();
+        // SAFETY: `raw()` is valid. The cursor takes a reference of its own to it, which the walk
+        // drops at its end; the only early exit, a failed allocation, drops it below.
+        let mut f = unsafe { bindings::dma_fence_unwrap_first(self.raw(), cursor.as_mut_ptr()) };
+        while !f.is_null() {
+            // SAFETY: `f` is valid while the cursor holds its container; `get_raw` takes a
+            // reference of ours.
+            let leaf = unsafe { Fence::get_raw(f) };
+            if let Err(e) = out.push(leaf, GFP_KERNEL) {
+                // SAFETY: the cursor's reference to its chain, which the walk's end would drop.
+                unsafe { bindings::dma_fence_put((*cursor.as_ptr()).chain) };
+                return Err(e.into());
+            }
+            // SAFETY: the cursor is the one `dma_fence_unwrap_first` set up.
+            f = unsafe { bindings::dma_fence_unwrap_next(cursor.as_mut_ptr()) };
+        }
+        Ok(out)
+    }
+
     /// Signal completion of this fence
     fn signal(&self) {
         // SAFETY: Safe to call on any valid dma_fence object
