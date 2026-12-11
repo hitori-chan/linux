@@ -8,6 +8,7 @@
 #include <linux/err.h>
 #include <linux/init.h>
 #include <linux/delay.h>
+#include <linux/mutex.h>
 #include <linux/hwmon.h>
 #include <linux/pm.h>
 #include <linux/i2c.h>
@@ -45,6 +46,15 @@ struct tas2764_priv {
 
 	bool dac_powered;
 	bool unmuted;
+	/*
+	 * The "Speaker Switch" off: the amp sits in its mute mode while its
+	 * stream runs, as macOS's output mute puts it (AppleSN012776Amp's
+	 * mute control, PWR_CTRL 0x81 against 0x80)
+	 */
+	bool sw_muted;
+	/* the power state's fields and their write, from the stream and the
+	 * switch */
+	struct mutex pwr_lock;
 
 	struct {
 		int tx_mode;
@@ -126,7 +136,7 @@ static int tas2764_update_pwr_ctrl(struct tas2764_priv *tas2764)
 	int ret;
 
 	if (tas2764->dac_powered)
-		val = tas2764->unmuted ?
+		val = tas2764->unmuted && !tas2764->sw_muted ?
 			TAS2764_PWR_CTRL_ACTIVE : TAS2764_PWR_CTRL_MUTE;
 	else
 		val = TAS2764_PWR_CTRL_SHUTDOWN;
@@ -205,6 +215,7 @@ static int tas2764_codec_resume(struct snd_soc_component *component)
 			return ret;
 	}
 
+	guard(mutex)(&tas2764->pwr_lock);
 	return tas2764_update_pwr_ctrl(tas2764);
 }
 #else
@@ -257,6 +268,8 @@ static int tas2764_mute(struct snd_soc_dai *dai, int mute, int direction)
 	struct tas2764_priv *tas2764 =
 			snd_soc_component_get_drvdata(dai->component);
 	int ret;
+
+	guard(mutex)(&tas2764->pwr_lock);
 
 	if (!mute) {
 		tas2764->dac_powered = true;
@@ -894,7 +907,36 @@ static SOC_ENUM_SINGLE_DECL(
 	tas2764_oce_enum, TAS2764_MISC_CFG1,
 	TAS2764_MISC_CFG1_OCE_RETRY_SHIFT, tas2764_oce_texts);
 
+static int tas2764_speaker_switch_get(struct snd_kcontrol *kcontrol,
+				      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tas2764_priv *tas2764 = snd_soc_component_get_drvdata(component);
+
+	ucontrol->value.integer.value[0] = !tas2764->sw_muted;
+	return 0;
+}
+
+static int tas2764_speaker_switch_put(struct snd_kcontrol *kcontrol,
+				      struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct tas2764_priv *tas2764 = snd_soc_component_get_drvdata(component);
+	bool muted = !ucontrol->value.integer.value[0];
+	int ret;
+
+	guard(mutex)(&tas2764->pwr_lock);
+	if (muted == tas2764->sw_muted)
+		return 0;
+
+	tas2764->sw_muted = muted;
+	ret = tas2764_update_pwr_ctrl(tas2764);
+	return ret < 0 ? ret : 1;
+}
+
 static const struct snd_kcontrol_new tas2764_snd_controls[] = {
+	SOC_SINGLE_BOOL_EXT("Speaker Switch", 0, tas2764_speaker_switch_get,
+			    tas2764_speaker_switch_put),
 	SOC_SINGLE_TLV("Speaker Volume", TAS2764_DVC, 0,
 		       TAS2764_DVC_MAX, 1, tas2764_playback_volume),
 	SOC_SINGLE_TLV("Amp Gain Volume", TAS2764_CHNL_0, 1, 0x14, 0,
@@ -1022,6 +1064,10 @@ static int tas2764_i2c_probe(struct i2c_client *client)
 		return -ENOMEM;
 
 	tas2764->devid = (kernel_ulong_t)of_device_get_match_data(&client->dev);
+
+	result = devm_mutex_init(&client->dev, &tas2764->pwr_lock);
+	if (result)
+		return result;
 
 	tas2764->dev = &client->dev;
 	tas2764->irq = client->irq;
