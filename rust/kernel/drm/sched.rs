@@ -152,6 +152,46 @@ impl<T: JobImpl> Drop for Job<T> {
     }
 }
 
+/// When `fence` is a scheduler job's finished fence, its scheduled fence, which signals once the
+/// job's `run` has returned (its hardware fence then set as the parent).
+pub fn finished_scheduled(fence: &Fence) -> Option<Fence> {
+    // SAFETY: `fence` is valid; `to_drm_sched_fence` checks its ops and returns NULL otherwise.
+    let sf = unsafe { bindings::to_drm_sched_fence(fence.raw()) };
+    // SAFETY: `sf` is a live scheduler fence, `fence` one of its two.
+    if sf.is_null() || unsafe { addr_of_mut!((*sf).finished) } != fence.raw() {
+        return None;
+    }
+    // SAFETY: the scheduled fence lives as long as the finished one, which we hold.
+    Some(unsafe { Fence::get_raw(addr_of_mut!((*sf).scheduled)) })
+}
+
+/// The hardware fence that the job of the finished fence `fence` returned from `run`, once its
+/// scheduled fence has signalled; None before, or for another kind of fence. A scheduler stop can
+/// drop the parent concurrently: it is taken under RCU, and a fence already being released gives
+/// None.
+pub fn finished_parent(fence: &Fence) -> Option<Fence> {
+    // SAFETY: as in `finished_scheduled`.
+    let sf = unsafe { bindings::to_drm_sched_fence(fence.raw()) };
+    if sf.is_null() {
+        return None;
+    }
+    // SAFETY: `sf` lives while we hold `fence`; the parent pointer is read once, and its fence,
+    // freed through RCU, is taken only if its count is not already zero.
+    let got = unsafe {
+        bindings::rcu_read_lock();
+        let p = core::ptr::read_volatile(addr_of!((*sf).parent));
+        let got = if p.is_null() {
+            core::ptr::null_mut()
+        } else {
+            bindings::dma_fence_get_rcu(p)
+        };
+        bindings::rcu_read_unlock();
+        got
+    };
+    // SAFETY: `got` carries the reference taken above.
+    (!got.is_null()).then(|| unsafe { Fence::from_raw(got) })
+}
+
 /// A pending DRM scheduler job (not yet armed)
 pub struct PendingJob<'a, T: JobImpl>(KBox<Job<T>>, PhantomData<&'a T>);
 

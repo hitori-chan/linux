@@ -103,6 +103,11 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// complete (0), set at runtime; read, it gives the switch and the fences
     /// held back for an earlier one so far.
     _fence_order: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_xq`: an in-sync that is another queue's job of the
+    /// VM waited for in the firmware (1, the default, `queue::G15_XQ`) or in the
+    /// scheduler (0), set at runtime; read, the switch, then the in-syncs taken
+    /// as such, met with stamp barriers and waited for whole so far.
+    _xq: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
@@ -600,6 +605,40 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let xq = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_xq",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    use core::sync::atomic::Ordering;
+                    let v = crate::queue::G15_XQ.load(Ordering::Relaxed);
+                    let n = crate::queue::G15_XQ_SEEN.load(Ordering::Relaxed);
+                    let fw = crate::queue::G15_XQ_FW.load(Ordering::Relaxed);
+                    let w = crate::queue::G15_XQ_WAITED.load(Ordering::Relaxed);
+                    writeln!(f, "{v} {n} {fw} {w}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    crate::queue::G15_XQ.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let fence_order = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_fence_order",
@@ -749,6 +788,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _pb_ahead: pb_ahead,
             _in_unwrap: in_unwrap,
             _fence_order: fence_order,
+            _xq: xq,
             _in_own: in_own,
             _idle_release: idle_release,
             _cooling: cooling,
