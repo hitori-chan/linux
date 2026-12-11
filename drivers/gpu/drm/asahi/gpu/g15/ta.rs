@@ -379,6 +379,13 @@ impl GpuManager::ver {
         }
         // The stamp barrier on the queue's previous 3D job, if unfinished.
         let wait = self.g15_stamp_barrier(&link, stamp, id)?;
+        let waits = if wait.is_none() {
+            0
+        } else if link.wait_host {
+            perf::G15_WAIT_OWN | perf::G15_WAIT_OWN_HOST
+        } else {
+            perf::G15_WAIT_OWN
+        };
         Ok(G15RdJob {
             job_state,
             times,
@@ -387,6 +394,7 @@ impl GpuManager::ver {
             wait,
             after: None,
             pre: if pm == G15Pm::None { None } else { Some(pre) },
+            waits,
             stamp,
             uma: G15UmaRef::new(uma.clone()),
         })
