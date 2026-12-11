@@ -90,9 +90,15 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     _pb_ahead: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_in_unwrap`: a submission's in-syncs to the
     /// scheduler fence by fence (1, the default, `queue::G15_IN_UNWRAP`) or
-    /// whole (0), set at runtime; read, it gives the switch and the in-syncs
-    /// it unwrapped so far.
+    /// whole (0), set at runtime; read, it gives the switch, the submissions
+    /// that waited for their queue's own jobs (`queue::G15_IN_OWN`) and the
+    /// in-syncs it unwrapped so far.
     _in_unwrap: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_fence_order`: a queue's job fences signal in their
+    /// jobs' order (1, the default, `queue::G15_FENCE_ORDER`) or each once
+    /// complete (0), set at runtime; read, it gives the switch and the fences
+    /// held back for an earlier one so far.
+    _fence_order: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
@@ -565,8 +571,9 @@ impl platform::Driver for AsahiPlatformDriver {
                 &|(): &(), f| {
                     use core::sync::atomic::Ordering;
                     let v = crate::queue::G15_IN_UNWRAP.load(Ordering::Relaxed);
+                    let own = crate::queue::G15_IN_OWN.load(Ordering::Relaxed);
                     let n = crate::queue::G15_IN_UNWRAPPED.load(Ordering::Relaxed);
-                    writeln!(f, "{v} {n}")
+                    writeln!(f, "{v} {own} {n}")
                 },
                 &|(): &(), r| {
                     let mut buf = [0u8; 12];
@@ -584,6 +591,38 @@ impl platform::Driver for AsahiPlatformDriver {
                         return Err(EINVAL);
                     }
                     crate::queue::G15_IN_UNWRAP.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
+        let fence_order = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_fence_order",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    use core::sync::atomic::Ordering;
+                    let v = crate::queue::G15_FENCE_ORDER.load(Ordering::Relaxed);
+                    let n = crate::queue::G15_FENCE_HELD.load(Ordering::Relaxed);
+                    writeln!(f, "{v} {n}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    crate::queue::G15_FENCE_ORDER.store(v, core::sync::atomic::Ordering::Relaxed);
                     Ok(())
                 },
             ),
@@ -674,6 +713,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _cl_order: cl_order,
             _pb_ahead: pb_ahead,
             _in_unwrap: in_unwrap,
+            _fence_order: fence_order,
             _idle_release: idle_release,
             _cooling: cooling,
             _debugfs: debugfs,

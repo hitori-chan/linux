@@ -58,6 +58,45 @@ pub(super) struct G15Held {
     pub(super) dead: bool,
 }
 
+/// A queue's job fences in the order their jobs ran (`G15_FENCE_ORDER`):
+/// each signals once it and every one before it are complete. A job of one
+/// kind can complete before an earlier one of the other kind, but the fences
+/// of one context must signal in their order: the scheduler keeps only the
+/// latest of a context's fences a job waits for (a timeline's points, unwrapped,
+/// give it several), a reservation object only the latest of a context's.
+#[versions(AGX)]
+#[derive(Default)]
+pub(super) struct G15Order {
+    fences: KVec<(UserFence<JobFence::ver>, bool)>,
+}
+
+#[versions(AGX)]
+impl G15Order::ver {
+    /// Takes the fence of a job about to be rung.
+    pub(super) fn push(&mut self, fence: UserFence<JobFence::ver>) -> Result {
+        self.fences.push((fence, false), GFP_KERNEL)?;
+        Ok(())
+    }
+
+    /// `fence`'s commands are complete: it signals once every fence before
+    /// it has, and with it the ones after it that waited only for it.
+    pub(super) fn complete(&mut self, fence: &FenceObject<JobFence::ver>) {
+        let Some(i) = self.fences.iter().position(|(f, _)| f.raw() == fence.raw()) else {
+            // Not taken (no memory at its run): it signals alone.
+            fence.signal();
+            return;
+        };
+        self.fences[i].1 = true;
+        if i > 0 {
+            G15_FENCE_HELD.fetch_add(1, Ordering::Relaxed);
+        }
+        let n = self.fences.iter().take_while(|(_, done)| *done).count();
+        for (f, _) in self.fences.drain(..n) {
+            f.signal();
+        }
+    }
+}
+
 #[versions(AGX)]
 pub(super) struct G15Run {
     gpu: Arc<gpu::GpuManager::ver>,
@@ -252,6 +291,12 @@ impl QueueJob::ver {
         };
         let held = job.g15_held.clone().ok_or(EIO)?;
         let mut list = held.lock();
+        // Before its first command is rung: its commands may complete at once.
+        if let Some(order) = &job.fence.order {
+            if order.lock().push(job.fence.clone()).is_err() {
+                pr_warn_once!("G15: no memory to order a job's fence\n");
+            }
+        }
         let hold = if list.dead {
             run.cancel(ECANCELED);
             None
@@ -801,14 +846,48 @@ impl Queue::ver {
                 JobFence::ver {
                     id,
                     pending: Default::default(),
+                    order: (G15_FENCE_ORDER.load(Ordering::Relaxed) != 0)
+                        .then(|| self.g15_order.clone()),
                 },
             )?
             .into();
+        // The in-syncs' fences, a chain's or an array's one by one
+        // (G15_IN_UNWRAP): the scheduler waits for a chain whole, and skips a
+        // fence of this queue's own jobs only bare. A skipped fence holds the
+        // job back only as the queue's order does: each kind runs in order on
+        // its channel, so the first command of each kind waits for the
+        // queue's work of the other kind (`own`), whatever its barriers say.
+        let unwrap = G15_IN_UNWRAP.load(Ordering::Relaxed) != 0;
+        let ctx = self.entity.fence_context();
+        let mut deps = KVec::new();
+        let mut own = false;
+        for sync in syncs.drain(0..in_sync_count) {
+            let Some(fence) = sync.fence else { continue };
+            match unwrap.then(|| fence.leaves().ok()).flatten() {
+                Some(leaves) if leaves.len() != 1 || leaves[0].raw() != fence.raw() => {
+                    G15_IN_UNWRAPPED.fetch_add(1, Ordering::Relaxed);
+                    for leaf in leaves {
+                        own |= leaf.context().wrapping_sub(ctx) < 2;
+                        deps.push(leaf, GFP_KERNEL)?;
+                    }
+                }
+                _ => {
+                    own |= fence.context().wrapping_sub(ctx) < 2;
+                    deps.push(fence, GFP_KERNEL)?;
+                }
+            }
+        }
+        if own {
+            G15_IN_OWN.fetch_add(1, Ordering::Relaxed);
+        }
+        let (mut cl_first, mut rd_first) = (own, own);
+
         // Each step is a few hundred bytes: one allocation, not a copy at each growth.
         let mut steps = KVec::with_capacity(cmds.len(), GFP_KERNEL)?;
         for (c, ts) in cmds.iter().zip(ts) {
             let step = match c {
                 Cmd::Cl(c, t, after, rq) => {
+                    let after = *after || core::mem::take(&mut cl_first);
                     let chan = self.g15_chan.as_ref().ok_or(EIO)?;
                     let cdm = Some((c.cdm_ctrl_stream_base, c.cdm_ctrl_stream_end));
                     // A compute job next to the last shares its notifier,
@@ -818,7 +897,7 @@ impl Queue::ver {
                     let wait_stores =
                         c.flags & uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_WAIT_STORES != 0;
                     let join = match steps.last() {
-                        Some(Some(G15Step::Cl { job, .. })) if !*after && !wait_stores => {
+                        Some(Some(G15Step::Cl { job, .. })) if !after && !wait_stores => {
                             Some(job.notifier.clone())
                         }
                         _ => None,
@@ -836,7 +915,7 @@ impl Queue::ver {
                     )?;
                     G15Step::Cl {
                         job,
-                        after: *after,
+                        after,
                         retire: c.flags
                             & uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_BARRIER_RETIRE
                             != 0,
@@ -845,13 +924,13 @@ impl Queue::ver {
                     }
                 }
                 Cmd::Rd(cmd, after) => G15Step::Rd {
+                    after: *after || core::mem::take(&mut rd_first),
                     cmd: **cmd,
                     rt: gpu.g15_rt_new(
                         &cmd.geom,
                         cmd.mesh_payload,
                         self.g15_rd.as_ref().ok_or(EIO)?.lock().rt_cache(),
                     )?,
-                    after: *after,
                     join: matches!(steps.last(), Some(Some(G15Step::Rd { .. }))),
                     ts,
                 },
@@ -880,24 +959,8 @@ impl Queue::ver {
                 g15_steps: steps,
             },
         )?;
-        // A timeline point's fence is a chain, which the scheduler waits for
-        // whole: it skips a fence of this queue's own jobs only bare. So the
-        // chain's fences go in one by one (G15_IN_UNWRAP), and a wait on this
-        // queue's earlier work holds the job back only as the queue's order
-        // does (each kind in order on its channel, a command's barriers on
-        // the other kind), without a round trip through the CPU.
-        let unwrap = G15_IN_UNWRAP.load(Ordering::Relaxed) != 0;
-        for sync in syncs.drain(0..in_sync_count) {
-            let Some(fence) = sync.fence else { continue };
-            match unwrap.then(|| fence.leaves().ok()).flatten() {
-                Some(leaves) if leaves.len() != 1 || leaves[0].raw() != fence.raw() => {
-                    G15_IN_UNWRAPPED.fetch_add(1, Ordering::Relaxed);
-                    for leaf in leaves {
-                        job.add_dependency(leaf)?;
-                    }
-                }
-                _ => job.add_dependency(fence)?,
-            }
+        for fence in deps {
+            job.add_dependency(fence)?;
         }
         let mut job = job.arm();
         let out_fence = job.fences().finished();
