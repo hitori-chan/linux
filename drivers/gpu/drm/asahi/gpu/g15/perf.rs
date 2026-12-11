@@ -77,7 +77,24 @@ struct G15Times {
     pid: u32,
     cl: bool,
     t: [[u64; 3]; 2],
+    /// The stamp barriers the job (a pass's TA) waited behind (`G15_WAIT_*`).
+    w: u8,
 }
+
+/// A job's stamp barriers, as `asahi/jobs` gives them (`w=`, hex): on the
+/// queue's work of the other kind (a compute job's on its last 3D job, a TA's
+/// on its last compute job), and on its host word.
+pub(crate) const G15_WAIT_KIND: u8 = 1;
+pub(crate) const G15_WAIT_KIND_HOST: u8 = 2;
+/// On the job's own channel or pair: a compute job's on its channel's last
+/// job (`DRM_ASAHI_COMPUTE_WAIT_STORES`, the host word), a TA's on its pair's
+/// previous 3D job; and on its host word.
+pub(crate) const G15_WAIT_OWN: u8 = 4;
+pub(crate) const G15_WAIT_OWN_HOST: u8 = 8;
+/// A compute job's on its VM's other compute channels (`G15_CL_ORDER`), and
+/// one of them on its host word.
+pub(crate) const G15_WAIT_ORDER: u8 = 16;
+pub(crate) const G15_WAIT_ORDER_HOST: u8 = 32;
 
 /// Orders the clients' retirements (one GPU, so one sequence).
 static CLIENT_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -300,10 +317,12 @@ impl G15Perf {
         match work {
             G15Work::Cl(j) => {
                 e.cl = true;
+                e.w = j.waits;
                 e.t[0] = Self::job_times(&j.times);
                 count(DM_CL, self.job_retired(DM_CL, &e.t[0]));
             }
             G15Work::Rd(p) => {
+                e.w = p.ta.waits;
                 e.t = [Self::job_times(&p.ta.times), Self::job_times(&p.d3.times)];
                 count(DM_TA, self.job_retired(DM_TA, &e.t[0]));
                 count(DM_3D, self.job_retired(DM_3D, &e.t[1]));
@@ -337,7 +356,7 @@ impl G15Perf {
             .filter(|&t| t != 0)
             .min()
             .unwrap_or(0);
-        writeln!(f, "# pid kind (submit start end) per job, ns")?;
+        writeln!(f, "# pid kind (submit start end) per job, ns; w= the stamp barriers (hex, G15_WAIT_*)")?;
         for i in 0..len {
             let e = &v[(first + i) % len];
             write!(f, "{} {}", e.pid, if e.cl { "cl" } else { "rd" })?;
@@ -350,7 +369,7 @@ impl G15Perf {
                     }
                 }
             }
-            writeln!(f)?;
+            writeln!(f, " w={:#x}", e.w)?;
         }
         Ok(())
     }

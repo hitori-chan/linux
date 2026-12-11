@@ -223,6 +223,8 @@ pub(crate) struct G15RdJob {
     pub(crate) wait: Option<fw::types::GpuArray<u8>>,
     pub(crate) after: Option<fw::types::GpuArray<u8>>,
     pub(crate) pre: Option<fw::types::GpuArray<u8>>,
+    /// A TA's stamp barriers (`perf::G15_WAIT_*`), for `asahi/jobs`.
+    pub(crate) waits: u8,
     pub(crate) stamp: u32,
     /// The UMA pool the job registers.
     pub(super) uma: G15UmaRef,
@@ -1124,6 +1126,9 @@ impl GpuManager::ver {
             tj.after = after
                 .map(|a| self.g15_barrier_rec(a, a.host, ta_stamp, id + 1))
                 .transpose()?;
+            if let Some(a) = after {
+                tj.waits |= perf::G15_WAIT_KIND | if a.host { perf::G15_WAIT_KIND_HOST } else { 0 };
+            }
             self.g15_submit_in_progress(true);
             let r = self.g15_rd_submit_pass(&pb, &mut d3, &dj, &mut ta, &tj, &ntf, rt_gen);
             self.g15_submit_in_progress(false);
