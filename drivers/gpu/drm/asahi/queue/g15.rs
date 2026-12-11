@@ -294,7 +294,7 @@ impl QueueJob::ver {
         // Before its first command is rung: its commands may complete at once.
         if let Some(order) = &job.fence.order {
             if order.lock().push(job.fence.clone()).is_err() {
-                pr_warn_once!("G15: no memory to order a job's fence\n");
+                pr_warn!("G15: no memory to order a job's fence\n");
             }
         }
         let hold = if list.dead {
@@ -858,7 +858,7 @@ impl Queue::ver {
         // its channel, so the first command of each kind waits for the
         // queue's work of the other kind (`own`), whatever its barriers say.
         let unwrap = G15_IN_UNWRAP.load(Ordering::Relaxed) != 0;
-        let ctx = self.entity.fence_context();
+        let own_ctx = self.entity.fence_context();
         let mut deps = KVec::new();
         let mut own = false;
         for sync in syncs.drain(0..in_sync_count) {
@@ -867,12 +867,12 @@ impl Queue::ver {
                 Some(leaves) if leaves.len() != 1 || leaves[0].raw() != fence.raw() => {
                     G15_IN_UNWRAPPED.fetch_add(1, Ordering::Relaxed);
                     for leaf in leaves {
-                        own |= leaf.context().wrapping_sub(ctx) < 2;
+                        own |= leaf.context().wrapping_sub(own_ctx) < 2;
                         deps.push(leaf, GFP_KERNEL)?;
                     }
                 }
                 _ => {
-                    own |= fence.context().wrapping_sub(ctx) < 2;
+                    own |= fence.context().wrapping_sub(own_ctx) < 2;
                     deps.push(fence, GFP_KERNEL)?;
                 }
             }
