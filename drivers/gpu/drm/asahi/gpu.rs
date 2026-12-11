@@ -458,6 +458,9 @@ pub(crate) trait GpuManager: Send + Sync {
         start_cpu: &dyn Fn() -> Result,
         stop_cpu: &dyn Fn() -> Result<(u32, bool)>,
     ) -> Result;
+    /// A power cycle after a sleep left the GPU's domain possibly off: the
+    /// registers' gate closed until the next sleep's wake.
+    fn sleep_lost_power(&self);
     /// Check whether the GPU is crashed
     fn is_crashed(&self) -> bool;
     /// Map a BO as a timestamp buffer
@@ -2159,6 +2162,12 @@ impl GpuManager for GpuManager::ver {
         stop_cpu: &dyn Fn() -> Result<(u32, bool)>,
     ) -> Result {
         self.g15_sleep_wake(start_cpu, stop_cpu)
+    }
+
+    fn sleep_lost_power(&self) {
+        if let Some(guard) = self.dev.registration_guard() {
+            guard.registration_data_with(|d| d.resources.g15_regs_off());
+        }
     }
 
     fn is_crashed(&self) -> bool {

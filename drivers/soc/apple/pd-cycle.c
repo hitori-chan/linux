@@ -19,7 +19,7 @@
 struct apple_pd_cycle {
 	struct notifier_block nb;
 	struct device *dev;
-	void (*after)(void *data);
+	void (*after)(void *data, bool on);
 	void *data;
 	bool wanted;
 };
@@ -55,11 +55,15 @@ static int apple_pd_cycle_notify(struct notifier_block *nb, unsigned long action
 	msleep(20);
 	ret = pm_runtime_get_sync(c->dev);
 	if (ret < 0) {
-		/* nothing touches a domain that may be off; the reference stays held */
+		/*
+		 * The domain may be off: the driver closes what reaches it, and the
+		 * next sleep's resume powers it on; the reference stays held.
+		 */
 		dev_err(c->dev, "power cycle: the domain did not come back on (%d)\n", ret);
+		c->after(c->data, false);
 		goto out;
 	}
-	c->after(c->data);
+	c->after(c->data, true);
 out:
 	device_unlock(c->dev);
 
@@ -69,11 +73,12 @@ out:
 /**
  * apple_pd_cycle_register() - runtime PM on @dev, held on, for later cycles
  * @dev: the device whose domains a cycle turns off and on
- * @after: runs after a cycle, with the device lock held
+ * @after: runs after a cycle, with the device lock held; @on false when the
+ *	domain did not come back on
  * @data: @after's argument
  */
 struct apple_pd_cycle *apple_pd_cycle_register(struct device *dev,
-					       void (*after)(void *data),
+					       void (*after)(void *data, bool on),
 					       void *data)
 {
 	struct apple_pd_cycle *c;

@@ -259,7 +259,7 @@ bool apple_rtkit_has_endpoint(struct apple_rtkit *rtk, u8 ep);
 struct apple_pd_cycle;
 
 struct apple_pd_cycle *apple_pd_cycle_register(struct device *dev,
-					       void (*after)(void *data),
+					       void (*after)(void *data, bool on),
 					       void *data);
 void apple_pd_cycle_unregister(struct apple_pd_cycle *c);
 void apple_pd_cycle_request(struct apple_pd_cycle *c);
