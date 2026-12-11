@@ -162,10 +162,10 @@ pub(crate) struct G15Ce {
     sampled: i64,
     live: bool,
     /// Since when `sent` holds, and its time held above 0 and its integral
-    /// (CE × ns) before that.
+    /// (CE × us: 2^48 us, 8.9 years, at the largest CE) before that.
     sent_at: i64,
     on_ns: u64,
-    ce_ns: u128,
+    ce_us: u64,
 }
 
 impl G15Ce {
@@ -178,7 +178,7 @@ impl G15Ce {
             live: false,
             sent_at: 0,
             on_ns: 0,
-            ce_ns: 0,
+            ce_us: 0,
         }
     }
 }
@@ -192,12 +192,19 @@ static G15_CE_FRAMES: AtomicU64 = AtomicU64::new(0);
 static G15_CE_LATE: AtomicU64 = AtomicU64::new(0);
 static G15_CE_WAITS: AtomicU64 = AtomicU64::new(0);
 
-/// `x` × `n` / `d`, in i128 so no product overflows.
+/// `x` × `n` / `d`. The kernel has no 128-bit division (`__divti3`), and no
+/// product here needs it: the largest, an effort error by 701 times a
+/// second of ns, is under 2^56. One past i64 divides first.
 fn muldiv(x: i64, n: i64, d: i64) -> i64 {
     if d == 0 {
         return 0;
     }
-    (i128::from(x) * i128::from(n) / i128::from(d)) as i64
+    match x.checked_mul(n) {
+        Some(p) => p / d,
+        None => (x / d)
+            .saturating_mul(n)
+            .saturating_add((x % d).saturating_mul(n) / d),
+    }
 }
 
 /// `a` + (`x` - `a`) × `alpha` (16.16).
@@ -464,7 +471,7 @@ impl GpuManager::ver {
             if ce.sent != 0 {
                 let held = (now - ce.sent_at).max(0) as u64;
                 ce.on_ns += held;
-                ce.ce_ns += u128::from(held) * u128::from(ce.sent);
+                ce.ce_us = ce.ce_us.saturating_add(held / 1000 * u64::from(ce.sent));
             }
             ce.sent_at = now;
             self.g15_clpc_ce(Some(v));
@@ -548,11 +555,11 @@ impl GpuManager::ver {
         let ce = self.g15.ce.lock();
         // The time CE has been above 0 and its integral, in ms and effort ×
         // ms, the current value's share so far included.
-        let (mut on, mut int) = (ce.on_ns, ce.ce_ns);
+        let (mut on, mut int) = (ce.on_ns, ce.ce_us);
         if ce.sent != 0 {
             let held = (now_ns() - ce.sent_at).max(0) as u64;
             on += held;
-            int += u128::from(held) * u128::from(ce.sent);
+            int = int.saturating_add(held / 1000 * u64::from(ce.sent));
         }
         writeln!(
             f,
@@ -564,7 +571,7 @@ impl GpuManager::ver {
             G15_CE_LATE.load(Ordering::Relaxed),
             G15_CE_WAITS.load(Ordering::Relaxed),
             on / 1_000_000,
-            int / (1_000_000 << 16)
+            int / (1000 << 16)
         )?;
         for g in ce.groups.iter() {
             let (ser, alone, waits, frames, late) = {
