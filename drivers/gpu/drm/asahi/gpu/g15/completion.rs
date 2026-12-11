@@ -12,6 +12,7 @@
 //! Spec: channel-table.md, cl-container.md, ring-races.md, submit-races.md.
 
 use super::*;
+use kernel::alloc::kvec::PushError;
 
 /// The poller's slow tick in ms, 0 for none (`asahi.g15_poll_slow_ms`, at
 /// probe; debugfs `asahi/g15_poll_slow_ms` at runtime). With one, the
@@ -291,7 +292,15 @@ impl GpuManager::ver {
     /// Holds back the rest of a submission: the poller calls `f`, which
     /// submits what it can, until it returns true.
     pub(crate) fn g15_defer(&self, f: KBox<dyn FnMut() -> bool + Send>) -> Result {
-        self.g15.deferred.lock().push(f, GFP_KERNEL)?;
+        {
+            let mut list = self.g15.deferred.lock();
+            // With room for the ones the poller has out: they come back
+            // without an allocation, whose failure would lose one and leave
+            // its queue stuck, every later fence of it with it.
+            let out = self.g15.deferred_out.load(Ordering::Relaxed);
+            list.reserve(out + 1, GFP_KERNEL)?;
+            list.push_within_capacity(f).map_err(|_| ENOMEM)?;
+        }
         self.g15_kick(true);
         Ok(())
     }
@@ -299,7 +308,11 @@ impl GpuManager::ver {
     /// Advances the held-back submissions, outside the list's lock: they
     /// submit, and a submission may hold back more.
     pub(super) fn g15_run_deferred(&self) {
-        let mut todo = core::mem::take(&mut *self.g15.deferred.lock());
+        let mut todo = {
+            let mut list = self.g15.deferred.lock();
+            self.g15.deferred_out.store(list.len(), Ordering::Relaxed);
+            core::mem::take(&mut *list)
+        };
         let mut i = 0;
         while i < todo.len() {
             if (todo[i])() {
@@ -308,12 +321,18 @@ impl GpuManager::ver {
                 i += 1;
             }
         }
-        // A mutex, so the push may sleep: GFP_ATOMIC failed more readily, and
-        // a lost submission leaves its queue stuck.
+        // Back in the room `g15_defer` left for them, or the list itself.
         let mut list = self.g15.deferred.lock();
-        for f in todo.drain_all() {
-            if list.push(f, GFP_KERNEL).is_err() {
-                dev_err!(self.dev.as_ref(), "G15: a held-back submission was lost\n");
+        self.g15.deferred_out.store(0, Ordering::Relaxed);
+        if list.is_empty() {
+            core::mem::swap(&mut *list, &mut todo);
+        } else {
+            for f in todo.drain_all() {
+                if let Err(PushError(f)) = list.push_within_capacity(f) {
+                    if list.push(f, GFP_KERNEL).is_err() {
+                        dev_err!(self.dev.as_ref(), "G15: a held-back submission was lost\n");
+                    }
+                }
             }
         }
     }
