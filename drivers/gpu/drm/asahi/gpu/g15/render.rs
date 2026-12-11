@@ -225,6 +225,8 @@ pub(crate) struct G15RdJob {
     pub(crate) pre: Option<fw::types::GpuArray<u8>>,
     /// A TA's stamp barriers (`perf::G15_WAIT_*`), for `asahi/jobs`.
     pub(crate) waits: u8,
+    /// Its channel's stamp index, for `asahi/jobs`.
+    pub(crate) idx: u8,
     pub(crate) stamp: u32,
     /// The UMA pool the job registers.
     pub(super) uma: G15UmaRef,

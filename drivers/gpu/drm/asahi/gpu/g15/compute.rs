@@ -199,6 +199,8 @@ pub(crate) struct G15ClJob {
     pub(super) wait: [Option<fw::types::GpuArray<u8>>; 2 + G15_CL_ORDER_MAX],
     /// Which of them it has (`perf::G15_WAIT_*`), for `asahi/jobs`.
     pub(crate) waits: u8,
+    /// Its channel's stamp index, set at submission, for `asahi/jobs`.
+    pub(crate) idx: u8,
     /// The job's number on its channel (from 1; 0 until submitted).
     pub(crate) n: u32,
     /// The job's stamp: n * 0x100.
@@ -478,6 +480,7 @@ impl GpuManager::ver {
             _cdm_stream: cdm_stream,
             wait: [const { None }; 2 + G15_CL_ORDER_MAX],
             waits: 0,
+            idx: 0,
             n: 0,
             stamp: 0,
             kicks: 0,
@@ -516,6 +519,7 @@ impl GpuManager::ver {
         // reads them waits for the host word.
         let prev = if prev { self.g15_chan_after(ch) } else { None };
         job.waits = 0;
+        job.idx = ch.stamp_index as u8;
         if let Some(a) = after {
             job.waits |= perf::G15_WAIT_KIND | if a.host { perf::G15_WAIT_KIND_HOST } else { 0 };
         }

@@ -388,6 +388,7 @@ impl GpuManager::ver {
             after: None,
             pre: None,
             waits: 0,
+            idx: ch.stamp_index as u8,
             stamp,
             uma: G15UmaRef::new(uma.clone()),
         })

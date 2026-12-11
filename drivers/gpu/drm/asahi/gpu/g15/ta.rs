@@ -395,6 +395,7 @@ impl GpuManager::ver {
             after: None,
             pre: if pm == G15Pm::None { None } else { Some(pre) },
             waits,
+            idx: ch.stamp_index as u8,
             stamp,
             uma: G15UmaRef::new(uma.clone()),
         })
