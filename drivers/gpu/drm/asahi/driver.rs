@@ -88,6 +88,11 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// runtime; read, it gives the switch, the counts it raised and the full
     /// rebuilds it asked for so far.
     _pb_ahead: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_in_unwrap`: a submission's in-syncs to the
+    /// scheduler fence by fence (1, the default, `queue::G15_IN_UNWRAP`) or
+    /// whole (0), set at runtime; read, it gives the switch and the in-syncs
+    /// it unwrapped so far.
+    _in_unwrap: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
@@ -553,6 +558,38 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let in_unwrap = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_in_unwrap",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    use core::sync::atomic::Ordering;
+                    let v = crate::queue::G15_IN_UNWRAP.load(Ordering::Relaxed);
+                    let n = crate::queue::G15_IN_UNWRAPPED.load(Ordering::Relaxed);
+                    writeln!(f, "{v} {n}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    crate::queue::G15_IN_UNWRAP.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let pb_ahead = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_pb_ahead",
@@ -636,6 +673,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _poll_slow: poll_slow,
             _cl_order: cl_order,
             _pb_ahead: pb_ahead,
+            _in_unwrap: in_unwrap,
             _idle_release: idle_release,
             _cooling: cooling,
             _debugfs: debugfs,

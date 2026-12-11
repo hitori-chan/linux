@@ -54,6 +54,7 @@ use crate::{
 };
 
 use core::sync::atomic::{
+    AtomicU32,
     AtomicU64,
     Ordering, //
 };
@@ -61,6 +62,17 @@ use core::sync::atomic::{
 const DEBUG_CLASS: DebugFlags = DebugFlags::Queue;
 
 const WQ_SIZE: u32 = 0x500;
+
+/// debugfs `asahi/g15_in_unwrap`: a G15 submission's in-syncs go to the
+/// scheduler fence by fence, a chain's or an array's unwrapped (1, the
+/// default), or each whole (0). The scheduler skips a fence of the queue's
+/// own jobs only bare, so with 0 a timeline wait on them holds the job until
+/// they complete, a round trip through the CPU. Set at runtime; read, it
+/// gives the switch and the in-syncs it unwrapped so far.
+pub(crate) static G15_IN_UNWRAP: AtomicU32 = AtomicU32::new(1);
+/// The in-syncs unwrapped so far (read with the switch: the proof that a
+/// run's waits took that path).
+pub(crate) static G15_IN_UNWRAPPED: AtomicU32 = AtomicU32::new(0);
 
 mod common;
 mod compute;
