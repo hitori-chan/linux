@@ -106,7 +106,8 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// debugfs `asahi/g15_xq`: an in-sync that is another queue's job of the
     /// VM waited for in the firmware (1, the default, `queue::G15_XQ`) or in the
     /// scheduler (0), set at runtime; read, the switch, then the in-syncs taken
-    /// as such, met with stamp barriers and waited for whole so far.
+    /// as such, waited for whole and met with stamp barriers so far (last, as
+    /// `ab.sh`'s proof reads a counter).
     _xq: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
@@ -615,7 +616,7 @@ impl platform::Driver for AsahiPlatformDriver {
                     let n = crate::queue::G15_XQ_SEEN.load(Ordering::Relaxed);
                     let fw = crate::queue::G15_XQ_FW.load(Ordering::Relaxed);
                     let w = crate::queue::G15_XQ_WAITED.load(Ordering::Relaxed);
-                    writeln!(f, "{v} {n} {fw} {w}")
+                    writeln!(f, "{v} {n} {w} {fw}")
                 },
                 &|(): &(), r| {
                     let mut buf = [0u8; 12];
