@@ -142,6 +142,12 @@ pub(crate) struct G15State {
     running: AtomicU32,
     /// The firmware is asleep and its CPU stopped, for the wake to restart.
     fw_asleep: AtomicBool,
+    /// The power cycle after an aborted sleep could not power the domain on
+    /// again (`g15_sleep_power`): no wake touches the registers until a later
+    /// cycle's power-on, since nothing proves a sleep's resume powers the
+    /// domain on (genpd leaves a device on the wakeup path alone and counts a
+    /// failed power-on as on).
+    power_lost: AtomicBool,
     /// A sleep found the firmware idle: no device-control command goes into
     /// the ring until the wake or a refused sleep (`g15_ctl_send`, the
     /// release pass of `g15_reclaim_dead`). Set under `releasing` and
@@ -499,6 +505,7 @@ impl G15State {
             asleep: AtomicBool::new(false),
             running: AtomicU32::new(0),
             fw_asleep: AtomicBool::new(false),
+            power_lost: AtomicBool::new(false),
             ctl_quiet: AtomicBool::new(false),
             sleep_lock <- new_mutex!((), "g15_sleep_lock"),
             sleep_cv <- kernel::new_condvar!("g15_sleep_cv"),

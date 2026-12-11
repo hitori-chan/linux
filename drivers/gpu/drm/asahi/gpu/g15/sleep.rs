@@ -337,6 +337,19 @@ impl GpuManager::ver {
         Ok(())
     }
 
+    /// The power cycle's outcome (`PdCycle`'s callback, with the device's
+    /// lock): a domain that did not power on again marks the power lost and
+    /// closes the registers; one that did clears the mark for the wake that
+    /// follows.
+    pub(crate) fn g15_sleep_power(&self, on: bool) {
+        self.g15.power_lost.store(!on, Ordering::Release);
+        if !on {
+            if let Some(guard) = self.dev.registration_guard() {
+                guard.registration_data_with(|d| d.resources.g15_regs_off());
+            }
+        }
+    }
+
     /// Whether the firmware is still asleep: put to sleep, and not back.
     pub(crate) fn g15_sleep_held(&self) -> bool {
         self.g15.fw_asleep.load(Ordering::Acquire)
@@ -358,6 +371,13 @@ impl GpuManager::ver {
         start_cpu: &dyn Fn() -> Result,
         stop_cpu: &dyn Fn() -> Result<(u32, bool)>,
     ) -> Result {
+        if self.g15.power_lost.load(Ordering::Acquire) {
+            dev_err!(
+                self.dev.as_ref(),
+                "G15: the GPU's power did not come back after an aborted sleep: its registers stay closed until a power cycle powers it on\n"
+            );
+            return Ok(());
+        }
         if !self.g15.fw_asleep.load(Ordering::Acquire) {
             // A crashed firmware's sleep closed the registers and saved the
             // scratch alone (both no-ops when they were not).

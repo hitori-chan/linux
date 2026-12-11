@@ -202,11 +202,12 @@ impl PdCycle {
     unsafe extern "C" fn after(data: *mut core::ffi::c_void, on: bool) {
         // SAFETY: `data` is the context, alive until the unregistration.
         let ctx = unsafe { &*data.cast::<PdCycleCtx>() };
+        // Off: the domain may be off with the registers' gate open (the wake
+        // before the cycle opened it), so the gate closes and no wake touches
+        // the registers until a later cycle powers it on (each sleep held
+        // asleep asks for one).
+        ctx.gpu.sleep_power(on);
         if !on {
-            // The domain may be off with the registers' gate open (the wake
-            // before the cycle opened it): closed, so that no TTBA
-            // invalidation reaches it before the next sleep's wake.
-            ctx.gpu.sleep_lost_power();
             return;
         }
         // SAFETY: The device is bound while this is registered, and the helper
