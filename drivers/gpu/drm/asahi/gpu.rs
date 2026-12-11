@@ -448,6 +448,8 @@ pub(crate) trait GpuManager: Send + Sync {
     /// (`asahi.g15_sleep_mode` 1), `stop_cpu` stopping the
     /// coprocessor's CPU. An error refuses the sleep.
     fn sleep_enter(&self, stop_cpu: &dyn Fn() -> Result<(u32, bool)>) -> Result;
+    /// Whether the firmware is still asleep: put to sleep, and not back.
+    fn sleep_held(&self) -> bool;
     /// Starts the firmware again after `sleep_enter`, `start_cpu` setting
     /// the coprocessor's RUN; nothing when it was not put to sleep. One that
     /// does not answer stays asleep, `stop_cpu` clearing RUN again.
@@ -2145,6 +2147,10 @@ impl GpuManager for GpuManager::ver {
 
     fn sleep_enter(&self, stop_cpu: &dyn Fn() -> Result<(u32, bool)>) -> Result {
         self.g15_sleep_enter(stop_cpu)
+    }
+
+    fn sleep_held(&self) -> bool {
+        self.g15_sleep_held()
     }
 
     fn sleep_wake(

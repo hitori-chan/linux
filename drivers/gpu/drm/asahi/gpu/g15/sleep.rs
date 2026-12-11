@@ -337,6 +337,11 @@ impl GpuManager::ver {
         Ok(())
     }
 
+    /// Whether the firmware is still asleep: put to sleep, and not back.
+    pub(crate) fn g15_sleep_held(&self) -> bool {
+        self.g15.fw_asleep.load(Ordering::Acquire)
+    }
+
     /// Starts the firmware again after `g15_sleep_enter`, with `start_cpu`
     /// setting the coprocessor's RUN; nothing when it was not put to sleep.
     /// A firmware that crashed is marked crashed, so submissions fail instead
@@ -430,7 +435,7 @@ impl GpuManager::ver {
             let status = stop_cpu().map(|(status, _)| status);
             dev_err!(
                 dev,
-                "G15: the firmware did not answer in {ms} ms after RUN (CPU_STATUS {status:x?}): its domain did not power-cycle; held asleep until the next sleep\n"
+                "G15: the firmware did not answer in {ms} ms after RUN (CPU_STATUS {status:x?}): its domain did not power-cycle; held asleep until a power cycle\n"
             );
             return Ok(());
         }
