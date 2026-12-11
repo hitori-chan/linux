@@ -47,6 +47,11 @@
 
 #define T603X_UNK_28_VAL	0x200000
 
+/* [tr] A/B: the FIFO's limit and threshold in bytes for every channel (macOS's speakers: 1152, 576); 0: the driver's */
+static unsigned int tr_fifo_limit, tr_fifo_thr;
+module_param(tr_fifo_limit, uint, 0644);
+module_param(tr_fifo_thr, uint, 0644);
+
 #define REG_TX_START		0x0000
 #define REG_TX_STOP		0x0004
 #define REG_RX_START		0x0008
@@ -762,6 +767,7 @@ static int admac_device_config(struct dma_chan *chan,
 	struct admac_data *ad = adchan->host;
 	bool is_tx = admac_chan_direction(adchan->no) == DMA_MEM_TO_DEV;
 	int wordsize = 0;
+	u32 limit, thr;
 	u32 bus_width = readl_relaxed(ad->base + REG_BUS_WIDTH(adchan->no)) &
 		~(BUS_WIDTH_WORD_SIZE | BUS_WIDTH_FRAME_SIZE);
 
@@ -809,6 +815,14 @@ static int admac_device_config(struct dma_chan *chan,
 
 	writel_relaxed(bus_width, ad->base + REG_BUS_WIDTH(adchan->no));
 
+	limit = 0x30 * wordsize;
+	thr = 0x18 * wordsize;
+	if (tr_fifo_limit && tr_fifo_limit <= SRAM_BLOCK && tr_fifo_thr && tr_fifo_thr < tr_fifo_limit) {
+		limit = tr_fifo_limit;
+		thr = tr_fifo_thr;
+	}
+	dev_info(ad->dev, "ch%d fifo %u/%u [tr]\n", adchan->no, limit, thr);
+
 	/*
 	 * By FIFOCTL_LIMIT we seem to set the maximal number of bytes allowed to be
 	 * held in controller's per-channel FIFO. Transfers seem to be triggered
@@ -816,8 +830,8 @@ static int admac_device_config(struct dma_chan *chan,
 	 *
 	 * The numbers we set are more or less arbitrary.
 	 */
-	writel_relaxed(FIELD_PREP(CHAN_FIFOCTL_LIMIT, 0x30 * wordsize)
-		       | FIELD_PREP(CHAN_FIFOCTL_THRESHOLD, 0x18 * wordsize),
+	writel_relaxed(FIELD_PREP(CHAN_FIFOCTL_LIMIT, limit)
+		       | FIELD_PREP(CHAN_FIFOCTL_THRESHOLD, thr),
 		       ad->base + REG_CHAN_FIFOCTL(adchan->no));
 
 	return 0;
