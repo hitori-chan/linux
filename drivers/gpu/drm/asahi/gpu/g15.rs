@@ -439,6 +439,18 @@ impl G15Scratch {
         self.host.store(sram, Ordering::Release);
         n
     }
+
+    /// The host pointed at the copy again, nothing copied: after a wake that
+    /// got no answer, whose `back` wrote the copy to the SRAM and pointed the
+    /// host there. Nothing writes the rings until a wake is answered (the run
+    /// gate stays closed and the parked core runs nothing), so the copy still
+    /// holds their words, and the power cycle before the next wake loses the
+    /// SRAM's: that wake's `back` writes them again.
+    pub(super) fn to_copy(&self) {
+        if let Some((_, copy)) = self.sram_and_copy() {
+            self.host.store(copy.cast(), Ordering::Release);
+        }
+    }
 }
 
 impl Drop for G15Scratch {
