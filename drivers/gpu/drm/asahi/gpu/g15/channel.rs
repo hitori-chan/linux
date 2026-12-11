@@ -129,19 +129,6 @@ pub(crate) static G15_CL_ORDER: AtomicU32 = AtomicU32::new(2);
 /// The barriers the switch added so far (read with the switch: the proof
 /// that a run's compute jobs waited for another channel's).
 pub(crate) static G15_CL_ORDER_WAITS: AtomicU32 = AtomicU32::new(0);
-/// What `G15_CL_ORDER`'s barriers wait for (debugfs
-/// `asahi/g15_cl_order_retire`, read at each compute job's ring): the other
-/// channel's job's retire, on its firmware word (1), or its post-process, on
-/// its host word (0). The order keeps two of a process's compute kicks from
-/// running at once, which a retired job no longer is; it orders no data,
-/// which the job's in-syncs do. The host word comes only once the job's
-/// notifier, which the jobs next to it share, is done and the firmware's
-/// lowest-priority thread has walked it, and the firmware polls it: a
-/// compute job behind another waited 24 us (median) on it, 0.5 us on the
-/// firmware word (G15-JOBS.md, across kinds). The kext takes the firmware
-/// word for an index its context last ran, and a process's compute
-/// channels share its context.
-pub(crate) static G15_CL_ORDER_RETIRE: AtomicU32 = AtomicU32::new(1);
 /// The most of its VM's other compute channels a compute job waits for: a
 /// queue's own, the graphics queue's and up to four of the compute family's.
 pub(crate) const G15_CL_ORDER_MAX: usize = 5;

@@ -638,10 +638,9 @@ impl GpuManager::ver {
     /// Submits `job` on `chan` and tracks it: `done` runs once the job is
     /// complete. The job first waits for `after`, its queue's last render
     /// pass, when `prev` for its channel's last job's post-process, and
-    /// under `G15_CL_ORDER` for the last job (2: for a job without a ray
-    /// query, the last job with one) of each of its VM's other compute
-    /// channels, at its retire or post-process (`G15_CL_ORDER_RETIRE`), on
-    /// stamp barriers.
+    /// under `G15_CL_ORDER` for the post-process of the last job (2: for a
+    /// job without a ray query, the last job with one) of each of its VM's
+    /// other compute channels, on stamp barriers.
     pub(crate) fn g15_cl_run(
         &self,
         chan: &Arc<Mutex<G15ClChannel>>,
@@ -664,13 +663,11 @@ impl GpuManager::ver {
         let mode = G15_CL_ORDER.load(Ordering::Relaxed);
         let order = mode != 0;
         let rq_only = mode == 2 && !job.rq;
-        let retire = G15_CL_ORDER_RETIRE.load(Ordering::Relaxed) != 0;
         let (gen, pid, transit) = loop {
             self.g15_wait_stamp_room(&[chan])?;
             let held = order.then(|| self.g15.cl_order.lock());
             let others = if order {
                 self.g15_cl_vm_after(chan, rq_only)
-                    .map(|o| o.map(|a| a.at_retire(retire)))
             } else {
                 [None; G15_CL_ORDER_MAX]
             };
