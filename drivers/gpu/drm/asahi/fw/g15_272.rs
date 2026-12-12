@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! G15 firmware init-data structures, macOS 27.2's firmware (V27_2).
+//! G15 firmware init-data structures, macOS 27.2's firmware (V27_2) and
+//! 27.3's (V27_3).
 //!
 //! 27.2's init data is a new ABI, not 14.8.3's with fields appended: the FMC
 //! header, the channel table, the PB table, HwDataB (and its window record)
@@ -20,12 +21,19 @@
 //!
 //! Static RE only: no 27.2 layout has run on the Mac.
 //!
+//! 27.3 (26C60, RTKit 3514.60.8) keeps 27.2's ABI but for three items: the
+//! FMC magic, five words inserted in the PB table at +0x66 and a u32
+//! inserted in HwDataB at +0x2720 (the forced-idle timeout). The two tables
+//! are versioned structs (`PBTable::ver`, `HwDataB::ver`); a field's name
+//! keeps its 27.2 offset, and the asserts pin both versions' offsets. Static
+//! RE only: no 27.3 layout has run on the Mac.
+//!
 //! Spec: spec/agx-g15c/boot.md#272s-init-data-against-1483s (the FMC header, the channel table, the PB table,
 //! the sizes), spec/agx-g15c/README.md#272s-interface (HwDataB, HwDataA, the power-control block,
 //! the event page, the other buffers).
 
 use super::g15::{FmcHeader, RingEntry, RING_REGION2_OFF, RING_STRIDE};
-use super::types::{GpuStruct, Pad, U64};
+use super::types::{versions, GpuStruct, Pad, U64};
 use crate::default_zeroed;
 use crate::float::F32;
 use core::sync::atomic::AtomicU32;
@@ -35,6 +43,11 @@ use core::sync::atomic::AtomicU32;
 /// 0xfffffc0000032cd8; kext `MOV X8` at 0xfffffe0008ba7a28, T). Its low
 /// 16 bits are the channel table's size. 27.2's G15S magic is unknown.
 pub(crate) const FMC_MAGIC_V27_2: u64 = 0x0c8a_836f_0496_04b8;
+/// 27.3's (`armfw_g15c_273rc` `AGFA_InitDataGrab` `MOV` at
+/// 0xfffffc0000032d28; kext `AGXG15C_273rc`
+/// `AGXArmFirmware::initFirmwareData` 0xfffffe0008bbbc70, T): the channel
+/// table's size unchanged.
+pub(crate) const FMC_MAGIC_V27_3: u64 = 0x0c8a_836f_049a_04b8;
 
 /// TA slot records (`buf_0x218`), 0xc10 → 0xc18, zeroed (spec/agx-g15c/README.md#272s-interface
 /// §1.8, T).
@@ -278,9 +291,14 @@ pub(crate) const CHANNEL_TAIL_HWDATA_A: usize = 0xa1;
 /// Arm (0xfffffe0008ba45ac) `initPowerAndPerformanceData`, the Arm
 /// `setupConfig` (0xfffffe0008ba9170), `AGXArmFirmware::init` and the
 /// setters, compared function by function (T).
+///
+/// 27.3: 0x1268, 0x14 bytes inserted at +0x66 (`qos_0x66`), every field
+/// from 27.2's +0x66 at +0x14 (the kext's 115 Arm P&P stores, the setters
+/// and the firmware's readers, T); the tail pad 0xf → 0xb.
+#[versions(AGX)]
 #[derive(Debug)]
 #[repr(C)]
-pub(crate) struct PBTableV27_2 {
+pub(crate) struct PBTable {
     /// +0x00 7 if `chip+0x690` bit 30 (was `chip+0x650` bit 28), else 0;
     /// `setTimerCSwitch` (T; 0 as on 14.8.3's t6034, not verified)
     pub(crate) header: u32,
@@ -340,6 +358,14 @@ pub(crate) struct PBTableV27_2 {
     /// slot 0xfffffe0008bbd278 (T). Gates the tick's share billing, which
     /// 14.8.3's tick runs ungated (`AGFA_BackgroundTick`)
     pub(crate) qos_billing: [u8; 4],
+    // 27.3 +0x66…+0x79, new: five 2-aligned words, 1, 0x78, 1, 0, 0,
+    // written at init only, constants (`AGXG15C_273rc`
+    // `AGXFirmware::initFirmwareData` 0xfffffe0008b95944…978, T). The
+    // firmware copies them with +0x62 to its globals (`armfw_g15c_273rc`
+    // sub_3010+0x108…0x130, T); their reader is not traced (I:
+    // QoS-billing parameters).
+    #[ver(V >= V27_3)]
+    pub(crate) qos_0x66: [[u8; 4]; 5],
     /// +0x66 `(chip+0x19920 & 3) == 0` (was +0x5a `chip+0xa218`, T)
     pub(crate) chip_0x19920_eq0: u8,
     pad_0x67: Pad<3>,
@@ -449,8 +475,11 @@ pub(crate) struct PBTableV27_2 {
     pub(crate) riart_tt_disabled: [u8; 4],
     /// +0x1245 new: 0 (T)
     pub(crate) zero_0x1245: [u8; 4],
-    /// +0x1249…+0x1257 unwritten
+    /// +0x1249…+0x1257 unwritten (27.3: +0x125d…+0x1267)
+    #[ver(V < V27_3)]
     tail_0x1249: [u8; 0xf],
+    #[ver(V >= V27_3)]
+    tail_0x1249: [u8; 0xb],
 }
 
 /// One 0x28 register-window record of HwDataB (was 0x20; spec/agx-g15c/README.md#272s-interface
@@ -486,9 +515,15 @@ pub(crate) const WINDOWS: usize = 60;
 /// (0xfffffe0008b7cba4). The feature word moved from `chip+0x650` (u32) to
 /// `chip+0x690` (u64) with some bits renumbered; the per-field values carry
 /// over (I).
+///
+/// 27.3: 0x2798, a u32 inserted at +0x2720 (`forced_idle_timeout_ms`),
+/// every field from 27.2's +0x2720 at +4 (`AGXG15C_273rc`
+/// `AGXArmFirmware::initFirmwareData` 0xfffffe0008bbb528…, T); the grab
+/// reads the rest as 27.2's.
+#[versions(AGX)]
 #[derive(Debug)]
 #[repr(C)]
-pub(crate) struct HwDataBV27_2 {
+pub(crate) struct HwDataB {
     /// +0x00…+0x27 the head constants, unchanged (T)
     pub(crate) magic1: U64,
     pub(crate) magic2: U64,
@@ -722,7 +757,19 @@ pub(crate) struct HwDataBV27_2 {
     pub(crate) feat_0x26d0: [u32; 2],
     /// +0x26d8…+0x2707 the FSTP masks, all ones (was +0x1820, +0xeb8, T)
     pub(crate) ones_0x26d8: [u8; 0x30],
-    pad_0x2708: Pad<0x20>,
+    /// +0x2708…+0x271f, left 0 (+0x2710 is the kext's `chip+0x6f0`)
+    pad_0x2708: Pad<0x18>,
+    // 27.3 +0x2720, new: the forced-idle timeout in ms, `chip+0x284` (the
+    // accelerator's `waitForGPUTimeoutSeconds`, 5) × 1000 saturating to
+    // u32::MAX (`AGXG15C_273rc` `AGXArmFirmware::initFirmwareData`
+    // 0xfffffe0008bbb528…544, T). The firmware's background task stops the
+    // GPU for recovery with kill 6 when the GPU has not reached forced idle
+    // this long after a sleep request (`armfw_g15c_273rc` sub_38AB0
+    // 0xfffffc0000039144…391ac, T); 0 disables the check.
+    #[ver(V >= V27_3)]
+    pub(crate) forced_idle_timeout_ms: u32,
+    /// +0x2720 a u64 0 (27.3: +0x2724; T)
+    zero_0x2720: Pad<8>,
     /// +0x2728 0x1_0000_0000 (T)
     pub(crate) const_0x2728: U64,
     pad_0x2730: Pad<0x2c>,
@@ -737,7 +784,11 @@ pub(crate) struct HwDataBV27_2 {
     pub(crate) cdm_progress_0x2786: [u8; 4],
     /// +0x278a 1 (T; 2-aligned)
     pub(crate) one_0x278a: [u8; 4],
+    /// +0x278e…+0x278f (27.3: +0x2792…+0x2797, the size 0x2798)
+    #[ver(V < V27_3)]
     pad_0x278e: Pad<2>,
+    #[ver(V >= V27_3)]
+    pad_0x278e: Pad<6>,
 }
 
 /// HwDataA, 0x6e48 → 0x9c68 (spec/agx-g15c/hwdata-a.md#hwdataa-on-272-0x9c68-b; size: the base P&P bzero
@@ -1072,8 +1123,9 @@ const _: () = assert!(moves_ok(
     size_of::<HwDataAV27_2>()
 ));
 
-impl GpuStruct for HwDataBV27_2 {
-    type Raw<'a> = HwDataBV27_2;
+#[versions(AGX)]
+impl GpuStruct for HwDataB::ver {
+    type Raw<'a> = HwDataB::ver;
 }
 impl GpuStruct for HwDataAV27_2 {
     type Raw<'a> = HwDataAV27_2;
@@ -1081,14 +1133,17 @@ impl GpuStruct for HwDataAV27_2 {
 impl GpuStruct for ChannelTableV27_2 {
     type Raw<'a> = ChannelTableV27_2;
 }
-impl GpuStruct for PBTableV27_2 {
-    type Raw<'a> = PBTableV27_2;
+#[versions(AGX)]
+impl GpuStruct for PBTable::ver {
+    type Raw<'a> = PBTable::ver;
 }
 
-default_zeroed!(HwDataBV27_2);
+#[versions(AGX)]
+default_zeroed!(HwDataB::ver);
 default_zeroed!(HwDataAV27_2);
 default_zeroed!(ChannelTableV27_2);
-default_zeroed!(PBTableV27_2);
+#[versions(AGX)]
+default_zeroed!(PBTable::ver);
 default_zeroed!(FmcHeaderV27_2);
 
 // Compile-time layout checks against spec/agx-g15c/boot.md#272s-init-data-against-1483s and spec/agx-g15c/README.md#272s-interface: a
@@ -1101,13 +1156,45 @@ macro_rules! at {
 
 const _: () = assert!(size_of::<FmcHeaderV27_2>() == 0xc8);
 const _: () = assert!(size_of::<ChannelTableV27_2>() == 0x4b8);
-const _: () = assert!(size_of::<PBTableV27_2>() == 0x1258);
+const _: () = assert!(size_of::<PBTableG15V27_2>() == 0x1258);
+const _: () = assert!(size_of::<PBTableG15V27_3>() == 0x1268);
 const _: () = assert!(size_of::<WindowRecordV27_2>() == 0x28);
-const _: () = assert!(size_of::<HwDataBV27_2>() == 0x2790);
+const _: () = assert!(size_of::<HwDataBG15V27_2>() == 0x2790);
+const _: () = assert!(size_of::<HwDataBG15V27_3>() == 0x2798);
 const _: () = assert!(size_of::<HwDataAV27_2>() == 0x9c68);
 const _: () = assert!(AONPTD_SIZE == 0xe4);
 // The magic's low 16 bits are the channel table's size.
 const _: () = assert!(FMC_MAGIC_V27_2 & 0xffff == 0x4b8);
+const _: () = assert!(FMC_MAGIC_V27_3 & 0xffff == 0x4b8);
+
+// A PB-table or HwDataB field at 27.2's offset `off` and at 27.3's: +0x14
+// from +0x66, +4 from +0x2720.
+const fn pb_273(off: usize) -> usize {
+    if off >= 0x66 {
+        off + 0x14
+    } else {
+        off
+    }
+}
+const fn hwb_273(off: usize) -> usize {
+    if off >= 0x2720 {
+        off + 4
+    } else {
+        off
+    }
+}
+macro_rules! pb_at {
+    ($f:ident, $off:expr) => {
+        at!(PBTableG15V27_2, $f, $off);
+        at!(PBTableG15V27_3, $f, pb_273($off));
+    };
+}
+macro_rules! hwb_at {
+    ($f:ident, $off:expr) => {
+        at!(HwDataBG15V27_2, $f, $off);
+        at!(HwDataBG15V27_3, $f, hwb_273($off));
+    };
+}
 
 at!(FmcHeaderV27_2, base, 0x00);
 at!(FmcHeaderV27_2, buf_0x358_fwva, 0xc0);
@@ -1174,73 +1261,74 @@ perf_at!(aps_state, 0x4288);
 perf_at!(aps_b, 0x428c);
 perf_at!(aps_src, 0x4290);
 
-at!(PBTableV27_2, header, 0x00);
-at!(PBTableV27_2, zero_0x04, 0x04);
-at!(PBTableV27_2, zero_0x08, 0x08);
-at!(PBTableV27_2, dm_pause_mode, 0x0c);
-at!(PBTableV27_2, zero_0x10, 0x10);
-at!(PBTableV27_2, dm_pause_timer, 0x14);
-at!(PBTableV27_2, zero_0x18, 0x18);
-at!(PBTableV27_2, disable_cswitch, 0x1c);
-at!(PBTableV27_2, frg_timeout, 0x20);
-at!(PBTableV27_2, relaxed_cl_kill_timeout, 0x24);
-at!(PBTableV27_2, frg_task_timeout, 0x28);
-at!(PBTableV27_2, chip_0x6c0, 0x2c);
-at!(PBTableV27_2, chip_0x690_bit0, 0x30);
-at!(PBTableV27_2, feature_bit1, 0x34);
-at!(PBTableV27_2, chip_0x699_bit2, 0x38);
-at!(PBTableV27_2, noise_suppression, 0x3c);
-at!(PBTableV27_2, const_0x40, 0x40);
-at!(PBTableV27_2, zero_0x44, 0x44);
-at!(PBTableV27_2, zero_0x48, 0x48);
-at!(PBTableV27_2, zero_0x4c, 0x4c);
-at!(PBTableV27_2, zero_0x50, 0x50);
-at!(PBTableV27_2, zero_0x54, 0x54);
-at!(PBTableV27_2, chip_0x728, 0x58);
-at!(PBTableV27_2, chip_0x72a, 0x5a);
-at!(PBTableV27_2, chip_0x72c, 0x5c);
-at!(PBTableV27_2, zero_0x5e, 0x5e);
-at!(PBTableV27_2, qos_billing, 0x62);
-at!(PBTableV27_2, chip_0x19920_eq0, 0x66);
-at!(PBTableV27_2, panic_on_pm_oom, 0x6a);
-at!(PBTableV27_2, power_sample_period, 0x6e);
-at!(PBTableV27_2, cmd_submission_enabled, 0x7c);
-at!(PBTableV27_2, submit_in_progress, 0x80);
-at!(PBTableV27_2, submit_count, 0x84);
-at!(PBTableV27_2, pwr_target, 0x88);
-at!(PBTableV27_2, override_controller, 0x94);
-at!(PBTableV27_2, chip_0x6bc, 0x98);
-at!(PBTableV27_2, zero_0xa0, 0xa0);
-at!(PBTableV27_2, fw_util, 0xa8);
-at!(PBTableV27_2, deadline_override, 0xe8);
-at!(PBTableV27_2, dpeppt, 0xf0);
-at!(PBTableV27_2, idleoff, 0x7c8);
-at!(PBTableV27_2, one_0x7f0, 0x7f0);
-at!(PBTableV27_2, chip_0x2198, 0x7f8);
-at!(PBTableV27_2, chip_0x2194, 0x7fc);
-at!(PBTableV27_2, pad_0x800, 0x800);
-at!(PBTableV27_2, progress, 0x99c);
-at!(PBTableV27_2, ternary_0x9bc, 0x9bc);
-at!(PBTableV27_2, ternary_0x9c0, 0x9c0);
-at!(PBTableV27_2, ternary_0x9c4, 0x9c4);
-at!(PBTableV27_2, zero_0x9c8, 0x9c8);
-at!(PBTableV27_2, cl_ctx_switch_timeout, 0x9cc);
-at!(PBTableV27_2, cl_kill_timeout, 0x9d0);
-at!(PBTableV27_2, phase1_cdm_ctx_switch_timeout, 0x9d4);
-at!(PBTableV27_2, frg_ctx_switch_timeout, 0x9d8);
-at!(PBTableV27_2, frg_kill_timeout, 0x9dc);
-at!(PBTableV27_2, zero_0x9e0, 0x9e0);
-at!(PBTableV27_2, cdm_backoff_timeout, 0x9e4);
-at!(PBTableV27_2, fw_util_perf_tunables, 0x9e5);
-at!(PBTableV27_2, pad_0x1211, 0x1211);
-at!(PBTableV27_2, quick_exit_ms, 0x1215);
-at!(PBTableV27_2, tail_0x1219, 0x1219);
-at!(PBTableV27_2, soft_fault, 0x1235);
-at!(PBTableV27_2, one_0x1239, 0x1239);
-at!(PBTableV27_2, riart_ulevel_mask, 0x123d);
-at!(PBTableV27_2, riart_tt_disabled, 0x1241);
-at!(PBTableV27_2, zero_0x1245, 0x1245);
-at!(PBTableV27_2, tail_0x1249, 0x1249);
+pb_at!(header, 0x00);
+pb_at!(zero_0x04, 0x04);
+pb_at!(zero_0x08, 0x08);
+pb_at!(dm_pause_mode, 0x0c);
+pb_at!(zero_0x10, 0x10);
+pb_at!(dm_pause_timer, 0x14);
+pb_at!(zero_0x18, 0x18);
+pb_at!(disable_cswitch, 0x1c);
+pb_at!(frg_timeout, 0x20);
+pb_at!(relaxed_cl_kill_timeout, 0x24);
+pb_at!(frg_task_timeout, 0x28);
+pb_at!(chip_0x6c0, 0x2c);
+pb_at!(chip_0x690_bit0, 0x30);
+pb_at!(feature_bit1, 0x34);
+pb_at!(chip_0x699_bit2, 0x38);
+pb_at!(noise_suppression, 0x3c);
+pb_at!(const_0x40, 0x40);
+pb_at!(zero_0x44, 0x44);
+pb_at!(zero_0x48, 0x48);
+pb_at!(zero_0x4c, 0x4c);
+pb_at!(zero_0x50, 0x50);
+pb_at!(zero_0x54, 0x54);
+pb_at!(chip_0x728, 0x58);
+pb_at!(chip_0x72a, 0x5a);
+pb_at!(chip_0x72c, 0x5c);
+pb_at!(zero_0x5e, 0x5e);
+pb_at!(qos_billing, 0x62);
+at!(PBTableG15V27_3, qos_0x66, 0x66);
+pb_at!(chip_0x19920_eq0, 0x66);
+pb_at!(panic_on_pm_oom, 0x6a);
+pb_at!(power_sample_period, 0x6e);
+pb_at!(cmd_submission_enabled, 0x7c);
+pb_at!(submit_in_progress, 0x80);
+pb_at!(submit_count, 0x84);
+pb_at!(pwr_target, 0x88);
+pb_at!(override_controller, 0x94);
+pb_at!(chip_0x6bc, 0x98);
+pb_at!(zero_0xa0, 0xa0);
+pb_at!(fw_util, 0xa8);
+pb_at!(deadline_override, 0xe8);
+pb_at!(dpeppt, 0xf0);
+pb_at!(idleoff, 0x7c8);
+pb_at!(one_0x7f0, 0x7f0);
+pb_at!(chip_0x2198, 0x7f8);
+pb_at!(chip_0x2194, 0x7fc);
+pb_at!(pad_0x800, 0x800);
+pb_at!(progress, 0x99c);
+pb_at!(ternary_0x9bc, 0x9bc);
+pb_at!(ternary_0x9c0, 0x9c0);
+pb_at!(ternary_0x9c4, 0x9c4);
+pb_at!(zero_0x9c8, 0x9c8);
+pb_at!(cl_ctx_switch_timeout, 0x9cc);
+pb_at!(cl_kill_timeout, 0x9d0);
+pb_at!(phase1_cdm_ctx_switch_timeout, 0x9d4);
+pb_at!(frg_ctx_switch_timeout, 0x9d8);
+pb_at!(frg_kill_timeout, 0x9dc);
+pb_at!(zero_0x9e0, 0x9e0);
+pb_at!(cdm_backoff_timeout, 0x9e4);
+pb_at!(fw_util_perf_tunables, 0x9e5);
+pb_at!(pad_0x1211, 0x1211);
+pb_at!(quick_exit_ms, 0x1215);
+pb_at!(tail_0x1219, 0x1219);
+pb_at!(soft_fault, 0x1235);
+pb_at!(one_0x1239, 0x1239);
+pb_at!(riart_ulevel_mask, 0x123d);
+pb_at!(riart_tt_disabled, 0x1241);
+pb_at!(zero_0x1245, 0x1245);
+pb_at!(tail_0x1249, 0x1249);
 
 at!(WindowRecordV27_2, base, 0x00);
 at!(WindowRecordV27_2, fwva, 0x08);
@@ -1249,122 +1337,132 @@ at!(WindowRecordV27_2, size, 0x14);
 at!(WindowRecordV27_2, src_0x210, 0x18);
 at!(WindowRecordV27_2, flag, 0x20);
 
-at!(HwDataBV27_2, egart_fwva, 0x28);
-at!(HwDataBV27_2, ts_area_base, 0x30);
-at!(HwDataBV27_2, chip_records, 0x38);
-at!(HwDataBV27_2, chip_records_hi, 0x338);
-at!(HwDataBV27_2, vtbl_0xdc8, 0x638);
-at!(HwDataBV27_2, windows, 0x640);
-at!(HwDataBV27_2, arm_0xfa0, 0xfa0);
-at!(HwDataBV27_2, coredump_buf, 0xfa8);
-at!(HwDataBV27_2, chip_0x20c0, 0xfb0);
-at!(HwDataBV27_2, chip_0x20c8, 0xfb8);
-at!(HwDataBV27_2, probe_da2_bit1, 0xfc0);
-at!(HwDataBV27_2, chip_0x650_bit8, 0xfc4);
-at!(HwDataBV27_2, probe_da2_bit4, 0xfc8);
-at!(HwDataBV27_2, zero_0xfcc, 0xfcc);
-at!(HwDataBV27_2, zero_0xfd0, 0xfd0);
-at!(HwDataBV27_2, zero_0xfd4, 0xfd4);
-at!(HwDataBV27_2, one_0xfd8, 0xfd8);
-at!(HwDataBV27_2, chip_0x650_bit11, 0xfdc);
-at!(HwDataBV27_2, chip_0xca_bit12, 0xfe0);
-at!(HwDataBV27_2, one_0xfe4, 0xfe4);
-at!(HwDataBV27_2, zero_0xfe8, 0xfe8);
-at!(HwDataBV27_2, base_clock_khz, 0xfec);
-at!(HwDataBV27_2, power_sample_period, 0xff0);
-at!(HwDataBV27_2, vtbl_0xe68, 0xff4);
-at!(HwDataBV27_2, chip_0x664, 0xff8);
-at!(HwDataBV27_2, one_0xffc, 0xffc);
-at!(HwDataBV27_2, const_0x1000, 0x1000);
-at!(HwDataBV27_2, chip_0x2034, 0x100c);
-at!(HwDataBV27_2, vtbl_0xb18_flag, 0x1010);
-at!(HwDataBV27_2, zero_0x1018, 0x1018);
-at!(HwDataBV27_2, pmp_sw_interrupt, 0x101c);
-at!(HwDataBV27_2, const_0x1020, 0x1020);
-at!(HwDataBV27_2, chip_0x19d8, 0x1024);
-at!(HwDataBV27_2, chip_0xca_bit19, 0x1028);
-at!(HwDataBV27_2, chip_0x6c2_flag, 0x102c);
-at!(HwDataBV27_2, zero_0x1030, 0x1030);
-at!(HwDataBV27_2, chip_0x2028, 0x1040);
-at!(HwDataBV27_2, chip_0x2030, 0x1048);
-at!(HwDataBV27_2, const_0x104c, 0x104c);
-at!(HwDataBV27_2, const_0x1054, 0x1054);
-at!(HwDataBV27_2, zero_0x105c, 0x105c);
-at!(HwDataBV27_2, chip_0x650_bit21, 0x1060);
-at!(HwDataBV27_2, chip_0x650_bit26, 0x1064);
-at!(HwDataBV27_2, chip_0x2064, 0x1068);
-at!(HwDataBV27_2, zero_0x106c, 0x106c);
-at!(HwDataBV27_2, zero_0x1078, 0x1078);
-at!(HwDataBV27_2, zero_0x1080, 0x1080);
-at!(HwDataBV27_2, chip_0x654_bit12, 0x1084);
-at!(HwDataBV27_2, chip_0x40e, 0x1088);
-at!(HwDataBV27_2, chip_0x20d0, 0x108c);
-at!(HwDataBV27_2, chip_0x20d8, 0x1094);
-at!(HwDataBV27_2, chip_0x650_bit25, 0x109c);
-at!(HwDataBV27_2, enabled_uscs, 0x10a4);
-at!(HwDataBV27_2, chip_0x2040, 0x10a8);
-at!(HwDataBV27_2, zero_0x10b0, 0x10b0);
-at!(HwDataBV27_2, chip_0x11730_bit0, 0x10b4);
-at!(HwDataBV27_2, vtbl_0x1018, 0x10cc);
-at!(HwDataBV27_2, core_id, 0x10d4);
-at!(HwDataBV27_2, chip_0x47c, 0x10dc);
-at!(HwDataBV27_2, perf_max_pstate, 0x10e0);
-at!(HwDataBV27_2, perf_freq_mhz, 0x10e4);
-at!(HwDataBV27_2, perf_volt_mv, 0x1124);
-at!(HwDataBV27_2, perf_volt_sram_mv, 0x1524);
-at!(HwDataBV27_2, perf2_freq_mhz, 0x1924);
-at!(HwDataBV27_2, sram_scale, 0x1964);
-at!(HwDataBV27_2, sram_scale_2, 0x19a4);
-at!(HwDataBV27_2, perf_pwr_pct, 0x19e4);
-at!(HwDataBV27_2, perf_freq_pct, 0x1a24);
-at!(HwDataBV27_2, perf_0x1a64, 0x1a64);
-at!(HwDataBV27_2, perf_0x1aa4, 0x1aa4);
-at!(HwDataBV27_2, perf_state_map, 0x1ae4);
-at!(HwDataBV27_2, cs_max_pstate, 0x1b64);
-at!(HwDataBV27_2, cs_cap, 0x1b68);
-at!(HwDataBV27_2, cs_freq_mhz, 0x1b6c);
-at!(HwDataBV27_2, cs_volt_mv, 0x1bac);
-at!(HwDataBV27_2, cs_volt_sram_mv, 0x1c2c);
-at!(HwDataBV27_2, afr_max_pstate, 0x1cac);
-at!(HwDataBV27_2, afr_cap, 0x1cb0);
-at!(HwDataBV27_2, afr_freq_mhz, 0x1cb4);
-at!(HwDataBV27_2, afr_volt_mv, 0x1cf4);
-at!(HwDataBV27_2, afr_volt_sram_mv, 0x1d74);
-at!(HwDataBV27_2, perf2_max_pstate, 0x1df4);
-at!(HwDataBV27_2, perf2_freq_mhz_2, 0x1df8);
-at!(HwDataBV27_2, perf2_volt_mv, 0x1e38);
-at!(HwDataBV27_2, perf2_volt_sram_mv, 0x2238);
-at!(HwDataBV27_2, pad_0x2638, 0x2638);
-at!(HwDataBV27_2, fence_buf, 0x2644);
-at!(HwDataBV27_2, chip_0x688, 0x2660);
-at!(HwDataBV27_2, chip_0x68c, 0x2664);
-at!(HwDataBV27_2, mask_0x2668, 0x2668);
-at!(HwDataBV27_2, mask_0x2670, 0x2670);
-at!(HwDataBV27_2, enabled_cores, 0x268c);
-at!(HwDataBV27_2, one_0x2694, 0x2694);
-at!(HwDataBV27_2, abs_cont_offset, 0x26a0);
-at!(HwDataBV27_2, chip_0x11bf0, 0x26b0);
-at!(HwDataBV27_2, one_0x26bc, 0x26bc);
-at!(HwDataBV27_2, feat_0x26c0, 0x26c0);
-at!(HwDataBV27_2, pwr_gate_0x26c8, 0x26c8);
-at!(HwDataBV27_2, feat_0x26d0, 0x26d0);
-at!(HwDataBV27_2, ones_0x26d8, 0x26d8);
-at!(HwDataBV27_2, const_0x2728, 0x2728);
-at!(HwDataBV27_2, one_0x275c, 0x275c);
-at!(HwDataBV27_2, cdm_progress_0x2786, 0x2786);
-at!(HwDataBV27_2, one_0x278a, 0x278a);
+hwb_at!(egart_fwva, 0x28);
+hwb_at!(ts_area_base, 0x30);
+hwb_at!(chip_records, 0x38);
+hwb_at!(chip_records_hi, 0x338);
+hwb_at!(vtbl_0xdc8, 0x638);
+hwb_at!(windows, 0x640);
+hwb_at!(arm_0xfa0, 0xfa0);
+hwb_at!(coredump_buf, 0xfa8);
+hwb_at!(chip_0x20c0, 0xfb0);
+hwb_at!(chip_0x20c8, 0xfb8);
+hwb_at!(probe_da2_bit1, 0xfc0);
+hwb_at!(chip_0x650_bit8, 0xfc4);
+hwb_at!(probe_da2_bit4, 0xfc8);
+hwb_at!(zero_0xfcc, 0xfcc);
+hwb_at!(zero_0xfd0, 0xfd0);
+hwb_at!(zero_0xfd4, 0xfd4);
+hwb_at!(one_0xfd8, 0xfd8);
+hwb_at!(chip_0x650_bit11, 0xfdc);
+hwb_at!(chip_0xca_bit12, 0xfe0);
+hwb_at!(one_0xfe4, 0xfe4);
+hwb_at!(zero_0xfe8, 0xfe8);
+hwb_at!(base_clock_khz, 0xfec);
+hwb_at!(power_sample_period, 0xff0);
+hwb_at!(vtbl_0xe68, 0xff4);
+hwb_at!(chip_0x664, 0xff8);
+hwb_at!(one_0xffc, 0xffc);
+hwb_at!(const_0x1000, 0x1000);
+hwb_at!(chip_0x2034, 0x100c);
+hwb_at!(vtbl_0xb18_flag, 0x1010);
+hwb_at!(zero_0x1018, 0x1018);
+hwb_at!(pmp_sw_interrupt, 0x101c);
+hwb_at!(const_0x1020, 0x1020);
+hwb_at!(chip_0x19d8, 0x1024);
+hwb_at!(chip_0xca_bit19, 0x1028);
+hwb_at!(chip_0x6c2_flag, 0x102c);
+hwb_at!(zero_0x1030, 0x1030);
+hwb_at!(chip_0x2028, 0x1040);
+hwb_at!(chip_0x2030, 0x1048);
+hwb_at!(const_0x104c, 0x104c);
+hwb_at!(const_0x1054, 0x1054);
+hwb_at!(zero_0x105c, 0x105c);
+hwb_at!(chip_0x650_bit21, 0x1060);
+hwb_at!(chip_0x650_bit26, 0x1064);
+hwb_at!(chip_0x2064, 0x1068);
+hwb_at!(zero_0x106c, 0x106c);
+hwb_at!(zero_0x1078, 0x1078);
+hwb_at!(zero_0x1080, 0x1080);
+hwb_at!(chip_0x654_bit12, 0x1084);
+hwb_at!(chip_0x40e, 0x1088);
+hwb_at!(chip_0x20d0, 0x108c);
+hwb_at!(chip_0x20d8, 0x1094);
+hwb_at!(chip_0x650_bit25, 0x109c);
+hwb_at!(enabled_uscs, 0x10a4);
+hwb_at!(chip_0x2040, 0x10a8);
+hwb_at!(zero_0x10b0, 0x10b0);
+hwb_at!(chip_0x11730_bit0, 0x10b4);
+hwb_at!(vtbl_0x1018, 0x10cc);
+hwb_at!(core_id, 0x10d4);
+hwb_at!(chip_0x47c, 0x10dc);
+hwb_at!(perf_max_pstate, 0x10e0);
+hwb_at!(perf_freq_mhz, 0x10e4);
+hwb_at!(perf_volt_mv, 0x1124);
+hwb_at!(perf_volt_sram_mv, 0x1524);
+hwb_at!(perf2_freq_mhz, 0x1924);
+hwb_at!(sram_scale, 0x1964);
+hwb_at!(sram_scale_2, 0x19a4);
+hwb_at!(perf_pwr_pct, 0x19e4);
+hwb_at!(perf_freq_pct, 0x1a24);
+hwb_at!(perf_0x1a64, 0x1a64);
+hwb_at!(perf_0x1aa4, 0x1aa4);
+hwb_at!(perf_state_map, 0x1ae4);
+hwb_at!(cs_max_pstate, 0x1b64);
+hwb_at!(cs_cap, 0x1b68);
+hwb_at!(cs_freq_mhz, 0x1b6c);
+hwb_at!(cs_volt_mv, 0x1bac);
+hwb_at!(cs_volt_sram_mv, 0x1c2c);
+hwb_at!(afr_max_pstate, 0x1cac);
+hwb_at!(afr_cap, 0x1cb0);
+hwb_at!(afr_freq_mhz, 0x1cb4);
+hwb_at!(afr_volt_mv, 0x1cf4);
+hwb_at!(afr_volt_sram_mv, 0x1d74);
+hwb_at!(perf2_max_pstate, 0x1df4);
+hwb_at!(perf2_freq_mhz_2, 0x1df8);
+hwb_at!(perf2_volt_mv, 0x1e38);
+hwb_at!(perf2_volt_sram_mv, 0x2238);
+hwb_at!(pad_0x2638, 0x2638);
+hwb_at!(fence_buf, 0x2644);
+hwb_at!(chip_0x688, 0x2660);
+hwb_at!(chip_0x68c, 0x2664);
+hwb_at!(mask_0x2668, 0x2668);
+hwb_at!(mask_0x2670, 0x2670);
+hwb_at!(enabled_cores, 0x268c);
+hwb_at!(one_0x2694, 0x2694);
+hwb_at!(abs_cont_offset, 0x26a0);
+hwb_at!(chip_0x11bf0, 0x26b0);
+hwb_at!(one_0x26bc, 0x26bc);
+hwb_at!(feat_0x26c0, 0x26c0);
+hwb_at!(pwr_gate_0x26c8, 0x26c8);
+hwb_at!(feat_0x26d0, 0x26d0);
+hwb_at!(ones_0x26d8, 0x26d8);
+hwb_at!(pad_0x2708, 0x2708);
+at!(HwDataBG15V27_3, forced_idle_timeout_ms, 0x2720);
+hwb_at!(zero_0x2720, 0x2720);
+hwb_at!(const_0x2728, 0x2728);
+hwb_at!(one_0x275c, 0x275c);
+hwb_at!(cdm_progress_0x2786, 0x2786);
+hwb_at!(one_0x278a, 0x278a);
+// 27.3's offsets as its kext writes them (`AGXG15C_273rc`, T).
+at!(PBTableG15V27_3, chip_0x19920_eq0, 0x7a);
+at!(PBTableG15V27_3, cmd_submission_enabled, 0x90);
+at!(PBTableG15V27_3, quick_exit_ms, 0x1229);
+at!(PBTableG15V27_3, soft_fault, 0x1249);
+at!(HwDataBG15V27_3, const_0x2728, 0x272c);
+at!(HwDataBG15V27_3, cdm_progress_0x2786, 0x278a);
 // Table B's bzero (0x848) ends the perf-state block at +0x263c.
-const _: () = assert!(core::mem::offset_of!(HwDataBV27_2, perf2_max_pstate) + 0x848 == 0x263c);
+const _: () = assert!(core::mem::offset_of!(HwDataBG15V27_2, perf2_max_pstate) + 0x848 == 0x263c);
 // Record 17's fwva is the RGX base the firmware reads at +0x8f0; record
 // 41's, forced to 0, is +0xcb0.
 const _: () = assert!(
-    core::mem::offset_of!(HwDataBV27_2, windows)
+    core::mem::offset_of!(HwDataBG15V27_2, windows)
         + 17 * size_of::<WindowRecordV27_2>()
         + core::mem::offset_of!(WindowRecordV27_2, fwva)
         == 0x8f0
 );
 const _: () = assert!(
-    core::mem::offset_of!(HwDataBV27_2, windows)
+    core::mem::offset_of!(HwDataBG15V27_2, windows)
         + 41 * size_of::<WindowRecordV27_2>()
         + core::mem::offset_of!(WindowRecordV27_2, fwva)
         == 0xcb0

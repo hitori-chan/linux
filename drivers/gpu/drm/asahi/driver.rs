@@ -393,6 +393,12 @@ impl platform::Driver for AsahiPlatformDriver {
             (hw::GpuGen::G15, hw::GpuVariant::C, &[27, 2, 0]) => {
                 gpu::GpuManagerG15V27_2::new(&drm, &resources, cfg)? as Arc<dyn gpu::GpuManager>
             }
+            // 27.3's: 27.2's ABI with a new FMC magic, the PB table's five
+            // words at +0x66 and HwDataB's forced-idle timeout at +0x2720
+            // (`fw/g15_272.rs`). m1n1 reports the stub's version.
+            (hw::GpuGen::G15, hw::GpuVariant::C, &[27, 3, 0]) => {
+                gpu::GpuManagerG15V27_3::new(&drm, &resources, cfg)? as Arc<dyn gpu::GpuManager>
+            }
             _ => {
                 dev_info!(
                     pdev.as_ref(),

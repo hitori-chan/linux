@@ -18,6 +18,24 @@
 
 use super::*;
 
+/// The restart record's kill (event page +0x50AC) by the name macOS gives
+/// it: `drainFirmwareEventRing` maps kill 2…6 to sub-reasons 4…8 and
+/// `restartWorkQueue` names those (`AGXG15C_273rc` 0xfffffe0008b8f17c,
+/// 0xfffffe0008b52da8, T). 6 is 27.3's: the GPU did not reach forced idle
+/// within HwDataB +0x2720's ms of a sleep request. The kext takes any
+/// other value for a firmware-detected lockup but 1, which keeps the
+/// sub-reason already set.
+fn g15_kill_name(kill: u32) -> &'static str {
+    match kill {
+        2 => "CDM kill timeout",
+        3 => "MMU interrupt",
+        4 => "FRG kill timeout",
+        5 => "DSF pause timeout",
+        6 => "sleep forced idle timeout",
+        _ => "-",
+    }
+}
+
 #[versions(AGX)]
 impl GpuManager::ver {
     /// Handles a recovery stop: waits for the stop past stop count `count`,
@@ -94,12 +112,13 @@ impl GpuManager::ver {
             let r32 = |off: usize| (e.add(off) as *const u32).read_volatile();
             dev_err!(
                 dev,
-                "G15: GPU stopped for recovery {}: {} caught job(s), guilty stamp {:#x}, pid {}, kill {}, fault bank {:#x}, busy {:#x}, stopped {}, host-requested {}\n",
+                "G15: GPU stopped for recovery {}: {} caught job(s), guilty stamp {:#x}, pid {}, kill {} ({}), fault bank {:#x}, busy {:#x}, stopped {}, host-requested {}\n",
                 count,
                 r32(rr + 4),
                 guilty,
                 r32(rr + 0xC),
                 r32(rr + 0x10),
+                g15_kill_name(r32(rr + 0x10)),
                 (e.add(rr + 0x14) as *const u64).read_unaligned(),
                 (e.add(rr + 0xC0) as *const u64).read_unaligned(),
                 r32(ev.stopped),

@@ -22,7 +22,9 @@
 //! macOS 27.2's firmware (`V27_2`) takes the same buffer set in new layouts
 //! (`fw/g15_272.rs`; spec/agx-g15c/boot.md#272s-init-data-against-1483s, spec/agx-g15c/README.md#272s-interface). Its builders are
 //! the `g15_272_*` functions below; HwDataA is filled in 14.8.3's layout
-//! (`fw/g15.rs`) and moved to 27.2's.
+//! (`fw/g15.rs`) and moved to 27.2's. 27.3's firmware (`V27_3`) takes 27.2's
+//! set with a new FMC magic, five new PB-table words and HwDataB's
+//! forced-idle timeout (`fw/g15_272.rs`).
 
 use super::*;
 use crate::float::F32;
@@ -748,7 +750,7 @@ impl<'a> InitDataBuilder::ver<'a> {
     // HwDataB's perf-state block in 27.2's layout: 16 volt slots per state
     // (one per cluster, the rest copies of slot 0, as 14.8.3's 8; I past
     // slot 7), the shares as f32 and 16 AFR states.
-    fn g15_272_hwdata_b_pstates(raw: &mut g15_272::HwDataBV27_2, pw: &hw::PwrConfig) {
+    fn g15_272_hwdata_b_pstates(raw: &mut g15_272::HwDataB::ver, pw: &hw::PwrConfig) {
         let min_sram_mv = pw.min_sram_microvolt / 1000;
         let row = |ps: &crate::hw::PState, slots: usize| {
             let mut volt = [0u32; 0x10];
@@ -841,10 +843,10 @@ impl<'a> InitDataBuilder::ver<'a> {
     // HwDataB in 27.2's layout (spec/agx-g15c/hwdata-b.md#hwdatab-on-272-0x2790-b): 14.8.3's values at
     // their 27.2 offsets, the new fields and the power-up gate. The window
     // records are `g15_map_windows`'s.
-    fn g15_272_hwdata_b(&mut self) -> Result<GpuObject<g15_272::HwDataBV27_2>> {
+    fn g15_272_hwdata_b(&mut self) -> Result<GpuObject<g15_272::HwDataB::ver>> {
         let cfg = self.cfg;
         let dyncfg = self.dyncfg;
-        let mut hwdata_b = self.alloc.shared.new_default::<g15_272::HwDataBV27_2>()?;
+        let mut hwdata_b = self.alloc.shared.new_default::<g15_272::HwDataB::ver>()?;
         hwdata_b.with_mut(|raw, _| {
             raw.magic1 = U64(0x6f_0000_0000);
             raw.magic2 = U64(0xff_c0_0000);
@@ -918,6 +920,12 @@ impl<'a> InitDataBuilder::ver<'a> {
             // The kext's chip+0x11728 & 1, which configureDevice sets.
             raw.cdm_progress_0x2786 = 1u32.to_le_bytes();
             raw.one_0x278a = 1u32.to_le_bytes();
+            // 27.3's forced-idle timeout: `waitForGPUTimeoutSeconds` × 1000,
+            // as macOS (`AGXG15C_273rc` 0xfffffe0008bbb528…544).
+            #[ver(V >= V27_3)]
+            {
+                raw.forced_idle_timeout_ms = gpu::G15_PROGRESS_MS as u32;
+            }
         });
         Ok(hwdata_b)
     }
@@ -927,9 +935,9 @@ impl<'a> InitDataBuilder::ver<'a> {
     fn g15_272_pb_table(
         &mut self,
         power_sample_period: u32,
-    ) -> Result<GpuObject<g15_272::PBTableV27_2>> {
+    ) -> Result<GpuObject<g15_272::PBTable::ver>> {
         let pw = &self.dyncfg.pwr;
-        let mut pb_table = self.alloc.fw_nc.new_default::<g15_272::PBTableV27_2>()?;
+        let mut pb_table = self.alloc.fw_nc.new_default::<g15_272::PBTable::ver>()?;
         pb_table.with_mut(|raw, _| {
             raw.const_0x40 = 0x78;
             raw.cmd_submission_enabled = 1;
@@ -978,6 +986,12 @@ impl<'a> InitDataBuilder::ver<'a> {
             raw.quick_exit_ms = 250u32.to_le_bytes();
             raw.power_sample_period = power_sample_period.min(255) as u8;
             raw.fw_util_perf_tunables[..0x19].copy_from_slice(&G15X_FW_UTIL_TUNABLES);
+            // 27.3's five new words, constants (`AGXG15C_273rc`
+            // `AGXFirmware::initFirmwareData` 0xfffffe0008b95944…978).
+            #[ver(V >= V27_3)]
+            {
+                raw.qos_0x66 = [1u32, 0x78, 1, 0, 0].map(u32::to_le_bytes);
+            }
         });
         Ok(pb_table)
     }
@@ -1181,7 +1195,10 @@ impl<'a> InitDataBuilder::ver<'a> {
         let fw_ctl = self.g15_fw_ctl()?;
         let event_page = self.g15_event_page()?;
         let pwr_ctl = self.g15_pwr_ctl()?;
+        #[ver(V < V27_3)]
         let magic = g15_272::FMC_MAGIC_V27_2;
+        #[ver(V >= V27_3)]
+        let magic = g15_272::FMC_MAGIC_V27_3;
         let header = Self::g15_fmc_header(
             magic,
             ring2.gpu_va().get(),

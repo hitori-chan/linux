@@ -450,7 +450,9 @@ const G15_HOST_STAMP_LATE_MS: i64 = 5;
 /// How long a job may stay unfinished with the firmware's progress word
 /// unmoved before the host stops the firmware: the kext's progress timer,
 /// IOGPU's `waitForGPUTimeoutSeconds`, which `populateAccelConfig` sets to 5.
-const G15_PROGRESS_MS: i64 = 5000;
+/// 27.3's firmware takes it too, as its forced-idle timeout at a sleep
+/// request (HwDataB +0x2720).
+pub(crate) const G15_PROGRESS_MS: i64 = 5000;
 
 /// How long a destroyed queue's job may stay unfinished before the host
 /// stops the firmware. Nothing waits for the job, and the firmware's CL kill

@@ -1354,15 +1354,16 @@ pub(crate) struct InitData {
     pub(crate) globals: GpuObject<Globals::ver>,
     #[ver(G != G15)]
     pub(crate) fw_status: GpuObject<FwStatus>,
-    // G15 buffer set: 27.2's layouts (`fw/g15_272.rs`).
+    // G15 buffer set: 27.2's layouts, 27.3's PB table and HwDataB
+    // (`fw/g15_272.rs`).
     #[ver(G == G15)]
     pub(crate) hwdata_a: GpuObject<super::g15_272::HwDataAV27_2>,
     #[ver(G == G15)]
-    pub(crate) hwdata_b: GpuObject<super::g15_272::HwDataBV27_2>,
+    pub(crate) hwdata_b: GpuObject<super::g15_272::HwDataB::ver>,
     #[ver(G == G15)]
     pub(crate) channel_table: GpuObject<super::g15_272::ChannelTableV27_2>,
     #[ver(G == G15)]
-    pub(crate) pb_table: GpuObject<super::g15_272::PBTableV27_2>,
+    pub(crate) pb_table: GpuObject<super::g15_272::PBTable::ver>,
     // 27.2's new buffers: the zeroed 0x60 block-2 buffer (FMC header +0xc0),
     // the zeroed 8-byte block-2 buffer (HwDataA +0x4bb0) and the AON PTD
     // entries (HwDataA +0x9360). Not doc comments: the versions macro drops
