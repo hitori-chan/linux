@@ -48,6 +48,16 @@ enum rbep_msg_type {
 
 #define SEND_WPTR GENMASK(31, 0)
 
+/*
+ * 27.3's INIT takes the AP's protocol in its low 16 bits: 8 keeps the rings'
+ * 0x40-byte strides and has the firmware translate EPIC v1's 0x28-byte
+ * headers to and from its own (flag 4); any other, 0 included, gives
+ * 0x80-byte strides and AFKEPInterfaceV2's headers (rda t603xdcp_273
+ * sub_2BFE4, sub_2A7AC, sub_2A1E8, sub_2B4B4). Sent from 27.3 on.
+ */
+#define INIT_PROTOCOL GENMASK(15, 0)
+#define INIT_PROTOCOL_EPIC_V1 8
+
 static void afk_send(struct apple_dcp_afkep *ep, u64 message)
 {
 	dcp_send_message(ep->dcp, ep->endpoint, message);
@@ -105,7 +115,11 @@ int afk_start(struct apple_dcp_afkep *ep)
 
 	reinit_completion(&ep->started);
 	apple_rtkit_start_ep(ep->dcp->rtk, ep->endpoint);
-	afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_INIT));
+	if (ep->dcp->fw_compat >= DCP_FIRMWARE_V_27_3)
+		afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_INIT) |
+			     FIELD_PREP(INIT_PROTOCOL, INIT_PROTOCOL_EPIC_V1));
+	else
+		afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_INIT));
 
 	ret = wait_for_completion_timeout(&ep->started, msecs_to_jiffies(1000));
 	if (ret <= 0)
@@ -283,6 +297,16 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
 			return;
 		}
 		ret = parse_epic_service_init(&ctx, &epic_name, &epic_class, &epic_unit);
+		if (ret == -ENODATA) {
+			/*
+			 * 27.2 names the service in the announce's header alone
+			 * ("system", "powerlog-service"); its props are
+			 * interface-id, ep-has-desc-mgr and the service's own
+			 */
+			epic_name = NULL;
+			epic_class = NULL;
+			goto match;
+		}
 		if (ret) {
 			dev_err(ep->dcp->dev,
 				"AFK[ep:%02x]: failed to extract init props: %d\n",
@@ -294,7 +318,8 @@ static void afk_recv_handle_init(struct apple_dcp_afkep *ep, u32 channel,
             service_name = name;
         }
 
-	if (ep->match_epic_name)
+match:
+	if (ep->match_epic_name && epic_name)
 		ops = afk_match_service(ep, epic_name);
 	else
 		ops = afk_match_service(ep, service_name);
@@ -906,10 +931,23 @@ int afk_send_command(struct apple_epic_service *service, u8 type,
 	struct apple_dcp_afkep *ep = service->ep;
 	DECLARE_COMPLETION_ONSTACK(completion);
 
-	rxbuf = dma_alloc_coherent(ep->dcp->dev, output_len, &rxbuf_dma,
-				   GFP_KERNEL);
-	if (!rxbuf)
-		return -ENOMEM;
+	/*
+	 * 27.3's AFK maps a command's rx buffer whenever rxlen is non-zero and
+	 * asserts (AFKEPCommandContext.cpp:215) when the reply has no data to
+	 * copy into it, as setProperty's has none (rda t603xdcp_273 0x2EDF8).
+	 * A command whose caller wants no output goes without one there.
+	 */
+	if (!output && ep->dcp->fw_compat >= DCP_FIRMWARE_V_27_3)
+		output_len = 0;
+
+	rxbuf = NULL;
+	rxbuf_dma = 0;
+	if (output_len) {
+		rxbuf = dma_alloc_coherent(ep->dcp->dev, output_len, &rxbuf_dma,
+					   GFP_KERNEL);
+		if (!rxbuf)
+			return -ENOMEM;
+	}
 	txbuf = dma_alloc_coherent(ep->dcp->dev, payload_len, &txbuf_dma,
 				   GFP_KERNEL);
 	if (!txbuf) {
@@ -989,7 +1027,8 @@ err_unlock:
 	spin_unlock_irqrestore(&service->lock, flags);
 	dma_free_coherent(ep->dcp->dev, payload_len, txbuf, txbuf_dma);
 err_free_rxbuf:
-	dma_free_coherent(ep->dcp->dev, output_len, rxbuf, rxbuf_dma);
+	if (rxbuf)
+		dma_free_coherent(ep->dcp->dev, output_len, rxbuf, rxbuf_dma);
 	return ret;
 }
 
