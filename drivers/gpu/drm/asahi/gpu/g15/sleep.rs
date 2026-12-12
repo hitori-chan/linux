@@ -347,8 +347,9 @@ impl GpuManager::ver {
         unsafe { kernel::bindings::apple_pd_cycle_powered(dev.as_raw()) }
     }
 
-    /// Closes the registers: the domain may be off with their gate open (a
-    /// wake before opened it), and a TTBA invalidation waits for the wake.
+    /// Closes the registers: the domain is off, or goes off in the power
+    /// cycle next, with their gate open (a wake before opened it); a TTBA
+    /// invalidation waits for the wake.
     fn g15_sleep_unpowered(&self) {
         if let Some(guard) = self.dev.registration_guard() {
             guard.registration_data_with(|d| d.resources.g15_regs_off());
@@ -472,6 +473,9 @@ impl GpuManager::ver {
                 let _scan = self.g15.ring_stall.lock();
                 self.g15.scratch.to_copy();
             }
+            // The cycle that restarts it powers the domain off: no register
+            // access from here to the wake after it.
+            self.g15_sleep_unpowered();
             dev_err!(
                 dev,
                 "G15: the firmware did not answer in {ms} ms after RUN (CPU_STATUS {status:x?}): its domain did not power-cycle; held asleep until a power cycle\n"
