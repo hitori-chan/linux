@@ -554,6 +554,8 @@ static int apple_smc_s2r_late_notice(void)
 	smc->atomic_mode = true;
 	ret = apple_smc_write_u32_atomic(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
 	apple_s2ram_socd(0x192, 0, (u32)ret);	/* [tr] */
+	/* [tr] build 49: the summary the last step marks (0x1a1): pmVC sent and its result, slpa's */
+	apple_s2ram_late_info = (u16)ret | (u64)smc->s2r_pmvc << 48 | (u64)(u8)smc->s2r_pmvc_ret << 56;
 	if (ret < 0) {
 		smc->atomic_mode = false;
 		return ret;
@@ -573,6 +575,9 @@ static int apple_smc_s2r_late_notice(void)
 	t1 = __arch_counter_get_cntvct();
 	/* [tr] 0x194's neighbour: the echo (1, 0 none, negative another) and its microseconds */
 	apple_s2ram_socd(0x195, (u32)(ret ?: acked), div64_u64((t1 - t0) * USEC_PER_SEC, f));
+	/* [tr] build 49: the echo (or the send's error) and its microseconds */
+	apple_s2ram_late_info |= (u64)(u16)(ret ?: acked) << 16 |
+				 (u64)min_t(u64, div64_u64((t1 - t0) * USEC_PER_SEC, f), 0xffff) << 32;
 	smc->atomic_mode = false;
 	if (ret)
 		return ret;
@@ -586,6 +591,7 @@ static int apple_smc_s2r_pmvc(struct apple_smc *smc, u32 val)
 	if (ret)
 		dev_warn(smc->dev, "s2r: pmVC = %#x: %d\n", val, ret);
 	smc->s2r_pmvc = true;
+	smc->s2r_pmvc_ret = ret;
 	smc->s2r_pmvc_at = ktime_get();
 	apple_s2ram_socd(0x194, val, (u32)ret);	/* [tr] */
 	return ret;
