@@ -16,6 +16,7 @@
 #include <linux/of_address.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
+#include <linux/sort.h>
 #include <linux/string_choices.h>
 #include <linux/suspend.h>
 #include <linux/types.h>
@@ -861,8 +862,7 @@ static void apple_s2ram_diff_mark(u64 step, void __iomem *base, const u32 *rest,
 static void apple_s2ram_obs_waits(void)
 {
 	unsigned int i, c = 0;
-	u16 on[14];
-	u64 m[4] = { 0, 0, 0, 0 };
+	u64 on[5] = { 0, 0, 0, 0, 0 };
 
 	if (apple_s2ram_rest_have) {
 		apple_s2ram_diff_mark(0x310, apple_s2ram_sps, apple_s2ram_sps_rest, APPLE_S2RAM_SPS_WORDS, NULL);
@@ -876,25 +876,21 @@ static void apple_s2ram_obs_waits(void)
 
 		if (!(readl(apple_s2ram_psw_map[w] + 4 * (apple_s2ram_psw[i] & 0x3fff)) & 0xf0))
 			continue;
-		if (c < ARRAY_SIZE(on))
-			on[c] = apple_s2ram_psw[i];
+		on[i / 64] |= BIT_ULL(i % 64);
 		c++;
 	}
-	/* the marks' slots in order: arg2 bits 63:16 (three), arg3 (four); a 0 entry ends the list */
-	for (i = 0; i < min_t(unsigned int, c, ARRAY_SIZE(on)); i++) {
-		unsigned int j = i % 7, k = 2 * (i / 7);
-
-		if (j < 3)
-			m[k] |= (u64)on[i] << (16 * (j + 1));
-		else
-			m[k + 1] |= (u64)on[i] << (16 * (j - 3));
-	}
-	apple_s2ram_socd_mark(0x312, m[0] | min(c, 0xffffU), m[1]);
-	if (c > 7)
-		apple_s2ram_socd_mark(0x313, m[2] | min(c, 0xffffU), m[3]);
+	/* bit i the i-th pwrstate in window, then offset order (socd-read.sh sorts /proc/device-tree's the same) */
+	apple_s2ram_socd_mark(0x312, on[0], on[1]);
+	apple_s2ram_socd_mark(0x313, on[2], on[3]);
+	apple_s2ram_socd_mark(0x314, on[4], apple_s2ram_npsw | (u64)c << 16);
 }
 
-/* the DT's pwrstates in the three windows, as window << 14 | offset >> 2 */
+static int apple_s2ram_psw_cmp(const void *a, const void *b)
+{
+	return *(const u16 *)a - *(const u16 *)b;
+}
+
+/* the DT's pwrstates in the three windows, as window << 14 | offset >> 2, sorted */
 static void __init apple_s2ram_psw_init(void)
 {
 	struct device_node *np;
@@ -918,6 +914,7 @@ static void __init apple_s2ram_psw_init(void)
 				break;
 			}
 	}
+	sort(apple_s2ram_psw, apple_s2ram_npsw, sizeof(*apple_s2ram_psw), apple_s2ram_psw_cmp, NULL);
 }
 
 static u32 apple_s2ram_slc_seen[2];	/* plane 0 of AMCC 0's ways word after the off and after the on */
@@ -1170,11 +1167,18 @@ static void apple_s2ram_look(struct apple_s2ram_look *l)
  * +0x40 << 56; @step + 8: arg2 cores on | us slept << 32, arg3 clusters | WFIs that lost the registers << 24 | WFIs << 32
  * | the PMP's word's low byte << 48 | PMS_SRAM's << 56 (build 46)
  */
-static void apple_s2ram_look_mark(u64 step, const struct apple_s2ram_look *l)
+static bool apple_s2ram_cores_same(const struct apple_s2ram_look *a, const struct apple_s2ram_look *b)
+{
+	return a->on == b->on && a->clu == b->clu && a->lost == b->lost && a->pmp == b->pmp && a->pms == b->pms;
+}
+
+static void apple_s2ram_look_mark(u64 step, const struct apple_s2ram_look *l, bool cores)
 {
 	apple_s2ram_socd_mark(step, l->w44 | (u64)l->w120 << 32,
 			      l->m4008 | (u64)(l->w114 & 0xffff) << 32 | (u64)(l->w118 & 0xff) << 48 |
 			      (u64)(l->w40 & 0xff) << 56);
+	if (!cores)
+		return;
 	apple_s2ram_socd_mark(step + 8, l->on | (u64)l->slept_us << 32,
 			      (l->clu & 0xffffff) | (u64)min(l->lost, 0xffU) << 24 | (u64)min(l->wfis, 0xffffU) << 32 |
 			      (u64)l->pmp << 48 | (u64)l->pms << 56);
@@ -1224,7 +1228,9 @@ static void apple_s2ram_obs_doze(unsigned int cpu, unsigned int i, unsigned int 
 	l->wfis = n;
 	l->lost = lost;
 	apple_s2ram_look(l);
-	apple_s2ram_look_mark(0x220 | i, l);
+	/* [tr] build 49: the cores' mark only for the last sleep or a change, to keep the ring's older marks */
+	apple_s2ram_look_mark(0x220 | i, l, i == ARRAY_SIZE(apple_s2ram_obs_ms) - 1 || apple_s2ram_nlooks < 2 ||
+				  !apple_s2ram_cores_same(l, &apple_s2ram_looks[apple_s2ram_nlooks - 2]));
 }
 
 /* true: back on the way to the pen (a practice run, or a resume) */
@@ -1243,7 +1249,7 @@ static bool apple_s2ram_obs_sleep(unsigned int cpu)
 		if (!moved && !apple_s2ram_dry() && apple_s2ram_engine_moved(l)) {
 			moved = true;
 			end += 6 * f;
-			apple_s2ram_look_mark(0x211, l);
+			apple_s2ram_look_mark(0x211, l, true);
 		}
 		if (l->t > beat) {
 			apple_s2ram_socd_beat(0x2fc, l->on, l->w44 | (u64)l->w120 << 32);
@@ -1251,7 +1257,7 @@ static bool apple_s2ram_obs_sleep(unsigned int cpu)
 		}
 		cpu_relax();
 	} while (read_sysreg(cntvct_el0) < end && !cpumask_test_cpu(cpu, &apple_cpus_revive));
-	apple_s2ram_look_mark(0x210, l);
+	apple_s2ram_look_mark(0x210, l, true);
 	/* only while the engine waits: past bit 2 it powers the SoC's side off */
 	if (!apple_s2ram_dry() && !moved && apple_s2ram_engine_waits())
 		apple_s2ram_obs_waits();
@@ -1990,6 +1996,10 @@ static void apple_s2ram_socdpe_quiesce(bool on)
 int (*apple_s2ram_late_notice)(void);
 EXPORT_SYMBOL_GPL(apple_s2ram_late_notice);
 static int apple_s2ram_late_ret = 1;
+/* [tr] build 49: the SMC's summary of the late notice (macsmc): slpa's result 15:0, the echo 31:16, its us 47:32,
+ * pmVC sent 48, pmVC's result 63:56; marked 0x1a1 with the notice's return just before the WFIs */
+u64 apple_s2ram_late_info;
+EXPORT_SYMBOL_GPL(apple_s2ram_late_info);
 #define APPLE_S2RAM_IDLE_TO_COMMIT_US	9510
 
 u32 apple_s2ram_vdd_cio(void)
@@ -2161,6 +2171,8 @@ static int apple_s2ram_down(unsigned long unused)
 				      (apple_s2ram_psreq[1] & GENMASK_ULL(39, 0)) | (apple_s2ram_psreq[2] & 0xff) << 40 |
 				      (u64)(apple_s2ram_socdpe_on & 0xff) << 48 | (u64)apple_s2ram_psreq_set << 56 |
 				      (u64)apple_s2ram_socdpe_set << 57);
+	if (apple_s2ram_late_ret != 1)
+		apple_s2ram_socd_mark(0x1a1, (u32)apple_s2ram_late_ret, apple_s2ram_late_info);
 	apple_s2ram_socd_vals(0x10d);
 	if (apple_s2ram_dry()) {
 		/* until the observer's IPI; were it never to wake, this core's own timer ends the wait after 10 s */
@@ -2349,6 +2361,7 @@ static int apple_s2ram_enter(suspend_state_t state)
 
 	apple_s2ram_socd_vals(0x182);
 	apple_s2ram_late_ret = 1;
+	apple_s2ram_late_info = 0;
 	ret = cpu_suspend(0, apple_s2ram_down);
 	apple_s2ram_socd_mark(0x183, (u32)ret, apple_s2ram_wfis);
 
