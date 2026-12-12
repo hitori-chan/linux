@@ -337,12 +337,24 @@ impl QueueJob::ver {
     }
 }
 
-/// Whether a VA a command names is in the user half (region 0), or 0 for
-/// none. Every user context maps the kernel half (`map_kernel_to_user`),
-/// whose GPU-shared heaps hold every client's job states and render scratch:
-/// a fixed-function unit pointed there would read or write another client's.
-fn g15_user_va(va: u64) -> bool {
-    va < mmu::IOVA_USER_TOP
+/// Whether `[va, va + len)` (at least its first byte) lies in the user half
+/// (region 0), clear of the VM's kernel range, or `va` is 0 (none). Every
+/// user context maps the kernel half (`map_kernel_to_user`), whose
+/// GPU-shared heaps hold every client's job states and render scratch: a
+/// fixed-function unit pointed there would read or write another client's.
+/// The VM's kernel range holds the queue's own pools and parameter buffer,
+/// which the firmware trusts.
+fn g15_user_va(kernel: &core::ops::Range<u64>, va: u64, len: u64) -> bool {
+    let Some(end) = va.checked_add(len.max(1)) else {
+        return false;
+    };
+    va == 0 || (end <= mmu::IOVA_USER_TOP && (end <= kernel.start || va >= kernel.end))
+}
+
+/// A layered depth or stencil buffer's span to check: from its base to its
+/// last layer's first byte (layer `i` at `base + i * stride`).
+fn g15_layers_span(stride: u32, layers: u16) -> u64 {
+    u64::from(stride) * u64::from(layers.saturating_sub(1)) + 1
 }
 
 #[versions(AGX)]
@@ -352,6 +364,7 @@ impl Queue::ver {
     fn g15_render_cmd(
         r: &uapi::drm_asahi_cmd_render,
         g: &uapi::drm_asahi_cmd_render_g15,
+        kernel: &core::ops::Range<u64>,
     ) -> Result<gpu::G15RdCmd> {
         let geom = gpu::G15RdGeom::new(
             u32::from(r.width_px),
@@ -382,20 +395,32 @@ impl Queue::ver {
             );
             return Err(EINVAL);
         }
+        let span = |stride| g15_layers_span(stride, r.layers);
         let vas = [
-            ("depth", r.depth.base),
-            ("depth metadata", r.depth.comp_base),
-            ("stencil", r.stencil.base),
-            ("stencil metadata", r.stencil.comp_base),
-            ("scissor", r.isp_scissor_base),
-            ("depth bias", r.isp_dbias_base),
-            ("occlusion query", r.isp_oclqry_base),
-            ("background program", g.bg[1]),
-            ("end-of-tile program", g.eot[1]),
-            ("partial background program", g.partial_bg[1]),
-            ("partial end-of-tile program", g.partial_eot[1]),
+            ("depth", r.depth.base, span(r.depth.stride)),
+            (
+                "depth metadata",
+                r.depth.comp_base,
+                span(r.depth.comp_stride),
+            ),
+            ("stencil", r.stencil.base, span(r.stencil.stride)),
+            (
+                "stencil metadata",
+                r.stencil.comp_base,
+                span(r.stencil.comp_stride),
+            ),
+            ("scissor", r.isp_scissor_base, 1),
+            ("depth bias", r.isp_dbias_base, 1),
+            ("occlusion query", r.isp_oclqry_base, 1),
+            ("background program", g.bg[1], 1),
+            ("end-of-tile program", g.eot[1], 1),
+            ("partial background program", g.partial_bg[1], 1),
+            ("partial end-of-tile program", g.partial_eot[1], 1),
         ];
-        if let Some((what, va)) = vas.iter().find(|(_, va)| !g15_user_va(*va)) {
+        if let Some((what, va, _)) = vas
+            .iter()
+            .find(|(_, va, len)| !g15_user_va(kernel, *va, *len))
+        {
             cls_pr_debug!(Errors, "G15 render: the {} at {:#x}\n", what, va);
             return Err(EINVAL);
         }
@@ -462,6 +487,7 @@ impl Queue::ver {
     fn g15_slc_ranges(
         cmdbuf: &mut Reader<'_>,
         size: usize,
+        kernel: &core::ops::Range<u64>,
     ) -> Result<([gpu::G15SlcRange; gpu::G15_SLC_RANGES], u32)> {
         const STRIDE: usize = core::mem::size_of::<uapi::drm_asahi_attachment>();
         const BUDGET: u64 = 0x120_0000 / 2;
@@ -475,7 +501,20 @@ impl Queue::ver {
         for a in atts.iter_mut().take(count) {
             let att: uapi::drm_asahi_attachment = cmdbuf.read()?;
             // The item holds the size in lines as a u32.
-            if att.flags != 0 || att.pad != 0 || att.size > u64::from(u32::MAX) << 7 {
+            // The range goes into the 3D job's list, which the firmware
+            // compiles: an attachment in the user half, as every VA a
+            // command names.
+            if att.flags != 0
+                || att.pad != 0
+                || att.size > u64::from(u32::MAX) << 7
+                || !g15_user_va(kernel, att.pointer, att.size)
+            {
+                cls_pr_debug!(
+                    Errors,
+                    "G15 submit: an attachment at {:#x}, {:#x} B\n",
+                    att.pointer,
+                    att.size
+                );
                 return Err(EINVAL);
             }
             *a = (att.pointer, att.size.div_ceil(128));
@@ -644,6 +683,7 @@ impl Queue::ver {
         let cores = gpu.get_dyncfg().id.total_active_cores;
         // The fragment attachments for the next render command.
         let mut slc: Option<([gpu::G15SlcRange; gpu::G15_SLC_RANGES], u32)> = None;
+        let kernel = self.vm.kernel_range();
         let mut cmdbuf = Reader::new(cmdbuf_raw);
 
         // And their count, which `asahi.perfctr`'s pass selector reads.
@@ -670,14 +710,13 @@ impl Queue::ver {
                 uapi::drm_asahi_cmd_type_DRM_ASAHI_CMD_COMPUTE => {
                     let csize = core::mem::size_of::<uapi::drm_asahi_cmd_compute>();
                     let c: uapi::drm_asahi_cmd_compute = cmdbuf.read_up_to(size)?;
-                    if !g15_user_va(c.cdm_ctrl_stream_base) || !g15_user_va(c.cdm_ctrl_stream_end)
-                    {
-                        cls_pr_debug!(
-                            Errors,
-                            "G15 compute: the CDM stream at {:#x}..{:#x}\n",
-                            c.cdm_ctrl_stream_base,
-                            c.cdm_ctrl_stream_end
-                        );
+                    // A stream, not none: VA 0 would only fault the job. Its end
+                    // lands in the job state, which nothing reads (Honeykrisp
+                    // gives a linked stream base + 64 KiB, its buffer's size
+                    // or not), so only the base is checked.
+                    let base = c.cdm_ctrl_stream_base;
+                    if base == 0 || !g15_user_va(&kernel, base, 1) {
+                        cls_pr_debug!(Errors, "G15 compute: the CDM stream at {:#x}\n", base);
                         return Err(EINVAL);
                     }
                     let rq_flag = uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_RAY_QUERY;
@@ -767,7 +806,7 @@ impl Queue::ver {
                         };
                         rd_rq_blocks = rd_rq_blocks.max(blocks);
                     }
-                    let mut cmd = Self::g15_render_cmd(&r, &g)?;
+                    let mut cmd = Self::g15_render_cmd(&r, &g, &kernel)?;
                     cmd.rq_ta = rq_ta;
                     cmd.rq_3d = rq_3d;
                     if let Some((ranges, count)) = slc.take() {
@@ -783,7 +822,7 @@ impl Queue::ver {
                     n_rd += 1;
                 }
                 uapi::drm_asahi_cmd_type_DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS => {
-                    slc = Some(Self::g15_slc_ranges(&mut cmdbuf, size)?);
+                    slc = Some(Self::g15_slc_ranges(&mut cmdbuf, size, &kernel)?);
                     // Checked there: at most `G15_SLC_RANGES`.
                     atts = (size / core::mem::size_of::<uapi::drm_asahi_attachment>()) as u32;
                 }
