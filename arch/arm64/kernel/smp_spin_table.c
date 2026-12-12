@@ -249,6 +249,14 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
  *      the clocks, as quiesceHW (AppleT6031PMGR_272 0xfffffe0009f8c4a4, under the ADT's soc-dpe). Read first, put
  *      back as restoreSOCDPE (+0x200, +0, +0x300) if the WFIs return.
  * The third step of build 46 is macsmc.s2r_handshake 64: pmVC, the VDD_CIO rail's request, at macOS's spacings.
+ *   Build 50 (work/scratch/agents/s2ratc.md): the PS words left clock-gated since boot (0x244: target 4, no consumer;
+ *   pmgr-pwrstate counts target 4 as off, so genpd never writes them) to target 0 after the SMC's late notice and its
+ *   spacing, before the commit, children first: Aurora's M3 Pro entry (t6030_ps_at_commit(), sleep-t6030.h) lowers
+ *   there every domain its inventory of macOS's commit has off. Each takes pmgr-pwrstate's off write
+ *   (apple_pmgr_ps_set()) and a 1 ms wait for its actual state 0; skipped when already 0 or with RESET set; put back
+ *   as read if the WFIs return.
+ *  64  ATC3_USB, then ATC0-3_COMMON_DP: the USB-C words on at the engine's wait in builds 48-49 with every port empty
+ * 128  FPWM1-2, I2C5, DPA1-4, MCA3, PMGR_SOC_OCLA, MSG (DPA0 and DWI stay: on at macOS's t6030 commit)
  */
 #define S2RAM_B46_PMP_OFF	BIT(0)
 #define S2RAM_B46_KEEPALIVE	BIT(1)
@@ -256,8 +264,10 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 #define S2RAM_B46_SOCDPE	BIT(3)
 #define S2RAM_B46_MCC_CTR	BIT(4)	/* build 48: MCC Quiesce's counter stop after the memory cache off */
 #define S2RAM_B46_ACC		BIT(5)	/* build 48: quiesceACC rows 12-14 (no demand, accumulators, throttlers) */
+#define S2RAM_B46_ATC		BIT(6)	/* build 50: the USB-C words left clock-gated, off before the commit */
+#define S2RAM_B46_GATED		BIT(7)	/* build 50: the SoC's words left clock-gated, off before the commit */
 #define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE | \
-				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC)
+				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC | S2RAM_B46_ATC | S2RAM_B46_GATED)
 static unsigned int apple_s2ram_b46;
 core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -2002,6 +2012,65 @@ u64 apple_s2ram_late_info;
 EXPORT_SYMBOL_GPL(apple_s2ram_late_info);
 #define APPLE_S2RAM_IDLE_TO_COMMIT_US	9510
 
+/* b50 64 and 128: the words left clock-gated since boot, in the order they are lowered (children first) */
+static const u64 apple_s2ram_lower_pa[] = {
+	/* 64: ATC3_USB (its parents ATC3_USB_AON and ATC3_COMMON already off), ATC0-3_COMMON_DP */
+	0x2a0280158ULL, 0x2a02800a8ULL, 0x2a02800b0ULL, 0x2a02800b8ULL, 0x2a02800c0ULL,
+	/* 128: FPWM1-2, I2C5, DPA1-4, MCA3, PMGR_SOC_OCLA, MSG */
+	0x292280220ULL, 0x292280228ULL, 0x292280258ULL, 0x292280330ULL, 0x292280338ULL, 0x292280340ULL,
+	0x292280348ULL, 0x292280500ULL, 0x292800130ULL, 0x292800168ULL,
+};
+#define APPLE_S2RAM_LOWER_ATC	5
+#define APPLE_S2RAM_LOWER_N	ARRAY_SIZE(apple_s2ram_lower_pa)
+/* pmgr-pwrstate's off write clears these, and sets the target 0 */
+#define APPLE_S2RAM_PS_OFF_CLR	(BIT(28) | BIT(12) | BIT(10) | BIT(9) | BIT(8) | 0xf)
+static void __iomem *apple_s2ram_lower[APPLE_S2RAM_LOWER_N];
+static u32 apple_s2ram_lower_old[APPLE_S2RAM_LOWER_N];
+/* [tr] the words lowered (bit i), the waits that timed out, the first one's index << 32 | its word: mark 0x1a2 */
+static u32 apple_s2ram_lowered, apple_s2ram_lower_to;
+static u64 apple_s2ram_lower_first;
+
+static void apple_s2ram_lower_words(void)
+{
+	unsigned int i;
+
+	apple_s2ram_lowered = 0;
+	apple_s2ram_lower_to = 0;
+	apple_s2ram_lower_first = 0;
+	for (i = 0; i < APPLE_S2RAM_LOWER_N; i++) {
+		u32 v;
+
+		if (!apple_s2ram_lower[i] ||
+		    !(apple_s2ram_b46 & (i < APPLE_S2RAM_LOWER_ATC ? S2RAM_B46_ATC : S2RAM_B46_GATED)))
+			continue;
+		v = readl(apple_s2ram_lower[i]);
+		apple_s2ram_lower_old[i] = v;
+		if (!(v & 0xff) || (v & BIT(31)))
+			continue;
+		writel(v & ~APPLE_S2RAM_PS_OFF_CLR, apple_s2ram_lower[i]);
+		apple_s2ram_lowered |= BIT(i);
+		v = apple_s2ram_poll_1ms(apple_s2ram_lower[i], 0xf0, 0);
+		if ((v & 0xf0) && !apple_s2ram_lower_to++)
+			apple_s2ram_lower_first = (u64)i << 32 | v;
+	}
+}
+
+/* the WFIs returned: each lowered word back to its target, AUTO_ENABLE, DEV_DISABLE and PS_RESET as read, last first */
+static void apple_s2ram_lower_restore(void)
+{
+	unsigned int i;
+
+	for (i = APPLE_S2RAM_LOWER_N; i-- > 0;) {
+		u32 old = apple_s2ram_lower_old[i];
+
+		if (!(apple_s2ram_lowered & BIT(i)))
+			continue;
+		writel((readl(apple_s2ram_lower[i]) & ~APPLE_S2RAM_PS_OFF_CLR) |
+		       (old & (BIT(28) | BIT(12) | BIT(10) | 0xf)), apple_s2ram_lower[i]);
+		apple_s2ram_poll_1ms(apple_s2ram_lower[i], 0xf0, (old & 0xf) << 4);
+	}
+}
+
 u32 apple_s2ram_vdd_cio(void)
 {
 	unsigned int i;
@@ -2118,6 +2187,9 @@ static int apple_s2ram_down(unsigned long unused)
 			apple_s2ram_late_ret = late();
 			udelay(APPLE_S2RAM_IDLE_TO_COMMIT_US);
 		}
+		/* b50 64, 128: the words left clock-gated since boot, off just before the commit, as Aurora's M3 Pro entry */
+		if (apple_s2ram_b46 & (S2RAM_B46_ATC | S2RAM_B46_GATED))
+			apple_s2ram_lower_words();
 		APPLE_S2RAM_STEP(10);
 		/* 97000, the AIC; 98000, the PMU's suspend_helper: the timer again */
 		if ((apple_s2ram & S2RAM_WAKE_MASK) && apple_s2ram_wake)
@@ -2173,6 +2245,10 @@ static int apple_s2ram_down(unsigned long unused)
 				      (u64)apple_s2ram_socdpe_set << 57);
 	if (apple_s2ram_late_ret != 1)
 		apple_s2ram_socd_mark(0x1a1, (u32)apple_s2ram_late_ret, apple_s2ram_late_info);
+	/* [tr] build 50's words: those lowered | the waits timed out << 32; the first timeout's index << 32 | its word */
+	if (apple_s2ram_b46 & (S2RAM_B46_ATC | S2RAM_B46_GATED))
+		apple_s2ram_socd_mark(0x1a2, apple_s2ram_lowered | (u64)apple_s2ram_lower_to << 32,
+				      apple_s2ram_lower_first);
 	apple_s2ram_socd_vals(0x10d);
 	if (apple_s2ram_dry()) {
 		/* until the observer's IPI; were it never to wake, this core's own timer ends the wait after 10 s */
@@ -2305,10 +2381,11 @@ static int apple_s2ram_begin(suspend_state_t state)
 			       apple_s2ram_b46, apple_s2ram);
 			return -EINVAL;
 		}
-		pr_info("apple_s2ram: build 46-47's steps %#x: the PMP's domain off %s, KeepAlive off %s, the clusters' requests off %s, the SoC estimator off %s\n",
+		pr_info("apple_s2ram: build 46-50's steps %#x: the PMP's domain off %s, KeepAlive off %s, the clusters' requests off %s, the SoC estimator off %s, the clock-gated words off: USB-C %s, SoC %s\n",
 			apple_s2ram_b46, str_yes_no(apple_s2ram_b46 & S2RAM_B46_PMP_OFF),
 			str_yes_no(apple_s2ram_b46 & S2RAM_B46_KEEPALIVE), str_yes_no(apple_s2ram_b46 & S2RAM_B46_PSREQ),
-			str_yes_no(apple_s2ram_b46 & S2RAM_B46_SOCDPE));
+			str_yes_no(apple_s2ram_b46 & S2RAM_B46_SOCDPE), str_yes_no(apple_s2ram_b46 & S2RAM_B46_ATC),
+			str_yes_no(apple_s2ram_b46 & S2RAM_B46_GATED));
 	}
 	apple_s2ram_socd_begin();
 	apple_s2ram_socd_vals(0x180);
@@ -2447,6 +2524,12 @@ static int apple_s2ram_enter(suspend_state_t state)
 	if (apple_s2ram_late_ret != 1)
 		pr_info("apple_s2ram: b48: the SMC told slpa and the AP asleep in the last step: %d\n",
 			apple_s2ram_late_ret);
+	if (apple_s2ram_lowered) {
+		apple_s2ram_lower_restore();
+		pr_info("apple_s2ram: b50: the clock-gated words %#x lowered (%u waits timed out), put back\n",
+			apple_s2ram_lowered, apple_s2ram_lower_to);
+		apple_s2ram_lowered = 0;
+	}
 	apple_s2ram_clusters_on();
 	/* the ACCs are the clusters': put back once they are on */
 	if (apple_s2ram_acc_set) {
@@ -2889,6 +2972,8 @@ static int __init apple_s2ram_init(void)
 	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_ka_pa); cpu++)
 		apple_s2ram_ka[cpu] = ioremap_np(apple_s2ram_ka_pa[cpu], APPLE_S2RAM_KA_N * APPLE_S2RAM_KA_STRIDE);
 	apple_s2ram_usbaon = ioremap_np(APPLE_S2RAM_USBAON_PA, 0x1c);
+	for (cpu = 0; cpu < APPLE_S2RAM_LOWER_N; cpu++)
+		apple_s2ram_lower[cpu] = ioremap_np(apple_s2ram_lower_pa[cpu], 4);
 	apple_s2ram_ptd = ioremap_np(APPLE_S2RAM_PTD_PA, APPLE_S2RAM_DVFS_SLOT + 8 * APPLE_S2RAM_ACCS);
 	for (cpu = 0; cpu < APPLE_S2RAM_ACCS; cpu++)
 		apple_s2ram_acc[cpu] = ioremap_np(APPLE_S2RAM_ACC_PA(cpu), 0x8410);
