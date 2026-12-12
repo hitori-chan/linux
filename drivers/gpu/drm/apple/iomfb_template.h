@@ -33,6 +33,15 @@ struct DCP_FW_NAME(dcp_swap) {
 #if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
 	u8 unk_v14_7[0x48];
 #endif
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 3, 0)
+	/*
+	 * 27.3 grows the record by 0x150 bytes, in three pads here, all in bytes
+	 * the driver leaves zero: 0x40 in 27.2's (0x50, 0x98), 0x20 in
+	 * (0x2a8, 0x2cc) and 0xf0 past 0x544 (rda t603xdcp_273rc sub_1C891C
+	 * against t603xdcp_272 sub_1C7670; where in each range not traced)
+	 */
+	u8 unk_v27_3[0x40];
+#endif
 	u32 swap_id;
 
 	u32 surf_ids[SWAP_SURFACES];
@@ -54,7 +63,13 @@ struct DCP_FW_NAME(dcp_swap) {
 #endif
 	u32 active_region_en[SWAP_SURFACES];
 	struct dcp_rect active_regions[SWAP_SURFACES];
+#if DCP_FW_VER < DCP_FW_VERSION(27, 3, 0)
 	u8 unk_190[0x138];
+#else
+	u8 unk_190[0xd0];
+	u8 unk_v27_3_2[0x20];
+	u8 unk_260[0x68];
+#endif
 	u32 unk_2c8;
 #if DCP_FW_VER < DCP_FW_VERSION(14, 7, 0)
 	u8 unk_2cc[0x14];
@@ -158,7 +173,11 @@ struct DCP_FW_NAME(dcp_swap) {
 	u8 unk_423[7];
 	u64 gcp_strength;
 	/* 0x533 on is new; all zero, as the driver sets none of them */
+#if DCP_FW_VER < DCP_FW_VERSION(27, 3, 0)
 	u8 unk_432[0x2ae];
+#else
+	u8 unk_432[0x2ae + 0xf0];
+#endif
 #endif
 #if DCP_FW_VER >= DCP_FW_VERSION(13, 2, 0) && DCP_FW_VER < DCP_FW_VERSION(27, 2, 0)
 	u8 unk_320[0x13f];
