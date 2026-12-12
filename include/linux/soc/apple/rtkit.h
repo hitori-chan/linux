@@ -181,6 +181,7 @@ u32 apple_s2ram_vdd_cio(void);
  * quiesceHW and before the AIC: MBSE = slpa, then the AP asleep with its echo; 0 or a negative error
  */
 extern int (*apple_s2ram_late_notice)(void);
+extern u64 apple_s2ram_late_info;
 
 /*
  * apple_rtkit_set_ap_asleep() in two halves, for a client that sends under a
