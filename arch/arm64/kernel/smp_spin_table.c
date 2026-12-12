@@ -253,7 +253,10 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 #define S2RAM_B46_KEEPALIVE	BIT(1)
 #define S2RAM_B46_PSREQ		BIT(2)
 #define S2RAM_B46_SOCDPE	BIT(3)
-#define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE)
+#define S2RAM_B46_MCC_CTR	BIT(4)	/* build 48: MCC Quiesce's counter stop after the memory cache off */
+#define S2RAM_B46_ACC		BIT(5)	/* build 48: quiesceACC rows 12-14 (no demand, accumulators, throttlers) */
+#define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE | \
+				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC)
 static unsigned int apple_s2ram_b46;
 core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -674,6 +677,249 @@ static void apple_s2ram_wake_mask_set(bool on)
 #define AMCC_CACHE_MODE		0x1c1c00
 #define AMCC_PLANE_WAYS(p)	((p) * 0x40000 + 0x1c04)
 static void __iomem *apple_s2ram_amcc[APPLE_S2RAM_AMCCS];
+
+/*
+ * Build 48 (b46 16): MCC Quiesce 89000's counter stop after the memory cache off (AppleH15MCD_272 callPlatformFunction
+ * 0xfffffe000970b144, _mccSampleAllPerfCounters; s2rmem.md rows 4-7): each AMCC's +0x158000 (bits 15:0, AMCC 5's
+ * 11:0) and each plane's +0x24000 (3:0; AMCC 4's plane 0 1:0), then each AMCC's +0x158800 (3:0) and each plane's
+ * +0x24800 (bit 0; AMCC 4's planes 0-1), cleared; put back if the WFIs return. Linux's apple-mcc enables the second
+ * bank at boot and stops it only for a firmware suspend, which this is not.
+ */
+#define AMCC_CTR_G0		0x158000
+#define AMCC_CTR_G1		0x158800
+#define AMCC_PLANE_CTR0(p)	((p) * 0x40000 + 0x24000)
+#define AMCC_PLANE_CTR1(p)	((p) * 0x40000 + 0x24800)
+#define APPLE_S2RAM_MCC_CTRS	(2 * APPLE_S2RAM_AMCCS * (1 + APPLE_S2RAM_AMCC_PLANES))
+static u64 apple_s2ram_mcc_ctr_old[APPLE_S2RAM_MCC_CTRS];
+static bool apple_s2ram_mcc_ctr_set;
+static unsigned int apple_s2ram_mcc_ctr_on;	/* words that had a bit of their mask set */
+
+static void apple_s2ram_mcc_ctr_one(unsigned int i, void __iomem *r, u64 mask, bool restore)
+{
+	if (restore) {
+		writeq(apple_s2ram_mcc_ctr_old[i], r);
+		return;
+	}
+	apple_s2ram_mcc_ctr_old[i] = readq(r);
+	if (apple_s2ram_mcc_ctr_old[i] & mask)
+		apple_s2ram_mcc_ctr_on++;
+	writeq(apple_s2ram_mcc_ctr_old[i] & ~mask, r);
+}
+
+static void apple_s2ram_mcc_counters(bool restore)
+{
+	unsigned int n, p, i = 0;
+
+	if (!restore)
+		apple_s2ram_mcc_ctr_on = 0;
+	for (n = 0; n < APPLE_S2RAM_AMCCS; n++)
+		apple_s2ram_mcc_ctr_one(i++, apple_s2ram_amcc[n] + AMCC_CTR_G0, n < 5 ? 0xffff : 0xfff, restore);
+	for (n = 0; n < 5; n++)
+		for (p = 0; p < (n < 4 ? APPLE_S2RAM_AMCC_PLANES : 1); p++)
+			apple_s2ram_mcc_ctr_one(i++, apple_s2ram_amcc[n] + AMCC_PLANE_CTR0(p), n < 4 ? 0xf : 0x3,
+						restore);
+	for (n = 0; n < APPLE_S2RAM_AMCCS; n++)
+		apple_s2ram_mcc_ctr_one(i++, apple_s2ram_amcc[n] + AMCC_CTR_G1, 0xf, restore);
+	for (n = 0; n < 5; n++)
+		for (p = 0; p < (n < 4 ? APPLE_S2RAM_AMCC_PLANES : 2); p++)
+			apple_s2ram_mcc_ctr_one(i++, apple_s2ram_amcc[n] + AMCC_PLANE_CTR1(p), 0x1, restore);
+	apple_s2ram_mcc_ctr_set = !restore;
+}
+
+/*
+ * Build 48 (b46 32): quiesceACC's rows 12-14 for each CPU cluster k (E, P0, P1), as AppleT6031PMGR's (s2rmem.md):
+ * its DVFS slot in the PTD's SOC-DEV-DVFS table (+0x11080 + 8 k) at bit 61, no demand (Linux's floor writes 0 at its
+ * suspend); the ACC's energy accumulators off (+0xE48080 &= ~0xA800000000000000) and its throttlers 0xC, 0xB and 1
+ * off (bit 63 of +0xE40250, +0xE40270, +0xE48400, +0xE48408). Under r252 the accumulators read 0xA8 in the top
+ * byte, every throttler's bit 63 set and the slots 0. Put back if the WFIs return.
+ */
+#define APPLE_S2RAM_DVFS_SLOT		0x11080
+#define APPLE_S2RAM_DVFS_NODEMAND	BIT_ULL(61)
+#define APPLE_S2RAM_ACC_PA(k)		(0x210e40000ULL + 0x1000000ULL * (k))
+#define APPLE_S2RAM_ACCS		3
+static const u32 apple_s2ram_acc_off[] = { 0x8080, 0x250, 0x270, 0x8400, 0x8408 };
+static const u64 apple_s2ram_acc_mask[] = { 0xA800000000000000ULL, BIT_ULL(63), BIT_ULL(63), BIT_ULL(63), BIT_ULL(63) };
+static void __iomem *apple_s2ram_acc[APPLE_S2RAM_ACCS];
+static u64 apple_s2ram_acc_old[APPLE_S2RAM_ACCS][ARRAY_SIZE(apple_s2ram_acc_off)];
+static u64 apple_s2ram_dvfs_old[APPLE_S2RAM_ACCS];
+static bool apple_s2ram_acc_set;
+
+/* the DVFS slots live in the PTD, the PMP's: written before its domain goes off (step 1), put back only while it is on */
+static bool apple_s2ram_dvfs_set;
+
+static void apple_s2ram_dvfs_nodemand(bool restore)
+{
+	unsigned int k;
+
+	for (k = 0; k < APPLE_S2RAM_ACCS; k++) {
+		void __iomem *slot = apple_s2ram_ptd + APPLE_S2RAM_DVFS_SLOT + 8 * k;
+
+		if (restore) {
+			writeq(apple_s2ram_dvfs_old[k], slot);
+		} else {
+			apple_s2ram_dvfs_old[k] = readq(slot);
+			writeq(APPLE_S2RAM_DVFS_NODEMAND, slot);
+		}
+	}
+	apple_s2ram_dvfs_set = !restore;
+}
+
+static void apple_s2ram_quiesce_acc(bool restore)
+{
+	unsigned int k, i;
+
+	for (k = 0; k < APPLE_S2RAM_ACCS; k++) {
+		for (i = 0; i < ARRAY_SIZE(apple_s2ram_acc_off); i++) {
+			void __iomem *r = apple_s2ram_acc[k] + apple_s2ram_acc_off[i];
+
+			if (restore) {
+				writeq(apple_s2ram_acc_old[k][i], r);
+			} else {
+				apple_s2ram_acc_old[k][i] = readq(r);
+				writeq(apple_s2ram_acc_old[k][i] & ~apple_s2ram_acc_mask[i], r);
+			}
+		}
+	}
+	apple_s2ram_acc_set = !restore;
+}
+
+/*
+ * [tr] build 48: what the AON engine's +0x44 bit 2 waits for (s2rmem.md, s2rsoc.md), read by the observer at the end
+ * of its awake watch, the engine waiting: the words of the PMGR's SoC power-state block (PMGR_SOC_PWR_STATE_TRANS, ADT
+ * pmgr reg[42], 0x4000 bytes, no 27.2 AP caller; r252 at rest +0 0x10, +4 0x5, +8 0x3f3f007, +0xc 0x201, +0x3ff8 and
+ * +0x3ffc 1) and of the AON engine's (+0..+0x13c, +0x500) that differ from ->begin's, mark 0x310 and 0x311: arg2 the
+ * count | the first's offset << 16 | its value << 32, arg3 the second's offset | its value << 32; and the SoC's power
+ * states still on (the DT's pwrstates in pmgr, pmgr_cio and pmgr_mini, actual state not 0), marks 0x312 and 0x313:
+ * arg2 the count | three entries << 16, 32, 48, arg3 four more, each its window << 14 | offset >> 2.
+ */
+#define APPLE_S2RAM_SPS_PA	0x2928f0000ULL
+#define APPLE_S2RAM_SPS_WORDS	(0x4000 / 4)
+#define APPLE_S2RAM_AON_PA	0x2a02d0000ULL
+#define APPLE_S2RAM_AON_WORDS	(0x140 / 4 + 1)	/* +0..+0x13c, then +0x500 */
+static void __iomem *apple_s2ram_sps, *apple_s2ram_aon;
+static u32 apple_s2ram_sps_rest[APPLE_S2RAM_SPS_WORDS], apple_s2ram_aon_rest[APPLE_S2RAM_AON_WORDS];
+static bool apple_s2ram_rest_have;
+static const struct { u64 pa; u32 sz; } apple_s2ram_psw_win[] = {
+	{ 0x292280000ULL, 0xc000 }, { 0x292818000ULL, 0x4000 }, { 0x2a0280000ULL, 0x4000 },
+};
+static void __iomem *apple_s2ram_psw_map[ARRAY_SIZE(apple_s2ram_psw_win)];
+#define APPLE_S2RAM_PSW_MAX	320
+static u16 apple_s2ram_psw[APPLE_S2RAM_PSW_MAX];
+static unsigned int apple_s2ram_npsw;
+
+static u32 apple_s2ram_aon_off(unsigned int i)
+{
+	return i < APPLE_S2RAM_AON_WORDS - 1 ? 4 * i : 0x500;
+}
+
+/* ->begin: the two blocks at rest */
+static void apple_s2ram_rest_read(void)
+{
+	unsigned int i;
+
+	apple_s2ram_rest_have = apple_s2ram_sps && apple_s2ram_aon;
+	if (!apple_s2ram_rest_have)
+		return;
+	for (i = 0; i < APPLE_S2RAM_SPS_WORDS; i++)
+		apple_s2ram_sps_rest[i] = readl(apple_s2ram_sps + 4 * i);
+	for (i = 0; i < APPLE_S2RAM_AON_WORDS; i++)
+		apple_s2ram_aon_rest[i] = readl(apple_s2ram_aon + apple_s2ram_aon_off(i));
+}
+
+static void apple_s2ram_socd_mark(u64 step, u64 a2, u64 a3);
+
+/* the engine still at its first wait: past bit 2 it powers the SoC's side, the PMGR windows among it, off */
+static bool apple_s2ram_engine_waits(void)
+{
+	return apple_s2ram_aon && !(readl(apple_s2ram_aon + 0x44) & BIT(2));
+}
+
+static void apple_s2ram_diff_mark(u64 step, void __iomem *base, const u32 *rest, unsigned int n,
+				  u32 (*off)(unsigned int))
+{
+	unsigned int i, c = 0;
+	u64 d[2] = { 0, 0 };
+
+	for (i = 0; i < n; i++) {
+		u32 o = off ? off(i) : 4 * i, v;
+
+		/* cut short, the count's bit 15 set, if the engine moves on meanwhile */
+		if (!(i & 0xff) && !apple_s2ram_engine_waits()) {
+			c |= 0x8000;
+			break;
+		}
+		v = readl(base + o);
+		if (v == rest[i])
+			continue;
+		if (c < 2)
+			d[c] = o | (u64)v << 32;
+		c++;
+	}
+	apple_s2ram_socd_mark(step, min(c, 0xffffU) | (d[0] & 0xffff) << 16 | (d[0] >> 32) << 32, d[1]);
+}
+
+static void apple_s2ram_obs_waits(void)
+{
+	unsigned int i, c = 0;
+	u16 on[14];
+	u64 m[4] = { 0, 0, 0, 0 };
+
+	if (apple_s2ram_rest_have) {
+		apple_s2ram_diff_mark(0x310, apple_s2ram_sps, apple_s2ram_sps_rest, APPLE_S2RAM_SPS_WORDS, NULL);
+		apple_s2ram_diff_mark(0x311, apple_s2ram_aon, apple_s2ram_aon_rest, APPLE_S2RAM_AON_WORDS,
+				      apple_s2ram_aon_off);
+	}
+	if (!apple_s2ram_engine_waits())
+		return;
+	for (i = 0; i < apple_s2ram_npsw; i++) {
+		unsigned int w = apple_s2ram_psw[i] >> 14;
+
+		if (!(readl(apple_s2ram_psw_map[w] + 4 * (apple_s2ram_psw[i] & 0x3fff)) & 0xf0))
+			continue;
+		if (c < ARRAY_SIZE(on))
+			on[c] = apple_s2ram_psw[i];
+		c++;
+	}
+	/* the marks' slots in order: arg2 bits 63:16 (three), arg3 (four); a 0 entry ends the list */
+	for (i = 0; i < min_t(unsigned int, c, ARRAY_SIZE(on)); i++) {
+		unsigned int j = i % 7, k = 2 * (i / 7);
+
+		if (j < 3)
+			m[k] |= (u64)on[i] << (16 * (j + 1));
+		else
+			m[k + 1] |= (u64)on[i] << (16 * (j - 3));
+	}
+	apple_s2ram_socd_mark(0x312, m[0] | min(c, 0xffffU), m[1]);
+	if (c > 7)
+		apple_s2ram_socd_mark(0x313, m[2] | min(c, 0xffffU), m[3]);
+}
+
+/* the DT's pwrstates in the three windows, as window << 14 | offset >> 2 */
+static void __init apple_s2ram_psw_init(void)
+{
+	struct device_node *np;
+	unsigned int w;
+
+	for (w = 0; w < ARRAY_SIZE(apple_s2ram_psw_win); w++)
+		apple_s2ram_psw_map[w] = ioremap_np(apple_s2ram_psw_win[w].pa, apple_s2ram_psw_win[w].sz);
+	for_each_compatible_node(np, NULL, "apple,t8103-pmgr-pwrstate") {
+		struct device_node *pp = of_get_parent(np);
+		struct resource r;
+		u32 off;
+		int err = !pp || of_address_to_resource(pp, 0, &r) || of_property_read_u32_index(np, "reg", 0, &off);
+
+		of_node_put(pp);
+		if (err || apple_s2ram_npsw == APPLE_S2RAM_PSW_MAX)
+			continue;
+		for (w = 0; w < ARRAY_SIZE(apple_s2ram_psw_win); w++)
+			if (apple_s2ram_psw_map[w] && r.start == apple_s2ram_psw_win[w].pa &&
+			    off < apple_s2ram_psw_win[w].sz) {
+				apple_s2ram_psw[apple_s2ram_npsw++] = w << 14 | off >> 2;
+				break;
+			}
+	}
+}
+
 static u32 apple_s2ram_slc_seen[2];	/* plane 0 of AMCC 0's ways word after the off and after the on */
 static int apple_s2ram_slc_ret = 1;	/* 1 not tried, 0 off and back, -ETIMEDOUT */
 
@@ -1006,6 +1252,9 @@ static bool apple_s2ram_obs_sleep(unsigned int cpu)
 		cpu_relax();
 	} while (read_sysreg(cntvct_el0) < end && !cpumask_test_cpu(cpu, &apple_cpus_revive));
 	apple_s2ram_look_mark(0x210, l);
+	/* only while the engine waits: past bit 2 it powers the SoC's side off */
+	if (!apple_s2ram_dry() && !moved && apple_s2ram_engine_waits())
+		apple_s2ram_obs_waits();
 
 	if (!apple_s2ram_dry() && apple_s2ram_clu_in(cpu)) {
 		/* its cluster takes part: down as the late secondaries, for good (no look after this one) */
@@ -1737,6 +1986,12 @@ static void apple_s2ram_socdpe_quiesce(bool on)
 }
 
 /* exported for macsmc (build 46): pmVC as syncVddCioState: 0x101 while any ATC's usb_aon target is 0xF, else 0x100 */
+/* build 48: macsmc's late notice (include/linux/soc/apple/rtkit.h), its result for the report */
+int (*apple_s2ram_late_notice)(void);
+EXPORT_SYMBOL_GPL(apple_s2ram_late_notice);
+static int apple_s2ram_late_ret = 1;
+#define APPLE_S2RAM_IDLE_TO_COMMIT_US	9510
+
 u32 apple_s2ram_vdd_cio(void)
 {
 	unsigned int i;
@@ -1757,6 +2012,7 @@ static int apple_s2ram_down(unsigned long unused)
 	u64 cyc = read_sysreg_s(SYS_IMP_APL_CYC_OVRD);
 	u64 end;
 	bool own = !(apple_s2ram & S2RAM_BOOT_AWAKE);
+	int (*late)(void);
 
 	/* The way back: m1n1's reset path jumps here with the MMU off (none from the package's m1n1: a cold boot) */
 	if (apple_boot_release) {
@@ -1790,6 +2046,9 @@ static int apple_s2ram_down(unsigned long unused)
 		if ((apple_s2ram_b46 & S2RAM_B46_PSREQ) && (apple_s2ram & S2RAM_PMP_STOP) && own && apple_s2ram_ptd)
 			apple_s2ram_psreq_sleep(false, (apple_s2ram & S2RAM_DISP_OFF) &&
 						READ_ONCE(apple_s2ram_disp_stopped));
+		/* b48 32: quiesceACC's DVFS slots at no demand, in the PTD, so before the PMP's domain goes off */
+		if ((apple_s2ram_b46 & S2RAM_B46_ACC) && own && apple_s2ram_ptd)
+			apple_s2ram_dvfs_nodemand(false);
 		/* b46 1: the PMP's domain and its SRAM's off, as macOS after the PMP's sleep (before slpa there) */
 		if ((apple_s2ram_b46 & S2RAM_B46_PMP_OFF) && (apple_s2ram & S2RAM_PMP_STOP) && own && apple_s2ram_pmpps)
 			apple_s2ram_pmp_off();
@@ -1800,12 +2059,18 @@ static int apple_s2ram_down(unsigned long unused)
 			apple_s2ram_slc_ret = apple_s2ram_slc_set(false, &apple_s2ram_slc_seen[0]);
 			if (apple_s2ram_slc_ret)	/* half off: back on before the WFI */
 				apple_s2ram_slc_set(true, &apple_s2ram_slc_seen[1]);
+			/* b48 16: the counters stopped after the cache, as MCC Quiesce 89000 */
+			else if (apple_s2ram_b46 & S2RAM_B46_MCC_CTR)
+				apple_s2ram_mcc_counters(false);
 		}
 		APPLE_S2RAM_STEP(3);
 		/* 89999: the SEP off (macOS waits for it there); iBoot's halt then sets its DEV_DISABLE */
 		if ((apple_s2ram & S2RAM_SEP_DISABLE) && apple_s2ram_soce)
 			apple_s2ram_sep_disable();
 		APPLE_S2RAM_STEP(4);
+		/* b48 32: quiesceACC rows 13-14 (row 12, the slots, at step 1), before quiesceHW's rows 5-6 as macOS */
+		if ((apple_s2ram_b46 & S2RAM_B46_ACC) && own && apple_s2ram_acc[APPLE_S2RAM_ACCS - 1])
+			apple_s2ram_quiesce_acc(false);
 		/* quiesceHW rows 5-6a: the fabric's and DCS's perf states */
 		if ((apple_s2ram & S2RAM_PERF_ROWS) && apple_s2ram_mpmgr)
 			apple_s2ram_rows56();
@@ -1834,6 +2099,15 @@ static int apple_s2ram_down(unsigned long unused)
 		APPLE_S2RAM_STEP(9);
 		if ((apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt)
 			writel(1, apple_s2ram_s2rt);
+		/*
+		 * b48: the SMC's sleep actions after the PMGR's, as macOS orders them (macsmc's handshake 128): slpa,
+		 * 560 us, the AP asleep and its echo; the commit (the timer again, step 11) 9.51 ms or more after it
+		 */
+		late = READ_ONCE(apple_s2ram_late_notice);
+		if (late) {
+			apple_s2ram_late_ret = late();
+			udelay(APPLE_S2RAM_IDLE_TO_COMMIT_US);
+		}
 		APPLE_S2RAM_STEP(10);
 		/* 97000, the AIC; 98000, the PMU's suspend_helper: the timer again */
 		if ((apple_s2ram & S2RAM_WAKE_MASK) && apple_s2ram_wake)
@@ -2019,6 +2293,7 @@ static int apple_s2ram_begin(suspend_state_t state)
 	}
 	apple_s2ram_socd_begin();
 	apple_s2ram_socd_vals(0x180);
+	apple_s2ram_rest_read();
 	/*
 	 * macOS's SMC watchdog as enableAPWatchdog leaves it, before any device's suspend tells the SMC of the sleep
 	 * (macsmc's slpw, WKTP, slpa): the configuration, then the deadline. ->prepare re-arms the deadline.
@@ -2066,6 +2341,7 @@ static int apple_s2ram_enter(suspend_state_t state)
 	int ret;
 
 	apple_s2ram_socd_vals(0x182);
+	apple_s2ram_late_ret = 1;
 	ret = cpu_suspend(0, apple_s2ram_down);
 	apple_s2ram_socd_mark(0x183, (u32)ret, apple_s2ram_wfis);
 
@@ -2134,7 +2410,30 @@ static int apple_s2ram_enter(suspend_state_t state)
 	}
 	if (apple_s2ram & S2RAM_PMU_HALT)
 		pr_info("apple_s2ram: [tr] PMU 0x2810 = 1, the reply %#x\n", apple_s2ram_pmu_ret);
+	if (apple_s2ram_dvfs_set) {
+		if (!apple_s2ram_pmp_lowered)
+			apple_s2ram_dvfs_nodemand(true);
+		else
+			apple_s2ram_dvfs_set = false;
+		pr_info("apple_s2ram: b48: the DVFS slots were %#llx %#llx %#llx; %s\n", apple_s2ram_dvfs_old[0],
+			apple_s2ram_dvfs_old[1], apple_s2ram_dvfs_old[2],
+			apple_s2ram_pmp_lowered ? "not put back, the PMP's domain is off" : "put back");
+	}
+	if (apple_s2ram_mcc_ctr_set) {
+		apple_s2ram_mcc_counters(true);
+		pr_info("apple_s2ram: b48: the MCC's counters put back (%u words had bits on)\n",
+			apple_s2ram_mcc_ctr_on);
+	}
+	if (apple_s2ram_late_ret != 1)
+		pr_info("apple_s2ram: b48: the SMC told slpa and the AP asleep in the last step: %d\n",
+			apple_s2ram_late_ret);
 	apple_s2ram_clusters_on();
+	/* the ACCs are the clusters': put back once they are on */
+	if (apple_s2ram_acc_set) {
+		apple_s2ram_quiesce_acc(true);
+		pr_info("apple_s2ram: b48: quiesceACC's accumulators and throttlers put back (E's %#llx)\n",
+			apple_s2ram_acc_old[0][0]);
+	}
 	if (!apple_s2ram_slc_ret) {
 		int on = apple_s2ram_slc_set(true, &apple_s2ram_slc_seen[1]);
 
@@ -2570,7 +2869,12 @@ static int __init apple_s2ram_init(void)
 	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_ka_pa); cpu++)
 		apple_s2ram_ka[cpu] = ioremap_np(apple_s2ram_ka_pa[cpu], APPLE_S2RAM_KA_N * APPLE_S2RAM_KA_STRIDE);
 	apple_s2ram_usbaon = ioremap_np(APPLE_S2RAM_USBAON_PA, 0x1c);
-	apple_s2ram_ptd = ioremap_np(APPLE_S2RAM_PTD_PA, APPLE_S2RAM_PSREQ_WR + 8);
+	apple_s2ram_ptd = ioremap_np(APPLE_S2RAM_PTD_PA, APPLE_S2RAM_DVFS_SLOT + 8 * APPLE_S2RAM_ACCS);
+	for (cpu = 0; cpu < APPLE_S2RAM_ACCS; cpu++)
+		apple_s2ram_acc[cpu] = ioremap_np(APPLE_S2RAM_ACC_PA(cpu), 0x8410);
+	apple_s2ram_sps = ioremap_np(APPLE_S2RAM_SPS_PA, 4 * APPLE_S2RAM_SPS_WORDS);
+	apple_s2ram_aon = ioremap_np(APPLE_S2RAM_AON_PA, 0x504);
+	apple_s2ram_psw_init();
 	apple_s2ram_socdpe = ioremap_np(APPLE_S2RAM_SOCDPE_PA, APPLE_S2RAM_SOCDPE_OFF(APPLE_S2RAM_SOCDPE_N - 1) + 0x304);
 	apple_s2ram_mpmgr = ioremap_np(APPLE_S2RAM_MPMGR_PA, 0x404);
 	/* [tr] the observer's reads and the SPMI controller (the flags are set per entry, so always) */
