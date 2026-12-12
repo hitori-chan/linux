@@ -202,10 +202,10 @@ impl PdCycle {
     unsafe extern "C" fn after(data: *mut core::ffi::c_void, on: bool) {
         // SAFETY: `data` is the context, alive until the unregistration.
         let ctx = unsafe { &*data.cast::<PdCycleCtx>() };
-        // Off: the domain may be off with the registers' gate open (the wake
-        // before the cycle opened it), so the gate closes and no wake touches
-        // the registers until a later cycle powers it on (each sleep held
-        // asleep asks for one).
+        // Off: the domain is off with the registers' gate perhaps open (the
+        // wake before the cycle opened it), so the gate closes; every wake
+        // checks the domain first, and each sleep that leaves it off or the
+        // firmware held asleep asks for another cycle.
         ctx.gpu.sleep_power(on);
         if !on {
             return;
@@ -962,8 +962,8 @@ impl platform::Driver for AsahiPlatformDriver {
             &|| regs::Resources::start_cpu(dev),
             &|| regs::Resources::stop_cpu(dev, 50),
         );
-        // A sleep aborted before the domain went off: cycle it once the system
-        // is awake, and wake again.
+        // A sleep aborted before the domain went off, or one whose resume did
+        // not power it on: cycle it once the system is awake, and wake again.
         if this.gpu.sleep_held() {
             this.pd_cycle.request();
         }
