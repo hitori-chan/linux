@@ -212,6 +212,18 @@ static int avd_s_ctrl(struct v4l2_ctrl *ctrl)
 		if (vb2_is_busy(vq))
 			return avd_image_fmt_fits(ctx, image_fmt) ? 0 : -EBUSY;
 
+		/*
+		 * A format chosen before the stream's controls (S_FMT first:
+		 * Interchange) was sized as 8-bit 4:2:0, and stays where the
+		 * stream is that.
+		 */
+		if (ctx->image_fmt == AVD_IMG_FMT_ANY &&
+		    avd_image_fmt_fits(ctx, image_fmt) &&
+		    avd_is_valid_fmt(ctx, ctx->decoded_fmt.fmt.pix_mp.pixelformat,
+				     image_fmt)) {
+			ctx->image_fmt = image_fmt;
+			return 0;
+		}
 		ctx->image_fmt = image_fmt;
 		avd_reset_decoded_fmt(ctx);
 	}
