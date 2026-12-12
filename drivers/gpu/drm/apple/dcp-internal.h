@@ -19,6 +19,7 @@
 #include "iomfb_v12_3.h"
 #include "iomfb_v13_3.h"
 #include "iomfb_v14_7.h"
+#include "iomfb_v27_3.h"
 #include "epic/dpavservep.h"
 #include "version_utils.h"
 
@@ -103,6 +104,8 @@ struct dcp_panel {
 	int height_mm;
 	/// panel has a mini-LED backlight
 	bool has_mini_led;
+	/// panel calibrated to Display P3 (apple,color-gamut)
+	bool display_p3;
 };
 
 struct apple_dcp_hw_data {
@@ -175,6 +178,7 @@ struct apple_dcp {
 		struct dcp_swap_submit_req_v12_3 v12_3;
 		struct dcp_swap_submit_req_v13_3 v13_3;
 		struct dcp_swap_submit_req_v14_7_0 v14_7_0;
+		struct dcp_swap_submit_req_v27_3_0 v27_3_0;
 	} swap;
 
 	/* swap id of the last completed swap */

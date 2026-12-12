@@ -66,7 +66,7 @@ DCP_THUNK_INOUT(dcp_swap_start, dcpep_swap_start, struct DCP_FW_NAME(dcp_swap_st
 		struct DCP_FW_NAME(dcp_swap_start_resp));
 
 DCP_THUNK_INOUT(dcp_set_power_state, dcpep_set_power_state,
-		struct dcp_set_power_state_req,
+		struct DCP_FW_NAME(dcp_set_power_state_req),
 		struct dcp_set_power_state_resp);
 
 DCP_THUNK_INOUT(dcp_set_digital_out_mode, dcpep_set_digital_out_mode,
@@ -118,6 +118,18 @@ static u32 dcpep_cb_zero(struct apple_dcp *dcp)
 	return 0;
 }
 
+/*
+ * UPPipe2::get_ideal_screen_space: macOS answers from /product's
+ * artwork-display-gamut, "P3" 2, "AdobeRGB" 3, else 1 (IOMobileGraphicsFamily
+ * IOMFB::get_ideal_screen_space, 27.3 kernelcache 0xfffffe000aebfa68). A zero
+ * answer has the DCP log "Could not determine ideal screen space; assuming
+ * sRGB". This Mac's ADT says "P3", the DT apple,color-gamut "display-p3".
+ */
+static u32 dcpep_cb_get_ideal_screen_space(struct apple_dcp *dcp)
+{
+	return dcp->panel.display_p3 ? 2 : 1;
+}
+
 static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 				   struct DCP_FW_NAME(dc_swap_complete_resp) *resp)
 {
@@ -131,6 +143,64 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 		drm_crtc_add_crc_entry(&dcp->crtc->base, true, resp->swap_id, &crc32);
 	}
 }
+
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+/*
+ * D113 on 27.2 (D114 on 14.7, which 14.8.3's firmware never sends)
+ * CoreAnalyticsSendEvent. 27.2's IOMFB::PiodmaTelemetryHandler::publish_bins
+ * counts its 1 s timer's ticks outside one power state (not identified: the
+ * display off and the DCP idle both fit two boots' logs) and, at 3600, sends
+ * one event a non-empty bin of
+ * program_swap's PIODMA register counts
+ * ("com.apple.iomfb.pa.piodma_only_regs_count": "regs", "regs_count"; rda
+ * t603xdcp_273 sub_2299B4, sub_2B8BE8). It takes the reply's dictionary back
+ * and panics the DCP ("OSDictionary deserialization failed") unless it
+ * starts with 'd' and parses: a zeroed ack crashes it every hour.
+ *
+ * macOS copies the payload to the reply, sends the event, sets the status
+ * and serializes the dictionary back (K27 AppleMobileDispT603C-DCP
+ * UnifiedPipeline_RemoteCalls::D113_callback__ 0xfffffe0009b35a0c); the
+ * firmware merges what comes back into its own. Linux has no CoreAnalytics:
+ * the payload goes back as it came, with success. A null payload, which the
+ * firmware never sends, gets an empty dictionary.
+ */
+static bool dcpep_cb_core_analytics_send_event(struct apple_dcp *dcp, int tag,
+					       void *out, void *in)
+{
+	struct dcp_core_analytics_req *req = in;
+	struct dcp_core_analytics_resp *resp = out;
+
+	trace_iomfb_callback(dcp, tag, __func__);
+	dev_dbg(dcp->dev, "core analytics event %.*s\n",
+		(int)sizeof(req->event), req->event);
+
+	if (req->dict_null & 1) {
+		memset(resp->dict, 0, sizeof(resp->dict));
+		resp->dict[0] = DCP_LINK_DICT_TAG;
+	} else {
+		memcpy(resp->dict, req->dict, sizeof(resp->dict));
+	}
+	resp->status = 0;
+
+	return true;
+}
+#endif
+
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+/*
+ * D589 swap_info_notify: macOS hands the record to its clients read-only and
+ * sends it back as it came, unless the request flags it null (K27
+ * IOMobileFramebuffer_RemoteCalls::D589_callback__).
+ */
+static struct DCP_FW_NAME(dcp_swap_info)
+dcpep_cb_swap_info_notify(struct apple_dcp *dcp,
+			  struct DCP_FW_NAME(dcp_swap_info_req) *req)
+{
+	if (req->info_null & 1)
+		return (struct DCP_FW_NAME(dcp_swap_info)){};
+	return req->info;
+}
+#endif
 
 /* special */
 static void complete_vi_set_temperature_hint(struct apple_dcp *dcp, void *out, void *cookie)
@@ -204,8 +274,10 @@ static void iomfb_cb_pr_publish(struct apple_dcp *dcp, struct iomfb_property *pr
 	switch (prop->id) {
 #if DCP_FW_VER < DCP_FW_VERSION(14, 7, 0)
 	case IOMFB_PROPERTY_NITS_V13_3:
-#else
+#elif DCP_FW_VER < DCP_FW_VERSION(27, 2, 0)
 	case IOMFB_PROPERTY_NITS_V14_7:
+#else
+	case IOMFB_PROPERTY_NITS_V27_2:
 #endif
 	{
 		if (dcp_has_panel(dcp)) {
@@ -267,7 +339,7 @@ static void iomfbep_cb_set_fx_prop(struct apple_dcp *dcp, struct iomfb_set_fx_pr
  * PIODMA is separate from the main DCP and uses own IOVA space on a dedicated
  * stream of the display DART, rather than the expected DCP DART.
  */
-static struct dcp_map_buf_resp dcpep_cb_map_piodma(struct apple_dcp *dcp,
+static struct DCP_FW_NAME(dcp_map_buf_resp) dcpep_cb_map_piodma(struct apple_dcp *dcp,
 						   struct dcp_map_buf_req *req)
 {
 	struct dcp_mem_descriptor *memdesc;
@@ -295,16 +367,16 @@ static struct dcp_map_buf_resp dcpep_cb_map_piodma(struct apple_dcp *dcp,
 		goto reject;
 	}
 
-	return (struct dcp_map_buf_resp){ .dva = memdesc->dva };
+	return (struct DCP_FW_NAME(dcp_map_buf_resp)){ .dva = memdesc->dva };
 
 reject:
 	dev_err(dcp->dev, "denying map of invalid buffer %llx for piodma\n",
 		req->buffer);
-	return (struct dcp_map_buf_resp){ .ret = EINVAL };
+	return (struct DCP_FW_NAME(dcp_map_buf_resp)){ .ret = EINVAL };
 }
 
 static void dcpep_cb_unmap_piodma(struct apple_dcp *dcp,
-				  struct dcp_unmap_buf_resp *resp)
+				  struct DCP_FW_NAME(dcp_unmap_buf_resp) *resp)
 {
 	struct dcp_mem_descriptor *memdesc;
 
@@ -342,11 +414,11 @@ static void dcpep_cb_unmap_piodma(struct apple_dcp *dcp,
  * physically contiguous, however we should save the sgtable in case the
  * buffer needs to be later mapped for PIODMA.
  */
-static struct dcp_allocate_buffer_resp
+static struct DCP_FW_NAME(dcp_allocate_buffer_resp)
 dcpep_cb_allocate_buffer(struct apple_dcp *dcp,
 			 struct dcp_allocate_buffer_req *req)
 {
-	struct dcp_allocate_buffer_resp resp = { 0 };
+	struct DCP_FW_NAME(dcp_allocate_buffer_resp) resp = { 0 };
 	struct dcp_mem_descriptor *memdesc;
 	size_t size;
 	u32 id;
@@ -704,9 +776,41 @@ static struct dcp_allocate_bandwidth_resp dcpep_cb_allocate_bandwidth(struct app
 	};
 }
 
-static struct dcp_rt_bandwidth dcpep_cb_rt_bandwidth(struct apple_dcp *dcp)
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+/*
+ * 27.2 takes the scratch's offset in its register as well as its address. The
+ * mailbox's length picks the mechanism, as on 14.8.3: 4 is the legacy one, the
+ * scratch at register index 5 and a doorbell at index 6; any other the scratch
+ * alone at index 4 (rda t603xdcp_273 sub_2AB424), where the DCP's node has it.
+ * macOS sends the mailbox's length, 8 without a doorbell (K27
+ * UPPipeAP_H13P::rt_bandwidth_setup_ap).
+ */
+static struct DCP_FW_NAME(dcp_rt_bandwidth) dcpep_cb_rt_bandwidth(struct apple_dcp *dcp)
 {
-	struct dcp_rt_bandwidth rt_bw = (struct dcp_rt_bandwidth){
+	struct DCP_FW_NAME(dcp_rt_bandwidth) rt_bw = { .mbox_len = 8 };
+
+	if (dcp->disp_bw_scratch_index) {
+		u32 offset = dcp->disp_bw_scratch_offset;
+		u32 index = dcp->disp_bw_scratch_index;
+
+		rt_bw.reg_scratch = dcp->disp_registers[index]->start + offset;
+		rt_bw.scratch_offset = offset;
+	}
+
+	if (dcp->disp_bw_doorbell_index) {
+		u32 index = dcp->disp_bw_doorbell_index;
+
+		rt_bw.reg_doorbell = dcp->disp_registers[index]->start;
+		rt_bw.doorbell_bit = REG_DOORBELL_BIT(dcp->index);
+		rt_bw.mbox_len = 4;
+	}
+
+	return rt_bw;
+}
+#else
+static struct DCP_FW_NAME(dcp_rt_bandwidth) dcpep_cb_rt_bandwidth(struct apple_dcp *dcp)
+{
+	struct DCP_FW_NAME(dcp_rt_bandwidth) rt_bw = (struct DCP_FW_NAME(dcp_rt_bandwidth)){
 			.reg_scratch = 0,
 			.reg_doorbell = 0,
 			.doorbell_bit = 0,
@@ -732,6 +836,7 @@ static struct dcp_rt_bandwidth dcpep_cb_rt_bandwidth(struct apple_dcp *dcp)
 
 	return rt_bw;
 }
+#endif
 
 static struct dcp_set_frame_sync_props_resp
 dcpep_cb_set_frame_sync_props(struct apple_dcp *dcp,
@@ -815,7 +920,7 @@ static void dcp_on_final(struct apple_dcp *dcp, void *out, void *cookie)
 
 static void dcp_on_set_power_state(struct apple_dcp *dcp, void *out, void *cookie)
 {
-	struct dcp_set_power_state_req req = {
+	struct DCP_FW_NAME(dcp_set_power_state_req) req = {
 		.unklong = 1,
 	};
 
@@ -875,7 +980,7 @@ static void complete_set_powerstate(struct apple_dcp *dcp, void *out,
 
 static void last_client_closed_poff(struct apple_dcp *dcp, void *out, void *cookie)
 {
-	struct dcp_set_power_state_req power_req = {
+	struct DCP_FW_NAME(dcp_set_power_state_req) power_req = {
 		.unklong = 0,
 	};
 	dcp_set_power_state(dcp, false, &power_req, complete_set_powerstate,
@@ -935,8 +1040,12 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 #else
 		swap->swap.bl_update = 1;
 #endif
+#if DCP_FW_VER < DCP_FW_VERSION(27, 2, 0)
 		swap->swap.bl_value = 0;
 		swap->swap.bl_power = 0;
+#else
+		swap->swap.brightness = 0;
+#endif
 	}
 
 	/* Null all surfaces */
@@ -994,7 +1103,7 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 
 static void last_client_closed_sleep(struct apple_dcp *dcp, void *out, void *cookie)
 {
-	struct dcp_set_power_state_req power_req = {
+	struct DCP_FW_NAME(dcp_set_power_state_req) power_req = {
 		.unklong = 0,
 	};
 	dcp_set_power_state(dcp, false, &power_req, complete_set_powerstate, cookie);
@@ -1109,6 +1218,7 @@ TRAMPOLINE_VOID(trampoline_nop, dcpep_cb_nop);
 TRAMPOLINE_OUT(trampoline_true, dcpep_cb_true, u8);
 TRAMPOLINE_OUT(trampoline_false, dcpep_cb_false, u8);
 TRAMPOLINE_OUT(trampoline_zero, dcpep_cb_zero, u32);
+TRAMPOLINE_OUT(trampoline_get_ideal_screen_space, dcpep_cb_get_ideal_screen_space, u32);
 TRAMPOLINE_IN(trampoline_swap_complete, dcpep_cb_swap_complete,
 	      struct DCP_FW_NAME(dc_swap_complete_resp));
 TRAMPOLINE_INOUT(trampoline_get_uint_prop, dcpep_cb_get_uint_prop,
@@ -1116,14 +1226,14 @@ TRAMPOLINE_INOUT(trampoline_get_uint_prop, dcpep_cb_get_uint_prop,
 TRAMPOLINE_IN(trampoline_set_fx_prop, iomfbep_cb_set_fx_prop,
 	      struct iomfb_set_fx_prop_req)
 TRAMPOLINE_INOUT(trampoline_map_piodma, dcpep_cb_map_piodma,
-		 struct dcp_map_buf_req, struct dcp_map_buf_resp);
+		 struct dcp_map_buf_req, struct DCP_FW_NAME(dcp_map_buf_resp));
 TRAMPOLINE_IN(trampoline_unmap_piodma, dcpep_cb_unmap_piodma,
-	      struct dcp_unmap_buf_resp);
+	      struct DCP_FW_NAME(dcp_unmap_buf_resp));
 TRAMPOLINE_INOUT(trampoline_sr_set_property_int, iomfbep_cb_sr_set_property_int,
 		 struct iomfb_sr_set_property_int_req, u8);
 TRAMPOLINE_INOUT(trampoline_allocate_buffer, dcpep_cb_allocate_buffer,
 		 struct dcp_allocate_buffer_req,
-		 struct dcp_allocate_buffer_resp);
+		 struct DCP_FW_NAME(dcp_allocate_buffer_resp));
 TRAMPOLINE_INOUT(trampoline_map_physical, dcpep_cb_map_physical,
 		 struct dcp_map_physical_req, struct dcp_map_physical_resp);
 TRAMPOLINE_INOUT(trampoline_release_mem_desc, dcpep_cb_release_mem_desc, u32,
@@ -1141,7 +1251,7 @@ TRAMPOLINE_INOUT(trampoline_prop_end, dcpep_cb_prop_end,
 TRAMPOLINE_INOUT(trampoline_allocate_bandwidth, dcpep_cb_allocate_bandwidth,
 	       struct dcp_allocate_bandwidth_req, struct dcp_allocate_bandwidth_resp);
 TRAMPOLINE_OUT(trampoline_rt_bandwidth, dcpep_cb_rt_bandwidth,
-	       struct dcp_rt_bandwidth);
+	       struct DCP_FW_NAME(dcp_rt_bandwidth));
 TRAMPOLINE_INOUT(trampoline_set_frame_sync_props, dcpep_cb_set_frame_sync_props,
 	       struct dcp_set_frame_sync_props_req,
 	       struct dcp_set_frame_sync_props_resp);
@@ -1159,6 +1269,11 @@ TRAMPOLINE_IN(trampoline_pr_publish, iomfb_cb_pr_publish,
 TRAMPOLINE_INOUT(trampoline_get_tiling_state, dcpep_cb_get_tiling_state,
 		 struct dcpep_get_tiling_state_req, struct dcpep_get_tiling_state_resp);
 TRAMPOLINE_OUT(trampoline_create_backlight_service, dcpep_cb_create_backlight_service, u8);
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+TRAMPOLINE_INOUT(trampoline_swap_info_notify, dcpep_cb_swap_info_notify,
+		 struct DCP_FW_NAME(dcp_swap_info_req),
+		 struct DCP_FW_NAME(dcp_swap_info));
+#endif
 
 /*
  * Callback for swap requests. If a swap failed, we'll never get a swap
@@ -1352,6 +1467,14 @@ static u64 ns_to_mach(u64 ns)
 	return ns * 3 / 125;
 }
 
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+/* The backlight table's brightness, a double's bits */
+static u64 dcp_brightness_bits(struct apple_dcp *dcp)
+{
+	return (0x40ULL << 56) | ((u64)dcp->brightness.dac << 24);
+}
+#endif
+
 void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 {
 	struct drm_plane *plane;
@@ -1473,6 +1596,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 
 	/* update brightness if changed */
 	if (dcp_has_panel(dcp) && dcp->brightness.update) {
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+		req->swap.bl_update = 1;
+		req->swap.brightness = dcp_brightness_bits(dcp);
+#else
 #if DCP_FW_VER >= DCP_FW_VERSION(14, 7, 0)
 		req->swap.bl_update = 1;
 #else
@@ -1480,6 +1607,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #endif
 		req->swap.bl_value = dcp->brightness.dac;
 		req->swap.bl_power = 0x40;
+#endif
 		dcp->brightness.update = false;
 	}
 
@@ -1563,7 +1691,7 @@ static void dcp_started(struct apple_dcp *dcp, void *data, void *cookie)
 
 void DCP_FW_NAME(iomfb_shutdown)(struct apple_dcp *dcp)
 {
-	struct dcp_set_power_state_req req = {
+	struct DCP_FW_NAME(dcp_set_power_state_req) req = {
 		/* defaults are ok */
 	};
 

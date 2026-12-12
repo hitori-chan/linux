@@ -637,6 +637,9 @@ static void _dcp_poweroff(struct apple_dcp *dcp)
 	case DCP_FIRMWARE_V_14_7:
 		iomfb_poweroff_v14_7_0(dcp);
 		break;
+	case DCP_FIRMWARE_V_27_3:
+		iomfb_poweroff_v27_3_0(dcp);
+		break;
 	default:
 		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
 		break;
@@ -699,6 +702,9 @@ static void __maybe_unused dcp_sleep(struct apple_dcp *dcp)
 	case DCP_FIRMWARE_V_14_7:
 		iomfb_sleep_v14_7_0(dcp);
 		break;
+	case DCP_FIRMWARE_V_27_3:
+		iomfb_sleep_v27_3_0(dcp);
+		break;
 	default:
 		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
 		break;
@@ -726,6 +732,9 @@ void dcp_poweron(struct platform_device *pdev)
 		break;
 	case DCP_FIRMWARE_V_14_7:
 		iomfb_poweron_v14_7_0(dcp);
+		break;
+	case DCP_FIRMWARE_V_27_3:
+		iomfb_poweron_v27_3_0(dcp);
 		break;
 	default:
 		WARN_ONCE(true, "Unexpected firmware version: %u\n", dcp->fw_compat);
@@ -1026,6 +1035,8 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		return DCP_FIRMWARE_V_13_5;
 	else if (strncmp(compat_str, "14.7.0", sizeof(compat_str)) == 0)
 		return DCP_FIRMWARE_V_14_7;
+	else if (strncmp(compat_str, "27.3.0", sizeof(compat_str)) == 0)
+		return DCP_FIRMWARE_V_27_3;
 
 	dev_err(dev, "DCP firmware-compat %s (FW: %s) is not supported\n",
 		compat_str, fw_str);
@@ -1090,6 +1101,9 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 		/* use adjusted height as long as the notch is hidden */
 		of_property_read_u32(panel_np, height_prop[!dcp->notch_height],
 				     &dcp->panel.height_mm);
+		/* The panel's gamut, for the DCP's ideal screen space */
+		dcp->panel.display_p3 = !of_property_match_string(panel_np,
+						"apple,color-gamut", "display-p3");
 
 		of_node_put(panel_np);
 		dcp->connector_type = DRM_MODE_CONNECTOR_eDP;
