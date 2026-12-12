@@ -780,6 +780,8 @@ static bool avd_h264_fits(const struct avd_ctx *ctx,
 
 	return avd_image_fmt_fits(ctx, avd_h264_image_fmt(run->sps)) &&
 	       width * 16 <= fmt->width && height * 16 <= fmt->height &&
+	       avd_ix_picture_fits(ctx, width * 16, height * 16,
+				   !run->sps->chroma_format_idc) &&
 	       run->slice_params->first_mb_in_slice < width * height;
 }
 

@@ -51,6 +51,29 @@ bool avd_image_fmt_fits(const struct avd_ctx *ctx, enum avd_image_fmt fmt)
 	return fmt == ctx->image_fmt;
 }
 
+/*
+ * Whether a picture can go into the Interchange buffers (always, into linear
+ * ones). Their layout is that of their format's tile grid, the decoder writes
+ * the picture's, and the display controller reads the framebuffer's: a picture
+ * on another grid would be read with the wrong layout (1080 rows in 1088 is
+ * the same grid). A monochrome one is refused: the decoder is not known to
+ * write its chroma (Aurora's driver fills a linear picture's by the CPU).
+ */
+bool avd_ix_picture_fits(const struct avd_ctx *ctx, u32 width, u32 height,
+			 bool mono)
+{
+	const struct v4l2_pix_format_mplane *pix = &ctx->decoded_fmt.fmt.pix_mp;
+
+	if (!avd_fmt_is_ix(pix->pixelformat))
+		return true;
+
+	return !mono &&
+	       DIV_ROUND_UP(width, AVD_IX_TILE) ==
+		       DIV_ROUND_UP(pix->width, AVD_IX_TILE) &&
+	       DIV_ROUND_UP(height, AVD_IX_TILE) ==
+		       DIV_ROUND_UP(pix->height, AVD_IX_TILE);
+}
+
 static u32 avd_enum_decoded_fmt(struct avd_ctx *ctx, int index,
 				enum avd_image_fmt image_fmt)
 {
@@ -89,20 +112,47 @@ static bool avd_is_valid_fmt(struct avd_ctx *ctx, u32 fourcc,
 	return false;
 }
 
+/*
+ * A capture buffer: the linear picture, then the compressed image the decoder
+ * keeps for a reference (comp), then what the codec keeps at the end. An
+ * Interchange buffer has no linear picture (bytesperline 0): the compressed
+ * image is the picture, from offset 0, in the display controller's layout
+ * (drm/apple's apple_get_ix_layout(): each plane's data, then its metadata).
+ */
 static void avd_fill_decoded_pixfmt(struct avd_ctx *ctx,
 				    struct v4l2_pix_format_mplane *pix_mp,
 				    struct avd_comp *comp)
 {
-	v4l2_fill_pixfmt_mp(pix_mp, pix_mp->pixelformat, pix_mp->width,
-			    pix_mp->height);
+	struct v4l2_pix_format_mplane tail;
 
-	comp->start_offset = pix_mp->plane_fmt[0].sizeimage;
-	fill_comp(comp, ctx->image_fmt, pix_mp->width, pix_mp->height);
-	pix_mp->plane_fmt[0].sizeimage += comp->size;
+	if (avd_fmt_is_ix(pix_mp->pixelformat)) {
+		memset(pix_mp->plane_fmt, 0, sizeof(pix_mp->plane_fmt));
+		pix_mp->num_planes = 1;
+		comp->start_offset = 0;
+		fill_comp(comp, AVD_IMG_FMT_420_8BIT, pix_mp->width,
+			  pix_mp->height);
+		pix_mp->plane_fmt[0].sizeimage = comp->size;
+	} else {
+		v4l2_fill_pixfmt_mp(pix_mp, pix_mp->pixelformat, pix_mp->width,
+				    pix_mp->height);
+		comp->start_offset = pix_mp->plane_fmt[0].sizeimage;
+		fill_comp(comp, ctx->image_fmt, pix_mp->width, pix_mp->height);
+		pix_mp->plane_fmt[0].sizeimage += comp->size;
+	}
 	/* what the codecs keep at the end starts on the hardware's alignment (avd_plane_end) */
 	pix_mp->plane_fmt[0].sizeimage = ALIGN(pix_mp->plane_fmt[0].sizeimage, AVD_ALIGN);
-	if (ctx->coded_fmt_desc->ops->adjust_decoded_fmt)
-		ctx->coded_fmt_desc->ops->adjust_decoded_fmt(ctx, pix_mp);
+	if (!ctx->coded_fmt_desc->ops->adjust_decoded_fmt)
+		return;
+
+	/*
+	 * The codecs place that for the coded size, which an Interchange
+	 * picture may be narrower than (avd_fill_capture_fmt()).
+	 */
+	tail = *pix_mp;
+	tail.width = max(tail.width, ctx->coded_fmt.fmt.pix_mp.width);
+	tail.height = max(tail.height, ctx->coded_fmt.fmt.pix_mp.height);
+	ctx->coded_fmt_desc->ops->adjust_decoded_fmt(ctx, &tail);
+	pix_mp->plane_fmt[0].sizeimage = tail.plane_fmt[0].sizeimage;
 }
 
 static void avd_reset_fmt(struct avd_ctx *ctx, struct v4l2_format *f,
@@ -248,6 +298,10 @@ static const struct avd_decoded_fmt_desc avd_hevc_decoded_fmts[] = {
 		.fourcc = V4L2_PIX_FMT_P010,
 		.image_fmt = AVD_IMG_FMT_422_10BIT,
 	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
+		.image_fmt = AVD_IMG_FMT_420_8BIT,
+	},
 };
 
 static const struct avd_ctrl_desc avd_h264_ctrl_descs[] = {
@@ -322,6 +376,10 @@ static const struct avd_decoded_fmt_desc avd_h264_decoded_fmts[] = {
 		.fourcc = V4L2_PIX_FMT_P010,
 		.image_fmt = AVD_IMG_FMT_422_10BIT,
 	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
+		.image_fmt = AVD_IMG_FMT_420_8BIT,
+	},
 };
 
 static const struct avd_ctrl_desc avd_vp9_ctrl_descs[] = {
@@ -362,6 +420,10 @@ static const struct avd_decoded_fmt_desc avd_vp9_decoded_fmts[] = {
 		.fourcc = V4L2_PIX_FMT_P010,
 		.image_fmt = AVD_IMG_FMT_422_10BIT,
 	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
+		.image_fmt = AVD_IMG_FMT_420_8BIT,
+	},
 };
 
 static const struct avd_decoded_fmt_desc avd_av1_decoded_fmts[] = {
@@ -381,6 +443,10 @@ static const struct avd_decoded_fmt_desc avd_av1_decoded_fmts[] = {
 		/* TODO: missing P210 */
 		.fourcc = V4L2_PIX_FMT_P010,
 		.image_fmt = AVD_IMG_FMT_422_10BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_APPLE_AX12,
+		.image_fmt = AVD_IMG_FMT_420_8BIT,
 	},
 };
 
@@ -590,10 +656,36 @@ static int avd_fill_capture_fmt(struct file *file, struct v4l2_format *f,
 			avd_enum_decoded_fmt(ctx, 0, ctx->image_fmt);
 
 	/* Always apply the frmsize constraint of the coded end. */
-	pix_mp->width = max(pix_mp->width, ctx->coded_fmt.fmt.pix_mp.width);
-	pix_mp->height = max(pix_mp->height, ctx->coded_fmt.fmt.pix_mp.height);
-	v4l2_apply_frmsize_constraints(&pix_mp->width, &pix_mp->height,
-				       &coded_desc->frmsize);
+	if (avd_fmt_is_ix(pix_mp->pixelformat)) {
+		/*
+		 * An Interchange buffer is laid out on the picture's tile
+		 * columns (avd_ix_picture_fits()). The coded width steps by
+		 * 64, so it stands for pictures up to 63 pixels narrower: this
+		 * one steps by the tile, down to the first column such a
+		 * picture ends in (854 wide, coded 896: 864).
+		 */
+		struct v4l2_frmsize_stepwise ix = coded_desc->frmsize;
+		u32 coded_w = ctx->coded_fmt.fmt.pix_mp.width;
+		u32 coded_step = coded_desc->frmsize.step_width;
+
+		ix.step_width = AVD_IX_TILE;
+		if (coded_w > ix.min_width)
+			ix.min_width = max(ix.min_width,
+					   ALIGN(coded_w - coded_step + 1,
+						 AVD_IX_TILE));
+		pix_mp->width = max(pix_mp->width, ix.min_width);
+		pix_mp->height = max(pix_mp->height,
+				     ctx->coded_fmt.fmt.pix_mp.height);
+		v4l2_apply_frmsize_constraints(&pix_mp->width, &pix_mp->height,
+					       &ix);
+	} else {
+		pix_mp->width = max(pix_mp->width,
+				    ctx->coded_fmt.fmt.pix_mp.width);
+		pix_mp->height = max(pix_mp->height,
+				     ctx->coded_fmt.fmt.pix_mp.height);
+		v4l2_apply_frmsize_constraints(&pix_mp->width, &pix_mp->height,
+					       &coded_desc->frmsize);
+	}
 
 	avd_fill_decoded_pixfmt(ctx, pix_mp, comp);
 	pix_mp->field = V4L2_FIELD_NONE;
@@ -1019,7 +1111,13 @@ int avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 			      ctx->decoded_fmt.fmt.pix_mp.height;
 
 	run->comp_out = run->y_out + ctx->comp.start_offset;
-	ctx->decomp = true;
+	/*
+	 * DECOMP has the decoder write the linear picture too. An Interchange
+	 * picture is the compressed image alone: the linear addresses and
+	 * pitches go unused (Aurora: byte-exact images on a J516s, whose
+	 * decoder binds as t8122's, as this one does).
+	 */
+	ctx->decomp = !avd_fmt_is_ix(ctx->decoded_fmt.fmt.pix_mp.pixelformat);
 
 	dst = vb2_to_avd_decoded_buf(&run->bufs.dst->vb2_buf);
 	memcpy(&dst->comp, &ctx->comp, sizeof(ctx->comp));

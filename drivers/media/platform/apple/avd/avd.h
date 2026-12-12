@@ -359,6 +359,22 @@ static inline u32 fmt_width(struct avd_ctx *ctx)
 void fill_comp(struct avd_comp *comp, enum avd_image_fmt image_fmt,
 		u32 width, u32 height);
 
+/*
+ * Apple Interchange capture (AX12, 8-bit 4:2:0): the picture is the compressed
+ * image the decoder keeps for a reference, fill_comp()'s layout from offset 0,
+ * which the display controller scans out; there is no linear picture. Its
+ * luma tiles are 32 pixels square, its chroma tiles 16 (32 of the picture).
+ */
+#define AVD_IX_TILE	32
+
+static inline bool avd_fmt_is_ix(u32 fourcc)
+{
+	return fourcc == V4L2_PIX_FMT_APPLE_AX12;
+}
+
+bool avd_ix_picture_fits(const struct avd_ctx *ctx, u32 width, u32 height,
+			 bool mono);
+
 static inline struct avd_ctx *file_to_ctx(struct file *filp)
 {
 	return container_of(file_to_v4l2_fh(filp), struct avd_ctx, fh);
