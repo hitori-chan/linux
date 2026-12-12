@@ -352,9 +352,12 @@ fn g15_user_va(kernel: &core::ops::Range<u64>, va: u64, len: u64) -> bool {
 }
 
 /// A layered depth or stencil buffer's span to check: from its base to its
-/// last layer's first byte (layer `i` at `base + i * stride`).
-fn g15_layers_span(stride: u32, layers: u16) -> u64 {
-    u64::from(stride) * u64::from(layers.saturating_sub(1)) + 1
+/// last layer's first byte (layer `i` at `base + i * stride`). The ZLS takes
+/// the strides as packed words, as Mesa writes them: the main buffer's
+/// `(pages - 1) << 14 | 1` in 16 KiB pages, the metadata's `(lines - 1) << 14`
+/// in 128-byte cache lines.
+fn g15_layers_span(stride: u32, unit: u64, layers: u16) -> u64 {
+    ((u64::from(stride) >> 14) + 1) * unit * u64::from(layers.saturating_sub(1)) + 1
 }
 
 #[versions(AGX)]
@@ -387,7 +390,9 @@ impl Queue::ver {
                 r.utile_height_px
             );
         })?;
-        if !(0x10_0000_0000..0x90_0000_0000).contains(&r.vdm_ctrl_stream_base) {
+        if !(0x10_0000_0000..0x90_0000_0000).contains(&r.vdm_ctrl_stream_base)
+            || !g15_user_va(kernel, r.vdm_ctrl_stream_base, 1)
+        {
             cls_pr_debug!(
                 Errors,
                 "G15 render: VDM stream at {:#x}\n",
@@ -395,19 +400,22 @@ impl Queue::ver {
             );
             return Err(EINVAL);
         }
-        let span = |stride| g15_layers_span(stride, r.layers);
+        let (pages, lines) = (
+            |s| g15_layers_span(s, 0x4000, r.layers),
+            |s| g15_layers_span(s, 0x80, r.layers),
+        );
         let vas = [
-            ("depth", r.depth.base, span(r.depth.stride)),
+            ("depth", r.depth.base, pages(r.depth.stride)),
             (
                 "depth metadata",
                 r.depth.comp_base,
-                span(r.depth.comp_stride),
+                lines(r.depth.comp_stride),
             ),
-            ("stencil", r.stencil.base, span(r.stencil.stride)),
+            ("stencil", r.stencil.base, pages(r.stencil.stride)),
             (
                 "stencil metadata",
                 r.stencil.comp_base,
-                span(r.stencil.comp_stride),
+                lines(r.stencil.comp_stride),
             ),
             ("scissor", r.isp_scissor_base, 1),
             ("depth bias", r.isp_dbias_base, 1),
@@ -507,6 +515,7 @@ impl Queue::ver {
             if att.flags != 0
                 || att.pad != 0
                 || att.size > u64::from(u32::MAX) << 7
+                || att.pointer == 0
                 || !g15_user_va(kernel, att.pointer, att.size)
             {
                 cls_pr_debug!(
@@ -533,14 +542,17 @@ impl Queue::ver {
             }
             let share = rest + percent * BUDGET / 100;
             let (mut bytes, mut shift) = (lines << 7, 0u16);
-            while bytes > share {
+            // The range list takes `1 << shift` with shift at most 4
+            // (`G15SlcRange`): a larger target keeps a sixteenth, over its
+            // share.
+            while bytes > share && shift < 4 {
                 bytes >>= 1;
                 shift += 1;
             }
             if bytes == 0 {
                 continue;
             }
-            rest = share - bytes;
+            rest = share.saturating_sub(bytes);
             if shift == 0 {
                 continue;
             }
