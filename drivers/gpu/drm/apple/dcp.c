@@ -86,6 +86,10 @@ unsigned int idle_cache_ms;
 module_param(idle_cache_ms, uint, 0644);
 MODULE_PARM_DESC(idle_cache_ms, "Hand the internal panel's DCP an idle-cache (replay) buffer after this many ms without a swap (default 0: off)");
 
+bool yuv_bt1886 = true;
+module_param(yuv_bt1886, bool, 0644);
+MODULE_PARM_DESC(yuv_bt1886, "Decode the internal panel's SDR YUV layers with BT.1886's 2.4 power, as Hyprland renders bt1886-tagged video and macOS shows Rec. 709 on this panel; off: sRGB's curve (default on)");
+
 bool panel_srgb;
 module_param(panel_srgb, bool, 0644);
 MODULE_PARM_DESC(panel_srgb, "Show RGB surfaces on the internal panel as sRGB, which DCP converts to the panel's gamut (default: the panel's native gamut)");
