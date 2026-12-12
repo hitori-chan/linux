@@ -11,6 +11,7 @@
 #include <linux/device.h>
 #include <linux/export.h>
 #include <linux/notifier.h>
+#include <linux/pm_domain.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
@@ -56,8 +57,10 @@ static int apple_pd_cycle_notify(struct notifier_block *nb, unsigned long action
 	ret = pm_runtime_get_sync(c->dev);
 	if (ret < 0) {
 		/*
-		 * The domain may be off: the driver closes what reaches it, and the
-		 * next sleep's resume powers it on; the reference stays held.
+		 * The domain is off: the driver closes what reaches it, and checks
+		 * the domain before a later wake (apple_pd_cycle_powered()); the
+		 * next sleep's resume or cycle tries again. The reference stays
+		 * held.
 		 */
 		dev_err(c->dev, "power cycle: the domain did not come back on (%d)\n", ret);
 		c->after(c->data, false);
@@ -116,6 +119,20 @@ void apple_pd_cycle_unregister(struct apple_pd_cycle *c)
 	kfree(c);
 }
 EXPORT_SYMBOL_GPL(apple_pd_cycle_unregister);
+
+/**
+ * apple_pd_cycle_powered() - whether @dev's domain is on, as genpd last set it
+ * @dev: the device
+ *
+ * A power-on that failed, at a runtime resume or a system resume, leaves the
+ * domain off, so a driver that may meet a domain a sleep left unpowered checks
+ * this before it touches its registers.
+ */
+bool apple_pd_cycle_powered(struct device *dev)
+{
+	return dev_pm_genpd_is_on(dev);
+}
+EXPORT_SYMBOL_GPL(apple_pd_cycle_powered);
 
 /* a cycle at the end of the system sleep this is called in */
 void apple_pd_cycle_request(struct apple_pd_cycle *c)

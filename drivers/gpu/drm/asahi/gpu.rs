@@ -448,7 +448,8 @@ pub(crate) trait GpuManager: Send + Sync {
     /// (`asahi.g15_sleep_mode` 1), `stop_cpu` stopping the
     /// coprocessor's CPU. An error refuses the sleep.
     fn sleep_enter(&self, stop_cpu: &dyn Fn() -> Result<(u32, bool)>) -> Result;
-    /// Whether the firmware is still asleep: put to sleep, and not back.
+    /// Whether the GPU needs a power cycle: its firmware still asleep (put
+    /// to sleep, and not back), or its domain off.
     fn sleep_held(&self) -> bool;
     /// Starts the firmware again after `sleep_enter`, `start_cpu` setting
     /// the coprocessor's RUN; nothing when it was not put to sleep. One that
@@ -459,8 +460,8 @@ pub(crate) trait GpuManager: Send + Sync {
         stop_cpu: &dyn Fn() -> Result<(u32, bool)>,
     ) -> Result;
     /// The outcome of the power cycle after an aborted sleep: `false`, the
-    /// domain possibly off, the registers closed and no wake touching them
-    /// until a later cycle powers it on (`true`).
+    /// domain off and the registers closed (every wake checks the domain
+    /// before it touches them).
     fn sleep_power(&self, on: bool);
     /// Check whether the GPU is crashed
     fn is_crashed(&self) -> bool;

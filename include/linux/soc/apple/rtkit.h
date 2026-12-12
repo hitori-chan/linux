@@ -263,5 +263,6 @@ struct apple_pd_cycle *apple_pd_cycle_register(struct device *dev,
 					       void *data);
 void apple_pd_cycle_unregister(struct apple_pd_cycle *c);
 void apple_pd_cycle_request(struct apple_pd_cycle *c);
+bool apple_pd_cycle_powered(struct device *dev);
 
 #endif /* _LINUX_APPLE_RTKIT_H_ */
