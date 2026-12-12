@@ -176,6 +176,11 @@ void apple_s2ram_mark(u8 stage);
 void apple_s2ram_socd(u64 step, u64 a2, u64 a3);
 /* build 46: pmVC's value as macOS's syncVddCioState: 0x101 while any ATC's usb_aon is on, else 0x100 */
 u32 apple_s2ram_vdd_cio(void);
+/*
+ * build 48: macsmc's late notice (handshake 128), called in the boot CPU's last step with interrupts off, after
+ * quiesceHW and before the AIC: MBSE = slpa, then the AP asleep with its echo; 0 or a negative error
+ */
+extern int (*apple_s2ram_late_notice)(void);
 
 /*
  * apple_rtkit_set_ap_asleep() in two halves, for a client that sends under a
@@ -184,6 +189,9 @@ u32 apple_s2ram_vdd_cio(void);
  */
 int apple_rtkit_send_ap_asleep(struct apple_rtkit *rtk, bool asleep);
 int apple_rtkit_ap_asleep_acked(struct apple_rtkit *rtk, bool asleep);
+/* build 48: the same with interrupts off, its echo handled in the mailbox's rx (apple_rtkit_poll()) */
+int apple_rtkit_send_ap_asleep_atomic(struct apple_rtkit *rtk);
+void apple_rtkit_ap_ack_inline(struct apple_rtkit *rtk, bool on);
 
 /*
  * Shutdown the co-processor
