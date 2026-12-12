@@ -71,7 +71,7 @@ static int apple_plane_atomic_check(struct drm_plane *plane,
 				    struct drm_atomic_commit *commit)
 {
 	bool no_scaling = to_apple_plane(plane)->no_scaling;
-	int min_scale = no_scaling ? DRM_PLANE_NO_SCALING : FRAC_16_16(1, 2);
+	int min_scale = no_scaling ? DRM_PLANE_NO_SCALING : FRAC_16_16(1, 4);
 	int max_scale = no_scaling ? DRM_PLANE_NO_SCALING : FRAC_16_16(4, 1);
 	struct drm_plane_state *new_plane_state;
 	struct drm_crtc_state *crtc_state;
