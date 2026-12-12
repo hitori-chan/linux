@@ -2146,14 +2146,17 @@ static void dcp_icc_fixed_req(struct dcp_set_block_dcp_req *req, u32 d)
  * The decode is ST 2084's for a PQ surface, which the DCP samples into the
  * layer's degamma table times 100 (1.0 is 100 nits, rda t603xdcp_272
  * sub_1F7134), none for a half-float surface not tagged sRGB, which is linear
- * (rda t603xdcp_1483 0x1901C0), and sRGB's for every other. A layer with a
+ * (rda t603xdcp_1483 0x1901C0), BT.1886's 2.4 power for an SDR YUV surface
+ * with yuv_bt1886 (video: as Hyprland decodes a bt1886-tagged surface it
+ * composites, so the plane and the composite show it alike), and sRGB's for
+ * every other. A layer with a
  * block takes its matrices from the ICC manager alone (rda t603xdcp_272
  * 0x1F26A0 → 0x1B56AC). A block cannot be taken back: its handler frees a
  * curve only for the next (rda t603xdcp_1483 0x12D494), so the DCP's own
  * rules for a layer (its untouched P3 layer among them) no longer run.
  */
 static void dcp_icc_layer(struct apple_dcp *dcp, u32 l, struct dcp_surface *surf,
-			  bool pq)
+			  bool pq, bool yuv)
 {
 	bool half = surf->format == DCP_FORMAT_AhGR;
 	bool linear = half && surf->xfer_func != DCP_XFER_FUNC_SRGB;
@@ -2168,10 +2171,13 @@ static void dcp_icc_layer(struct apple_dcp *dcp, u32 l, struct dcp_surface *surf
 		type = DCP_ICC_PQ_EOTF;
 	else if (linear)
 		type = DCP_ICC_BYPASS;
+	else if (yuv && READ_ONCE(yuv_bt1886))
+		type = DCP_ICC_POWER;
 	else
 		type = DCP_ICC_PARAM3;
 
-	dcp->icc.want[IOMFB_ICC_SRC2XYZ][l] = DCP_ICC_KEY(type, surf, 0);
+	dcp->icc.want[IOMFB_ICC_SRC2XYZ][l] =
+		DCP_ICC_KEY(type, surf, type == DCP_ICC_POWER ? 2400 : 0);
 	dcp->icc.want[IOMFB_ICC_XYZ2BLEND][l] = DCP_ICC_PARAM4 + 1;
 	if (!dcp->icc.mat_failed) {
 		dcp->icc.want[DCP_ICC_MATRIX][l] = dcp_icc_matrix_key(surf);
@@ -2481,7 +2487,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			req->surf[l].base.unk_denom = 0x10000;
 		}
 		dcp_icc_layer(dcp, l, &req->surf[l].base,
-			      hdr && !new_state->fb->format->is_yuv);
+			      hdr && !new_state->fb->format->is_yuv,
+			      new_state->fb->format->is_yuv);
 #endif
 	}
 
