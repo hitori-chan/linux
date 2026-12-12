@@ -132,6 +132,7 @@ struct apple_smc {
 	bool s2r_asleep;
 	bool s2r_ap_told;
 	bool s2r_pmvc;		/* build 46: pmVC written for this sleep */
+	int s2r_pmvc_ret;	/* build 49: its result, for the last step's summary */
 	ktime_t s2r_pmvc_at;
 	struct completion cmd_done;
 	u64 cmd_ret;
