@@ -60,9 +60,18 @@ static int apple_pd_cycle_notify(struct notifier_block *nb, unsigned long action
 		 * The domain is off: the driver closes what reaches it, and checks
 		 * the domain before a later wake (apple_pd_cycle_powered()); the
 		 * next sleep's resume or cycle tries again. The reference stays
-		 * held.
+		 * held, and the device is marked active again: left suspended,
+		 * genpd would power the domain off after a later resume powered it
+		 * on (genpd_complete()'s power-off counts the device as idle) under
+		 * a GPU that resume woke, and the next cycle's put would not power
+		 * it off.
 		 */
 		dev_err(c->dev, "power cycle: the domain did not come back on (%d)\n", ret);
+		pm_runtime_disable(c->dev);
+		ret = pm_runtime_set_active(c->dev);
+		pm_runtime_enable(c->dev);
+		if (ret)
+			dev_err(c->dev, "power cycle: the device stays suspended (%d)\n", ret);
 		c->after(c->data, false);
 		goto out;
 	}
