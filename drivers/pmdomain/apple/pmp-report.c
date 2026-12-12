@@ -801,11 +801,20 @@ static int apple_pmp_report_entry_set_performance_state(struct generic_pm_domain
 	return 0;
 }
 
+/* [tr] the next N power-ons of pmp-gfx fail before their request: the GPU's failed power-on path, on purpose */
+static unsigned int tr_fail_gfx;
+module_param(tr_fail_gfx, uint, 0644);
+
 static int apple_pmp_report_entry_power_on(struct generic_pm_domain *genpd)
 {
 	struct apple_pmp_report_entry *ent = genpd_to_apple_pmp_report_entry(genpd);
 	int ret;
 
+	if (READ_ONCE(tr_fail_gfx) && !strcmp(genpd->name, "pmp-gfx")) {
+		WRITE_ONCE(tr_fail_gfx, tr_fail_gfx - 1);
+		dev_info(ent->dev, "[tr] power-on refused, %u more\n", tr_fail_gfx);
+		return -ETIMEDOUT;
+	}
 	ret = apple_pmp_report_set_state(genpd, true);
 	if (ret)
 		return ret;
