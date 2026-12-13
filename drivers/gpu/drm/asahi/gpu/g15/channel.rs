@@ -257,7 +257,22 @@ impl G15ClChannel {
     /// entry that still waits for its post-process never runs
     /// (completion.md).
     pub(super) fn in_table(&self) -> u32 {
-        let (done, _) = self.words();
+        self.after(self.words().0)
+    }
+
+    /// Whether fewer than `n` jobs hold a stamp-table entry (`in_table`).
+    /// The highest host word read so far (`G15ChanShared::seen`) answers yes
+    /// with no read of the word. It is fresh on every channel: each check
+    /// it cannot answer reads the word, so it never trails the jobs
+    /// submitted by more than `n` and a submission (a stamp compares only
+    /// within 2^23 jobs). The completed stamp is not: a TA channel's never
+    /// moves.
+    pub(super) fn table_under(&self, n: u32) -> bool {
+        self.after(self.shared.seen()) < n || self.in_table() < n
+    }
+
+    /// The jobs submitted after the one with stamp `done`.
+    fn after(&self, done: u32) -> u32 {
         (((self.submitted << 8).wrapping_sub(done) as i32) >> 8).max(0) as u32
     }
 
@@ -299,8 +314,23 @@ pub(crate) struct G15ChanShared {
     /// +0x04, once `fw_words` is used up.
     pub(crate) fw_word: Option<(Arc<fw::types::GpuArray<u8>>, usize)>,
     /// The stamp of the last job whose fence completed (`g15_cl_retire`),
-    /// which moves only forward but at a reset (`g15_chan_reset`).
+    /// which moves only forward but at a reset (`g15_chan_reset`). Only a
+    /// 3D or compute channel's moves: the TA's stays at its reset.
     completed: AtomicU32,
+    /// The highest host stamp word read (`words`, and the stamp a reset
+    /// forces): a lower bound of the word, which moves only forward.
+    seen: AtomicU32,
+}
+
+/// Moves `a` up to `stamp`, never back (stamps compare wrapping).
+fn forward(a: &AtomicU32, stamp: u32, order: Ordering) {
+    a.update(order, Ordering::Relaxed, |c| {
+        if stamp.wrapping_sub(c) as i32 > 0 {
+            stamp
+        } else {
+            c
+        }
+    });
 }
 
 impl G15ChanShared {
@@ -313,6 +343,7 @@ impl G15ChanShared {
                 words,
                 fw_word,
                 completed: AtomicU32::new(0),
+                seen: AtomicU32::new(0),
             },
             GFP_KERNEL,
         )?)
@@ -327,10 +358,17 @@ impl G15ChanShared {
         crate::mem::dc_civac_nb(self.words.raw_ptr().cast_const(), 8);
         crate::mem::dc_civac(f.cast::<u8>().cast_const(), 4);
         // SAFETY: in-bounds u32 reads of the channel's own stamp words.
-        unsafe {
+        let (host, fw) = unsafe {
             let w = self.words.raw_ptr() as *const u32;
             (w.read_volatile(), f.read_volatile())
-        }
+        };
+        forward(&self.seen, host, Ordering::Relaxed);
+        (host, fw)
+    }
+
+    /// The highest host stamp word read (`words`): at most the word.
+    pub(super) fn seen(&self) -> u32 {
+        self.seen.load(Ordering::Relaxed)
     }
 
     /// The firmware stamp word's VA, which the job states, the finish
@@ -357,19 +395,14 @@ impl G15ChanShared {
 
     /// Moves the completed stamp up to `stamp`, never back.
     pub(super) fn complete(&self, stamp: u32) {
-        self.completed
-            .update(Ordering::Release, Ordering::Relaxed, |c| {
-                if stamp.wrapping_sub(c) as i32 > 0 {
-                    stamp
-                } else {
-                    c
-                }
-            });
+        forward(&self.completed, stamp, Ordering::Release);
     }
 
-    /// Sets the completed stamp after a reset of the channel.
+    /// Sets the completed stamp after a reset of the channel, and raises the
+    /// host word read to the stamp the reset wrote to it.
     fn reset(&self, stamp: u32) {
         self.completed.store(stamp, Ordering::Release);
+        forward(&self.seen, stamp, Ordering::Relaxed);
     }
 }
 
@@ -725,10 +758,9 @@ impl GpuManager::ver {
         // the stop's flag) and again at the host's resume (0x8a60, 0x8bfc),
         // so it reads a firmware-cached word as written here; a channel set
         // up again lazily was idle at the stop, its word already at the
-        // stamp in memory. A barrier can wait for the stamp forced here: a
-        // TA's run-ahead target on its 3D channel, from the second pass on
-        // until the next 3D job retires (`g15_chan_done` tests the last job,
-        // not the target).
+        // stamp in memory. A stamp barrier on a stamp up to the one forced
+        // here then passes at once; the host makes none, as the completed
+        // stamp, set to it below, already reaches it.
         // SAFETY: in-bounds u32 stores into the channel's state block and
         // its two stamp words.
         unsafe {
@@ -1350,7 +1382,7 @@ impl GpuManager::ver {
             }
             let room = chans
                 .iter()
-                .all(|c| c.lock().in_table() < G15_STAMP_JOBS_WAIT)
+                .all(|c| c.lock().table_under(G15_STAMP_JOBS_WAIT))
                 || self.g15_fw_stopped();
             match start {
                 None if room => return Ok(()),
@@ -1406,7 +1438,7 @@ impl GpuManager::ver {
             if self.g15_fw_stopped() {
                 return Err(EAGAIN);
             }
-            if ch.in_table() >= G15_STAMP_JOBS_MAX {
+            if !ch.table_under(G15_STAMP_JOBS_MAX) {
                 dev_err!(
                     self.dev.as_ref(),
                     "G15: stamp index {} has {} jobs in its stamp table\n",
@@ -1462,7 +1494,9 @@ impl GpuManager::ver {
     /// on the host stamp word (`g15_cl_retire`).
     pub(crate) fn g15_chan_done(&self, ch: &G15ClChannel) -> bool {
         let last = ch.submitted << 8;
-        ch.submitted == 0 || self.g15_cl_host_done(ch, last) || reached(ch.shared.completed(), last)
+        // The completed stamp first: an atomic, where the word is a read
+        // behind a clean and a barrier.
+        ch.submitted == 0 || reached(ch.shared.completed(), last) || self.g15_cl_host_done(ch, last)
     }
 
     /// The last job submitted on `ch`, for a stamp barrier on another
@@ -1504,8 +1538,8 @@ impl GpuManager::ver {
         let last = ch.rq_last << 8;
         let done = ch.rq_last == 0
             || ch.submitted.wrapping_sub(ch.rq_last) >= 128
-            || self.g15_cl_host_done(ch, last)
-            || reached(ch.shared.completed(), last);
+            || reached(ch.shared.completed(), last)
+            || self.g15_cl_host_done(ch, last);
         (!done).then(|| G15After {
             word: ch.fw_word_va(),
             host_word: va(&ch.shared.words),
