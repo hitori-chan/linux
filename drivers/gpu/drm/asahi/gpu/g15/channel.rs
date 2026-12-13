@@ -231,6 +231,11 @@ pub(crate) struct G15ClChannel {
     /// Records published so far. A render job can carry a pre-record, so
     /// this runs ahead of the job count.
     pub(crate) submitted_records: u32,
+    /// The firmware's record cursor (the state's `+0x20`) as last read
+    /// (`g15_ring_room`): a lower bound, as the firmware moves it forward
+    /// and a reset zeroes it with `submitted_records`. Written under the
+    /// rings lock.
+    pub(super) passed: AtomicU32,
     /// The channel's stamp index (its slot in the firmware's job graph),
     /// one of 1..127 as `requestStampIndexForChannel` assigns them.
     pub(crate) stamp_index: u32,
@@ -622,6 +627,7 @@ impl GpuManager::ver {
             ta_floor: 0,
             rq_last: 0,
             submitted_records: 0,
+            passed: AtomicU32::new(0),
             stamp_index,
             stamp_ids: Some(self.g15.stamp_ids.clone()),
             epoch: self.g15.reset_gen.load(Ordering::Relaxed),
@@ -779,6 +785,7 @@ impl GpuManager::ver {
         crate::mem::dc_civac(ch.fw_word_ptr().cast::<u8>().cast_const(), 4);
         ch.shared.reset(stamp);
         ch.submitted_records = 0;
+        ch.passed.store(0, Ordering::Relaxed);
         ch.epoch = self.g15.reset_gen.load(Ordering::Relaxed);
     }
 
@@ -1426,6 +1433,19 @@ impl GpuManager::ver {
             .wrapping_add(fw::g15::RING_REGION2_OFF + 16 * k)
             .cast_const();
         let cur = ch.state.raw_ptr().wrapping_add(0x20).cast_const();
+        // Room in the ring (an entry free) and in the channel's 256 record
+        // slots.
+        let room = |read: u32, passed: u32| {
+            let free = (read % 256 + 255 - next) % 256;
+            let used = queued.wrapping_sub(passed) % 256;
+            free > 0 && used + records < 256
+        };
+        // The read index and the cursor as last read answer with no read
+        // (a clean, a barrier and two reads) while they show room: each
+        // lags the firmware's, so it shows less, and each entry and record
+        // is added after this check, so the room it shows shrinks to none
+        // and a read follows before it could wrap.
+        let seen = &self.g15.ring_read[k];
         // Read once there is a wait (`g15_wait_stamp_room`).
         let mut start: Option<Instant<Monotonic>> = None;
         loop {
@@ -1447,6 +1467,10 @@ impl GpuManager::ver {
                 );
                 return Err(EBUSY);
             }
+            let r = seen.load(Ordering::Relaxed);
+            if r != 0 && room(r - 1, ch.passed.load(Ordering::Relaxed)) {
+                return Ok(());
+            }
             // The read index, the firmware's: in the scratch, device memory,
             // read as it is; in RAM, invalidated with the state's word
             // under one barrier.
@@ -1461,9 +1485,9 @@ impl GpuManager::ver {
                     cur.cast::<u32>().read_volatile(),
                 )
             };
-            let free = (read % 256 + 255 - next) % 256;
-            let used = queued.wrapping_sub(passed) % 256;
-            if free > 0 && used + records < 256 {
+            seen.store(read % 256 + 1, Ordering::Relaxed);
+            ch.passed.store(passed, Ordering::Relaxed);
+            if room(read, passed) {
                 return Ok(());
             }
             if start
@@ -1473,8 +1497,9 @@ impl GpuManager::ver {
             {
                 dev_err!(
                     self.dev.as_ref(),
-                    "G15: ring {k} full (read {read:#x}, next {next:#x}) or stamp index {} slots full ({used} in use)\n",
-                    ch.stamp_index
+                    "G15: ring {k} full (read {read:#x}, next {next:#x}) or stamp index {} slots full ({} in use)\n",
+                    ch.stamp_index,
+                    queued.wrapping_sub(passed) % 256
                 );
                 // The firmware's state at the first stall.
                 static DUMPED: core::sync::atomic::AtomicBool =
