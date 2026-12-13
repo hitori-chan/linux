@@ -215,27 +215,13 @@ pub(crate) struct G15ClChannel {
     /// 0x1A4D0-0x1A4E8 (Metal's `beginComputePass` takes one each from its
     /// data buffers).
     pub(crate) preempt: fw::types::GpuArray<u8>,
-    /// The channel's host stamp word at +0x00, which the notifier walk
-    /// writes at the end of a job's post-processing, in the firmware's
-    /// non-cacheable `stamp` heap, as macOS's host stamp array: the host
-    /// polls it. +0x04 is the firmware stamp word of a channel without a
-    /// `fw_word`.
-    pub(crate) words: fw::types::GpuArray<u8>,
-    /// The firmware stamp word, which the firmware's in-order retire writes
-    /// and its barrier tests read: a line of `G15State::fw_words`, mapped
-    /// firmware-cached as macOS's firmware stamp page, which nothing on its
-    /// host polls (`AGXAccelerator::start`, `makeFWMapping` caching 1). The
-    /// retire's plain store stays in the firmware's cache, so the host's
-    /// reads of this word lag without bound; the host decides on the host
-    /// word, which the post-process writes after the retire. None: `words`
-    /// +0x04, once `fw_words` is used up.
-    pub(crate) fw_word: Option<(Arc<fw::types::GpuArray<u8>>, usize)>,
+    /// The stamp words and the completed stamp, which the completion side
+    /// reads without this channel's lock (`G15Chan`).
+    pub(crate) shared: Arc<G15ChanShared>,
     /// Jobs submitted so far. A job's stamp, IDs and record slot are
     /// assigned at submission, so a job built but never run leaves no gap
     /// in the stamp sequence.
     pub(crate) submitted: u32,
-    /// The stamp of the last job whose fence completed (`g15_cl_retire`).
-    pub(crate) completed: u32,
     /// The number of the channel's last job with a ray query, 0 for none
     /// (`G15_CL_ORDER` 2).
     pub(crate) rq_last: u32,
@@ -275,6 +261,63 @@ impl G15ClChannel {
         (((self.submitted << 8).wrapping_sub(done) as i32) >> 8).max(0) as u32
     }
 
+    /// The host stamp word and the firmware's (`G15ChanShared::words`).
+    pub(super) fn words(&self) -> (u32, u32) {
+        self.shared.words()
+    }
+
+    /// The firmware stamp word's VA (`G15ChanShared::fw_word_va`).
+    pub(crate) fn fw_word_va(&self) -> u64 {
+        self.shared.fw_word_va()
+    }
+
+    /// The firmware stamp word's CPU address.
+    pub(super) fn fw_word_ptr(&self) -> *mut u32 {
+        self.shared.fw_word_ptr()
+    }
+}
+
+/// What a channel's completion side reads and writes without the channel's
+/// lock, which a submission holds through its staging: the stamp words,
+/// whose memory is the channel's for its life, and the stamp of its last job
+/// whose fence completed. A walk that reads an older value only says less
+/// than a later one would (`G15WalkWords`).
+pub(crate) struct G15ChanShared {
+    /// The channel's host stamp word at +0x00, which the notifier walk
+    /// writes at the end of a job's post-processing, in the firmware's
+    /// non-cacheable `stamp` heap, as macOS's host stamp array: the host
+    /// polls it. +0x04 is the firmware stamp word of a channel without a
+    /// `fw_word`.
+    pub(crate) words: fw::types::GpuArray<u8>,
+    /// The firmware stamp word, which the firmware's in-order retire writes
+    /// and its barrier tests read: a line of `G15State::fw_words`, mapped
+    /// firmware-cached as macOS's firmware stamp page, which nothing on its
+    /// host polls (`AGXAccelerator::start`, `makeFWMapping` caching 1). The
+    /// retire's plain store stays in the firmware's cache, so the host's
+    /// reads of this word lag without bound; the host decides on the host
+    /// word, which the post-process writes after the retire. None: `words`
+    /// +0x04, once `fw_words` is used up.
+    pub(crate) fw_word: Option<(Arc<fw::types::GpuArray<u8>>, usize)>,
+    /// The stamp of the last job whose fence completed (`g15_cl_retire`),
+    /// which moves only forward but at a reset (`g15_chan_reset`).
+    completed: AtomicU32,
+}
+
+impl G15ChanShared {
+    pub(super) fn new(
+        words: fw::types::GpuArray<u8>,
+        fw_word: Option<(Arc<fw::types::GpuArray<u8>>, usize)>,
+    ) -> Result<Arc<Self>> {
+        Ok(Arc::new(
+            Self {
+                words,
+                fw_word,
+                completed: AtomicU32::new(0),
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
     /// The host stamp word and the firmware's, as the firmware wrote them
     /// to memory. A firmware word in `fw_words` reads behind the firmware's
     /// (`fw_word`), never ahead of it.
@@ -306,6 +349,47 @@ impl G15ClChannel {
             None => self.words.raw_ptr().wrapping_add(4).cast::<u32>(),
         }
     }
+
+    /// The stamp of the last job whose fence completed.
+    pub(super) fn completed(&self) -> u32 {
+        self.completed.load(Ordering::Acquire)
+    }
+
+    /// Moves the completed stamp up to `stamp`, never back.
+    pub(super) fn complete(&self, stamp: u32) {
+        self.completed
+            .update(Ordering::Release, Ordering::Relaxed, |c| {
+                if stamp.wrapping_sub(c) as i32 > 0 {
+                    stamp
+                } else {
+                    c
+                }
+            });
+    }
+
+    /// Sets the completed stamp after a reset of the channel.
+    fn reset(&self, stamp: u32) {
+        self.completed.store(stamp, Ordering::Release);
+    }
+}
+
+/// A channel: its state, under its lock, and what its completion side takes
+/// without it (`G15ChanShared`). It derefs to the locked state.
+#[pin_data]
+pub(crate) struct G15Chan {
+    pub(crate) shared: Arc<G15ChanShared>,
+    /// Its own lock class at each constructor: a TA channel's lock is
+    /// taken with its 3D channel's.
+    #[pin]
+    pub(super) chan: Mutex<G15ClChannel>,
+}
+
+impl core::ops::Deref for G15Chan {
+    type Target = Mutex<G15ClChannel>;
+
+    fn deref(&self) -> &Mutex<G15ClChannel> {
+        &self.chan
+    }
 }
 
 /// Whether a stamp word has reached `stamp` (a signed comparison, as
@@ -325,13 +409,13 @@ impl Drop for G15ClChannel {
 /// What a destroyed queue left with a job unfinished: a compute channel or
 /// a render pair.
 pub(crate) enum G15Dead {
-    Cl(Arc<Mutex<G15ClChannel>>),
+    Cl(Arc<G15Chan>),
     Rd(G15RdChans),
 }
 
 impl G15Dead {
     /// Its channels.
-    pub(super) fn chans(&self) -> impl Iterator<Item = &Arc<Mutex<G15ClChannel>>> {
+    pub(super) fn chans(&self) -> impl Iterator<Item = &Arc<G15Chan>> {
         let (a, b) = match self {
             G15Dead::Cl(c) => (c, None),
             G15Dead::Rd((ta, d3)) => (ta, Some(d3)),
@@ -428,12 +512,10 @@ impl GpuManager::ver {
             ctx_store,
             chan_list,
             list_va,
-            words,
-            fw_word,
+            shared: G15ChanShared::new(words, fw_word)?,
             preempt,
             submitted: 0,
             ta_floor: 0,
-            completed: 0,
             rq_last: 0,
             submitted_records: 0,
             stamp_index,
@@ -538,7 +620,7 @@ impl GpuManager::ver {
         // zero fill goes back before the first job can complete over it.
         crate::mem::dc_civac(ch.chan_list.raw_ptr().cast_const(), 0x40);
         crate::mem::dc_civac(ch.chan_uncached.raw_ptr().cast_const(), 0x100);
-        crate::mem::dc_civac(ch.words.raw_ptr().cast_const(), 8);
+        crate::mem::dc_civac(ch.shared.words.raw_ptr().cast_const(), 8);
         crate::mem::dc_civac(ch.fw_word_ptr().cast::<u8>().cast_const(), 4);
         crate::mem::dc_civac(ch.job_slot.raw_ptr().cast_const(), 0x38);
     }
@@ -580,15 +662,19 @@ impl GpuManager::ver {
         // its two stamp words.
         unsafe {
             pid_at.write_volatile(pid);
-            ch.words.raw_ptr().cast::<u32>().write_volatile(stamp);
+            ch.shared
+                .words
+                .raw_ptr()
+                .cast::<u32>()
+                .write_volatile(stamp);
             ch.fw_word_ptr().write_volatile(stamp);
         }
         for a in bufs {
             crate::mem::dc_civac(a.raw_ptr().cast_const(), a.len());
         }
-        crate::mem::dc_civac(ch.words.raw_ptr().cast_const(), 8);
+        crate::mem::dc_civac(ch.shared.words.raw_ptr().cast_const(), 8);
         crate::mem::dc_civac(ch.fw_word_ptr().cast::<u8>().cast_const(), 4);
-        ch.completed = stamp;
+        ch.shared.reset(stamp);
         ch.submitted_records = 0;
         ch.epoch = self.g15.reset_gen.load(Ordering::Relaxed);
     }
@@ -640,7 +726,7 @@ impl GpuManager::ver {
     /// The most recent kept compute channel whose priority `ok` takes. A
     /// pooled channel is idle, so its lock is free but for a moment:
     /// `try_lock` under the pool's lock.
-    fn g15_cl_pooled(&self, ok: impl Fn(G15Prio) -> bool) -> Option<Arc<Mutex<G15ClChannel>>> {
+    fn g15_cl_pooled(&self, ok: impl Fn(G15Prio) -> bool) -> Option<Arc<G15Chan>> {
         let mut pool = self.g15.free_chans.lock();
         let i = (0..pool.len())
             .rev()
@@ -654,7 +740,7 @@ impl GpuManager::ver {
     /// stamp index taken, a kept channel or idle pair of another priority
     /// that may serve it (`G15Prio::serves`). With none of them, the
     /// submission waits up to `G15_CL_WAIT_MS` for a pair to go idle.
-    pub(crate) fn g15_cl_channel_get(&self, prio: G15Prio) -> Result<Arc<Mutex<G15ClChannel>>> {
+    pub(crate) fn g15_cl_channel_get(&self, prio: G15Prio) -> Result<Arc<G15Chan>> {
         let start = Instant::<Monotonic>::now();
         loop {
             if let Some(ch) = self.g15_cl_pooled(|p| p == prio) {
@@ -662,7 +748,16 @@ impl GpuManager::ver {
                 return Ok(ch);
             }
             match self.g15_cl_channel_new(true, prio) {
-                Ok(ch) => return Arc::pin_init(new_mutex!(ch, "g15_chan"), GFP_KERNEL),
+                Ok(ch) => {
+                    let shared = ch.shared.clone();
+                    return Arc::pin_init(
+                        pin_init!(G15Chan {
+                            shared,
+                            chan <- new_mutex!(ch, "g15_chan"),
+                        }),
+                        GFP_KERNEL,
+                    );
+                }
                 Err(e) if e == EBUSY => {}
                 Err(e) => return Err(e),
             }
@@ -696,10 +791,7 @@ impl GpuManager::ver {
     /// The pair is idle, so neither list holds a notifier. Without this, the
     /// render pairs a burst of render queues left took every index, and
     /// compute queues failed with `EBUSY`.
-    fn g15_cl_from_pair(
-        &self,
-        ok: impl Fn(G15Prio) -> bool + Copy,
-    ) -> Result<Arc<Mutex<G15ClChannel>>> {
+    fn g15_cl_from_pair(&self, ok: impl Fn(G15Prio) -> bool + Copy) -> Result<Arc<G15Chan>> {
         // A pair is pooled once its firmware stamps are done; its 3D channel
         // leaves the shared list only once the last pass is post-processed.
         let pooled = {
@@ -929,7 +1021,7 @@ impl GpuManager::ver {
     }
 
     /// Whether every one of `chans` is drained (`g15_chan_drained`).
-    pub(super) fn g15_chans_drained(&self, chans: [&Arc<Mutex<G15ClChannel>>; 2]) -> bool {
+    pub(super) fn g15_chans_drained(&self, chans: [&Arc<G15Chan>; 2]) -> bool {
         chans.iter().all(|c| self.g15_chan_drained(&c.lock()))
     }
 
@@ -1023,13 +1115,13 @@ impl GpuManager::ver {
     /// would otherwise write a freed object (`g15_reclaim_dead`).
     pub(crate) fn g15_kill_queue(
         &self,
-        cl: Option<&Arc<Mutex<G15ClChannel>>>,
+        cl: Option<&Arc<G15Chan>>,
         rd: Option<&Arc<Mutex<G15RdQueue>>>,
     ) -> u32 {
         if crate::module_parameters::g15_kill.value() == 0 || self.g15_fw_stopped() {
             return 0;
         }
-        let mut chans: KVec<Arc<Mutex<G15ClChannel>>> = KVec::new();
+        let mut chans: KVec<Arc<G15Chan>> = KVec::new();
         if chans.reserve(3, GFP_KERNEL).is_err() {
             return 0;
         }
@@ -1053,7 +1145,7 @@ impl GpuManager::ver {
         // an idle one has nothing to end.
         let mut busy = [false; 3];
         {
-            let pending = self.g15.pending.lock();
+            let pending = self.g15_pending();
             for (c, b) in chans.iter().zip(busy.iter_mut()) {
                 *b = pending.iter().any(|p| {
                     !p.signaled
@@ -1124,7 +1216,7 @@ impl GpuManager::ver {
     }
 
     /// Keeps an idle compute channel for reuse; it is never freed.
-    fn g15_cl_chan_keep(&self, ch: Arc<Mutex<G15ClChannel>>) {
+    fn g15_cl_chan_keep(&self, ch: Arc<G15Chan>) {
         {
             let c = ch.lock();
             if c.kill_unsure {
@@ -1149,7 +1241,7 @@ impl GpuManager::ver {
     /// Takes back a destroyed queue's channel for reuse, unless a job on it
     /// never finished: such a channel is set aside until it has, or until
     /// the host stop `G15_DEAD_MS` later fails the job.
-    pub(crate) fn g15_cl_channel_put(&self, ch: Arc<Mutex<G15ClChannel>>) {
+    pub(crate) fn g15_cl_channel_put(&self, ch: Arc<G15Chan>) {
         self.g15_cl_vm_del(&ch);
         if Self::g15_chan_idle(&ch.lock()) {
             self.g15_chans_retire(G15Dead::Cl(ch));
@@ -1177,7 +1269,7 @@ impl GpuManager::ver {
     /// jobs in its stamp table, for `G15_RING_WAIT_MS` at most or until a
     /// firmware stop, which the caller waits out. The retire of a stalled
     /// queue needs the channel and ring locks a waiting submission would hold.
-    pub(super) fn g15_wait_stamp_room(&self, chans: &[&Arc<Mutex<G15ClChannel>>]) -> Result {
+    pub(super) fn g15_wait_stamp_room(&self, chans: &[&Arc<G15Chan>]) -> Result {
         let start = Instant::<Monotonic>::now();
         let mut waited = false;
         loop {
@@ -1292,7 +1384,7 @@ impl GpuManager::ver {
     /// on the host stamp word (`g15_cl_retire`).
     pub(crate) fn g15_chan_done(&self, ch: &G15ClChannel) -> bool {
         let last = ch.submitted << 8;
-        ch.submitted == 0 || self.g15_cl_host_done(ch, last) || reached(ch.completed, last)
+        ch.submitted == 0 || self.g15_cl_host_done(ch, last) || reached(ch.shared.completed(), last)
     }
 
     /// The last job submitted on `ch`, for a stamp barrier on another
@@ -1300,7 +1392,7 @@ impl GpuManager::ver {
     pub(crate) fn g15_chan_after(&self, ch: &G15ClChannel) -> Option<G15After> {
         (!self.g15_chan_done(ch)).then(|| G15After {
             word: ch.fw_word_va(),
-            host_word: va(&ch.words),
+            host_word: va(&ch.shared.words),
             index: ch.stamp_index,
             stamp: ch.submitted << 8,
             host: true,
@@ -1309,7 +1401,7 @@ impl GpuManager::ver {
 
     /// Lists `ch` as a compute channel of the VM `vm` (its user allocator's
     /// address) until `g15_cl_channel_put`, for `G15_CL_ORDER`.
-    pub(crate) fn g15_cl_vm_add(&self, vm: usize, ch: &Arc<Mutex<G15ClChannel>>) -> Result {
+    pub(crate) fn g15_cl_vm_add(&self, vm: usize, ch: &Arc<G15Chan>) -> Result {
         let mut list = self.g15.cl_vm.lock();
         if !list.iter().any(|e| Arc::ptr_eq(&e.1, ch)) {
             list.push((vm, ch.clone()), GFP_KERNEL)?;
@@ -1318,7 +1410,7 @@ impl GpuManager::ver {
     }
 
     /// Takes `ch` off its VM's list.
-    fn g15_cl_vm_del(&self, ch: &Arc<Mutex<G15ClChannel>>) {
+    fn g15_cl_vm_del(&self, ch: &Arc<G15Chan>) {
         let mut list = self.g15.cl_vm.lock();
         if let Some(i) = list.iter().position(|e| Arc::ptr_eq(&e.1, ch)) {
             drop(list.swap_remove(i));
@@ -1335,10 +1427,10 @@ impl GpuManager::ver {
         let done = ch.rq_last == 0
             || ch.submitted.wrapping_sub(ch.rq_last) >= 128
             || self.g15_cl_host_done(ch, last)
-            || reached(ch.completed, last);
+            || reached(ch.shared.completed(), last);
         (!done).then(|| G15After {
             word: ch.fw_word_va(),
-            host_word: va(&ch.words),
+            host_word: va(&ch.shared.words),
             index: ch.stamp_index,
             stamp: last,
             host: true,
@@ -1353,10 +1445,10 @@ impl GpuManager::ver {
     /// alone.
     pub(super) fn g15_cl_vm_after(
         &self,
-        ch: &Arc<Mutex<G15ClChannel>>,
+        ch: &Arc<G15Chan>,
         rq_only: bool,
     ) -> [Option<G15After>; G15_CL_ORDER_MAX] {
-        let mut others: [Option<Arc<Mutex<G15ClChannel>>>; G15_CL_ORDER_MAX] =
+        let mut others: [Option<Arc<G15Chan>>; G15_CL_ORDER_MAX] =
             [const { None }; G15_CL_ORDER_MAX];
         {
             let list = self.g15.cl_vm.lock();
