@@ -1720,10 +1720,13 @@ impl GpuManager::ver {
     /// Writes ring `k`'s entry `idx % 256` and cleans it with no barrier, for
     /// the publish's `sync()` to complete: the submit time, the channel
     /// state's FWVA, the class, the command ID, the stamp index and the flag
-    /// the firmware takes it at (non-zero), as six u32 stores, the write
-    /// index's width. The entries are 8-aligned (an 8-byte index, then
-    /// 24-byte entries, in a stride of 0x1808); in the scratch, device
-    /// memory, each store is an access of its own.
+    /// the firmware takes it at (non-zero), as three u64 stores. The entries
+    /// are 8-aligned (an 8-byte index, then 24-byte entries, in a stride of
+    /// 0x1808); in the scratch, device memory, each store is an access of
+    /// its own (the kext's six, `encodeAcceleratorRingCommand`
+    /// `0xfffffe0008bb7040`, store `+0` and `+8` as u64s). The firmware reads
+    /// an entry only once the write index covers it, which the publish
+    /// stores after its `sync()`: the order within an entry is free.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn g15_ring_entry(
         &self,
@@ -1737,17 +1740,10 @@ impl GpuManager::ver {
     ) {
         let off = k * fw::g15::RING_STRIDE + 8 + (idx % 256) as usize * 24;
         let e = self.g15_ring_region(k).at(off);
-        let w = [
-            at as u32,
-            (at >> 32) as u32,
-            state as u32,
-            (state >> 32) as u32,
-            class,
-            u32::from(cmd) | u32::from(stamp) << 16 | 1 << 24,
-        ];
-        for (i, v) in w.into_iter().enumerate() {
-            e.u32(4 * i, v);
-        }
+        let word = u32::from(cmd) | u32::from(stamp) << 16 | 1 << 24;
+        e.u64(0, at);
+        e.u64(8, state);
+        e.u64(0x10, u64::from(class) | u64::from(word) << 32);
         if self.g15.scratch.ring(k).is_none() {
             crate::mem::dc_civac_nb(self.g15_ring_base(k).wrapping_add(off).cast_const(), 24);
         }
