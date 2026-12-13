@@ -1112,9 +1112,9 @@ impl GpuManager::ver {
                 &tu,
                 ta_words,
             )?;
-            self.g15_submit_in_progress(true);
+            // The run holds the submit-in-progress word up while it is rung
+            // (`run_g15`).
             let r = self.g15_rd_submit_pass(&pb, &mut d3, &dj, &mut ta, &tj, &ntf, rt_gen);
-            self.g15_submit_in_progress(false);
             let (kicks, transit) = match r {
                 Err(e) if e == EAGAIN => {
                     drop((ta, d3, dj, tj, ntf));
