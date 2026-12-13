@@ -566,18 +566,11 @@ impl GpuManager::ver {
         }
         w.u64((slot.wrapping_add(records - 1) % 256) as usize * 8, js); // the job's
         W::of(&job.times).u64(16, self.g15.perf.fw_now());
-        // The firmware invalidates the job state, stream, barrier and
-        // notifier before it reads them: clean them to memory, completed by
-        // the `sync()` before the index.
+        // The job state, stream, barriers and notifier node are write-back
+        // for the firmware, whose fills snoop this CPU's caches: no clean
+        // (`g15_rd_stage`). `times` is `fw_nc`: cleaned, completed by the
+        // `sync()` before the index.
         crate::mem::dc_civac_nb(job.times.raw_ptr().cast_const(), TIMES_SIZE);
-        crate::mem::dc_civac_nb(job.job_state.raw_ptr().cast_const(), job.job_state.len());
-        if first {
-            crate::mem::dc_civac_nb(job.notifier.node.raw_ptr().cast_const(), 0x40);
-        }
-        crate::mem::dc_civac_nb(job.stream.raw_ptr().cast_const(), job.stream.len());
-        for b in job.wait.iter().flatten() {
-            crate::mem::dc_civac_nb(b.raw_ptr().cast_const(), b.len());
-        }
         core::sync::atomic::fence(Ordering::Release);
         job.uma.count_submit();
         let state_va = ch.state.gpu_va().get();
