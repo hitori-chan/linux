@@ -1473,6 +1473,46 @@ impl GpuManager::ver {
         }
     }
 
+    /// Writes ring `k`'s entry at `e` (`g15_ring_base`'s, 8-aligned: an
+    /// 8-byte index, then 24-byte entries, in a stride of 0x1808) and
+    /// cleans it with no barrier, for the publish's `sync()` to complete:
+    /// the submit time, the channel state's FWVA, the class, the command ID,
+    /// the stamp index and the flag the firmware takes it at (non-zero), as
+    /// six aligned u32 stores, the write index's width. In the scratch,
+    /// device memory, each store is an access of its own.
+    ///
+    /// # Safety
+    ///
+    /// `e` is an entry of ring `k`'s storage.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn g15_ring_entry(
+        &self,
+        k: usize,
+        e: *mut u8,
+        at: u64,
+        state: u64,
+        class: u32,
+        cmd: u16,
+        stamp: u8,
+    ) {
+        let w = [
+            at as u32,
+            (at >> 32) as u32,
+            state as u32,
+            (state >> 32) as u32,
+            class,
+            u32::from(cmd) | u32::from(stamp) << 16 | 1 << 24,
+        ];
+        let p = e.cast::<u32>();
+        for (i, v) in w.into_iter().enumerate() {
+            // SAFETY: an aligned u32 of the entry, per the caller.
+            unsafe { p.add(i).write_volatile(v) };
+        }
+        if self.g15.scratch.ring(k).is_none() {
+            crate::mem::dc_civac_nb(e.cast_const(), 24);
+        }
+    }
+
     /// The read index of ring `k` if it holds entries the firmware has not
     /// consumed: its write index (the doorbell word) differs from it.
     pub(super) fn g15_ring_unconsumed(&self, k: usize) -> Option<u32> {
