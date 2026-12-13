@@ -282,9 +282,9 @@ pub(crate) struct G15RdQueue {
     /// The allocator the parameter buffer grows from; None once growing
     /// failed.
     pub(super) ualloc: Option<Arc<Mutex<alloc::DefaultAllocator>>>,
-    /// When the queue last took its resources or ran a pass: a queue used
-    /// within `G15_RD_STEAL_MS` keeps them.
-    pub(super) used: Instant<Monotonic>,
+    /// When the queue last took its resources or ran a pass, in jiffies
+    /// (`g15_jiffies`): a queue used within `G15_RD_STEAL_MS` keeps them.
+    pub(super) used: u64,
     /// When the buffer's statistics were last read (`g15_pb_grow`).
     pub(super) checked: Option<Instant<Monotonic>>,
     /// The buffer grew since the last TA job: the next carries PMGrow.
@@ -311,7 +311,15 @@ pub(crate) struct G15RdQueue {
 /// How long a render queue keeps its resources after it last used them, its
 /// passes done or not: no queue loses them between taking them and running
 /// its next pass.
-const G15_RD_STEAL_MS: i64 = 100;
+const G15_RD_STEAL_MS: u32 = 100;
+
+/// The jiffies now: a load of the tick count, where a clock read is a
+/// counter read behind an ISB, for what is timed in milliseconds.
+fn g15_jiffies() -> u64 {
+    // SAFETY: the kernel's tick count, a naturally aligned word that only
+    // the tick writes.
+    unsafe { core::ptr::read_volatile(&raw const kernel::bindings::jiffies) as u64 }
+}
 
 impl G15RdQueue {
     /// The 3D channel, if the queue has one: a pass is complete when its 3D
@@ -678,7 +686,7 @@ impl GpuManager::ver {
             passes: 0,
             valloc: ualloc.clone(),
             ualloc: Some(ualloc.clone()),
-            used: Instant::<Monotonic>::now(),
+            used: g15_jiffies(),
             checked: None,
             grown: false,
             ntf: None,
@@ -742,7 +750,8 @@ impl GpuManager::ver {
                 let Some(r) = q.res.as_ref() else {
                     continue;
                 };
-                if q.used.elapsed() < Delta::from_millis(G15_RD_STEAL_MS)
+                if g15_jiffies().wrapping_sub(q.used)
+                    < kernel::time::msecs_to_jiffies(G15_RD_STEAL_MS) as u64
                     || !{
                         let ta = r.ta.lock();
                         Self::g15_chan_idle(&ta) && !ta.kill_unsure && ok(ta.prio)
@@ -783,7 +792,7 @@ impl GpuManager::ver {
     /// queue's VM. `EBUSY` while every set is in use: the pass waits for one
     /// (`G15Run::acquire`). `ECANCELED` once the queue is destroyed.
     pub(crate) fn g15_rd_res_get(&self, q: &mut G15RdQueue) -> Result {
-        q.used = Instant::<Monotonic>::now();
+        q.used = g15_jiffies();
         if q.res.is_some() {
             return Ok(());
         }
@@ -951,6 +960,8 @@ impl GpuManager::ver {
     ) -> Result {
         let ctx = vm.slot();
         self.g15_rd_res_get(q)?;
+        // The pending entry's age, read before the pass can wait.
+        let now = Instant::<Monotonic>::now();
         let (tac, d3c, pb) = match q.res.as_ref() {
             Some(r) => (r.ta.clone(), r.d3.clone(), r.pb.clone()),
             None => return Err(EIO),
@@ -1164,7 +1175,7 @@ impl GpuManager::ver {
                     done,
                     signaled: false,
                     error: None,
-                    since: kernel::time::Instant::<kernel::time::Monotonic>::now(),
+                    since: now,
                     fw_at: None,
                     host_at: None,
                     late: false,
