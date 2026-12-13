@@ -1430,7 +1430,10 @@ static int avd_hevc_get_ctrls(struct avd_ctx *ctx, struct avd_hevc_run *run)
 
 	/* again: the coded format may have been set since the SPS was */
 	if (!run->num_slices || avd_hevc_validate_sps(ctx, run->sps) ||
-	    !avd_image_fmt_fits(ctx, avd_hevc_image_fmt(run->sps)))
+	    !avd_image_fmt_fits(ctx, avd_hevc_image_fmt(run->sps)) ||
+	    !avd_ix_picture_fits(ctx, run->sps->pic_width_in_luma_samples,
+				 run->sps->pic_height_in_luma_samples,
+				 !run->sps->chroma_format_idc))
 		return -EINVAL;
 
 	/* not in validate_sps(): clients pick the format with these unset */
