@@ -101,6 +101,11 @@ kernel::module_platform_driver! {
             // permissions: 0,
             description: "G15: with a value, the completion poller ticks this many ms, in place of g15_poll_ms, while no finished job waits for its host word, and a completion interrupt brings its pass forward only for such a job (0: off; debugfs asahi/g15_poll_slow_ms sets it at runtime)",
         },
+        g15_ce: u32 {
+            default: 3,
+            // permissions: 0,
+            description: "G15: CLPC's GPU effort, the clock's floor (PB +0xE8): bit 0 the serial effort (a queue whose waiter and GPU take turns), bit 1 the frames' (a job past its share of a deadline still ahead); 0: off; debugfs asahi/g15_ce sets it at runtime",
+        },
         g15_idle_release_ms: u32 {
             default: 2000,
             // permissions: 0,
