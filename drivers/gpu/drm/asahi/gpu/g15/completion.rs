@@ -57,12 +57,8 @@ pub(super) enum G15Retirer {
 }
 
 /// The buffers of submitted work, kept until it retires.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "a few in flight; boxing adds an allocation per job"
-)]
 pub(super) enum G15Work {
-    Cl(G15ClJob),
+    Cl(KBox<G15ClJob>),
     Rd(KBox<G15RdPass>),
 }
 
