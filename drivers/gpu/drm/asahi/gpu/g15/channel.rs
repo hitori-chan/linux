@@ -431,6 +431,77 @@ const G15_CHAN_SLOTS: u32 = 256;
 /// buffer, past the 0x2980-byte save area.
 pub(super) const G15_CL_PREEMPT_SLOTS: u64 = 0x3000;
 
+/// A job's firmware-only records in one `job_fw` block: its stream
+/// (`STREAM` bytes), then the records published ahead of its job state
+/// (stamp barriers, a PM record) in slot order, each in a line of its own as
+/// the heap gave each before (`LINE`, its alignment). A job takes one
+/// allocation and one allocator lock for them, not one a record.
+#[derive(Debug)]
+pub(crate) struct G15Recs {
+    block: fw::types::GpuArray<u8>,
+    /// The records written ahead.
+    n: u8,
+}
+
+impl G15Recs {
+    /// The stream's bytes.
+    const STREAM: usize = 0x400;
+    /// A record's room.
+    const LINE: usize = 0x80;
+    /// A record's bytes.
+    const REC: usize = 0x40;
+
+    /// A block for the stream and up to `max` records, from `job_fw`; `tag`
+    /// names the stream's kind for the heap's debug output.
+    pub(super) fn new(
+        job_fw: &mut alloc::DefaultAllocator,
+        max: usize,
+        tag: &[u8; 4],
+    ) -> Result<Self> {
+        Ok(Self {
+            block: job_fw.array_empty_tagged::<u8>(Self::STREAM + max * Self::LINE, tag)?,
+            n: 0,
+        })
+    }
+
+    /// The stream.
+    pub(super) fn stream(&self) -> W<'_> {
+        W::of(&self.block).part(0, Self::STREAM)
+    }
+
+    /// The stream's VA.
+    pub(super) fn stream_va(&self) -> u64 {
+        va(&self.block)
+    }
+
+    /// The next record ahead, to write. EINVAL past the block's room, which
+    /// its builder sized for every record the job may take.
+    pub(super) fn push(&mut self) -> Result<W<'_>> {
+        let off = Self::STREAM + usize::from(self.n) * Self::LINE;
+        if off + Self::LINE > self.block.len() {
+            return Err(EINVAL);
+        }
+        self.n += 1;
+        Ok(W::of(&self.block).part(off, Self::REC))
+    }
+
+    /// Forgets the records ahead, for a job staged again.
+    pub(super) fn clear(&mut self) {
+        self.n = 0;
+    }
+
+    /// The records ahead's VAs, in slot order.
+    pub(super) fn ahead(&self) -> impl Iterator<Item = u64> + use<> {
+        let base = va(&self.block) + Self::STREAM as u64;
+        (0..u64::from(self.n)).map(move |i| base + i * Self::LINE as u64)
+    }
+
+    /// The records ahead.
+    pub(super) fn len(&self) -> u32 {
+        u32::from(self.n)
+    }
+}
+
 /// A notifier, as a macOS command buffer holds them (`AGXCommandBuffer::init`):
 /// the 0xC0-byte node the firmware lists, firmware-cached (it invalidates the
 /// node at the kick and writes it back when it unlinks it), and the count of

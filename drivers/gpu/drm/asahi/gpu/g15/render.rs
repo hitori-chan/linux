@@ -208,23 +208,19 @@ pub(crate) struct G15RdCmd {
     pub(crate) rq_3d: Option<G15ClRq>,
 }
 
-/// One job of a render pass, TA or 3D: its job state and stream, its own
-/// notifier when it has no pass notifier, and the records published ahead
-/// of it: a stamp barrier (a 3D job's on its TA job, a TA job's on the
-/// queue's previous 3D job), a TA job's second on the queue's last compute
-/// job, then a TA job's parameter-manager record
-/// (PMRebuild or PMGrow).
+/// One job of a render pass, TA or 3D: its job state, its own notifier
+/// when it has no pass notifier, and its stream and the records published
+/// ahead of it (`recs`): a stamp barrier (a 3D job's on its TA job, a TA
+/// job's on the queue's previous 3D job), a TA job's on the queue's last
+/// compute job and on other queues' jobs (`queue::G15_XQ`), then a TA job's
+/// parameter-manager record (PMRebuild or PMGrow).
 pub(crate) struct G15RdJob {
     pub(crate) job_state: fw::types::GpuArray<u8>,
     /// The job's times (`perf::TIMES_SIZE`).
     pub(crate) times: fw::types::GpuArray<u8>,
-    pub(super) _stream: fw::types::GpuArray<u8>,
-    pub(super) _notifier: Option<G15Notifier>,
-    pub(crate) wait: Option<fw::types::GpuArray<u8>>,
-    pub(crate) after: Option<fw::types::GpuArray<u8>>,
-    /// A TA's stamp barriers on other queues' jobs (`queue::G15_XQ`).
-    pub(crate) xq: [Option<fw::types::GpuArray<u8>>; G15_XQ_MAX],
-    pub(crate) pre: Option<fw::types::GpuArray<u8>>,
+    pub(super) recs: G15Recs,
+    /// Boxed: a pass's jobs share its notifier.
+    pub(super) _notifier: Option<KBox<G15Notifier>>,
     pub(crate) stamp: u32,
     /// The UMA pool the job registers.
     pub(super) uma: G15UmaRef,
@@ -233,10 +229,7 @@ pub(crate) struct G15RdJob {
 impl G15RdJob {
     /// The record slots the job takes: its job state, and the records ahead.
     pub(super) fn records(&self) -> u32 {
-        1 + u32::from(self.wait.is_some())
-            + u32::from(self.after.is_some())
-            + self.xq.iter().flatten().count() as u32
-            + u32::from(self.pre.is_some())
+        1 + self.recs.len()
     }
 }
 
@@ -415,18 +408,19 @@ impl G15RdPass {
 
 #[versions(AGX)]
 impl GpuManager::ver {
-    /// A type-4 stamp barrier record (`setupBarrierCommand`, 0x40 bytes) for
-    /// the job with stamp `stamp` and ID `id`, met when the firmware stamp
-    /// word `link.wait_word` reaches `link.wait_stamp`; the job's channel
-    /// parks until then. None when the link waits for nothing.
+    /// Adds to `recs` the stamp barrier for the job with stamp `stamp` and
+    /// ID `id` that `link` asks for, met when the firmware stamp word
+    /// `link.wait_word` reaches `link.wait_stamp`; the job's channel parks
+    /// until then. Nothing when the link waits for nothing.
     pub(super) fn g15_stamp_barrier(
         &self,
+        recs: &mut G15Recs,
         link: &G15RdLink,
         stamp: u32,
         id: u32,
-    ) -> Result<Option<fw::types::GpuArray<u8>>> {
+    ) -> Result {
         if link.wait_word == 0 {
-            return Ok(None);
+            return Ok(());
         }
         let a = G15After {
             word: link.wait_word,
@@ -435,25 +429,22 @@ impl GpuManager::ver {
             stamp: link.wait_stamp,
             host: link.wait_host,
         };
-        self.g15_barrier_rec(a, a.host, stamp, id).map(Some)
+        self.g15_barrier_put(recs, a, a.host, stamp, id)
     }
 
-    /// The stamp barrier record for the job with stamp `stamp` and ID `id`
-    /// on `a`, tested on its channel's host stamp word when `host`, else on
-    /// its firmware stamp word.
-    pub(super) fn g15_barrier_rec(
+    /// Adds to `recs` a type-4 stamp barrier record (`setupBarrierCommand`,
+    /// 0x40 bytes) for the job with stamp `stamp` and ID `id` on `a`, tested
+    /// on its channel's host stamp word when `host`, else on its firmware
+    /// stamp word.
+    pub(super) fn g15_barrier_put(
         &self,
+        recs: &mut G15Recs,
         a: G15After,
         host: bool,
         stamp: u32,
         id: u32,
-    ) -> Result<fw::types::GpuArray<u8>> {
-        let b = self
-            .alloc
-            .lock()
-            .job_fw
-            .array_empty_tagged::<u8>(0x40, b"BARR")?;
-        let r = W::of(&b);
+    ) -> Result {
+        let r = recs.push()?;
         let o = &BARRIER::ver;
         r.u32(0x00, 4);
         r.u64(0x04, if host { a.host_word } else { a.word });
@@ -469,7 +460,7 @@ impl GpuManager::ver {
         }
         r.u32(o.last, 0);
         // `job_fw`, write-back for the firmware: no clean (`g15_rd_stage`).
-        Ok(b)
+        Ok(())
     }
 
     /// Allocates a notifier for `kicks` kicks under `key`: a pointer to the
@@ -521,14 +512,7 @@ impl GpuManager::ver {
     ) -> u32 {
         let mut slot = ch.submitted_records;
         // `Iterator::chain`: `pin_init::Init` has a `chain` for every type.
-        let barriers = Iterator::chain(
-            Iterator::chain(
-                [job.wait.as_ref(), job.after.as_ref()].into_iter(),
-                job.xq.iter().map(|x| x.as_ref()),
-            ),
-            [job.pre.as_ref()],
-        );
-        let records = Iterator::chain(barriers.flatten().map(va), [va(&job.job_state)]);
+        let records = Iterator::chain(job.recs.ahead(), [va(&job.job_state)]);
         for r in records {
             W::of(&ch.chan_cached).u64((slot % 256) as usize * 8, r);
             slot = slot.wrapping_add(1);
@@ -1114,7 +1098,7 @@ impl GpuManager::ver {
             };
             let dj =
                 self.g15_3d_job_new(&d3, &pb, &rt, ctx, id, key, scene, dl, cmd, &du, d3_words)?;
-            let mut tj = self.g15_ta_job_new(
+            let tj = self.g15_ta_job_new(
                 &ta,
                 &pb,
                 &rt,
@@ -1123,17 +1107,12 @@ impl GpuManager::ver {
                 key,
                 scene,
                 tl,
+                (after, xq),
                 pm,
                 cmd,
                 &tu,
                 ta_words,
             )?;
-            tj.after = after
-                .map(|a| self.g15_barrier_rec(a, a.host, ta_stamp, id + 1))
-                .transpose()?;
-            for (r, a) in tj.xq.iter_mut().zip(xq) {
-                *r = Some(self.g15_barrier_rec(*a, true, ta_stamp, id + 1)?);
-            }
             // The run holds the submit-in-progress word up while it is rung
             // (`run_g15`).
             let r = self.g15_rd_submit_pass(&pb, &mut d3, &dj, &mut ta, &tj, &ntf, rt_gen);
