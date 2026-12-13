@@ -354,7 +354,8 @@ impl G15PbState {
         // SAFETY: the buffer's own u32 counter, which only the host writes,
         // from the submitting queue.
         unsafe { c.write_volatile(c.read_volatile().wrapping_add(n)) };
-        crate::mem::dc_civac(c as *const u8, 4);
+        // Read after the pass's publish, whose `sync()` completes this.
+        crate::mem::dc_civac_nb(c as *const u8, 4);
     }
 
     /// The host's 3D count less the extra one of [`G15_PB_AHEAD`]: the jobs
@@ -370,13 +371,10 @@ impl G15PbState {
     /// again from every published block, all its pages free, the appended
     /// head at the published count and the start at 0; the statistics
     /// zeroed with their reset pending; and the descriptor-table entry
-    /// `desc` loaded from that state, its free-page ring at 0. The gate
-    /// (`+0x18`) stays as the firmware left it, as the kext leaves it.
-    ///
-    /// # Safety
-    ///
-    /// `desc` must be the buffer's 16-byte entry of the descriptor table.
-    pub(super) unsafe fn reset_counts(&self, desc: *mut u8) {
+    /// `desc` (the buffer's 16-byte entry of the descriptor table) loaded
+    /// from that state, its free-page ring at 0. The gate (`+0x18`) stays as
+    /// the firmware left it, as the kext leaves it.
+    pub(super) fn reset_counts(&self, desc: W<'_>) {
         let n = (self.published.load(Ordering::Relaxed) as usize)
             .min(self.block_list.len() / 8)
             .min(self.page_list.len() / 16);
@@ -386,21 +384,21 @@ impl G15PbState {
         // per the caller.
         unsafe {
             let bl = self.block_list.raw_ptr() as *const u32;
-            let pg = W(self.page_list.raw_ptr());
+            let pg = W::of(&self.page_list);
             for i in 0..n {
                 let e = bl.add(2 * i).read_volatile();
                 for k in 0..4 {
                     pg.u32(i * 16 + k * 4, e + k as u32);
                 }
             }
-            let f = W(self.info.raw_ptr());
+            let f = W::of(&self.info);
             for off in [0x00, 0x10, 0x14, 0x34, 0x50, 0x60, 0x64, 0x68, 0x6C] {
                 f.u32(self.io(off), 0);
             }
             f.u32(self.io(0x28), pages);
             f.u32(self.io(0x30), n as u32);
             f.u32(self.io(0x48), pages.wrapping_sub(1));
-            let bc = W(self.block_ctl.raw_ptr());
+            let bc = W::of(&self.block_ctl);
             bc.u32(0x00, n as u32);
             bc.u32(0x04, n as u32);
             bc.u32(0x08, 0);
@@ -409,7 +407,7 @@ impl G15PbState {
             self.counter.raw_ptr().cast::<u32>().write_volatile(0);
             self.ahead.store(false, Ordering::Relaxed);
             let w = pb_desc_words(va(&self.page_list), pages);
-            let d = W(desc);
+            let d = desc;
             d.u32(0, w[0]);
             d.u32(4, w[1]);
             d.u32(8, 0);
@@ -419,7 +417,7 @@ impl G15PbState {
             crate::mem::dc_civac(a.raw_ptr().cast_const(), a.len());
         }
         crate::mem::dc_civac(self.page_list.raw_ptr().cast_const(), n * 16);
-        crate::mem::dc_civac(desc.cast_const(), 16);
+        desc.clean(0, 16);
     }
 }
 
@@ -584,77 +582,73 @@ impl GpuManager::ver {
             return Err(EINVAL);
         }
         let pl = va(&pb.page_list);
-        // SAFETY: every store is in bounds of the buffer it names, each
-        // freshly allocated and sized above.
-        unsafe {
-            // The block list (8 bytes per block: the u32 va40(VA) >> 15) and
-            // the page list (four u32 per block, its four 32 KiB pages).
-            let bl = W(pb.block_list.raw_ptr());
-            let pg = W(pb.page_list.raw_ptr());
-            for i in 0..PB_BLOCKS {
-                let e = (va40(base + (i * PB_BLOCK_SIZE) as u64) >> 15) as u32 & 0x1FF_FFFF;
-                bl.u32(i * 8, e);
-                for k in 0..4 {
-                    pg.u32(i * 16 + k * 4, e + k as u32);
-                }
+        // The block list (8 bytes per block: the u32 va40(VA) >> 15) and
+        // the page list (four u32 per block, its four 32 KiB pages).
+        let bl = W::of(&pb.block_list);
+        let pg = W::of(&pb.page_list);
+        for i in 0..PB_BLOCKS {
+            let e = (va40(base + (i * PB_BLOCK_SIZE) as u64) >> 15) as u32 & 0x1FF_FFFF;
+            bl.u32(i * 8, e);
+            for k in 0..4 {
+                pg.u32(i * 16 + k * 4, e + k as u32);
             }
-            // The block control: head = published = N, start 0, the
-            // statistics at +0x40 zeroed.
-            let bc = W(pb.block_ctl.raw_ptr());
-            bc.u32(0x00, n);
-            bc.u32(0x04, n);
-            bc.u32(0x08, 0);
-            // The buffer info (as resetHWParamBufferState and buildPageList).
-            let f = W(pb.info.raw_ptr());
-            let o = |off| pb.io(off);
-            f.u32(0x08, id);
-            // The page list's address as the firmware sees it, and on 27.2
-            // also as the GPU does (`+0x24`): one address in this driver's
-            // shared VM, as 14.8.3's firmware took `+0x1C` for both.
-            f.u64(0x1C, pl);
-            if pb.shift != 0 {
-                f.u64(0x24, pl);
-            }
-            f.u32(o(0x24), (max * 16) as u32);
-            f.u32(o(0x28), 4 * n); // page count
-            f.u32(o(0x2C), max as u32);
-            f.u32(o(0x30), n); // end
-            f.u32(o(0x34), 0); // start
-            f.u64(o(0x38), va(&pb.block_list));
-            f.u64(o(0x40), va(&pb.block_ctl));
-            f.u32(o(0x48), 4 * n - 1); // last page
-            f.u32(o(0x4C), PB_BLOCK_SIZE as u32);
-            f.u64(o(0x58), va(&pb.counter));
-            // The max pages, which only set the descriptor's can-grow bit
-            // (`+0x28 < +0x74`): at the first page count, the bit stays
-            // clear as the buffer grows. A TA asks for pages (event 7) by
-            // its job's flag (`g15_ta_job_new`), not by this bit.
-            f.u32(o(0x70), 4 * n);
-            f.u32(o(0x74), 4 * n);
-            // The scene records: +0x00 and +0x08 the scene's page-metrics
-            // word, +0x28 its per-slot array element, +0x40 the statistics.
-            let sc = W(pb.scenes.raw_ptr());
-            for i in 0..PB_SCENES {
-                let m = va(&pb.metrics) + 4 * i as u64;
-                sc.u64(i * 0x80, m);
-                sc.u64(i * 0x80 + 0x08, m);
-                sc.u64(
-                    i * 0x80 + 0x28,
-                    va(&pb.slots) + ((i % PB_SLOTS) * PB_SLOT_STRIDE) as u64,
-                );
-                sc.u64(i * 0x80 + 0x40, va(&pb.block_ctl) + 0x40);
-            }
-            // The descriptor-table entry, its free-page ring at 0.
-            let w = pb_desc_words(pl, 4 * n);
-            let d = W(self.initdata.pb_desc_table.raw_ptr().add(16 * id as usize));
-            d.u32(0, w[0]);
-            d.u32(4, w[1]);
-            d.u32(8, 0);
-            d.u32(12, 0);
-            // The table is firmware-uncached, four entries to a line: the
-            // entry goes back at once, before a neighbour's firmware write.
-            crate::mem::dc_civac(d.0.cast_const(), 16);
         }
+        // The block control: head = published = N, start 0, the
+        // statistics at +0x40 zeroed.
+        let bc = W::of(&pb.block_ctl);
+        bc.u32(0x00, n);
+        bc.u32(0x04, n);
+        bc.u32(0x08, 0);
+        // The buffer info (as resetHWParamBufferState and buildPageList).
+        let f = W::of(&pb.info);
+        let o = |off| pb.io(off);
+        f.u32(0x08, id);
+        // The page list's address as the firmware sees it, and on 27.2
+        // also as the GPU does (`+0x24`): one address in this driver's
+        // shared VM, as 14.8.3's firmware took `+0x1C` for both.
+        f.u64(0x1C, pl);
+        if pb.shift != 0 {
+            f.u64(0x24, pl);
+        }
+        f.u32(o(0x24), (max * 16) as u32);
+        f.u32(o(0x28), 4 * n); // page count
+        f.u32(o(0x2C), max as u32);
+        f.u32(o(0x30), n); // end
+        f.u32(o(0x34), 0); // start
+        f.u64(o(0x38), va(&pb.block_list));
+        f.u64(o(0x40), va(&pb.block_ctl));
+        f.u32(o(0x48), 4 * n - 1); // last page
+        f.u32(o(0x4C), PB_BLOCK_SIZE as u32);
+        f.u64(o(0x58), va(&pb.counter));
+        // The max pages, which only set the descriptor's can-grow bit
+        // (`+0x28 < +0x74`): at the first page count, the bit stays
+        // clear as the buffer grows. A TA asks for pages (event 6) by
+        // its job's flag (`g15_ta_job_new`), not by this bit.
+        f.u32(o(0x70), 4 * n);
+        f.u32(o(0x74), 4 * n);
+        // The scene records: +0x00 and +0x08 the scene's page-metrics
+        // word, +0x28 its per-slot array element, +0x40 the statistics.
+        let sc = W::of(&pb.scenes);
+        for i in 0..PB_SCENES {
+            let m = va(&pb.metrics) + 4 * i as u64;
+            sc.u64(i * 0x80, m);
+            sc.u64(i * 0x80 + 0x08, m);
+            sc.u64(
+                i * 0x80 + 0x28,
+                va(&pb.slots) + ((i % PB_SLOTS) * PB_SLOT_STRIDE) as u64,
+            );
+            sc.u64(i * 0x80 + 0x40, va(&pb.block_ctl) + 0x40);
+        }
+        // The descriptor-table entry, its free-page ring at 0.
+        let w = pb_desc_words(pl, 4 * n);
+        let d = W::of(&self.initdata.pb_desc_table).at(16 * id as usize);
+        d.u32(0, w[0]);
+        d.u32(4, w[1]);
+        d.u32(8, 0);
+        d.u32(12, 0);
+        // The table is firmware-uncached, four entries to a line: the
+        // entry goes back at once, before a neighbour's firmware write.
+        d.clean(0, 16);
         // Cleaned as `reset_counts` cleans: the firmware's TA kick re-reads
         // the info and the GPU reads the lists.
         for a in [
@@ -763,25 +757,18 @@ impl GpuManager::ver {
         // pages makes the firmware append the published blocks at any time
         // (`AGFA_IRQStageMachine`), as `growImmediately` publishes each
         // block after a barrier.
-        // SAFETY: in-bounds stores into the buffer's own block list (entries
-        // below `want` <= the cap, one fewer than the list holds).
-        unsafe {
-            let bl = W(pb.block_list.raw_ptr());
-            for i in 0..add {
-                let e = (va40(base + (i * PB_BLOCK_SIZE) as u64) >> 15) as u32 & 0x1FF_FFFF;
-                bl.u32((n + i) * 8, e);
-            }
+        let bl = W::of(&pb.block_list);
+        for i in 0..add {
+            let e = (va40(base + (i * PB_BLOCK_SIZE) as u64) >> 15) as u32 & 0x1FF_FFFF;
+            bl.u32((n + i) * 8, e);
         }
         crate::mem::dc_civac(
             pb.block_list.raw_ptr().wrapping_add(n * 8).cast_const(),
             add * 8,
         );
-        // SAFETY: in-bounds stores into the buffer's own block control.
-        unsafe {
-            let bc = W(pb.block_ctl.raw_ptr());
-            bc.u32(0x00, want as u32);
-            bc.u32(0x04, want as u32);
-        }
+        let bc = W::of(&pb.block_ctl);
+        bc.u32(0x00, want as u32);
+        bc.u32(0x04, want as u32);
         crate::mem::dc_civac(pb.block_ctl.raw_ptr().cast_const(), 0x40);
         pb.published.store(want as u32, Ordering::Relaxed);
         // The cap holds for the buffer's life: once per buffer, so that a

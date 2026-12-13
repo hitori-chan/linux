@@ -337,9 +337,7 @@ impl GpuManager::ver {
             meshpay: SetOnce::new(),
             epoch: AtomicU32::new(self.g15.rt_gen.load(Ordering::Relaxed)),
         };
-        // SAFETY: one in-bounds u32 store: a VDM Stream Terminate (block type
-        // 6 in bits 31:29).
-        unsafe { W(sh.vdm.raw_ptr()).u32(0, 0xC000_0000) };
+        W::of(&sh.vdm).u32(0, 0xC000_0000);
         Ok(sh)
     }
 }
