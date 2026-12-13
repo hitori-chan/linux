@@ -468,8 +468,7 @@ impl GpuManager::ver {
             r.u32(z, 0);
         }
         r.u32(o.last, 0);
-        // Read only after its job's publish, whose `sync()` completes this.
-        crate::mem::dc_civac_nb(b.raw_ptr().cast_const(), 0x40);
+        // `job_fw`, write-back for the firmware: no clean (`g15_rd_stage`).
         Ok(b)
     }
 
@@ -490,11 +489,12 @@ impl GpuManager::ver {
         f.u32(0x0C, 0);
         f.u32(0x10, 80);
         f.u32(0x94, 0);
-        // The firmware invalidates the node at the kick. One barrier for
-        // both, not the publish's: a compute job's notifier is made in the
-        // submit ioctl, on another CPU than its publish may run on.
-        crate::mem::dc_civac_nb(count.raw_ptr().cast_const(), 4);
-        crate::mem::dc_civac(node.raw_ptr().cast_const(), NTF::ver.used);
+        // The node is `job_fw`, write-back for the firmware, whose fills snoop:
+        // no clean (`g15_rd_stage`). The kick count is `fw_nc` (Attr2, read
+        // without a snoop): cleaned, with its own barrier, not the publish's:
+        // a compute job's notifier is made in the submit ioctl, on another
+        // CPU than its publish may run on.
+        crate::mem::dc_civac(count.raw_ptr().cast_const(), 4);
         Ok(G15Notifier {
             node,
             count,
@@ -537,25 +537,14 @@ impl GpuManager::ver {
         ch.submitted_records = slot;
         ch.submitted = ch.submitted.wrapping_add(1);
         W::of(&job.times).u64(16, self.g15.perf.fw_now());
-        // The firmware invalidates the job state, stream and records before
-        // it reads them: clean them to memory, completed by the publish's
-        // `sync()`.
+        // The job state, stream and records need no clean: the firmware maps
+        // them write-back (Attr0), cleans and invalidates each before it
+        // reads it, and its line fills snoop this CPU's caches, as the
+        // kext's plain stores and `dmb` rely on (and the record slots above,
+        // never cleaned). The publish's `sync()` orders them before the
+        // index. `times` is `fw_nc`, Attr2 for the firmware: its
+        // non-cacheable reads do not snoop, so it is cleaned.
         crate::mem::dc_civac_nb(job.times.raw_ptr().cast_const(), TIMES_SIZE);
-        for a in Iterator::chain(
-            [
-                Some(&job.job_state),
-                Some(&job._stream),
-                job.wait.as_ref(),
-                job.after.as_ref(),
-                job.pre.as_ref(),
-            ]
-            .into_iter(),
-            job.xq.iter().map(|x| x.as_ref()),
-        )
-        .flatten()
-        {
-            crate::mem::dc_civac_nb(a.raw_ptr().cast_const(), a.len());
-        }
         core::sync::atomic::fence(Ordering::Release);
         job.uma.count_submit();
         let idx = rings[ring];
