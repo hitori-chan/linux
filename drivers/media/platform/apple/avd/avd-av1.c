@@ -1431,8 +1431,11 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 	run->grain = grain->p_cur.p;
 
 	/* again: the coded format may have been set since the controls were */
+	/* the picture written is the upscaled one (stream_hdr()) */
 	if (avd_av1_validate_frame(ctx, run->frame) ||
-	    !avd_image_fmt_fits(ctx, avd_av1_image_fmt(run->seq)))
+	    !avd_image_fmt_fits(ctx, avd_av1_image_fmt(run->seq)) ||
+	    !avd_ix_picture_fits(ctx, run->frame->upscaled_width,
+				 run->frame->frame_height_minus_1 + 1, false))
 		return -EINVAL;
 
 	if (avd_av1_validate_refs(ctx, run))
