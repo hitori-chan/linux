@@ -345,6 +345,20 @@ impl GpuManager::ver {
             epoch: AtomicU32::new(self.g15.rt_gen.load(Ordering::Relaxed)),
         };
         W::of(&sh.vdm).u32(0, 0xC000_0000);
+        // As `rt_array`'s, the rest cleaned once zeroed and written: the CPU
+        // holds no line of what the GPU writes (the context stores) or reads.
+        for a in [
+            &sh.preempt1,
+            &sh.preempt2,
+            &sh.preempt3,
+            &sh.auxfb,
+            &sh.vdm,
+            &sh.scissor,
+            &sh.dbias,
+        ] {
+            crate::mem::dc_civac_nb(a.raw_ptr().cast_const(), a.len());
+        }
+        crate::mem::sync();
         Ok(sh)
     }
 }
