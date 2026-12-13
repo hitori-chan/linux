@@ -507,6 +507,11 @@ const G15_QUARANTINE_FW_NC_BYTES: (usize, usize) = (32 << 20, 16 << 20);
 const G15_QUARANTINE_GPU_FW_NC_BYTES: (usize, usize) = (16 << 20, 8 << 20);
 
 /// Little-endian stores into a freshly allocated buffer.
+///
+/// The kernel's Rust target is strict-align: an unaligned store compiles to
+/// single bytes, a store-buffer entry each (and on device memory an access
+/// each). So a store at an aligned address, as nearly all the records' are,
+/// is one store; only a misaligned one goes by bytes.
 #[derive(Clone, Copy)]
 struct W(*mut u8);
 
@@ -516,7 +521,14 @@ impl W {
     /// `off + 4` must be within the buffer.
     unsafe fn u32(self, off: usize, v: u32) {
         // SAFETY: in bounds per the caller.
-        unsafe { self.0.add(off).cast::<u32>().write_unaligned(v) }
+        let p = unsafe { self.0.add(off) }.cast::<u32>();
+        if p.is_aligned() {
+            // SAFETY: in bounds per the caller, and aligned.
+            unsafe { p.write(v) }
+        } else {
+            // SAFETY: in bounds per the caller.
+            unsafe { p.write_unaligned(v) }
+        }
     }
 
     /// # Safety
@@ -524,7 +536,18 @@ impl W {
     /// `off + 8` must be within the buffer.
     unsafe fn u64(self, off: usize, v: u64) {
         // SAFETY: in bounds per the caller.
-        unsafe { self.0.add(off).cast::<u64>().write_unaligned(v) }
+        let p = unsafe { self.0.add(off) };
+        if p.cast::<u64>().is_aligned() {
+            // SAFETY: in bounds per the caller, and aligned.
+            unsafe { p.cast::<u64>().write(v) }
+        } else {
+            // A register list's values are 4-aligned (12-byte entries).
+            // SAFETY: in bounds per the caller.
+            unsafe {
+                self.u32(off, v as u32);
+                self.u32(off + 4, (v >> 32) as u32);
+            }
+        }
     }
 
     /// # Safety
@@ -532,7 +555,14 @@ impl W {
     /// `off + 2` must be within the buffer.
     unsafe fn u16(self, off: usize, v: u16) {
         // SAFETY: in bounds per the caller.
-        unsafe { self.0.add(off).cast::<u16>().write_unaligned(v) }
+        let p = unsafe { self.0.add(off) }.cast::<u16>();
+        if p.is_aligned() {
+            // SAFETY: in bounds per the caller, and aligned.
+            unsafe { p.write(v) }
+        } else {
+            // SAFETY: in bounds per the caller.
+            unsafe { p.write_unaligned(v) }
+        }
     }
 
     #[inline(always)]
