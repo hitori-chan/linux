@@ -1064,8 +1064,10 @@ impl GpuManager::ver {
             // is in both words, so the firmware would take the record as met
             // at registration, and every earlier TA's target, no later than
             // this one, is met too, so this TA passes none in the kick order.
+            // The target is no later than the channel's last job, so these
+            // also hold once that job is done; the completed stamp first, the
+            // word (a read behind a barrier) once.
             let prev_3d = if target == 0
-                || self.g15_chan_done(&d3)
                 || reached(d3.shared.completed(), target << 8)
                 || self.g15_cl_host_done(&d3, target << 8)
             {
