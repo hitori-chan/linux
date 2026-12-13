@@ -453,24 +453,21 @@ impl GpuManager::ver {
             .lock()
             .job_fw
             .array_empty_tagged::<u8>(0x40, b"BARR")?;
-        let r = W(b.raw_ptr());
+        let r = W::of(&b);
         let o = &BARRIER::ver;
-        // SAFETY: in-bounds stores into the fresh 0x40-byte record.
-        unsafe {
-            r.u32(0x00, 4);
-            r.u64(0x04, if host { a.host_word } else { a.word });
-            r.u64(0x0C, a.word);
-            r.u32(0x14, a.stamp);
-            r.u32(o.index, a.index);
-            r.u32(o.own_stamp, stamp);
-            // The job ID, a u64.
-            r.u64(o.job_id, u64::from(id));
-            r.u32(o.host, u32::from(host));
-            if let Some(z) = o.zero {
-                r.u32(z, 0);
-            }
-            r.u32(o.last, 0);
+        r.u32(0x00, 4);
+        r.u64(0x04, if host { a.host_word } else { a.word });
+        r.u64(0x0C, a.word);
+        r.u32(0x14, a.stamp);
+        r.u32(o.index, a.index);
+        r.u32(o.own_stamp, stamp);
+        // The job ID, a u64.
+        r.u64(o.job_id, u64::from(id));
+        r.u32(o.host, u32::from(host));
+        if let Some(z) = o.zero {
+            r.u32(z, 0);
         }
+        r.u32(o.last, 0);
         // Read only after its job's publish, whose `sync()` completes this.
         crate::mem::dc_civac_nb(b.raw_ptr().cast_const(), 0x40);
         Ok(b)
@@ -486,17 +483,13 @@ impl GpuManager::ver {
                 .array_empty_tagged::<u8>(NTF::ver.size, b"NTFY")?;
             (node, guard.fw_nc.array_empty_tagged::<u8>(4, b"NTFC")?)
         };
-        let f = W(node.raw_ptr());
-        // SAFETY: in-bounds stores into the fresh node (0xC0 bytes, 27.2:
-        // 0x100) and its 4-byte count.
-        unsafe {
-            W(count.raw_ptr()).u32(0, kicks);
-            f.u64(0, va(&count));
-            f.u32(0x08, key);
-            f.u32(0x0C, 0);
-            f.u32(0x10, 80);
-            f.u32(0x94, 0);
-        }
+        let f = W::of(&node);
+        W::of(&count).u32(0, kicks);
+        f.u64(0, va(&count));
+        f.u32(0x08, key);
+        f.u32(0x0C, 0);
+        f.u32(0x10, 80);
+        f.u32(0x94, 0);
         // The firmware invalidates the node at the kick. One barrier for
         // both, not the publish's: a compute job's notifier is made in the
         // submit ioctl, on another CPU than its publish may run on.
@@ -537,16 +530,13 @@ impl GpuManager::ver {
         );
         let records = Iterator::chain(barriers.flatten().map(va), [va(&job.job_state)]);
         for r in records {
-            // SAFETY: an in-bounds u64 store into the 256 record slots.
-            unsafe { W(ch.chan_cached.raw_ptr()).u64((slot % 256) as usize * 8, r) };
+            W::of(&ch.chan_cached).u64((slot % 256) as usize * 8, r);
             slot = slot.wrapping_add(1);
         }
         // Both wrap (`g15_cl_submit`).
         ch.submitted_records = slot;
         ch.submitted = ch.submitted.wrapping_add(1);
-        // SAFETY: an in-bounds u64 store after the job's times (the timeline's
-        // submit time).
-        unsafe { W(job.times.raw_ptr()).u64(16, self.g15.perf.fw_now()) };
+        W::of(&job.times).u64(16, self.g15.perf.fw_now());
         // The firmware invalidates the job state, stream and records before
         // it reads them: clean them to memory, completed by the publish's
         // `sync()`.
@@ -570,20 +560,15 @@ impl GpuManager::ver {
         job.uma.count_submit();
         let idx = rings[ring];
         rings[ring] = (idx + 1) % 256;
-        let base = self.g15_ring_base(ring);
-        // SAFETY: the ring entry (slot idx % 256 of the ring's 0x1800 bytes)
-        // is in bounds of the 128 KiB ring area.
-        unsafe {
-            self.g15_ring_entry(
-                ring,
-                base.add(ring * fw::g15::RING_STRIDE + 8 + (idx % 256) as usize * 24),
-                self.g15.perf.fw_now(),
-                va(&ch.state),
-                class,
-                (slot % 256) as u16,
-                ch.stamp_index as u8,
-            );
-        }
+        self.g15_ring_entry(
+            ring,
+            idx,
+            self.g15.perf.fw_now(),
+            va(&ch.state),
+            class,
+            (slot % 256) as u16,
+            ch.stamp_index as u8,
+        );
         (idx + 1) % 256
     }
 
@@ -600,13 +585,12 @@ impl GpuManager::ver {
         // issued with no barrier, completes before an index shows them.
         crate::mem::sync();
         let mut words = [core::ptr::null::<u8>(); 2];
-        for (i, (ring, next)) in rings.iter().enumerate() {
-            let w = self
-                .g15_ring_base(*ring)
-                .wrapping_add(ring * fw::g15::RING_STRIDE);
-            // SAFETY: the write index is in bounds of the 128 KiB ring area.
-            unsafe { w.cast::<u32>().write_volatile(*next) };
-            words[i] = w.cast_const();
+        for (i, &(ring, next)) in rings.iter().enumerate() {
+            self.g15_ring_index(ring, next);
+            words[i] = self
+                .g15_ring_base(ring)
+                .wrapping_add(ring * fw::g15::RING_STRIDE)
+                .cast_const();
         }
         // Both rings of one row: in RAM or both in the scratch.
         if rings

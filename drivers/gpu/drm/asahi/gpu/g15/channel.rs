@@ -280,7 +280,8 @@ impl G15ClChannel {
     /// (`fw_word`), never ahead of it.
     pub(super) fn words(&self) -> (u32, u32) {
         let f = self.fw_word_ptr();
-        crate::mem::dc_civac(self.words.raw_ptr().cast_const(), 8);
+        // Both invalidated under one barrier.
+        crate::mem::dc_civac_nb(self.words.raw_ptr().cast_const(), 8);
         crate::mem::dc_civac(f.cast::<u8>().cast_const(), 4);
         // SAFETY: in-bounds u32 reads of the channel's own stamp words.
         unsafe {
@@ -376,7 +377,9 @@ impl G15Notifier {
             c.write_volatile(v);
             v
         };
-        crate::mem::dc_civac(c.cast_const().cast::<u8>(), 4);
+        // Before the kick: the publish's `sync()` (render and compute alike,
+        // under the rings lock) completes this.
+        crate::mem::dc_civac_nb(c.cast_const().cast::<u8>(), 4);
         v
     }
 
@@ -480,58 +483,54 @@ impl GpuManager::ver {
         let stamp_va = ch.stamp_table.gpu_va().get();
         let job_slot_va = ch.job_slot.gpu_va().get();
         let chan_list_va = ch.chan_list.gpu_va().get();
-        // SAFETY: each write is one in-bounds field of the channel's own
-        // zeroed buffers.
-        unsafe {
-            let c = W(ch.state.raw_ptr());
-            c.u64(0x00, unc_va); // -> uncached chan mem (capacity at +0x50)
-            c.u64(0x08, cached_va); // -> record slots
-            c.u64(0x10, ch.list_va); // -> notifier-list header
-            c.u64(0x18, stamp_va); // -> stamp table
-            c.u32(0x2C, 0xFFFFFFFF); // fresh sentinel
+        let c = W::of(&ch.state);
+        c.u64(0x00, unc_va); // -> uncached chan mem (capacity at +0x50)
+        c.u64(0x08, cached_va); // -> record slots
+        c.u64(0x10, ch.list_va); // -> notifier-list header
+        c.u64(0x18, stamp_va); // -> stamp table
+        c.u32(0x2C, 0xFFFFFFFF); // fresh sentinel
 
-            c.u32(CHAN::ver.sub_level, ch.prio.form().3); // pending row 0xD + this
-            c.u32(CHAN::ver.neg1, 0xFFFFFFFF);
-            c.u64(CHAN::ver.job_slot, job_slot_va); // -> job-slot object
-            W(ch.chan_uncached.raw_ptr()).u32(0x50, G15_CHAN_SLOTS);
+        c.u32(CHAN::ver.sub_level, ch.prio.form().3); // pending row 0xD + this
+        c.u32(CHAN::ver.neg1, 0xFFFFFFFF);
+        c.u64(CHAN::ver.job_slot, job_slot_va); // -> job-slot object
+        W::of(&ch.chan_uncached).u32(0x50, G15_CHAN_SLOTS);
 
-            // The job-slot object, empty: the firmware allocates on use. Set
-            // as the kext's `AGXCommandQueue::init` (0xfffffe0008e5154c; 27.2:
-            // `AGXCommandQueueReclaimableState::init` 0xfffffe0008b709e8, the
-            // same values at `CHAN`'s places) and the firmware's own reset
-            // (`sub_263C0`) leave it. +0x22 0xFF is
-            // "no TGMEM slot": `AGFA_TGMEMAllocSlot` takes a slot only for
-            // 0xFF and counts any other value as one already held, so at 0 a
-            // new channel's first job joined slot 0 without its mask bit and
-            // overwrote the slot's job index; the tick then reclaimed that
-            // index under the held slot and faulted on its NULL job-table
-            // entry (`AGFA_BackgroundTick+0x6c8`, EGL at 8 jobs, 2026-11-10).
-            // The role weight is `AGXShared::init`'s byte at +0x100 (27.2:
-            // +0x120, 0xfffffe0008be6394), 2 in both.
-            let p = W(ch.job_slot.raw_ptr());
-            p.u8(0, 0xFF); // +0x00 no job-table slot
-            p.u8(1, 0xFF); // +0x01 no job index
-            p.u8(5, 1); // +0x05
-            p.u8(CHAN::ver.tgmem, 0xFF); // +0x22 (27.2: +0x33) no TGMEM slot
-            p.u32(CHAN::ver.slot_zero, 0); // +0x23 (27.2: +0x22)
-            p.u8(CHAN::ver.slot_byte, 2); // +0x27 (27.2: +0x26) the role weight
+        // The job-slot object, empty: the firmware allocates on use. Set
+        // as the kext's `AGXCommandQueue::init` (0xfffffe0008e5154c; 27.3:
+        // `AGXCommandQueueReclaimableState::init` 0xfffffe0008b84bec, the
+        // same values at `CHAN`'s places) and the firmware's own reset
+        // (`sub_263C0`) leave it. +0x22 0xFF is
+        // "no TGMEM slot": `AGFA_TGMEMAllocSlot` takes a slot only for
+        // 0xFF and counts any other value as one already held, so at 0 a
+        // new channel's first job joined slot 0 without its mask bit and
+        // overwrote the slot's job index; the tick then reclaimed that
+        // index under the held slot and faulted on its NULL job-table
+        // entry (`AGFA_BackgroundTick+0x6c8`, EGL at 8 jobs, 2026-11-10).
+        // The role weight is `AGXShared::init`'s byte at +0x100 (27.3:
+        // +0x120, 0xfffffe0008bfa624), 2 in both.
+        let p = W::of(&ch.job_slot);
+        p.u8(0, 0xFF); // +0x00 no job-table slot
+        p.u8(1, 0xFF); // +0x01 no job index
+        p.u8(5, 1); // +0x05
+        p.u8(CHAN::ver.tgmem, 0xFF); // +0x22 (27.2: +0x33) no TGMEM slot
+        p.u32(CHAN::ver.slot_zero, 0); // +0x23 (27.2: +0x22)
+        p.u8(CHAN::ver.slot_byte, 2); // +0x27 (27.2: +0x26) the role weight
 
-            // The notifier list's header, empty. The insert reads
-            // *(*(P[1] + 8)), so P[1] = Q with *(Q + 8) = R and *R = 0.
-            let n = W(ch.chan_list.raw_ptr());
-            n.u64(0, 0); // +0x00 P[0] head = fresh
-            n.u64(8, chan_list_va + 0x10); // +0x08 P[1] = Q
+        // The notifier list's header, empty. The insert reads
+        // *(*(P[1] + 8)), so P[1] = Q with *(Q + 8) = R and *R = 0.
+        let n = W::of(&ch.chan_list);
+        n.u64(0, 0); // +0x00 P[0] head = fresh
+        n.u64(8, chan_list_va + 0x10); // +0x08 P[1] = Q
 
-            // +0x10: non-zero makes every walk take every listed notifier: a
-            // flush, the host words and an event for each job as it ends
-            // (`sub_2749C`). macOS sets it on OpenGL queues alone
-            // (`AGXTimeStampQueue::setUpdateMode`); a Metal queue's walk stops
-            // at the first notifier neither done nor due. +0x14 non-zero
-            // would skip the walk.
-            n.u64(16, 0);
-            n.u64(24, chan_list_va + 0x20); // +0x18 P[3] = R
-            n.u64(32, 0); // +0x20 *R = 0 (the walk stops)
-        }
+        // +0x10: non-zero makes every walk take every listed notifier: a
+        // flush, the host words and an event for each job as it ends
+        // (`sub_2749C`). macOS sets it on OpenGL queues alone
+        // (`AGXTimeStampQueue::setUpdateMode`); a Metal queue's walk stops
+        // at the first notifier neither done nor due. +0x14 non-zero
+        // would skip the walk.
+        n.u64(16, 0);
+        n.u64(24, chan_list_va + 0x20); // +0x18 P[3] = R
+        n.u64(32, 0); // +0x20 *R = 0 (the walk stops)
 
         // The firmware reads the header and the uncached channel memory
         // (`fw_nc`, its capacity at +0x50, where it later writes its last
@@ -768,14 +767,11 @@ impl GpuManager::ver {
         let (stage, mask, flag, _) = ch.prio.form();
         // 27.2 copies the stage to +0x34 and widens the flag (+0x40) to a
         // u64, whose high half is the sub-level, written after.
-        // SAFETY: in-bounds stores into the channel's state block.
-        unsafe {
-            let c = W(ch.state.raw_ptr());
-            c.u32(0x30, stage);
-            c.u32(0x34, stage);
-            c.u64(0x38, mask);
-            c.u64(0x40, u64::from(flag));
-        }
+        let c = W::of(&ch.state);
+        c.u32(0x30, stage);
+        c.u32(0x34, stage);
+        c.u64(0x38, mask);
+        c.u64(0x40, u64::from(flag));
     }
 
     /// Makes the current process the channel's owner.
@@ -1253,7 +1249,12 @@ impl GpuManager::ver {
                 );
                 return Err(EBUSY);
             }
-            self.g15_ring_clean(k, rp, 4);
+            // The read index, the firmware's: in the scratch, device memory,
+            // read as it is; in RAM, invalidated with the state's word
+            // under one barrier.
+            if self.g15.scratch.ring(k).is_none() {
+                crate::mem::dc_civac_nb(rp, 4);
+            }
             crate::mem::dc_civac(cur, 4);
             // SAFETY: in-bounds u32 reads of the ring region and the channel state.
             let (read, passed) = unsafe {
@@ -1473,28 +1474,40 @@ impl GpuManager::ver {
         }
     }
 
-    /// Writes ring `k`'s entry at `e` (`g15_ring_base`'s, 8-aligned: an
-    /// 8-byte index, then 24-byte entries, in a stride of 0x1808) and
-    /// cleans it with no barrier, for the publish's `sync()` to complete:
-    /// the submit time, the channel state's FWVA, the class, the command ID,
-    /// the stamp index and the flag the firmware takes it at (non-zero), as
-    /// six aligned u32 stores, the write index's width. In the scratch,
-    /// device memory, each store is an access of its own.
-    ///
-    /// # Safety
-    ///
-    /// `e` is an entry of ring `k`'s storage.
+    /// The ring region ring `k` is in (`g15_ring_base`): the scratch's
+    /// mapping or its DRAM copy, or the ring area.
+    pub(super) fn g15_ring_region(&self, k: usize) -> W<'_> {
+        // SAFETY: each is `RING_REGION_SIZE` bytes, mapped while the manager
+        // lives: the scratch's `ioremap_np` mapping and its copy
+        // (`G15Scratch`), and the ring area (`initdata.ring_area`).
+        unsafe { W::raw(self.g15_ring_base(k), fw::g15::RING_REGION_SIZE) }
+    }
+
+    /// Stores ring `k`'s write index (the doorbell word).
+    pub(super) fn g15_ring_index(&self, k: usize, v: u32) {
+        self.g15_ring_region(k).u32(k * fw::g15::RING_STRIDE, v);
+    }
+
+    /// Writes ring `k`'s entry `idx % 256` and cleans it with no barrier, for
+    /// the publish's `sync()` to complete: the submit time, the channel
+    /// state's FWVA, the class, the command ID, the stamp index and the flag
+    /// the firmware takes it at (non-zero), as six u32 stores, the write
+    /// index's width. The entries are 8-aligned (an 8-byte index, then
+    /// 24-byte entries, in a stride of 0x1808); in the scratch, device
+    /// memory, each store is an access of its own.
     #[allow(clippy::too_many_arguments)]
-    pub(super) unsafe fn g15_ring_entry(
+    pub(super) fn g15_ring_entry(
         &self,
         k: usize,
-        e: *mut u8,
+        idx: u32,
         at: u64,
         state: u64,
         class: u32,
         cmd: u16,
         stamp: u8,
     ) {
+        let off = k * fw::g15::RING_STRIDE + 8 + (idx % 256) as usize * 24;
+        let e = self.g15_ring_region(k).at(off);
         let w = [
             at as u32,
             (at >> 32) as u32,
@@ -1503,13 +1516,11 @@ impl GpuManager::ver {
             class,
             u32::from(cmd) | u32::from(stamp) << 16 | 1 << 24,
         ];
-        let p = e.cast::<u32>();
         for (i, v) in w.into_iter().enumerate() {
-            // SAFETY: an aligned u32 of the entry, per the caller.
-            unsafe { p.add(i).write_volatile(v) };
+            e.u32(4 * i, v);
         }
         if self.g15.scratch.ring(k).is_none() {
-            crate::mem::dc_civac_nb(e.cast_const(), 24);
+            crate::mem::dc_civac_nb(self.g15_ring_base(k).wrapping_add(off).cast_const(), 24);
         }
     }
 
