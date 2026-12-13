@@ -137,7 +137,25 @@ struct G15CeState {
     frames: u64,
     late: u64,
     waits: u64,
+    /// [tr] Each sample's raw terms summed (ns) and how the turns went.
+    tr: [i64; 12],
 }
+
+/// [tr] `G15CeState::tr`'s slots: the windows, busy, turn, waited, beside and
+/// alone summed; begins with a job in flight, ends with no wait, turns closed,
+/// turns clamped, begins whose start was the submission, and the previous end.
+const TR_W: usize = 0;
+const TR_BUSY: usize = 1;
+const TR_TURN: usize = 2;
+const TR_WAITED: usize = 3;
+const TR_BESIDE: usize = 4;
+const TR_ALONE: usize = 5;
+const TR_OVERLAP: usize = 6;
+const TR_NOWAIT: usize = 7;
+const TR_TURNS: usize = 8;
+const TR_CLAMPED: usize = 9;
+const TR_SUBMIT: usize = 10;
+const TR_BUSYEND: usize = 11;
 
 /// A queue's effort: a CLPC thread group's stand-in.
 #[pin_data]
@@ -309,6 +327,16 @@ impl G15CeGroup {
         let active = muldiv((s.busy + s.turn).min(w), ONE, w);
         let serial = muldiv((s.turn + alone_ns).min(w), ONE, w);
         let alone = muldiv(alone_ns.min(w), ONE, w);
+        for (k, v) in [
+            (TR_W, w),
+            (TR_BUSY, s.busy),
+            (TR_TURN, s.turn),
+            (TR_WAITED, s.waited),
+            (TR_BESIDE, beside),
+            (TR_ALONE, alone_ns),
+        ] {
+            s.tr[k] = s.tr[k].saturating_add(v);
+        }
         // `system-utilization-ser-alpha-up` 0.25, `-dn` 0.15;
         // `system-utilization-busy-alpha` 0.5.
         s.ser = ewma(s.ser, serial, if serial > s.ser { 16384 } else { 9830 });
@@ -368,6 +396,7 @@ impl GpuManager::ver {
                         frames: 0,
                         late: 0,
                         waits: 0,
+                        tr: [0; 12],
                     },
                     "g15_ce_group"
                 ),
@@ -394,15 +423,26 @@ impl GpuManager::ver {
         let now = now_ns();
         let mut s = g.state.lock();
         let from = (now - PRELOAD_NS).max(f.submit).max(s.sampled);
+        if f.submit > now - PRELOAD_NS {
+            s.tr[TR_SUBMIT] += 1;
+        }
         if s.inflight == 0 {
+            if s.busy_end > from {
+                s.tr[TR_BUSYEND] += 1;
+            }
             let from = from.max(s.busy_end);
             if s.turn_from != 0 {
+                s.tr[TR_TURNS] += 1;
+                if from - s.turn_from > TURN_MAX_NS {
+                    s.tr[TR_CLAMPED] += 1;
+                }
                 s.turn += (from - s.turn_from).clamp(0, TURN_MAX_NS);
                 s.turn_from = 0;
             }
             s.busy_from = from;
             f.begin.store(from, Ordering::Relaxed);
         } else {
+            s.tr[TR_OVERLAP] += 1;
             f.begin.store(now, Ordering::Relaxed);
         }
         s.inflight += 1;
@@ -433,6 +473,9 @@ impl GpuManager::ver {
                 g.blocked.store(0, Ordering::Relaxed);
                 // A waiter woken: the CPU's turn until the next job.
                 s.turn_from = if wait != 0 { now } else { 0 };
+                if wait == 0 {
+                    s.tr[TR_NOWAIT] += 1;
+                }
             }
             let deadline = f.deadline.load(Ordering::Relaxed);
             let interval = deadline - f.submit;
@@ -591,9 +634,9 @@ impl GpuManager::ver {
             int / (1000 << 16)
         )?;
         for g in ce.groups.iter() {
-            let (ser, alone, waits, frames, late) = {
+            let (ser, alone, waits, frames, late, tr) = {
                 let s = g.state.lock();
-                (s.ser, s.alone, s.waits, s.frames, s.late)
+                (s.ser, s.alone, s.waits, s.frames, s.late, s.tr)
             };
             writeln!(
                 f,
@@ -607,6 +650,25 @@ impl GpuManager::ver {
                 waits,
                 frames,
                 late
+            )?;
+            // [tr] us: window busy turn waited beside alone; then counts:
+            // overlapping begins, ends with no wait, turns, clamped turns,
+            // begins from the submission, from the previous end
+            writeln!(
+                f,
+                "  tr {} {} {} {} {} {} {} {} {} {} {} {}",
+                tr[TR_W] / 1000,
+                tr[TR_BUSY] / 1000,
+                tr[TR_TURN] / 1000,
+                tr[TR_WAITED] / 1000,
+                tr[TR_BESIDE] / 1000,
+                tr[TR_ALONE] / 1000,
+                tr[TR_OVERLAP],
+                tr[TR_NOWAIT],
+                tr[TR_TURNS],
+                tr[TR_CLAMPED],
+                tr[TR_SUBMIT],
+                tr[TR_BUSYEND]
             )?;
         }
         Ok(())
