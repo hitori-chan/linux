@@ -88,6 +88,27 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// runtime; read, it gives the switch, the counts it raised and the full
     /// rebuilds it asked for so far.
     _pb_ahead: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_in_unwrap`: a submission's in-syncs to the
+    /// scheduler fence by fence (1, the default, `queue::G15_IN_UNWRAP`) or
+    /// whole (0), set at runtime; read, it gives the switch and the in-syncs
+    /// it unwrapped so far.
+    _in_unwrap: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_in_own`: a submission waiting for its queue's own
+    /// jobs has its first command of each kind wait for the other kind (1,
+    /// the default, `queue::G15_IN_OWN`) or only as its barriers say (0), set
+    /// at runtime; read, it gives the switch and the submissions it ordered.
+    _in_own: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_fence_order`: a queue's job fences signal in their
+    /// jobs' order (1, the default, `queue::G15_FENCE_ORDER`) or each once
+    /// complete (0), set at runtime; read, it gives the switch and the fences
+    /// held back for an earlier one so far.
+    _fence_order: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_xq`: an in-sync that is another queue's job of the
+    /// VM waited for in the firmware (1, the default, `queue::G15_XQ`) or in the
+    /// scheduler (0), set at runtime; read, the switch, then the in-syncs taken
+    /// as such, waited for whole and met with stamp barriers so far (last, as
+    /// `ab.sh`'s proof reads a counter).
+    _xq: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
@@ -532,6 +553,136 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let in_unwrap = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_in_unwrap",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    use core::sync::atomic::Ordering;
+                    let v = crate::queue::G15_IN_UNWRAP.load(Ordering::Relaxed);
+                    let n = crate::queue::G15_IN_UNWRAPPED.load(Ordering::Relaxed);
+                    writeln!(f, "{v} {n}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    crate::queue::G15_IN_UNWRAP.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
+        let xq = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_xq",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    use core::sync::atomic::Ordering;
+                    let v = crate::queue::G15_XQ.load(Ordering::Relaxed);
+                    let n = crate::queue::G15_XQ_SEEN.load(Ordering::Relaxed);
+                    let fw = crate::queue::G15_XQ_FW.load(Ordering::Relaxed);
+                    let w = crate::queue::G15_XQ_WAITED.load(Ordering::Relaxed);
+                    writeln!(f, "{v} {n} {w} {fw}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    crate::queue::G15_XQ.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
+        let fence_order = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_fence_order",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    use core::sync::atomic::Ordering;
+                    let v = crate::queue::G15_FENCE_ORDER.load(Ordering::Relaxed);
+                    let n = crate::queue::G15_FENCE_HELD.load(Ordering::Relaxed);
+                    writeln!(f, "{v} {n}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    crate::queue::G15_FENCE_ORDER.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
+        let in_own = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_in_own",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    use core::sync::atomic::Ordering;
+                    let v = crate::queue::G15_IN_OWN.load(Ordering::Relaxed);
+                    let n = crate::queue::G15_IN_OWNED.load(Ordering::Relaxed);
+                    writeln!(f, "{v} {n}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    crate::queue::G15_IN_OWN.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let pb_ahead = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_pb_ahead",
@@ -615,6 +766,10 @@ impl platform::Driver for AsahiPlatformDriver {
             _poll_slow: poll_slow,
             _cl_order: cl_order,
             _pb_ahead: pb_ahead,
+            _in_unwrap: in_unwrap,
+            _fence_order: fence_order,
+            _xq: xq,
+            _in_own: in_own,
             _idle_release: idle_release,
             _cooling: cooling,
             _debugfs: debugfs,
