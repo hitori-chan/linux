@@ -729,7 +729,9 @@ static int validate_dec_params(struct avd_ctx *ctx,
 		return -EINVAL;
 	}
 
-	if (!avd_image_fmt_fits(ctx, avd_vp9_image_fmt(dec_params)))
+	if (!avd_image_fmt_fits(ctx, avd_vp9_image_fmt(dec_params)) ||
+	    !avd_ix_picture_fits(ctx, dec_params->frame_width_minus_1 + 1,
+				 dec_params->frame_height_minus_1 + 1, false))
 		return -EINVAL;
 
 	return 0;
