@@ -738,6 +738,20 @@ impl<'a> InitDataBuilder::ver<'a> {
             raw.aonptd_found_r = a14.aonptd_found_r;
             raw.aonptd_id_f = a14.aonptd_id_f;
             raw.aonptd_found_f = a14.aonptd_found_f;
+            // The CS's and AFR's, per die, twice (fw+0xF58..0xF77, copied by
+            // `initPowerAndPerformanceData`): CS, CS, AFR, AFR, CS, CS, AFR,
+            // AFR, in 27.2's layout only. No firmware reader; written as 27.2
+            // does.
+            if let Some(csafr) = pw.csafr.as_ref() {
+                for (d, c) in csafr.leak_coef_cs.iter().take(2).enumerate() {
+                    raw.leak_0x9bb4[d] = c.to_bits();
+                    raw.leak_0x9bb4[4 + d] = c.to_bits();
+                }
+                for (d, c) in csafr.leak_coef_afr.iter().take(2).enumerate() {
+                    raw.leak_0x9bb4[2 + d] = c.to_bits();
+                    raw.leak_0x9bb4[6 + d] = c.to_bits();
+                }
+            }
             // Left zero: the per-domain record and pair (+0x54…+0xaf),
             // `chip+0x11734` (+0x9408), the Turbo and AvgPStateLimiter
             // controllers (enables 0, the kext's default) and 14.8.3's
