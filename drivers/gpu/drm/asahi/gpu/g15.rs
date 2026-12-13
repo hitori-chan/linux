@@ -1190,7 +1190,13 @@ impl GpuManager::ver {
     /// (`g15_send_ordered`). Their jobs count as submitted either way, as
     /// the firmware may already read their buffers: a lost ring leaves the
     /// entries to the class's next doorbell or the stall check's host stop.
-    pub(super) fn g15_bell(&self, row: usize, class: u64) {
+    pub(crate) fn g15_bell(&self, row: usize, class: u64) {
+        // A host stop's firmware takes no doorbell (a mailbox full of them
+        // crashes it) and its restart rings every row and class once done
+        // (`g15_check_restart`); a submission publishes nothing meanwhile.
+        if self.g15.restarting.load(Ordering::Acquire) {
+            return;
+        }
         let msg = MSG_TX_DOORBELL | fw::g15::bell(row, class);
         if let Err(e) = self.g15_send_ordered(EP_DOORBELL, msg) {
             dev_err!(
