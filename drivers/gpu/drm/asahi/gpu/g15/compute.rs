@@ -484,8 +484,10 @@ impl GpuManager::ver {
     /// the records at the channel's slot cursor (stamp barriers on `after`,
     /// when `prev` on the channel's last job, and on `others` first), one more
     /// submission on the UMA pool, the compute ring's entry and write index,
-    /// then the doorbell. Returns the submission in transit, for
+    /// then the doorbell when `bell` (else the caller rings it later:
+    /// `G15Run::advance`). Returns the submission in transit, for
     /// `g15_track`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn g15_cl_submit(
         &self,
         ch: &mut G15ClChannel,
@@ -494,6 +496,7 @@ impl GpuManager::ver {
         prev: bool,
         others: &[Option<G15After>],
         xq: &[G15After],
+        bell: bool,
     ) -> Result<G15Transit<'_>> {
         let row = ch.prio.row();
         let cl_ring = fw::g15::ring(row, 2);
@@ -608,7 +611,9 @@ impl GpuManager::ver {
             ch.rq_last = job.n;
         }
         ch.submitted_records = slot.wrapping_add(records);
-        self.g15_bell(row, 2);
+        if bell {
+            self.g15_bell(row, 2);
+        }
         Ok(transit)
     }
 
@@ -618,7 +623,8 @@ impl GpuManager::ver {
     /// its channel's last job's stores to be flushed, and
     /// under `G15_CL_ORDER` for those of the last job (2: for a
     /// job without a ray query, the last job with one) of each of its VM's
-    /// other compute channels, on stamp barriers.
+    /// other compute channels, on stamp barriers. Its doorbell rings when
+    /// `bell`; returns the doorbell's row.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn g15_cl_run(
         &self,
@@ -629,21 +635,22 @@ impl GpuManager::ver {
         prev: bool,
         xq: &[G15After],
         done: KBox<dyn FnMut(Option<Error>) + Send>,
-    ) -> Result {
+        bell: bool,
+    ) -> Result<usize> {
         // A submission that meets a firmware stop waits for the resume
         // without the channel lock, then submits again (`g15_ring_room`
         // takes no ring entry and writes nothing before it returns
         // `EAGAIN`).
         // Under `G15_CL_ORDER`, the order lock is held from reading the
-        // other channels' last jobs until this one is rung: two of the VM's
-        // jobs rung at once would each wait only for the other's
+        // other channels' last jobs until this one is staged: two of the VM's
+        // jobs staged at once would each wait only for the other's
         // predecessor and run together. It is dropped before any wait for
         // a resume; the ring's own wait (`g15_ring_room`) is bounded and
         // takes no lock a submission waits on.
         let mode = G15_CL_ORDER.load(Ordering::Relaxed);
         let order = mode != 0;
         let rq_only = mode == 2 && !job.rq;
-        let (epoch, pid, transit) = loop {
+        let (epoch, pid, transit, row) = loop {
             self.g15_wait_stamp_room(&[chan])?;
             let held = order.then(|| self.g15.cl_order.lock());
             let others = if order {
@@ -652,7 +659,7 @@ impl GpuManager::ver {
                 [None; G15_CL_ORDER_MAX]
             };
             let mut ch = chan.lock();
-            match self.g15_cl_submit(&mut ch, &mut job, after, prev, &others, xq) {
+            match self.g15_cl_submit(&mut ch, &mut job, after, prev, &others, xq, bell) {
                 Err(e) if e == EAGAIN => {
                     drop(ch);
                     drop(held);
@@ -664,7 +671,7 @@ impl GpuManager::ver {
                     if waits != 0 {
                         G15_CL_ORDER_WAITS.fetch_add(waits, Ordering::Relaxed);
                     }
-                    break (ch.epoch, Self::g15_chan_pid(&ch), transit);
+                    break (ch.epoch, Self::g15_chan_pid(&ch), transit, ch.prio.row());
                 }
             }
         };
@@ -698,6 +705,6 @@ impl GpuManager::ver {
             epoch,
             transit,
         );
-        Ok(())
+        Ok(row)
     }
 }
