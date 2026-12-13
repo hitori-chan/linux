@@ -12,6 +12,15 @@
 
 use super::*;
 
+/// The render passes a run stages before it rings: 8 jobs (TA, 3D), the
+/// count at which the firmware's scheduler wakes its executor at stages 1-3
+/// (27.2: `byte_FFFFFC0000058A00`), so the scan the ring wakes takes them
+/// for one wake. Rung at the first pass, that scan, about 40 us on, took 5-7
+/// of an 8-pass run and its last ran a wake later: 1211-1216 against
+/// 1278-1296 such runs a second from one client, 2139-2371 against
+/// 3043-3053 from two (test kernel #913, one boot, two mirrored cycles).
+const RD_BELL_PASSES: usize = 4;
+
 /// One command of a submission. `after` makes it wait for the queue's work
 /// of the other kind before it: its header's `cdm_barrier` (for a render
 /// command) or `vdm_barrier` (for a compute command) is set. Commands of one
@@ -241,20 +250,21 @@ impl G15Run::ver {
     /// next command waits for, or None once all are submitted. A command
     /// that fails to submit fails itself and every one after it.
     ///
-    /// The first render pass rings the TA doorbell at once; the later ones
-    /// leave it to one ring as this returns. The firmware's doorbell handler
-    /// only sets its class's event bit, and the scan it wakes takes every
-    /// entry up to each ring's write index, on every row and class (27.2:
-    /// `sub_FFFFFC000003891C`, `sub_FFFFFC00000391C8`), as does the scan a
-    /// job's finish starts: so every entry is taken at that last ring at the
-    /// latest, and a pass taken earlier runs no later.
+    /// Every [`RD_BELL_PASSES`]th render pass rings the TA doorbell; one ring
+    /// as this returns covers the rest. The firmware's doorbell handler only
+    /// sets its class's event bit, the scan it wakes takes every entry up to
+    /// the write indices it reads as it starts, on every row and class, and a
+    /// ring during a scan brings another (27.2: `sub_FFFFFC000003891C`,
+    /// `sub_FFFFFC00000391C8`), as does the scan a job's finish starts: so
+    /// every entry is taken at that last ring at the latest, and a pass taken
+    /// earlier runs no later.
     fn advance(&mut self) -> Option<gpu::G15Hold> {
         // A crashed firmware completes nothing: a wait would never be met.
         if self.gpu.is_crashed() {
             self.cancel(ENODEV);
             return None;
         }
-        let mut rung = false;
+        let mut passes = 0usize;
         let mut owed = None;
         let hold = loop {
             if self.next >= self.steps.len() {
@@ -265,9 +275,12 @@ impl G15Run::ver {
             }
             if let Some(step) = self.steps[self.next].take() {
                 let rd = matches!(step, G15Step::Rd { .. });
-                match self.submit(step, !rung) {
+                passes += usize::from(rd);
+                match self.submit(step, rd && passes % RD_BELL_PASSES == 0) {
                     Ok(Some(row)) => owed = Some(row),
-                    Ok(None) => rung |= rd,
+                    // A ring covers every entry published before it.
+                    Ok(None) if rd => owed = None,
+                    Ok(None) => {}
                     Err(e) => {
                         self.cancel(e);
                         break None;
@@ -277,7 +290,7 @@ impl G15Run::ver {
             self.next += 1;
         };
         // Before the hold is returned or the run is done: the entries
-        // published since the first ring.
+        // published since the last ring.
         if let Some(row) = owed {
             self.gpu.g15_bell(row, 0);
         }
