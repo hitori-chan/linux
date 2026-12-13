@@ -509,87 +509,153 @@ pub(super) const G15_FW_NC_RECYCLE_CAP: usize = 512;
 const G15_QUARANTINE_FW_NC_BYTES: (usize, usize) = (32 << 20, 16 << 20);
 const G15_QUARANTINE_GPU_FW_NC_BYTES: (usize, usize) = (16 << 20, 8 << 20);
 
-/// Little-endian stores into a freshly allocated buffer.
+/// Little-endian stores into a firmware object (`W::of`) or a part of one
+/// (`W::at`), each checked against its length: a store past the end is not
+/// made, and the first is reported. So the records are written with no
+/// `unsafe` at their sites.
 ///
-/// The kernel's Rust target is strict-align: an unaligned store compiles to
-/// single bytes, a store-buffer entry each (and on device memory an access
-/// each). So a store at an aligned address, as nearly all the records' are,
-/// is one store; only a misaligned one goes by bytes.
+/// The stores are volatile, as `GpuArray::raw_ptr` asks of the words the
+/// firmware shares (a channel's state and record slots among them), and one
+/// store at an aligned address: the kernel's Rust target is strict-align, so
+/// an unaligned store compiles to single bytes, a store-buffer entry each
+/// (and on device memory an access each). Only a misaligned one goes by
+/// bytes.
+///
+/// # Invariants
+///
+/// `[p, p + len)` is mapped and writable for `'a`.
 #[derive(Clone, Copy)]
-struct W(*mut u8);
+struct W<'a> {
+    p: *mut u8,
+    len: usize,
+    _a: core::marker::PhantomData<&'a ()>,
+}
 
-impl W {
-    /// # Safety
-    ///
-    /// `off + 4` must be within the buffer.
-    unsafe fn u32(self, off: usize, v: u32) {
-        // SAFETY: in bounds per the caller.
-        let p = unsafe { self.0.add(off) }.cast::<u32>();
-        if p.is_aligned() {
-            // SAFETY: in bounds per the caller, and aligned.
-            unsafe { p.write(v) }
-        } else {
-            // SAFETY: in bounds per the caller.
-            unsafe { p.write_unaligned(v) }
+impl<'a> W<'a> {
+    /// The whole of `a`.
+    fn of(a: &'a fw::types::GpuArray<u8>) -> Self {
+        // INVARIANT: a GPU array's CPU view is `len` bytes, mapped while the
+        // array lives, and `'a` borrows it.
+        Self {
+            p: a.raw_ptr(),
+            len: a.len(),
+            _a: core::marker::PhantomData,
         }
     }
 
+    /// The `len` bytes at `p`.
+    ///
     /// # Safety
     ///
-    /// `off + 8` must be within the buffer.
-    unsafe fn u64(self, off: usize, v: u64) {
-        // SAFETY: in bounds per the caller.
-        let p = unsafe { self.0.add(off) };
-        if p.cast::<u64>().is_aligned() {
-            // SAFETY: in bounds per the caller, and aligned.
-            unsafe { p.cast::<u64>().write(v) }
-        } else {
-            // A register list's values are 4-aligned (12-byte entries).
-            // SAFETY: in bounds per the caller.
-            unsafe {
-                self.u32(off, v as u32);
-                self.u32(off + 4, (v >> 32) as u32);
+    /// They are mapped and writable for `'a`.
+    unsafe fn raw(p: *mut u8, len: usize) -> Self {
+        // INVARIANT: per the caller.
+        Self {
+            p,
+            len,
+            _a: core::marker::PhantomData,
+        }
+    }
+
+    /// The bytes from `off` on (none past the end).
+    fn at(self, off: usize) -> Self {
+        let off = off.min(self.len);
+        // INVARIANT: a part of `self`'s bytes.
+        Self {
+            p: self.p.wrapping_add(off),
+            len: self.len - off,
+            _a: core::marker::PhantomData,
+        }
+    }
+
+    /// Where `[off, off + n)` is, if it is within the bytes.
+    fn span(self, off: usize, n: usize) -> Option<*mut u8> {
+        match off.checked_add(n) {
+            Some(end) if end <= self.len => Some(self.p.wrapping_add(off)),
+            _ => {
+                static REPORTED: core::sync::atomic::AtomicBool =
+                    core::sync::atomic::AtomicBool::new(false);
+                if !REPORTED.swap(true, Ordering::Relaxed) {
+                    pr_err!(
+                        "G15: a {n}-byte record store at {off:#x} past its object's {:#x} bytes\n",
+                        self.len
+                    );
+                }
+                None
             }
         }
     }
 
-    /// # Safety
-    ///
-    /// `off + 2` must be within the buffer.
-    unsafe fn u16(self, off: usize, v: u16) {
-        // SAFETY: in bounds per the caller.
-        let p = unsafe { self.0.add(off) }.cast::<u16>();
-        if p.is_aligned() {
-            // SAFETY: in bounds per the caller, and aligned.
-            unsafe { p.write(v) }
-        } else {
-            // SAFETY: in bounds per the caller.
-            unsafe { p.write_unaligned(v) }
+    /// Stores `b` at `off` byte by byte.
+    fn bytes(self, off: usize, b: &[u8]) {
+        if let Some(p) = self.span(off, b.len()) {
+            for (i, x) in b.iter().enumerate() {
+                // SAFETY: within the bytes (`span`), which are mapped and
+                // writable (the type's invariant).
+                unsafe { p.add(i).write_volatile(*x) };
+            }
         }
     }
 
-    /// # Safety
-    ///
-    /// `off` must be within the buffer.
-    unsafe fn u8(self, off: usize, v: u8) {
-        // SAFETY: in bounds per the caller.
-        unsafe { self.0.add(off).write(v) }
+    fn u8(self, off: usize, v: u8) {
+        self.bytes(off, &[v]);
+    }
+
+    fn u16(self, off: usize, v: u16) {
+        match self.span(off, 2).map(|p| p.cast::<u16>()) {
+            // SAFETY: within the bytes (`span`), mapped and writable (the
+            // type's invariant), and aligned.
+            Some(p) if p.is_aligned() => unsafe { p.write_volatile(v) },
+            Some(_) => self.bytes(off, &v.to_le_bytes()),
+            None => {}
+        }
+    }
+
+    fn u32(self, off: usize, v: u32) {
+        match self.span(off, 4).map(|p| p.cast::<u32>()) {
+            // SAFETY: as `u16`'s.
+            Some(p) if p.is_aligned() => unsafe { p.write_volatile(v) },
+            Some(_) => self.bytes(off, &v.to_le_bytes()),
+            None => {}
+        }
+    }
+
+    fn u64(self, off: usize, v: u64) {
+        match self.span(off, 8).map(|p| p.cast::<u64>()) {
+            // SAFETY: as `u16`'s.
+            Some(p) if p.is_aligned() => unsafe { p.write_volatile(v) },
+            // A register list's values are 4-aligned (12-byte entries).
+            Some(_) => {
+                self.u32(off, v as u32);
+                self.u32(off + 4, (v >> 32) as u32);
+            }
+            None => {}
+        }
+    }
+
+    /// Zeroes `[off, off + n)`.
+    fn zero(self, off: usize, n: usize) {
+        if let Some(p) = self.span(off, n) {
+            // SAFETY: within the bytes (`span`), mapped and writable (the
+            // type's invariant).
+            unsafe { core::ptr::write_bytes(p, 0, n) };
+        }
+    }
+
+    /// Cleans and invalidates `[off, off + n)` to memory (`mem::dc_civac`).
+    fn clean(self, off: usize, n: usize) {
+        if let Some(p) = self.span(off, n) {
+            crate::mem::dc_civac(p.cast_const(), n);
+        }
     }
 
     /// Writes a register list at `off` and returns its entry count. An
     /// entry is 12 bytes: the u32 header `(register & 0x3FFF8) |
     /// write-enable`, then the u64 value.
-    ///
-    /// # Safety
-    ///
-    /// `off + 12 * entries.len()` must be within the buffer.
-    unsafe fn reglist(self, off: usize, entries: &[(u32, u64)]) -> u32 {
+    fn reglist(self, off: usize, entries: &[(u32, u64)]) -> u32 {
         for (i, &(h, v)) in entries.iter().enumerate() {
-            // SAFETY: in bounds per the caller.
-            unsafe {
-                self.u32(off + i * 12, h);
-                self.u64(off + i * 12 + 4, v);
-            }
+            self.u32(off + i * 12, h);
+            self.u64(off + i * 12 + 4, v);
         }
         entries.len() as u32
     }
@@ -980,9 +1046,7 @@ impl GpuManager::ver {
         // release too: the firmware's own reference holds the coprocessor
         // until the GPU's idle power-down.
         let mut guard = self.rtkit.lock();
-        let Some(rtk) = guard.as_mut().as_pin_mut() else {
-            return None;
-        };
+        let rtk = guard.as_mut().as_pin_mut()?;
         if self.g15.awake_released.load(Ordering::Relaxed) {
             return None;
         }
