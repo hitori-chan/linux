@@ -110,6 +110,10 @@ fn ap_ticks() -> u64 {
         core::arch::asm!("mrs {}, cntpct_el0", out(reg) cnt);
         core::arch::asm!("mrs {}, cntfrq_el0", out(reg) frq);
     }
+    // Apple's counter runs at the firmware's 24 MHz: no conversion.
+    if frq == 24_000_000 {
+        return cnt;
+    }
     let frq = frq.max(1);
     cnt / frq * 24_000_000 + cnt % frq * 24_000_000 / frq
 }

@@ -22,6 +22,9 @@ pub(crate) struct G15Uma {
     /// The u64 submit count: one more per job before its doorbell. The
     /// firmware flushes the slot when its completion count catches up.
     pub(super) submits: fw::types::GpuArray<u8>,
+    /// The host's copy of the submit count, which it stores there: counted
+    /// under the rings lock, so a store never reads the firmware's line back.
+    submitted: AtomicU64,
     /// The metrics buffer: one 0x40-byte slot per job, where the GPU writes
     /// the kick's peak page use (register 0x14070), mapped firmware
     /// non-cacheable as `AGXUMAHWMetrics::init` maps it.
@@ -328,6 +331,7 @@ impl G15Uma {
             state,
             lay,
             submits,
+            submitted: AtomicU64::new(0),
             metrics,
             metrics_next: AtomicU32::new(0),
             held: AtomicU32::new(0),
@@ -363,6 +367,7 @@ impl G15Uma {
             s.add(lay.stores).cast::<u32>().write_volatile(0);
             self.submits.raw_ptr().cast::<u64>().write_volatile(0);
         }
+        self.submitted.store(0, Ordering::Release);
         crate::mem::dc_civac(self.state.raw_ptr().cast_const(), self.lay.size);
         crate::mem::dc_civac(self.submits.raw_ptr().cast_const(), 8);
     }
@@ -373,12 +378,8 @@ impl G15Uma {
     pub(super) fn idle(&self) -> bool {
         let s = self.state.raw_ptr();
         crate::mem::dc_civac(s.cast_const(), self.lay.size);
-        crate::mem::dc_civac(self.submits.raw_ptr().cast_const(), 8);
-        // SAFETY: in-bounds u64 reads of the state and the submit count.
-        unsafe {
-            r64(s.add(self.lay.completions))
-                == (self.submits.raw_ptr() as *const u64).read_volatile()
-        }
+        // SAFETY: an in-bounds u64 read of the state.
+        unsafe { r64(s.add(self.lay.completions)) == self.submitted.load(Ordering::Acquire) }
     }
 
     /// Zeroes the next job's metrics slot and returns its GPU VA. The
@@ -442,13 +443,13 @@ impl G15Uma {
     }
 
     /// Counts one more job in the firmware's submit count
-    /// (AGXUMAFList::updateSubmitInfo).
+    /// (AGXUMAFList::updateSubmitInfo), under the rings lock: the count is
+    /// stored from the host's copy, and its clean completes at the
+    /// publish's `sync()`, before the index that shows the job.
     fn count_fw_submit(&self) {
-        let p = self.submits.raw_ptr();
-        // SAFETY: the 8-byte aligned u64 submit count, which only the host
-        // writes.
-        unsafe { (*(p as *const AtomicU64)).fetch_add(1, Ordering::AcqRel) };
-        crate::mem::dc_civac(p.cast_const(), 8);
+        let n = self.submitted.fetch_add(1, Ordering::Release) + 1;
+        W::of(&self.submits).u64(0, n);
+        crate::mem::dc_civac_nb(self.submits.raw_ptr().cast_const(), 8);
     }
 
     /// Whether the firmware is done with the pool: the host has freed every
