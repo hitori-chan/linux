@@ -139,19 +139,12 @@ pub(super) const fn perf_slot(used: usize, m: usize) -> u32 {
 /// job state's copy of it: the firmware reads it only into its trace and
 /// the Firmware source's records.
 ///
-/// # Safety
-///
-/// `s` must point at a stream buffer of at least `second + PERF_MARKER`
-/// bytes.
-pub(super) unsafe fn perf_markers(s: W, second: usize, class: u32, id: u32, js: u64) {
+pub(super) fn perf_markers(s: W<'_>, second: usize, class: u32, id: u32, js: u64) {
     for (off, first) in [(0, true), (second, false)] {
-        // SAFETY: both markers are in bounds per the caller.
-        unsafe {
-            s.u32(off, u32::from(first) << 31 | class << 27 | 4);
-            s.u32(off + 4, 0);
-            s.u32(off + 8, id);
-            s.u64(off + 0xC, js);
-        }
+        s.u32(off, u32::from(first) << 31 | class << 27 | 4);
+        s.u32(off + 4, 0);
+        s.u32(off + 8, id);
+        s.u64(off + 0xC, js);
     }
 }
 
@@ -938,75 +931,72 @@ impl G15PerfCtr {
         let st = mem.states.raw_ptr();
         let sm = mem.samplers.raw_ptr();
         let rp = self.ring_ptr();
-        // SAFETY: every store is in bounds of the session's own buffers: the
-        // 6 states of `lay.state` bytes (a program of at most
-        // `pack::PROG_MAX` words ends at `lay.st_nprog`), the 51 samplers of
-        // 0x38 bytes, the cache, and the ring object (`RING_BYTES`). With no
-        // session running nothing else writes them.
-        unsafe {
-            core::ptr::write_bytes(st, 0, mem.states.len());
-            core::ptr::write_bytes(sm, 0, mem.samplers.len());
-            core::ptr::write_bytes(mem.cache.raw_ptr(), 0, mem.cache.len());
-            core::ptr::write_bytes(rp, 0, RING_BYTES);
-            for (i, init) in STATE_INIT.iter().enumerate() {
-                let s = W(st.add(lay.state * i));
-                for (j, w) in init.cfg.iter().enumerate() {
-                    s.u32(4 * j, *w);
-                }
-                s.u32(lay.st_mode, UNUSED_MODE);
-                for (j, w) in init.prog[..init.nprog].iter().enumerate() {
-                    s.u64(lay.st_prog + 8 * j, *w);
-                }
-                s.u32(lay.st_nprog, init.nprog as u32);
+        // SAFETY: the ring object, `RING_BYTES` at `ring_ptr`. With no
+        // session running nothing else writes it, nor the session's other
+        // buffers.
+        let ring = unsafe { W::raw(rp, RING_BYTES) };
+        W::of(&mem.states).zero(0, mem.states.len());
+        W::of(&mem.samplers).zero(0, mem.samplers.len());
+        W::of(&mem.cache).zero(0, mem.cache.len());
+        ring.zero(0, RING_BYTES);
+        for (i, init) in STATE_INIT.iter().enumerate() {
+            let s = W::of(&mem.states).at(lay.state * i);
+            for (j, w) in init.cfg.iter().enumerate() {
+                s.u32(4 * j, *w);
             }
-            for (i, src) in SOURCES.iter().enumerate() {
-                if ses.count(i) == 0 {
-                    continue;
-                }
-                let s = W(st.add(lay.state * i));
-                // Command 5: the mode, the flags, the period, the byte at
-                // +0xF0 (1, as its command 5 sets it but with flag 0x400),
-                // and whether a partition past 2 is read.
-                s.u32(lay.st_mode, src_mode(i, ses.mode));
-                s.u32(lay.st_flags, SRC_FLAGS);
-                s.u32(lay.st_period, ses.period);
-                s.u8(lay.st_on, 1);
-                s.u32(lay.st_anypart, u32::from(ses.anypart(i)));
-                let mut n = PROLOGUE[i];
-                for c in ses.counters().iter().filter(|c| c.src as usize == i) {
-                    s.u64(lay.st_prog + 8 * n, read_word(c));
-                    n += 1;
-                }
-                s.u32(lay.st_nprog, n as u32);
-                // Command 3's ring fields: the area's size with its header
-                // page, its VA, the header page's VA; its FW VA (+0x18) is
-                // 0, read only on the APS source's paths.
-                s.u64(lay.st_ring, area_bytes(i) as u64);
-                s.u64(lay.st_ring + 8, Self::ring_va(i, 0));
-                s.u64(lay.st_ring + 0x10, Self::hdr_va(i, 0));
-                for k in 0..src.rings as usize {
-                    let base = Self::ring_va(i, k);
-                    // The sampler state: {source, context ID, 0, size, 0,
-                    // base, read pointer, write pointer, the header record's
-                    // read and write pointer words}.
-                    let m = W(sm.add(SAMPLER * (first(i) + k)));
-                    m.u32(0, i as u32);
-                    m.u16(4, self.ctx as u16);
-                    m.u32(8, RING as u32);
-                    m.u64(0x10, base);
-                    m.u64(0x18, base);
-                    m.u64(0x20, base);
-                    m.u64(0x28, Self::hdr_va(i, k) + 0x20);
-                    m.u64(0x30, Self::hdr_va(i, k) + 0x30);
-                    // The header record: {CPU VA (0), VA, offset, size, read
-                    // pointer, write pointer}.
-                    let h = W(rp.add(Self::hdr_off(i, k)));
-                    h.u64(8, base);
-                    h.u64(0x10, (RING * k) as u64);
-                    h.u32(0x18, RING as u32);
-                    h.u64(0x20, base);
-                    h.u64(0x30, base);
-                }
+            s.u32(lay.st_mode, UNUSED_MODE);
+            for (j, w) in init.prog[..init.nprog].iter().enumerate() {
+                s.u64(lay.st_prog + 8 * j, *w);
+            }
+            s.u32(lay.st_nprog, init.nprog as u32);
+        }
+        for (i, src) in SOURCES.iter().enumerate() {
+            if ses.count(i) == 0 {
+                continue;
+            }
+            let s = W::of(&mem.states).at(lay.state * i);
+            // Command 5: the mode, the flags, the period, the byte at
+            // +0xF0 (1, as its command 5 sets it but with flag 0x400),
+            // and whether a partition past 2 is read.
+            s.u32(lay.st_mode, src_mode(i, ses.mode));
+            s.u32(lay.st_flags, SRC_FLAGS);
+            s.u32(lay.st_period, ses.period);
+            s.u8(lay.st_on, 1);
+            s.u32(lay.st_anypart, u32::from(ses.anypart(i)));
+            let mut n = PROLOGUE[i];
+            for c in ses.counters().iter().filter(|c| c.src as usize == i) {
+                s.u64(lay.st_prog + 8 * n, read_word(c));
+                n += 1;
+            }
+            s.u32(lay.st_nprog, n as u32);
+            // Command 3's ring fields: the area's size with its header
+            // page, its VA, the header page's VA; its FW VA (+0x18) is
+            // 0, read only on the APS source's paths.
+            s.u64(lay.st_ring, area_bytes(i) as u64);
+            s.u64(lay.st_ring + 8, Self::ring_va(i, 0));
+            s.u64(lay.st_ring + 0x10, Self::hdr_va(i, 0));
+            for k in 0..src.rings as usize {
+                let base = Self::ring_va(i, k);
+                // The sampler state: {source, context ID, 0, size, 0,
+                // base, read pointer, write pointer, the header record's
+                // read and write pointer words}.
+                let m = W::of(&mem.samplers).at(SAMPLER * (first(i) + k));
+                m.u32(0, i as u32);
+                m.u16(4, self.ctx as u16);
+                m.u32(8, RING as u32);
+                m.u64(0x10, base);
+                m.u64(0x18, base);
+                m.u64(0x20, base);
+                m.u64(0x28, Self::hdr_va(i, k) + 0x20);
+                m.u64(0x30, Self::hdr_va(i, k) + 0x30);
+                // The header record: {CPU VA (0), VA, offset, size, read
+                // pointer, write pointer}.
+                let h = ring.at(Self::hdr_off(i, k));
+                h.u64(8, base);
+                h.u64(0x10, (RING * k) as u64);
+                h.u32(0x18, RING as u32);
+                h.u64(0x20, base);
+                h.u64(0x30, base);
             }
         }
         crate::mem::dc_civac(st.cast_const(), mem.states.len());
