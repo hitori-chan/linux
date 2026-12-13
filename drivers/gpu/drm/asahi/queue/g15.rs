@@ -268,7 +268,10 @@ impl G15Run::ver {
     /// queues' jobs that wait for it (`G15_XQ`). The queue's later runs ring
     /// under the same held-back list's lock, so the stamps are this job's.
     fn mark(&self) {
-        let cl = self.chan.as_ref().and_then(|c| self.gpu.g15_chan_after(&c.lock()));
+        let cl = self
+            .chan
+            .as_ref()
+            .and_then(|c| self.gpu.g15_chan_after(&c.lock()));
         let d3 = self.rd.as_ref().and_then(|rd| {
             rd.lock()
                 .d3()
