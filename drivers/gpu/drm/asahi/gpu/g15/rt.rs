@@ -44,7 +44,15 @@ fn rt_array(
     tag: &[u8; 4],
 ) -> Result<fw::types::GpuArray<u8>> {
     let a = g.alloc_generic::<u8>(len, RT_ALIGN, Some(u32::from_le_bytes(*tag)))?;
-    fw::types::GpuArray::empty(a, len)
+    let a = fw::types::GpuArray::empty(a, len)?;
+    // The zeroing cleaned out of this CPU's caches: the GPU writes these
+    // buffers and reads them back, a ring's instances pass after pass, and a
+    // line left here could later be written back over what it wrote, or
+    // answer its fill with zeros (the heaps' firmware view is not coherent
+    // with the CPU's both ways: `g15_fw_nc`). With none, the CPU never holds
+    // a line of them.
+    crate::mem::dc_civac(a.raw_ptr().cast_const(), len);
+    Ok(a)
 }
 
 /// A render pass's target memory: its tilemap, layer metadata and heap
@@ -285,13 +293,12 @@ impl GpuManager::ver {
                 b"RTMA",
             )?)
         } else {
-            // The instance as a fresh allocation would be: zeroed.
-            let p = shared.ring.raw_ptr().wrapping_add(i * shared.stride);
-            // SAFETY: the instance lies inside the ring: `instance` is at
-            // most the ring's `stride`, as `tilemap_size` is at most the
-            // shared set's.
-            unsafe { core::ptr::write_bytes(p, 0, instance) };
-            crate::mem::dc_civac(p.cast_const(), instance);
+            // The instance as the last pass in it left it, as on macOS: its
+            // ring (resource A) is zero only when allocated, and no CPU or
+            // firmware store reaches it after (27.3: `updateRenderTarget`
+            // 0xfffffe0008bf0c04 computes offsets only), while instances of
+            // different sizes overlap the earlier ones' metadata in its byte
+            // ring. The CPU holds no line of it (`rt_array`).
             RtMem::Ring(i)
         };
         Ok(G15Rt {
@@ -338,6 +345,20 @@ impl GpuManager::ver {
             epoch: AtomicU32::new(self.g15.rt_gen.load(Ordering::Relaxed)),
         };
         W::of(&sh.vdm).u32(0, 0xC000_0000);
+        // As `rt_array`'s, the rest cleaned once zeroed and written: the CPU
+        // holds no line of what the GPU writes (the context stores) or reads.
+        for a in [
+            &sh.preempt1,
+            &sh.preempt2,
+            &sh.preempt3,
+            &sh.auxfb,
+            &sh.vdm,
+            &sh.scissor,
+            &sh.dbias,
+        ] {
+            crate::mem::dc_civac_nb(a.raw_ptr().cast_const(), a.len());
+        }
+        crate::mem::sync();
         Ok(sh)
     }
 }
