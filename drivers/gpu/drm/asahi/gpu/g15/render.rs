@@ -589,7 +589,8 @@ impl GpuManager::ver {
 
     /// Submits a render pass on `pb`: stages the 3D job's entry and the TA
     /// job's, counts the 3D job in the buffer, publishes both indices
-    /// together and rings the TA class. `rt_gen` is the recovery its
+    /// together and, when `bell`, rings the TA class (else the caller rings
+    /// it later: `G15Run::advance`). `rt_gen` is the recovery its
     /// TA-only buffers were zeroed for (`G15RtShared::clear_ta_state`).
     /// The pass's two kicks go to `ntf` only once nothing can fail it, as a
     /// compute job's (`g15_cl_submit`): raised across the wait for ring
@@ -608,6 +609,7 @@ impl GpuManager::ver {
         tj: &G15RdJob,
         ntf: &G15Notifier,
         rt_gen: u32,
+        bell: bool,
     ) -> Result<(u32, G15Transit<'_>)> {
         // The command rings of the pair's row: the TA's (class 0) and the
         // 3D's (class 1). Both channels were made for one priority.
@@ -643,7 +645,9 @@ impl GpuManager::ver {
         pb.count_3d();
         self.g15_rd_publish(&[(d3_ring, n3), (ta_ring, nt)]);
         drop(rings);
-        self.g15_bell(row, 0);
+        if bell {
+            self.g15_bell(row, 0);
+        }
         Ok((kicks, transit))
     }
 
@@ -948,6 +952,9 @@ impl GpuManager::ver {
     /// TA jobs in flight on one buffer, and they stopped finishing. It also
     /// waits for `after`, the queue's last compute job, on a second barrier,
     /// and for `xq`, other queues' jobs (`queue::G15_XQ`), on more.
+    ///
+    /// Rings the TA class's doorbell when `bell`; returns the row whose
+    /// doorbell the caller owes otherwise.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn g15_rd_pass_run(
         &self,
@@ -959,7 +966,8 @@ impl GpuManager::ver {
         xq: &[G15After],
         join: bool,
         done: KBox<dyn FnMut(Option<Error>) + Send>,
-    ) -> Result {
+        bell: bool,
+    ) -> Result<usize> {
         let ctx = vm.slot();
         self.g15_rd_res_get(q)?;
         // The pending entry's age, read before the pass can wait.
@@ -990,7 +998,7 @@ impl GpuManager::ver {
         // A pass that meets a firmware stop is built again after the resume,
         // which is waited for without the channel locks: `g15_ring_room`
         // returns `EAGAIN` before anything is staged.
-        let (pending, epoch, old_ntf, transit) = loop {
+        let (pending, epoch, old_ntf, transit, row) = loop {
             // The firmware's rebuild at a host stop forgot the parameter
             // buffer: it starts again from a PMRebuild record. Acquired, as
             // in `g15_track`: the restart's flag comes with the generation.
@@ -1130,7 +1138,7 @@ impl GpuManager::ver {
             )?;
             // The run holds the submit-in-progress word up while it is rung
             // (`run_g15`).
-            let r = self.g15_rd_submit_pass(&pb, &mut d3, &dj, &mut ta, &tj, &ntf, rt_gen);
+            let r = self.g15_rd_submit_pass(&pb, &mut d3, &dj, &mut ta, &tj, &ntf, rt_gen, bell);
             let (kicks, transit) = match r {
                 Err(e) if e == EAGAIN => {
                     drop((ta, d3, dj, tj, ntf));
@@ -1155,6 +1163,7 @@ impl GpuManager::ver {
                 dj.stamp
             );
             let ta_stamp = tj.stamp;
+            let row = ta.prio.row();
             break (
                 G15ClPending {
                     chan: d3c.clone(),
@@ -1188,10 +1197,11 @@ impl GpuManager::ver {
                 d3.epoch,
                 old_ntf,
                 transit,
+                row,
             );
         };
         self.g15_track(pending, epoch, transit);
         drop(old_ntf);
-        Ok(())
+        Ok(row)
     }
 }
