@@ -1341,27 +1341,29 @@ impl GpuManager::ver {
     /// firmware stop, which the caller waits out. The retire of a stalled
     /// queue needs the channel and ring locks a waiting submission would hold.
     pub(super) fn g15_wait_stamp_room(&self, chans: &[&Arc<G15Chan>]) -> Result {
-        let start = Instant::<Monotonic>::now();
-        let mut waited = false;
+        // The clock is read only once there is a wait: a pass's checks
+        // read it about five times, each a counter read behind an ISB.
+        let mut start: Option<Instant<Monotonic>> = None;
         loop {
             if self.crashed.load(Ordering::Relaxed) {
                 return Err(ECANCELED);
             }
-            if chans
+            let room = chans
                 .iter()
                 .all(|c| c.lock().in_table() < G15_STAMP_JOBS_WAIT)
-                || self.g15_fw_stopped()
-                || start.elapsed() >= Delta::from_millis(G15_RING_WAIT_MS)
-            {
-                if waited {
-                    let us = start.elapsed().as_micros_ceil() as u64;
-                    self.g15.perf.stamp_wait_us.fetch_add(us, Ordering::Relaxed);
+                || self.g15_fw_stopped();
+            match start {
+                None if room => return Ok(()),
+                None => {
+                    start = Some(Instant::<Monotonic>::now());
+                    self.g15.perf.stamp_waits.fetch_add(1, Ordering::Relaxed);
                 }
-                return Ok(());
-            }
-            if !waited {
-                waited = true;
-                self.g15.perf.stamp_waits.fetch_add(1, Ordering::Relaxed);
+                Some(s) if room || s.elapsed() >= Delta::from_millis(G15_RING_WAIT_MS) => {
+                    let us = s.elapsed().as_micros_ceil() as u64;
+                    self.g15.perf.stamp_wait_us.fetch_add(us, Ordering::Relaxed);
+                    return Ok(());
+                }
+                Some(_) => {}
             }
             kernel::time::delay::fsleep(Delta::from_micros(100));
         }
@@ -1392,7 +1394,8 @@ impl GpuManager::ver {
             .wrapping_add(fw::g15::RING_REGION2_OFF + 16 * k)
             .cast_const();
         let cur = ch.state.raw_ptr().wrapping_add(0x20).cast_const();
-        let start = Instant::<Monotonic>::now();
+        // Read once there is a wait (`g15_wait_stamp_room`).
+        let mut start: Option<Instant<Monotonic>> = None;
         loop {
             // A stopped firmware takes nothing until it is resumed, and the
             // recovery needs the channel locks this submission holds: the
@@ -1431,7 +1434,11 @@ impl GpuManager::ver {
             if free > 0 && used + records < 256 {
                 return Ok(());
             }
-            if start.elapsed() >= Delta::from_millis(G15_RING_WAIT_MS) {
+            if start
+                .get_or_insert_with(Instant::<Monotonic>::now)
+                .elapsed()
+                >= Delta::from_millis(G15_RING_WAIT_MS)
+            {
                 dev_err!(
                     self.dev.as_ref(),
                     "G15: ring {k} full (read {read:#x}, next {next:#x}) or stamp index {} slots full ({used} in use)\n",
