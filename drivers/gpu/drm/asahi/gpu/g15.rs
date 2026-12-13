@@ -48,7 +48,9 @@ mod ta;
 mod uma;
 
 use abi::*;
-use channel::{reached, G15ChanShared, G15Notifier, G15_CL_ORDER_MAX, G15_CL_PREEMPT_SLOTS};
+use channel::{
+    reached, G15ChanShared, G15Notifier, G15Recs, G15_CL_ORDER_MAX, G15_CL_PREEMPT_SLOTS,
+};
 use completion::*;
 use pb::*;
 use perf::*;
@@ -575,6 +577,17 @@ impl<'a> W<'a> {
             p: self.p.wrapping_add(off),
             len: self.len - off,
             _a: core::marker::PhantomData,
+        }
+    }
+
+    /// The `n` bytes from `off` on (none past the end).
+    #[inline(always)]
+    fn part(self, off: usize, n: usize) -> Self {
+        let w = self.at(off);
+        // INVARIANT: a part of `self`'s bytes.
+        Self {
+            len: w.len.min(n),
+            ..w
         }
     }
 
