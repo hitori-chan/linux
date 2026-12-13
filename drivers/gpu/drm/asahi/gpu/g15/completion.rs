@@ -12,7 +12,9 @@
 //! Spec: channel-table.md, channel.md, completion.md.
 
 use super::*;
+use core::sync::atomic::fence;
 use kernel::alloc::kvec::PushError;
+use kernel::sync::MutexGuard;
 
 /// The poller's slow tick in ms, 0 for none (`asahi.g15_poll_slow_ms`, at
 /// probe; debugfs `asahi/g15_poll_slow_ms` at runtime). With one, the
@@ -92,8 +94,17 @@ pub(crate) struct G15ChanErr {
 /// and submission. The words only move forward, so a read earlier in the
 /// walk says no more than a later one would have, and what it misses the
 /// next walk takes: each job's buffers can only go later, never sooner.
+/// What a walk of the pending jobs left (`g15_cl_retire`).
+#[derive(Clone, Copy)]
+pub(super) struct G15Walked {
+    /// A job is still unsignaled.
+    pub(super) unfinished: bool,
+    /// An unsignaled job the firmware has finished: its host word is late.
+    pub(super) late: bool,
+}
+
 struct G15WalkWords {
-    seen: [(*const Mutex<G15ClChannel>, u32, u32); 16],
+    seen: [(*const G15ChanShared, u32, u32); 16],
     n: usize,
 }
 
@@ -108,12 +119,14 @@ impl G15WalkWords {
     /// `c`'s host and firmware stamp words, read at its first job in the
     /// walk. The walk keeps every channel it meets alive (its jobs are in
     /// the list or in the retired ones), so the pointers name one each.
-    fn words(&mut self, c: &Arc<Mutex<G15ClChannel>>) -> (u32, u32) {
-        let p = Arc::as_ptr(c);
+    fn words(&mut self, c: &Arc<G15Chan>) -> (u32, u32) {
+        let p = Arc::as_ptr(&c.shared);
         if let Some(&(_, h, f)) = self.seen[..self.n].iter().find(|e| e.0 == p) {
             return (h, f);
         }
-        let (h, f) = c.lock().words();
+        // Without the channel's lock, which a submission holds through its
+        // staging, and this walk holds the pending list's.
+        let (h, f) = c.shared.words();
         if self.n < self.seen.len() {
             self.seen[self.n] = (p, h, f);
             self.n += 1;
@@ -137,7 +150,7 @@ impl Drop for G15Transit<'_> {
 /// its 3D job's channel and stamp. `done` runs once the job is complete;
 /// the buffers go once the firmware has also retired it.
 pub(crate) struct G15ClPending {
-    pub(super) chan: Arc<Mutex<G15ClChannel>>,
+    pub(super) chan: Arc<G15Chan>,
     pub(super) stamp: u32,
     /// The job's number on its channel and its context, for diagnostics.
     pub(super) n: u32,
@@ -146,7 +159,7 @@ pub(crate) struct G15ClPending {
     pub(super) pid: u32,
     /// For a render pass, its TA job's channel and stamp: a recovery can
     /// catch either job.
-    pub(super) ta: Option<(Arc<Mutex<G15ClChannel>>, u32)>,
+    pub(super) ta: Option<(Arc<G15Chan>, u32)>,
     pub(super) work: G15Work,
     /// The job's VM, bound to its context slot until the job's buffers go.
     /// Otherwise a queue torn down with the job still in the firmware would
@@ -215,7 +228,11 @@ impl GpuManager::ver {
     /// fails and its buffers, which the firmware may already read, are
     /// leaked rather than freed under it.
     pub(super) fn g15_track(&self, mut p: G15ClPending, epoch: u32, transit: G15Transit<'_>) {
-        let mut list = self.g15.pending.lock();
+        // The epoch is checked under the incoming list's lock, which the
+        // recovery's take of the pending list takes after it moves the epoch
+        // (`g15_host_reinit`): the job is either cancelled here or taken
+        // there.
+        let mut list = self.g15.incoming.lock();
         // Acquired: a new generation brings its restart's flag with it.
         let e = if self.g15.reset_gen.load(Ordering::Acquire) != epoch {
             ECANCELED
@@ -224,17 +241,14 @@ impl GpuManager::ver {
             let _ = list.push_within_capacity(p);
             drop(transit);
             drop(list);
-            // The job may already be complete; otherwise the poller watches it.
-            self.g15_cl_retire(G15Retirer::Submit);
-            // With the slow tick, a job this walk found finished on the GPU
-            // with its host word late gets the next jiffy, as after a drain.
-            let soon = G15_POLL_SLOW_MS.load(Ordering::Relaxed) != 0
-                && self
-                    .g15
-                    .pending
-                    .lock()
-                    .iter()
-                    .any(|p| !p.signaled && p.fw_at.is_some());
+            // The job may already be complete; otherwise the poller watches
+            // it. With the slow tick, a job the walk found finished on the
+            // GPU with its host word late gets the next jiffy, as after a
+            // drain. A walk in progress elsewhere walks again for this one,
+            // and kicks as it needs.
+            let soon = self
+                .g15_cl_retire(G15Retirer::Submit)
+                .is_some_and(|w| G15_POLL_SLOW_MS.load(Ordering::Relaxed) != 0 && w.late);
             self.g15_kick(soon);
             return;
         } else {
@@ -470,21 +484,66 @@ impl GpuManager::ver {
         if fresh && matches!(by, G15Retirer::Poll) {
             self.g15.perf.poll_first.fetch_add(1, Ordering::Relaxed);
         }
-        {
-            let mut ch = p.chan.lock();
-            if p.stamp.wrapping_sub(ch.completed) as i32 > 0 {
-                ch.completed = p.stamp;
-            }
-        }
+        p.chan.shared.complete(p.stamp);
         (p.done)(p.error.take());
     }
 
+    /// Locks the pending list, with the jobs tracked since it was last taken
+    /// moved in (`G15State::incoming`). Those stay for the next take if the
+    /// list cannot grow.
+    pub(super) fn g15_pending(&self) -> MutexGuard<'_, KVec<G15ClPending>> {
+        let mut pending = self.g15.pending.lock();
+        self.g15_take_incoming(&mut pending);
+        pending
+    }
+
+    fn g15_take_incoming(&self, pending: &mut KVec<G15ClPending>) {
+        let mut incoming = self.g15.incoming.lock();
+        if pending.is_empty() {
+            core::mem::swap(pending, &mut *incoming);
+        } else if !incoming.is_empty() && pending.reserve(incoming.len(), GFP_KERNEL).is_ok() {
+            for p in incoming.drain_all() {
+                let _ = pending.push_within_capacity(p);
+            }
+        }
+    }
+
+    /// Walks the pending jobs (`g15_cl_walk`), or, with a walk in progress,
+    /// has that walker walk again once it is done: no caller waits for
+    /// another's walk, and the requests during one make one more. Returns
+    /// the last walk's summary, None when the walk went to the other walker.
+    pub(super) fn g15_cl_retire(&self, by: G15Retirer) -> Option<G15Walked> {
+        // The request, then the try; the walker's unlock, then its check:
+        // with a full barrier between each pair, this try sees the unlock or
+        // that check sees this request (store buffering), so none is lost.
+        self.g15.retire_wanted.store(true, Ordering::SeqCst);
+        fence(Ordering::SeqCst);
+        let mut last = None;
+        while let Some(pending) = self.g15.pending.try_lock() {
+            // Read and cleared before the walk: a request from here on makes
+            // another, and the jobs pushed before one already read are seen
+            // (the swap acquires its store).
+            self.g15.retire_wanted.swap(false, Ordering::SeqCst);
+            last = Some(self.g15_cl_walk(by, pending));
+            fence(Ordering::SeqCst);
+            if !self.g15.retire_wanted.load(Ordering::SeqCst) {
+                break;
+            }
+        }
+        last
+    }
+
     /// Runs `done` for every submitted job that completed, and frees the
-    /// buffers of those the firmware has retired and unlinked.
-    pub(super) fn g15_cl_retire(&self, by: G15Retirer) {
+    /// buffers of those the firmware has retired and unlinked. `pending` is
+    /// the list's lock, which goes before the buffers do.
+    fn g15_cl_walk(
+        &self,
+        by: G15Retirer,
+        mut pending: MutexGuard<'_, KVec<G15ClPending>>,
+    ) -> G15Walked {
         let mut retired = KVec::new();
         let mut words = G15WalkWords::new();
-        let mut pending = self.g15.pending.lock();
+        self.g15_take_incoming(&mut pending);
         // Every completed job's fence first, then the bookkeeping: a retired
         // job's accounting and its place in the retired list cost about 2 µs
         // each, and the fence of a command buffer of eight passes came 16 µs
@@ -590,9 +649,14 @@ impl GpuManager::ver {
                 i += 1;
             }
         }
+        let walked = G15Walked {
+            unfinished: pending.iter().any(|p| !p.signaled),
+            late: pending.iter().any(|p| !p.signaled && p.fw_at.is_some()),
+        };
         core::mem::drop(pending);
         // The retired jobs' buffers are freed here, outside the lock.
         core::mem::drop(retired);
+        walked
     }
 
     /// Answers the channel errors (event 7) as the kext's
@@ -610,7 +674,7 @@ impl GpuManager::ver {
                 _ => EIO,
             };
             let mut state_va = None;
-            for p in self.g15.pending.lock().iter_mut() {
+            for p in self.g15_pending().iter_mut() {
                 // One channel lock at a time: a submission takes the TA's
                 // before the 3D's.
                 let d3 = {
@@ -668,7 +732,7 @@ impl GpuManager::ver {
             // unknown), let the held-back submissions fail, and ring
             // nothing. Otherwise the fences never signal and every queue
             // teardown waits out its timeout.
-            for p in self.g15.pending.lock().iter_mut() {
+            for p in self.g15_pending().iter_mut() {
                 if !p.signaled {
                     p.signaled = true;
                     (p.done)(Some(ENODEV));
@@ -739,7 +803,7 @@ impl GpuManager::ver {
         }
         // A job the firmware has finished whose host word has not come.
         let (pending, trailing) = {
-            let pending = self.g15.pending.lock();
+            let pending = self.g15_pending();
             let trailing = pending.iter().any(|p| !p.signaled && p.fw_at.is_some());
             (!pending.is_empty(), trailing)
         };

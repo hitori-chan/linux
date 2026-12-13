@@ -285,21 +285,26 @@ impl GpuManager::ver {
         if let Some((count, stamp)) = stop {
             self.g15_recovery(count, stamp);
         }
-        if completions > 0 || stop.is_some() {
-            self.g15_cl_retire(G15Retirer::Irq);
-        }
         // A completion's stamps can trail its interrupt: an unfinished job
         // gets a pass at the next jiffy. With the slow tick, only a job the
         // firmware has finished, whose host word is late; any other starts
         // an idle poller, at the slow tick.
         let slow = G15_POLL_SLOW_MS.load(Ordering::Relaxed) != 0;
-        let (unfinished, soon) = {
-            let pending = self.g15.pending.lock();
-            let unfinished = pending.iter().any(|p| !p.signaled);
-            let soon =
-                unfinished && (!slow || pending.iter().any(|p| !p.signaled && p.fw_at.is_some()));
-            (unfinished, soon)
+        let w = if completions > 0 || stop.is_some() {
+            // The walk, or, with one in progress elsewhere, that walker's
+            // next, whose caller arms the poller as it needs.
+            self.g15_cl_retire(G15Retirer::Irq).unwrap_or(G15Walked {
+                unfinished: false,
+                late: false,
+            })
+        } else {
+            let pending = self.g15_pending();
+            G15Walked {
+                unfinished: pending.iter().any(|p| !p.signaled),
+                late: pending.iter().any(|p| !p.signaled && p.fw_at.is_some()),
+            }
         };
+        let (unfinished, soon) = (w.unfinished, w.unfinished && (!slow || w.late));
         if answer || soon {
             self.g15_kick(true);
         } else if unfinished {
