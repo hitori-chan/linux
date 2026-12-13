@@ -16,14 +16,11 @@ use super::*;
 /// of the other kind before it: its header's `cdm_barrier` (for a render
 /// command) or `vdm_barrier` (for a compute command) is set. Commands of one
 /// kind run in order on their channel. `ts` holds the timestamp buffers the
-/// command's jobs write to until it is complete.
-#[allow(
-    clippy::large_enum_variant,
-    reason = "a few per submission; boxing adds an allocation each"
-)]
+/// command's jobs write to until it is complete. The job and the command are
+/// boxed at the ioctl, so a step moves as a few words through `run_job`.
 pub(super) enum G15Step {
     Cl {
-        job: gpu::G15ClJob,
+        job: KBox<gpu::G15ClJob>,
         after: bool,
         retire: bool,
         /// It reads the stores and end timestamps of its channel's last job.
@@ -31,7 +28,7 @@ pub(super) enum G15Step {
         ts: KVec<fw::job::UserTimestamp>,
     },
     Rd {
-        cmd: gpu::G15RdCmd,
+        cmd: KBox<gpu::G15RdCmd>,
         rt: gpu::G15Rt,
         after: bool,
         /// It follows a render pass of its submission: it shares its notifier.
@@ -1107,10 +1104,10 @@ impl Queue::ver {
 
         // Each step is a few hundred bytes: one allocation, not a copy at each growth.
         let mut steps = KVec::with_capacity(cmds.len(), GFP_KERNEL)?;
-        for (c, ts) in cmds.iter().zip(ts) {
+        for (c, ts) in cmds.into_iter().zip(ts) {
             let step = match c {
                 Cmd::Cl(c, t, after, rq) => {
-                    let after = *after || core::mem::take(&mut cl_first);
+                    let after = after || core::mem::take(&mut cl_first);
                     let chan = self.g15_chan.as_ref().ok_or(EIO)?;
                     let cdm = Some((c.cdm_ctrl_stream_base, c.cdm_ctrl_stream_end));
                     // A compute job next to the last shares its notifier,
@@ -1126,15 +1123,9 @@ impl Queue::ver {
                         _ => None,
                     };
                     let uma = self.g15_cl_uma.clone();
-                    let job = gpu.g15_cl_job_new(
-                        &chan.lock(),
-                        cdm,
-                        ctx,
-                        &[],
-                        *t,
-                        join,
-                        uma,
-                        rq.as_ref(),
+                    let job = KBox::new(
+                        gpu.g15_cl_job_new(&chan.lock(), cdm, ctx, &[], t, join, uma, rq.as_ref())?,
+                        GFP_KERNEL,
                     )?;
                     G15Step::Cl {
                         job,
@@ -1147,13 +1138,13 @@ impl Queue::ver {
                     }
                 }
                 Cmd::Rd(cmd, after) => G15Step::Rd {
-                    after: *after || core::mem::take(&mut rd_first),
-                    cmd: **cmd,
+                    after: after || core::mem::take(&mut rd_first),
                     rt: gpu.g15_rt_new(
                         &cmd.geom,
                         cmd.mesh_payload,
                         self.g15_rd.as_ref().ok_or(EIO)?.lock().rt_cache(),
                     )?,
+                    cmd,
                     join: matches!(steps.last(), Some(Some(G15Step::Rd { .. }))),
                     ts,
                 },
