@@ -83,13 +83,6 @@ pub(crate) struct G15ChanErr {
     pub(crate) stamp: u32,
 }
 
-/// The stamp words of the channels one retire walk has read (`g15_cl_retire`),
-/// by channel, the first 16: each read takes the channel's lock, a clean and
-/// a `dsb sy`, and read for each job (two channels for a pass) they cost
-/// O(pending jobs) barriers per walk, at every completion interrupt, poll
-/// and submission. The words only move forward, so a read earlier in the
-/// walk says no more than a later one would have, and what it misses the
-/// next walk takes: each job's buffers can only go later, never sooner.
 /// What a walk of the pending jobs left (`g15_cl_retire`).
 #[derive(Clone, Copy)]
 pub(super) struct G15Walked {
@@ -99,6 +92,53 @@ pub(super) struct G15Walked {
     pub(super) late: bool,
 }
 
+/// The pending list's guard (`g15_pending`), with the incoming list's when
+/// its jobs could not be moved in.
+pub(super) struct G15Pending<'a> {
+    list: MutexGuard<'a, KVec<G15ClPending>>,
+    left: Option<MutexGuard<'a, KVec<G15ClPending>>>,
+}
+
+impl G15Pending<'_> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &G15ClPending> {
+        Iterator::chain(self.list.iter(), self.left.iter().flat_map(|l| l.iter()))
+    }
+
+    pub(super) fn iter_mut(&mut self) -> impl Iterator<Item = &mut G15ClPending> {
+        Iterator::chain(
+            self.list.iter_mut(),
+            self.left.iter_mut().flat_map(|l| l.iter_mut()),
+        )
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.list.len() + self.left.as_ref().map_or(0, |l| l.len())
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Takes every job: the pending list's, and the incoming ones it had
+    /// no room for.
+    pub(super) fn take(&mut self) -> (KVec<G15ClPending>, KVec<G15ClPending>) {
+        (
+            core::mem::take(&mut *self.list),
+            self.left
+                .as_mut()
+                .map(|l| core::mem::take(&mut **l))
+                .unwrap_or_default(),
+        )
+    }
+}
+
+/// The stamp words of the channels one retire walk has read (`g15_cl_retire`),
+/// by channel, the first 16: each read is a clean and a `dsb sy`, and read for
+/// each job (two channels for a pass) they would cost O(pending jobs)
+/// barriers per walk, at every completion interrupt, poll and submission.
+/// The words only move forward, so a read earlier in the walk says no more
+/// than a later one would have, and what it misses the next walk takes: each
+/// job's buffers can only go later, never sooner.
 struct G15WalkWords {
     seen: [(*const G15ChanShared, u32, u32); 16],
     n: usize,
@@ -485,23 +525,29 @@ impl GpuManager::ver {
     }
 
     /// Locks the pending list, with the jobs tracked since it was last taken
-    /// moved in (`G15State::incoming`). Those stay for the next take if the
-    /// list cannot grow.
-    pub(super) fn g15_pending(&self) -> MutexGuard<'_, KVec<G15ClPending>> {
-        let mut pending = self.g15.pending.lock();
-        self.g15_take_incoming(&mut pending);
-        pending
+    /// moved in (`G15State::incoming`). If the list cannot grow, the guard
+    /// holds the incoming list too, so no reader misses a job.
+    pub(super) fn g15_pending(&self) -> G15Pending<'_> {
+        let mut list = self.g15.pending.lock();
+        let mut incoming = self.g15.incoming.lock();
+        let left = (!Self::g15_merge(&mut list, &mut incoming)).then_some(incoming);
+        G15Pending { list, left }
     }
 
-    fn g15_take_incoming(&self, pending: &mut KVec<G15ClPending>) {
-        let mut incoming = self.g15.incoming.lock();
+    /// Moves the incoming jobs onto the pending list; false when the list
+    /// cannot grow, the jobs left where they are.
+    fn g15_merge(pending: &mut KVec<G15ClPending>, incoming: &mut KVec<G15ClPending>) -> bool {
         if pending.is_empty() {
-            core::mem::swap(pending, &mut *incoming);
-        } else if !incoming.is_empty() && pending.reserve(incoming.len(), GFP_KERNEL).is_ok() {
+            core::mem::swap(pending, incoming);
+        } else if !incoming.is_empty() {
+            if pending.reserve(incoming.len(), GFP_KERNEL).is_err() {
+                return false;
+            }
             for p in incoming.drain_all() {
                 let _ = pending.push_within_capacity(p);
             }
         }
+        true
     }
 
     /// Walks the pending jobs (`g15_cl_walk`), or, with a walk in progress,
@@ -539,7 +585,9 @@ impl GpuManager::ver {
     ) -> G15Walked {
         let mut retired = KVec::new();
         let mut words = G15WalkWords::new();
-        self.g15_take_incoming(&mut pending);
+        // A job left in the incoming list waits for the next walk, which
+        // its submitter asked for (`g15_track`).
+        Self::g15_merge(&mut pending, &mut self.g15.incoming.lock());
         // Every completed job's fence first, then the bookkeeping: a retired
         // job's accounting and its place in the retired list cost about 2 µs
         // each, and the fence of a command buffer of eight passes came 16 µs

@@ -527,8 +527,8 @@ impl GpuManager::ver {
             // new generation finds the restart too (`g15_orphan`).
             self.g15.reset_gen.fetch_add(1, Ordering::Release);
         }
-        let mut orphans = core::mem::take(&mut *self.g15_pending());
-        for p in orphans.iter_mut() {
+        let (mut orphans, mut left) = self.g15_pending().take();
+        for p in Iterator::chain(orphans.iter_mut(), left.iter_mut()) {
             if !p.signaled {
                 p.signaled = true;
                 (p.done)(Some(ECANCELED));
@@ -536,6 +536,20 @@ impl GpuManager::ver {
             self.g15_chan_fresh(&mut p.chan.lock());
             if let Some((tc, _)) = p.ta.as_ref() {
                 self.g15_chan_fresh(&mut tc.lock());
+            }
+        }
+        // The incoming jobs the list had no room for go with the rest; with
+        // no room for them either, they are never freed, as the stopped work
+        // may still write their buffers (`g15_recover`'s orphans).
+        if orphans.is_empty() {
+            orphans = left;
+        } else if !left.is_empty() {
+            if orphans.reserve(left.len(), GFP_KERNEL).is_ok() {
+                for p in left.drain_all() {
+                    let _ = orphans.push_within_capacity(p);
+                }
+            } else {
+                core::mem::forget(left);
             }
         }
         // The destroyed queues' channels too, which their jobs alone keep
