@@ -754,6 +754,8 @@ impl GpuManager::ver {
             self.g15.poll.lock().idle_since = None;
         }
         self.g15.poll_parked.store(false, Ordering::Relaxed);
+        // CLPC's GPU effort: its 16 ms samples while any queue holds one.
+        let ce = self.g15_ce_poll();
         if urgent {
             // A gone queue's pool alone (`reaping`, G15_DEAD_MS after its
             // queue went) is no work for the firmware: the post-process of
@@ -770,9 +772,13 @@ impl GpuManager::ver {
                 0 => crate::module_parameters::g15_poll_ms.value().max(1),
                 slow => slow,
             };
-            Some(kernel::time::msecs_to_jiffies(ms))
+            let next = kernel::time::msecs_to_jiffies(ms);
+            Some(ce.map_or(next, |c| c.min(next)))
         } else {
-            let next = self.g15_idle_release();
+            let next = match (self.g15_idle_release(), ce) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             self.g15.poll_parked.store(next.is_some(), Ordering::Relaxed);
             next
         }
