@@ -29,8 +29,8 @@ use kernel::{
     },
     c_str,
     device::{
-        self, //
-        Bound,
+        self,
+        Bound, //
     },
     dma::DmaAddress,
     drm::{
@@ -105,7 +105,6 @@ pub(crate) use pgtable::{
 
 use pgtable::UAT_IAS;
 
-use pin_init;
 
 const DEBUG_CLASS: DebugFlags = DebugFlags::Mmu;
 
@@ -975,10 +974,10 @@ impl Handoff {
 
         self.unlock();
 
-        for i in 0..=UAT_NUM_CTX {
-            self.flush[i].state.store(0, Ordering::Relaxed);
-            self.flush[i].addr.store(0, Ordering::Relaxed);
-            self.flush[i].size.store(0, Ordering::Relaxed);
+        for f in &self.flush {
+            f.state.store(0, Ordering::Relaxed);
+            f.addr.store(0, Ordering::Relaxed);
+            f.size.store(0, Ordering::Relaxed);
         }
         fence(Ordering::SeqCst);
         Ok(())
@@ -1541,7 +1540,6 @@ impl Uat {
     /// Binds a `Vm` to a slot, preferring the last used one.
     pub(crate) fn bind(&self, vm: &Vm) -> Result<VmBind> {
         let mut binding = vm.binding.lock();
-
         if binding.binding.is_none() {
             assert_eq!(binding.active_users, 0);
 
