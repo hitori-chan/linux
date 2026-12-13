@@ -594,10 +594,14 @@ impl GpuManager::ver {
         // index shows them.
         crate::mem::sync();
         self.g15_ring_index(cl_ring, (idx + 1) % 256);
-        let index = self
-            .g15_ring_base(cl_ring)
-            .wrapping_add(cl_ring * fw::g15::RING_STRIDE);
-        self.g15_ring_clean(cl_ring, index, 4);
+        // RAM's index is cleaned, complete before the doorbell; a store to
+        // the scratch is ordered before it by the bell (`g15_rd_publish`).
+        if self.g15.scratch.ring(cl_ring).is_none() {
+            let index = self
+                .g15_ring_base(cl_ring)
+                .wrapping_add(cl_ring * fw::g15::RING_STRIDE);
+            crate::mem::dc_civac(index.cast_const(), 4);
+        }
         drop(rings);
         ch.submitted = job.n;
         if job.rq {
