@@ -386,6 +386,7 @@ impl GpuManager::ver {
             _notifier: own,
             wait,
             after: None,
+            xq: [const { None }; G15_XQ_MAX],
             pre: if pm == G15Pm::None { None } else { Some(pre) },
             stamp,
             uma: G15UmaRef::new(uma.clone()),

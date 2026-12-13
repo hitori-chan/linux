@@ -39,6 +39,12 @@ pub trait RawDmaFence: private::Sealed {
         ptr
     }
 
+    /// The fence's context: fences of one context signal in their seqno order.
+    fn context(&self) -> u64 {
+        // SAFETY: `raw()` is a valid fence per the type invariant.
+        unsafe { (*self.raw()).context }
+    }
+
     /// Advances this fence to the chain node which will signal this sequence number.
     /// If no sequence number is provided, this returns `self` again.
     /// If the seqno has already been signaled, returns None.
