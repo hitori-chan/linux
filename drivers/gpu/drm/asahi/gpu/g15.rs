@@ -532,13 +532,19 @@ const G15_QUARANTINE_GPU_FW_NC_BYTES: (usize, usize) = (16 << 20, 8 << 20);
 /// (and on device memory an access each). Only a misaligned one goes by
 /// bytes.
 ///
+/// A record checked once (`sized`) carries its length and alignment as
+/// constants into the inlined stores, which then compile to a store each:
+/// their checks fold at constant offsets.
+///
 /// # Invariants
 ///
-/// `[p, p + len)` is mapped and writable for `'a`.
+/// `[p, p + len)` is mapped and writable for `'a`, and `p` is `align`-aligned
+/// (a power of two; 1 when not known).
 #[derive(Clone, Copy)]
 struct W<'a> {
     p: *mut u8,
     len: usize,
+    align: usize,
     _a: core::marker::PhantomData<&'a ()>,
 }
 
@@ -546,11 +552,41 @@ impl<'a> W<'a> {
     /// The whole of `a`.
     fn of(a: &'a fw::types::GpuArray<u8>) -> Self {
         // INVARIANT: a GPU array's CPU view is `len` bytes, mapped while the
-        // array lives, and `'a` borrows it.
+        // array lives, and `'a` borrows it; every pointer is 1-aligned.
         Self {
             p: a.raw_ptr(),
             len: a.len(),
+            align: 1,
             _a: core::marker::PhantomData,
+        }
+    }
+
+    /// The first `n` bytes, checked once to be there and 8-aligned (the job
+    /// heaps align to 0x80), so the checks of the stores after it fold at
+    /// constant offsets. EINVAL for a shorter or misaligned object.
+    #[inline(always)]
+    fn sized(self, n: usize) -> Result<Self> {
+        if self.len < n || !self.p.cast::<u64>().is_aligned() {
+            Self::misfit(self.len, n);
+            return Err(EINVAL);
+        }
+        // INVARIANT: a part of `self`'s bytes, at its 8-aligned start.
+        Ok(Self {
+            len: n,
+            align: 8,
+            ..self
+        })
+    }
+
+    /// Whether the byte at `off` is `s`-aligned (`s` a power of two): from
+    /// the offset alone when the start is at least that aligned, so the test
+    /// folds at a constant offset.
+    #[inline(always)]
+    fn aligned(self, off: usize, s: usize) -> bool {
+        if self.align >= s {
+            off % s == 0
+        } else {
+            self.p.wrapping_add(off).addr() % s == 0
         }
     }
 
@@ -560,10 +596,11 @@ impl<'a> W<'a> {
     ///
     /// They are mapped and writable for `'a`.
     unsafe fn raw(p: *mut u8, len: usize) -> Self {
-        // INVARIANT: per the caller.
+        // INVARIANT: per the caller; every pointer is 1-aligned.
         Self {
             p,
             len,
+            align: 1,
             _a: core::marker::PhantomData,
         }
     }
@@ -572,10 +609,16 @@ impl<'a> W<'a> {
     #[inline(always)]
     fn at(self, off: usize) -> Self {
         let off = off.min(self.len);
-        // INVARIANT: a part of `self`'s bytes.
+        // INVARIANT: a part of `self`'s bytes, its start aligned to the
+        // lowest set bit of `off` or `self`'s alignment, the lower.
         Self {
             p: self.p.wrapping_add(off),
             len: self.len - off,
+            align: if off == 0 {
+                self.align
+            } else {
+                self.align.min(off & off.wrapping_neg())
+            },
             _a: core::marker::PhantomData,
         }
     }
@@ -606,6 +649,14 @@ impl<'a> W<'a> {
 
     #[cold]
     #[inline(never)]
+    fn misfit(len: usize, n: usize) {
+        pr_err!(
+            "G15: a {len:#x}-byte record is not the {n:#x}-byte, 8-aligned one its writer takes\n"
+        );
+    }
+
+    #[cold]
+    #[inline(never)]
     fn overflow(off: usize, n: usize, len: usize) {
         static REPORTED: core::sync::atomic::AtomicBool =
             core::sync::atomic::AtomicBool::new(false);
@@ -622,15 +673,16 @@ impl<'a> W<'a> {
         let Some(p) = self.span(off, N) else {
             return;
         };
+        let a = |s| self.aligned(off, s);
         // SAFETY: `[p, p + N)` is within the bytes (`span`), which are mapped
         // and writable (the type's invariant), and each store is aligned to
-        // its size.
+        // its size (`aligned`: `p` is the byte at `off`).
         unsafe {
             match N {
-                2 if p.cast::<u16>().is_aligned() => p.cast::<u16>().write_volatile(v as u16),
-                4 if p.cast::<u32>().is_aligned() => p.cast::<u32>().write_volatile(v as u32),
-                8 if p.cast::<u64>().is_aligned() => p.cast::<u64>().write_volatile(v),
-                8 if p.cast::<u32>().is_aligned() => {
+                2 if a(2) => p.cast::<u16>().write_volatile(v as u16),
+                4 if a(4) => p.cast::<u32>().write_volatile(v as u32),
+                8 if a(8) => p.cast::<u64>().write_volatile(v),
+                8 if a(4) => {
                     let w = p.cast::<u32>();
                     w.write_volatile(v as u32);
                     w.add(1).write_volatile((v >> 32) as u32);
@@ -690,7 +742,7 @@ impl<'a> W<'a> {
     fn reglist(self, off: usize, entries: &[(u32, u64)]) -> u32 {
         let n = entries.len();
         if let Some(p) = self.span(off, n * 12)
-            && p.cast::<u32>().is_aligned()
+            && self.aligned(off, 4)
         {
             let p = p.cast::<u32>();
             for (i, &(h, v)) in entries.iter().enumerate() {
