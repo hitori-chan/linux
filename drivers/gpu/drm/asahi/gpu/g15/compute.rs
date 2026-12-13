@@ -621,7 +621,7 @@ impl GpuManager::ver {
     pub(crate) fn g15_cl_run(
         &self,
         chan: &Arc<G15Chan>,
-        mut job: G15ClJob,
+        mut job: KBox<G15ClJob>,
         vm: mmu::VmBind,
         after: Option<G15After>,
         prev: bool,
