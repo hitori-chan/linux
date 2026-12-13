@@ -58,6 +58,45 @@ pub(super) struct G15Held {
     pub(super) dead: bool,
 }
 
+/// A queue's job fences in the order their jobs ran (`G15_FENCE_ORDER`):
+/// each signals once it and every one before it are complete. A job of one
+/// kind can complete before an earlier one of the other kind, but the fences
+/// of one context must signal in their order: the scheduler keeps only the
+/// latest of a context's fences a job waits for (a timeline's points, unwrapped,
+/// give it several), a reservation object only the latest of a context's.
+#[versions(AGX)]
+#[derive(Default)]
+pub(super) struct G15Order {
+    fences: KVec<(UserFence<JobFence::ver>, bool)>,
+}
+
+#[versions(AGX)]
+impl G15Order::ver {
+    /// Takes the fence of a job about to be rung.
+    pub(super) fn push(&mut self, fence: UserFence<JobFence::ver>) -> Result {
+        self.fences.push((fence, false), GFP_KERNEL)?;
+        Ok(())
+    }
+
+    /// `fence`'s commands are complete: it signals once every fence before
+    /// it has, and with it the ones after it that waited only for it.
+    pub(super) fn complete(&mut self, fence: &FenceObject<JobFence::ver>) {
+        let Some(i) = self.fences.iter().position(|(f, _)| f.raw() == fence.raw()) else {
+            // Not taken (no memory at its run): it signals alone.
+            fence.signal();
+            return;
+        };
+        self.fences[i].1 = true;
+        if i > 0 {
+            G15_FENCE_HELD.fetch_add(1, Ordering::Relaxed);
+        }
+        let n = self.fences.iter().take_while(|(_, done)| *done).count();
+        for (f, _) in self.fences.drain(..n) {
+            f.signal();
+        }
+    }
+}
+
 #[versions(AGX)]
 pub(super) struct G15Run {
     gpu: Arc<gpu::GpuManager::ver>,
@@ -70,6 +109,13 @@ pub(super) struct G15Run {
     /// Under 27.2, the run counts in the PB table's submit-in-progress word
     /// until it is dropped: once its last command is rung (`run_g15`).
     sip: bool,
+    /// The stamp barriers on other queues' jobs (`G15_XQ`), which its first
+    /// command of each kind takes, and whether each kind has.
+    xq: KVec<gpu::G15After>,
+    xq_cl: bool,
+    xq_rd: bool,
+    /// Cancelled: its fence never gets the stamps (`JobFence::g15_mark`).
+    cancelled: bool,
 }
 
 #[versions(AGX)]
@@ -117,7 +163,7 @@ impl G15Run::ver {
 
     /// Submits `step`. A command that waits for the other kind's work waits
     /// on a stamp barrier on that kind's last job.
-    fn submit(&self, step: G15Step) -> Result {
+    fn submit(&mut self, step: G15Step) -> Result {
         match step {
             G15Step::Cl {
                 job,
@@ -132,12 +178,18 @@ impl G15Run::ver {
                         .and_then(|d3| self.gpu.g15_chan_after(&d3.lock()))
                         .map(|a| a.at_retire(retire))
                 });
+                let xq: &[gpu::G15After] = if core::mem::replace(&mut self.xq_cl, true) {
+                    &[]
+                } else {
+                    &self.xq
+                };
                 self.gpu.g15_cl_run(
                     self.chan.as_ref().ok_or(EIO)?,
                     job,
                     self.vm.clone(),
                     after,
                     wait_stores,
+                    xq,
                     self.done(ts)?,
                 )
             }
@@ -154,6 +206,11 @@ impl G15Run::ver {
                     .filter(|_| after)
                     .and_then(|ch| self.gpu.g15_chan_after(&ch.lock()))
                     .map(|a| a.at_retire(cmd.barrier_retire));
+                let xq: &[gpu::G15After] = if core::mem::replace(&mut self.xq_rd, true) {
+                    &[]
+                } else {
+                    &self.xq
+                };
                 let rd = self.rd.as_ref().ok_or(EIO)?;
                 self.gpu.g15_rd_pass_run(
                     &mut rd.lock(),
@@ -161,6 +218,7 @@ impl G15Run::ver {
                     &cmd,
                     rt,
                     after,
+                    xq,
                     join,
                     self.done(ts)?,
                 )
@@ -170,6 +228,7 @@ impl G15Run::ver {
 
     /// Fails the commands not submitted yet.
     pub(super) fn cancel(&mut self, err: Error) {
+        self.cancelled = true;
         for _ in self.next..self.steps.len() {
             self.fence.set_error(err);
             self.fence.command_complete();
@@ -198,7 +257,27 @@ impl G15Run::ver {
             }
             self.next += 1;
         }
+        if !self.cancelled {
+            self.mark();
+        }
         None
+    }
+
+    /// All its commands rung: the stamps they left on the queue's channels
+    /// (each channel's last job, unless complete) go to its fence, for other
+    /// queues' jobs that wait for it (`G15_XQ`). The queue's later runs ring
+    /// under the same held-back list's lock, so the stamps are this job's.
+    fn mark(&self) {
+        let cl = self
+            .chan
+            .as_ref()
+            .and_then(|c| self.gpu.g15_chan_after(&c.lock()));
+        let d3 = self.rd.as_ref().and_then(|rd| {
+            rd.lock()
+                .d3()
+                .and_then(|d3| self.gpu.g15_chan_after(&d3.lock()))
+        });
+        self.fence.g15_mark([cl, d3]);
     }
 
     /// Advances a queue's held-back submissions in order. Returns true once
@@ -216,6 +295,40 @@ impl G15Run::ver {
 
 #[versions(AGX)]
 impl QueueJob::ver {
+    /// The scheduler's last look before `run` (`G15_XQ`): each other queue's
+    /// job this one waits for, its commands now rung (the scheduler waited for
+    /// its scheduled fence), gives the stamp barriers its fence holds; one
+    /// still held back, of another VM or not this driver's, or past the
+    /// command's records, is returned to be waited for whole.
+    pub(super) fn g15_xq_prepare(job: &mut sched::Job<Self>) -> Option<Fence> {
+        while let Some(f) = job.g15_xq.pop() {
+            if f.is_signaled() {
+                continue;
+            }
+            let marks = sched::finished_parent(&f)
+                .and_then(|p| UserFence::<JobFence::ver>::try_from_fence(&p))
+                .and_then(|jf| jf.g15_marks(job.g15_vm));
+            match marks {
+                Some(m)
+                    if job.g15_xq_after.len() + m.iter().flatten().count() <= gpu::G15_XQ_MAX =>
+                {
+                    for a in m.into_iter().flatten() {
+                        if job.g15_xq_after.push(a, GFP_KERNEL).is_err() {
+                            G15_XQ_WAITED.fetch_add(1, Ordering::Relaxed);
+                            return Some(f);
+                        }
+                    }
+                    G15_XQ_FW.fetch_add(1, Ordering::Relaxed);
+                }
+                _ => {
+                    G15_XQ_WAITED.fetch_add(1, Ordering::Relaxed);
+                    return Some(f);
+                }
+            }
+        }
+        None
+    }
+
     /// Runs a G15 job: rings its commands in order, holding back from the
     /// first that waits for the other kind's work. Each command signals its
     /// share of the job's fence once complete.
@@ -249,9 +362,19 @@ impl QueueJob::ver {
             steps: core::mem::take(&mut job.g15_steps),
             next: 0,
             sip,
+            xq: core::mem::take(&mut job.g15_xq_after),
+            xq_cl: false,
+            xq_rd: false,
+            cancelled: false,
         };
         let held = job.g15_held.clone().ok_or(EIO)?;
         let mut list = held.lock();
+        // Before its first command is rung: its commands may complete at once.
+        if let Some(order) = &job.fence.order {
+            if order.lock().push(job.fence.clone()).is_err() {
+                pr_warn!("G15: no memory to order a job's fence\n");
+            }
+        }
         let hold = if list.dead {
             run.cancel(ECANCELED);
             None
@@ -824,6 +947,8 @@ impl Queue::ver {
             }
         }
 
+        // The VM's identity, as `gpu::G15_CL_ORDER`'s list keys it.
+        let vm_id = Arc::as_ptr(&self.inner.ualloc) as usize;
         let fence: UserFence<JobFence::ver> = self
             .fence_ctx
             .new_fence::<JobFence::ver>(
@@ -831,14 +956,65 @@ impl Queue::ver {
                 JobFence::ver {
                     id,
                     pending: Default::default(),
+                    order: (G15_FENCE_ORDER.load(Ordering::Relaxed) != 0)
+                        .then(|| self.g15_order.clone()),
+                    g15_vm: vm_id,
+                    g15_marks: Default::default(),
                 },
             )?
             .into();
+        // The in-syncs' fences, a chain's or an array's one by one
+        // (G15_IN_UNWRAP): the scheduler waits for a chain whole, and skips a
+        // fence of this queue's own jobs only bare. A skipped fence holds the
+        // job back only as the queue's order does: each kind runs in order on
+        // its channel, so the first command of each kind waits for the
+        // queue's work of the other kind (`own`), whatever its barriers say.
+        let unwrap = G15_IN_UNWRAP.load(Ordering::Relaxed) != 0;
+        let own_ctx = self.entity.fence_context();
+        let mut leaves_all = KVec::new();
+        for sync in syncs.drain(0..in_sync_count) {
+            let Some(fence) = sync.fence else { continue };
+            match unwrap.then(|| fence.leaves().ok()).flatten() {
+                Some(leaves) if leaves.len() != 1 || leaves[0].raw() != fence.raw() => {
+                    G15_IN_UNWRAPPED.fetch_add(1, Ordering::Relaxed);
+                    for leaf in leaves {
+                        leaves_all.push(leaf, GFP_KERNEL)?;
+                    }
+                }
+                _ => leaves_all.push(fence, GFP_KERNEL)?,
+            }
+        }
+        // Another queue's job (G15_XQ): the scheduler waits for its scheduled
+        // fence only, `g15_xq_prepare` then for its commands' stamps.
+        let xq_on = G15_XQ.load(Ordering::Relaxed) != 0;
+        let mut deps = KVec::new();
+        let mut xqs = KVec::new();
+        let mut own = false;
+        for leaf in leaves_all {
+            let is_own = leaf.context().wrapping_sub(own_ctx) < 2;
+            own |= is_own;
+            if xq_on && !is_own && !leaf.is_signaled() {
+                if let Some(s) = sched::finished_scheduled(&leaf) {
+                    G15_XQ_SEEN.fetch_add(1, Ordering::Relaxed);
+                    deps.push(s, GFP_KERNEL)?;
+                    xqs.push(leaf, GFP_KERNEL)?;
+                    continue;
+                }
+            }
+            deps.push(leaf, GFP_KERNEL)?;
+        }
+        let own = own && G15_IN_OWN.load(Ordering::Relaxed) != 0;
+        if own {
+            G15_IN_OWNED.fetch_add(1, Ordering::Relaxed);
+        }
+        let (mut cl_first, mut rd_first) = (own, own);
+
         // Each step is a few hundred bytes: one allocation, not a copy at each growth.
         let mut steps = KVec::with_capacity(cmds.len(), GFP_KERNEL)?;
         for (c, ts) in cmds.iter().zip(ts) {
             let step = match c {
                 Cmd::Cl(c, t, after, rq) => {
+                    let after = *after || core::mem::take(&mut cl_first);
                     let chan = self.g15_chan.as_ref().ok_or(EIO)?;
                     let cdm = Some((c.cdm_ctrl_stream_base, c.cdm_ctrl_stream_end));
                     // A compute job next to the last shares its notifier,
@@ -848,7 +1024,7 @@ impl Queue::ver {
                     let wait_stores =
                         c.flags & uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_WAIT_STORES != 0;
                     let join = match steps.last() {
-                        Some(Some(G15Step::Cl { job, .. })) if !*after && !wait_stores => {
+                        Some(Some(G15Step::Cl { job, .. })) if !after && !wait_stores => {
                             Some(job.notifier.clone())
                         }
                         _ => None,
@@ -866,7 +1042,7 @@ impl Queue::ver {
                     )?;
                     G15Step::Cl {
                         job,
-                        after: *after,
+                        after,
                         retire: c.flags
                             & uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_BARRIER_RETIRE
                             != 0,
@@ -875,13 +1051,13 @@ impl Queue::ver {
                     }
                 }
                 Cmd::Rd(cmd, after) => G15Step::Rd {
+                    after: *after || core::mem::take(&mut rd_first),
                     cmd: **cmd,
                     rt: gpu.g15_rt_new(
                         &cmd.geom,
                         cmd.mesh_payload,
                         self.g15_rd.as_ref().ok_or(EIO)?.lock().rt_cache(),
                     )?,
-                    after: *after,
                     join: matches!(steps.last(), Some(Some(G15Step::Rd { .. }))),
                     ts,
                 },
@@ -908,12 +1084,13 @@ impl Queue::ver {
                 g15_rd: self.g15_rd.clone(),
                 g15_held: Some(self.g15_held.clone()),
                 g15_steps: steps,
+                g15_vm: vm_id,
+                g15_xq: xqs,
+                g15_xq_after: KVec::new(),
             },
         )?;
-        for sync in syncs.drain(0..in_sync_count) {
-            if let Some(fence) = sync.fence {
-                job.add_dependency(fence)?;
-            }
+        for fence in deps {
+            job.add_dependency(fence)?;
         }
         let mut job = job.arm();
         let out_fence = job.fences().finished();
