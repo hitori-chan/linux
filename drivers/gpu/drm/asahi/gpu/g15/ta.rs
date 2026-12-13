@@ -10,7 +10,9 @@ use super::*;
 #[versions(AGX)]
 impl GpuManager::ver {
     /// Builds a render pass's TA job on the TA channel `ch`, as the next job
-    /// on it. `pm` is the parameter-manager record it carries: PMRebuild
+    /// on it. `waits` are the stamp barriers it takes besides `link`'s: on
+    /// the queue's last compute job, then on other queues' jobs (tested on
+    /// their host words). `pm` is the parameter-manager record it carries: PMRebuild
     /// for the first TA job of a parameter buffer (with a head of 0 for the
     /// firmware's full rebuild), PMGrow for the first after the buffer grew.
     /// `uma` is the queue's UMA pool, `pw` the counters' words
@@ -27,6 +29,7 @@ impl GpuManager::ver {
         key: u32,
         scene_i: usize,
         link: G15RdLink,
+        waits: (Option<G15After>, &[G15After]),
         pm: G15Pm,
         cmd: &G15RdCmd,
         uma: &Arc<G15Uma>,
@@ -34,20 +37,29 @@ impl GpuManager::ver {
     ) -> Result<G15RdJob> {
         let g = &cmd.geom;
         let stamp = ch.submitted.wrapping_add(1) << 8;
-        let (job_state, times, stream, pre) = {
+        let (job_state, times, mut recs) = {
             let mut guard = self.alloc.lock();
             (
                 guard
                     .job
                     .array_empty_tagged::<u8>(TA_JS::ver.c.size, b"JSTA")?,
                 guard.fw_nc.array_empty_tagged::<u8>(TIMES_SIZE, b"TIMS")?,
-                guard.job_fw.array_empty_tagged::<u8>(0x400, b"STTA")?,
-                guard.job_fw.array_empty_tagged::<u8>(0x40, b"PMRB")?,
+                // `link`'s barrier, `waits`', the PM record.
+                G15Recs::new(&mut guard.job_fw, 3 + G15_XQ_MAX, b"STTA")?,
             )
         };
+        // The records ahead in slot order: the stamp barrier on the queue's
+        // previous 3D job if unfinished, `waits`', then the PM record.
+        self.g15_stamp_barrier(&mut recs, &link, stamp, id)?;
+        if let Some(a) = waits.0 {
+            self.g15_barrier_put(&mut recs, a, a.host, stamp, id)?;
+        }
+        for a in waits.1 {
+            self.g15_barrier_put(&mut recs, *a, true, stamp, id)?;
+        }
         let own = match link.ntf {
             Some(_) => None,
-            None => Some(self.g15_notifier_new(key, 1)?),
+            None => Some(KBox::new(self.g15_notifier_new(key, 1)?, GFP_KERNEL)?),
         };
         let ntf = link
             .ntf
@@ -56,7 +68,7 @@ impl GpuManager::ver {
         let metrics_va = uma.metrics_slot();
         let uma_state = va(&uma.state);
         let js = va(&job_state);
-        let strm = va(&stream);
+        let strm = recs.stream_va();
         let state_va = va(&ch.state);
         let words_va = va(&ch.shared.words);
         let fw_word_va = ch.fw_word_va();
@@ -270,10 +282,10 @@ impl GpuManager::ver {
         j.u64(c.metrics, metrics_va);
 
         if m != 0 {
-            perf_markers(W::of(&stream), st.ts2 + m, 0, id, js);
+            perf_markers(recs.stream(), st.ts2 + m, 0, id, js);
         }
-        let s = W::of(&stream).at(m);
-        let s2 = W::of(&stream).at(2 * m);
+        let s = recs.stream().at(m);
+        let s2 = recs.stream().at(2 * m);
         // Type 5: the TA context record, payload at +4 (0x1CC bytes).
         s.u32(0x00, 5);
         let p = |o: usize| 4 + o;
@@ -345,45 +357,44 @@ impl GpuManager::ver {
         s.u64(f + st.fin_word, js + o.fin_word as u64);
         s.u32(st.term, 0x4000_0002); // terminator
 
-        let r = W::of(&pre);
-        if pm == G15Pm::Grow {
-            // Type 5: the PMGrow record (0x18 bytes).
-            r.u32(0x00, 5);
-            r.u32(0x04, ctx);
-            r.u32(0x08, pb.id);
-            r.u64(0x0C, info);
-            r.u32(0x14, stamp);
-        } else {
-            // Type 6: the PMRebuild record (0x20 bytes).
-            r.u32(0x00, 6);
-            r.u32(0x04, ctx);
-            r.u32(0x08, pb.id);
-            // The PM's start and head: a head of 0 sends the firmware
-            // into its full rebuild (`G15Pm::Full`), which rebuilds the
-            // page list from block `start` to the published count.
-            r.u32(0x0C, 0);
-            r.u32(
-                0x10,
-                if pm == G15Pm::Full {
-                    0
-                } else {
-                    pb.published.load(Ordering::Relaxed)
-                },
-            );
-            r.u64(0x14, info);
-            r.u32(0x1C, stamp);
+        match pm {
+            G15Pm::None => {}
+            G15Pm::Grow => {
+                // Type 5: the PMGrow record (0x18 bytes).
+                let r = recs.push()?;
+                r.u32(0x00, 5);
+                r.u32(0x04, ctx);
+                r.u32(0x08, pb.id);
+                r.u64(0x0C, info);
+                r.u32(0x14, stamp);
+            }
+            G15Pm::Rebuild | G15Pm::Full => {
+                // Type 6: the PMRebuild record (0x20 bytes).
+                let r = recs.push()?;
+                r.u32(0x00, 6);
+                r.u32(0x04, ctx);
+                r.u32(0x08, pb.id);
+                // The PM's start and head: a head of 0 sends the firmware
+                // into its full rebuild (`G15Pm::Full`), which rebuilds the
+                // page list from block `start` to the published count.
+                r.u32(0x0C, 0);
+                r.u32(
+                    0x10,
+                    if pm == G15Pm::Full {
+                        0
+                    } else {
+                        pb.published.load(Ordering::Relaxed)
+                    },
+                );
+                r.u64(0x14, info);
+                r.u32(0x1C, stamp);
+            }
         }
-        // The stamp barrier on the queue's previous 3D job, if unfinished.
-        let wait = self.g15_stamp_barrier(&link, stamp, id)?;
         Ok(G15RdJob {
             job_state,
             times,
-            _stream: stream,
+            recs,
             _notifier: own,
-            wait,
-            after: None,
-            xq: [const { None }; G15_XQ_MAX],
-            pre: if pm == G15Pm::None { None } else { Some(pre) },
             stamp,
             uma: G15UmaRef::new(uma.clone()),
         })
