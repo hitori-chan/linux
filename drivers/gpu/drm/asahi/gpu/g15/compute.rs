@@ -196,7 +196,7 @@ pub(crate) struct G15ClJob {
     /// The stamp barrier records published ahead of the job: on its queue's
     /// last render pass, on its channel's last job, then on its VM's other
     /// compute channels' last jobs (`G15_CL_ORDER`).
-    pub(super) wait: [Option<fw::types::GpuArray<u8>>; 2 + G15_CL_ORDER_MAX],
+    pub(super) wait: [Option<fw::types::GpuArray<u8>>; 2 + G15_CL_ORDER_MAX + G15_XQ_MAX],
     /// The job's number on its channel (from 1; 0 until submitted).
     pub(crate) n: u32,
     /// The job's stamp: n * 0x100.
@@ -474,7 +474,7 @@ impl GpuManager::ver {
             stream,
             notifier,
             _cdm_stream: cdm_stream,
-            wait: [const { None }; 2 + G15_CL_ORDER_MAX],
+            wait: [const { None }; 2 + G15_CL_ORDER_MAX + G15_XQ_MAX],
             n: 0,
             stamp: 0,
             kicks: 0,
@@ -498,6 +498,7 @@ impl GpuManager::ver {
         after: Option<G15After>,
         prev: bool,
         others: &[Option<G15After>],
+        xq: &[G15After],
     ) -> Result<G15Transit<'_>> {
         let row = ch.prio.row();
         let cl_ring = fw::g15::ring(row, 2);
@@ -514,7 +515,10 @@ impl GpuManager::ver {
         let prev = if prev { self.g15_chan_after(ch) } else { None };
         let others = others.iter().copied().flatten().map(Some);
         // `Iterator::chain`: `pin_init::Init` has a `chain` for every type.
-        let waits = Iterator::chain([after, prev].into_iter(), others);
+        let waits = Iterator::chain(
+            Iterator::chain([after, prev].into_iter(), others),
+            xq.iter().copied().map(Some),
+        );
         for (w, a) in job.wait.iter_mut().zip(waits) {
             *w = a
                 .map(|a| self.g15_barrier_rec(a, a.host, stamp, n))
@@ -620,10 +624,12 @@ impl GpuManager::ver {
 
     /// Submits `job` on `chan` and tracks it: `done` runs once the job is
     /// complete. The job first waits for `after`, its queue's last render
-    /// pass, when `prev` for its channel's last job's post-process, and
+    /// pass, for `xq`, other queues' jobs (`queue::G15_XQ`), when `prev` for
+    /// its channel's last job's post-process, and
     /// under `G15_CL_ORDER` for the post-process of the last job (2: for a
     /// job without a ray query, the last job with one) of each of its VM's
     /// other compute channels, on stamp barriers.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn g15_cl_run(
         &self,
         chan: &Arc<Mutex<G15ClChannel>>,
@@ -631,6 +637,7 @@ impl GpuManager::ver {
         vm: mmu::VmBind,
         after: Option<G15After>,
         prev: bool,
+        xq: &[G15After],
         done: KBox<dyn FnMut(Option<Error>) + Send>,
     ) -> Result {
         // A submission that meets a firmware stop waits for the resume
@@ -655,7 +662,7 @@ impl GpuManager::ver {
                 [None; G15_CL_ORDER_MAX]
             };
             let mut ch = chan.lock();
-            match self.g15_cl_submit(&mut ch, &mut job, after, prev, &others) {
+            match self.g15_cl_submit(&mut ch, &mut job, after, prev, &others, xq) {
                 Err(e) if e == EAGAIN => {
                     drop(ch);
                     drop(held);
