@@ -113,6 +113,11 @@ pub(crate) struct G15State {
     /// firmware an entry that is still being written.
     #[pin]
     rings: Mutex<[u32; fw::g15::RINGS]>,
+    /// Each ring's read index as last read (`g15_ring_room`), plus one: 0
+    /// until it is read. Only the firmware moves the index, forward, and
+    /// each entry is added after a room check, so it is a lower bound that
+    /// shows room only while there is. Written under the rings lock.
+    ring_read: [AtomicU32; fw::g15::RINGS],
     /// The compute self-test's channel and jobs, kept for the device's
     /// lifetime: the firmware's job graph and notifier list still
     /// reference them.
@@ -354,6 +359,7 @@ impl G15State {
         try_pin_init!(Self {
             trace <- new_mutex!((KVec::<[u64; 7]>::new(), 0usize), "g15_trace"),
             rings <- new_mutex!([0; fw::g15::RINGS], "g15_rings"),
+            ring_read: [const { AtomicU32::new(0) }; fw::g15::RINGS],
             selftest <- new_mutex!(None, "g15_selftest"),
             pending <- new_mutex!(KVec::new(), "g15_pending"),
             incoming <- new_mutex!(KVec::new(), "g15_incoming"),
