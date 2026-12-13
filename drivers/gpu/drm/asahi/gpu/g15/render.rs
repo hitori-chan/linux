@@ -20,7 +20,7 @@ use super::*;
 const G15_TA_AHEAD: u32 = 4;
 
 /// A render queue's TA and 3D channels.
-pub(crate) type G15RdChans = (Arc<Mutex<G15ClChannel>>, Arc<Mutex<G15ClChannel>>);
+pub(crate) type G15RdChans = (Arc<G15Chan>, Arc<G15Chan>);
 
 /// A render target's geometry (`AGXRenderTargetMemoryG15::halComputeGeometry`,
 /// the G13 path's `TileInfo`): 32x32 pixel tiles of 32x32, 32x16 or 16x16
@@ -269,8 +269,8 @@ pub(super) struct G15RdLink {
 /// set again at its next pass, as macOS moves an idle stamp index to another
 /// channel and binds a buffer ID per TA job.
 pub(crate) struct G15RdRes {
-    pub(super) ta: Arc<Mutex<G15ClChannel>>,
-    pub(super) d3: Arc<Mutex<G15ClChannel>>,
+    pub(super) ta: Arc<G15Chan>,
+    pub(super) d3: Arc<G15Chan>,
     pub(super) pb: Arc<G15Pb>,
 }
 
@@ -323,7 +323,7 @@ const G15_RD_STEAL_MS: i64 = 100;
 impl G15RdQueue {
     /// The 3D channel, if the queue has one: a pass is complete when its 3D
     /// job is.
-    pub(crate) fn d3(&self) -> Option<&Arc<Mutex<G15ClChannel>>> {
+    pub(crate) fn d3(&self) -> Option<&Arc<G15Chan>> {
         self.res.as_ref().map(|r| &r.d3)
     }
 
@@ -832,8 +832,20 @@ impl GpuManager::ver {
             Some(p) => Some(p),
             None => match self.g15_rd_chans_new(q.prio) {
                 Ok((ta, d3)) => Some((
-                    Arc::pin_init(new_mutex!(ta, "g15_ta_chan"), GFP_KERNEL)?,
-                    Arc::pin_init(new_mutex!(d3, "g15_3d_chan"), GFP_KERNEL)?,
+                    Arc::pin_init(
+                        pin_init!(G15Chan {
+                            shared: ta.shared.clone(),
+                            chan <- new_mutex!(ta, "g15_ta_chan"),
+                        }),
+                        GFP_KERNEL,
+                    )?,
+                    Arc::pin_init(
+                        pin_init!(G15Chan {
+                            shared: d3.shared.clone(),
+                            chan <- new_mutex!(d3, "g15_3d_chan"),
+                        }),
+                        GFP_KERNEL,
+                    )?,
                 )),
                 Err(e) if e == EBUSY => None,
                 Err(e) => return Err(e),
@@ -927,7 +939,7 @@ impl GpuManager::ver {
         let Some(G15RdRes { ta, d3, .. }) = q.res.take() else {
             return;
         };
-        let idle = |c: &Arc<Mutex<G15ClChannel>>| Self::g15_chan_idle(&c.lock());
+        let idle = |c: &Arc<G15Chan>| Self::g15_chan_idle(&c.lock());
         if idle(&ta) && idle(&d3) {
             drop(q);
             self.g15_chans_retire(G15Dead::Rd((ta, d3)));
@@ -1069,7 +1081,7 @@ impl GpuManager::ver {
             // this one, is met too, so this TA passes none in the kick order.
             let prev_3d = if target == 0
                 || self.g15_chan_done(&d3)
-                || reached(d3.completed, target << 8)
+                || reached(d3.shared.completed(), target << 8)
                 || self.g15_cl_host_done(&d3, target << 8)
             {
                 0
@@ -1088,7 +1100,7 @@ impl GpuManager::ver {
                 // costs a GPU-bound client 14 % (completion.md); debug flag
                 // 54 puts them all on it.
                 wait_word: prev_3d,
-                wait_host_word: va(&d3.words),
+                wait_host_word: va(&d3.shared.words),
                 wait_index: d3.stamp_index,
                 wait_stamp: target << 8,
                 wait_host,
@@ -1098,7 +1110,7 @@ impl GpuManager::ver {
                 other_index: ta.stamp_index,
                 other_stamp: ta_stamp,
                 wait_word: ta.fw_word_va(),
-                wait_host_word: va(&ta.words),
+                wait_host_word: va(&ta.shared.words),
                 wait_index: ta.stamp_index,
                 wait_stamp: ta_stamp,
                 wait_host: false,

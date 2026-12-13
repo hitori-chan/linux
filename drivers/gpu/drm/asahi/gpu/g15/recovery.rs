@@ -168,15 +168,9 @@ impl GpuManager::ver {
         // The oldest unfinished job by age (n counts per channel, so the
         // lowest n is not the oldest): (n, stamp, age in ms, its 3D or CL
         // channel, its TA channel and TA stamp).
-        type Oldest = (
-            u32,
-            u32,
-            i64,
-            Arc<Mutex<G15ClChannel>>,
-            Option<(Arc<Mutex<G15ClChannel>>, u32)>,
-        );
+        type Oldest = (u32, u32, i64, Arc<G15Chan>, Option<(Arc<G15Chan>, u32)>);
         let mut head: Option<Oldest> = None;
-        for p in self.g15.pending.lock().iter_mut() {
+        for p in self.g15_pending().iter_mut() {
             {
                 let ch = p.chan.lock();
                 // SAFETY: an in-bounds u32 read of the channel's state block.
@@ -280,7 +274,7 @@ impl GpuManager::ver {
                         )
                     }
                 };
-                let (h, f) = p.chan.lock().words();
+                let (h, f) = p.chan.shared.words();
                 let d3 = slots(&p.chan.lock());
                 let ta = p.ta.as_ref().map(|(c, st)| {
                     let c = c.lock();
@@ -460,7 +454,7 @@ impl GpuManager::ver {
                 .wrapping_add(1)
         };
         let mut sets = 0;
-        for p in self.g15.pending.lock().iter() {
+        for p in self.g15_pending().iter() {
             if let G15Work::Rd(pass) = &p.work {
                 sets += u32::from(pass.rt.clear_ta_state(rt_gen));
             }
@@ -533,7 +527,7 @@ impl GpuManager::ver {
             // new generation finds the restart too (`g15_orphan`).
             self.g15.reset_gen.fetch_add(1, Ordering::Release);
         }
-        let mut orphans = core::mem::take(&mut *self.g15.pending.lock());
+        let mut orphans = core::mem::take(&mut *self.g15_pending());
         for p in orphans.iter_mut() {
             if !p.signaled {
                 p.signaled = true;

@@ -278,7 +278,7 @@ impl GpuManager::ver {
         let (cs_s, cs_t) = self.g15_ctx_store_layout();
         let uma_state_va = uma.state.gpu_va().get();
         let metrics_va = uma.metrics_slot_synced();
-        let words_va = ch.words.gpu_va().get();
+        let words_va = ch.shared.words.gpu_va().get();
         let fw_word_va = ch.fw_word_va();
         let preempt_gva = ch.preempt.gpu_va().get() & G15_GPU_VA_MASK;
         let stats_va = self.initdata.buf_0x228.gpu_va().get();
@@ -620,7 +620,7 @@ impl GpuManager::ver {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn g15_cl_run(
         &self,
-        chan: &Arc<Mutex<G15ClChannel>>,
+        chan: &Arc<G15Chan>,
         mut job: G15ClJob,
         vm: mmu::VmBind,
         after: Option<G15After>,

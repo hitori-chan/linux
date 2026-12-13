@@ -198,7 +198,7 @@ pub(crate) struct Queue {
     inner: QueueInner::ver,
     /// The G15 compute channel, created at the queue's first compute
     /// command.
-    g15_chan: Option<Arc<Mutex<gpu::G15ClChannel>>>,
+    g15_chan: Option<Arc<gpu::G15Chan>>,
     /// The G15 render state, created at the queue's first render command.
     g15_rd: Option<Arc<Mutex<gpu::G15RdQueue>>>,
     /// The G15 render pool the queue's TA and 3D jobs register
@@ -328,7 +328,7 @@ pub(crate) struct QueueJob {
     id: u64,
     /// The queue's G15 compute channel, render state and held-back
     /// submissions.
-    g15_chan: Option<Arc<Mutex<gpu::G15ClChannel>>>,
+    g15_chan: Option<Arc<gpu::G15Chan>>,
     g15_rd: Option<Arc<Mutex<gpu::G15RdQueue>>>,
     g15_held: Option<Arc<Mutex<g15::G15Held::ver>>>,
     /// The G15 commands, in order: built at the ioctl, rung when the job

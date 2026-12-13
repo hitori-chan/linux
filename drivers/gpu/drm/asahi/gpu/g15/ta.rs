@@ -58,7 +58,7 @@ impl GpuManager::ver {
         let js = va(&job_state);
         let strm = va(&stream);
         let state_va = va(&ch.state);
-        let words_va = va(&ch.words);
+        let words_va = va(&ch.shared.words);
         let fw_word_va = ch.fw_word_va();
         let info = va(&pb.info);
         let scene = pb.scene(scene_i);
