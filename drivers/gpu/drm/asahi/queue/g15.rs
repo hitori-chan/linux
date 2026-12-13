@@ -100,7 +100,7 @@ impl G15Order::ver {
 #[versions(AGX)]
 pub(super) struct G15Run {
     gpu: Arc<gpu::GpuManager::ver>,
-    chan: Option<Arc<Mutex<gpu::G15ClChannel>>>,
+    chan: Option<Arc<gpu::G15Chan>>,
     rd: Option<Arc<Mutex<gpu::G15RdQueue>>>,
     vm: mmu::VmBind,
     fence: UserFence<JobFence::ver>,

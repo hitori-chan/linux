@@ -48,7 +48,7 @@ mod ta;
 mod uma;
 
 use abi::*;
-use channel::{reached, G15Notifier, G15_CL_ORDER_MAX, G15_CL_PREEMPT_SLOTS};
+use channel::{reached, G15ChanShared, G15Notifier, G15_CL_ORDER_MAX, G15_CL_PREEMPT_SLOTS};
 use completion::*;
 use pb::*;
 use perf::*;
@@ -59,7 +59,8 @@ use uma::*;
 
 pub(crate) use self::{
     channel::{
-        G15After, G15ClChannel, G15Dead, G15Prio, G15_CL_ORDER, G15_CL_ORDER_WAITS, G15_XQ_MAX,
+        G15After, G15Chan, G15ClChannel, G15Dead, G15Prio, G15_CL_ORDER, G15_CL_ORDER_WAITS,
+        G15_XQ_MAX,
     },
     completion::{G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS},
     compute::{
@@ -115,9 +116,18 @@ pub(crate) struct G15State {
     /// reference them.
     #[pin]
     selftest: Mutex<Option<(KBox<G15ClChannel>, KVec<G15ClJob>)>>,
-    /// Submitted jobs of every queue, in submission order.
+    /// Submitted jobs of every queue, in submission order. Taken through
+    /// `g15_pending`, which moves `incoming` in first.
     #[pin]
     pending: Mutex<KVec<G15ClPending>>,
+    /// Jobs tracked since `pending` was last taken (`g15_track`): a
+    /// submission pushes here, under a lock held for the push alone, never
+    /// behind a walk of `pending`.
+    #[pin]
+    incoming: Mutex<KVec<G15ClPending>>,
+    /// A walk of `pending` asked for (`g15_cl_retire`): the walker in
+    /// progress walks again.
+    retire_wanted: AtomicBool,
     /// Submissions staged in the command rings whose jobs are not in
     /// `pending` yet (`G15Transit`): a recovery waits for them before it
     /// walks the list.
@@ -203,11 +213,11 @@ pub(crate) struct G15State {
     /// table keeps a channel's job-slot object, so a channel is freed only
     /// after a release (`asahi.g15_chan_release`, `g15_chans_retire`).
     #[pin]
-    free_chans: Mutex<KVec<Arc<Mutex<G15ClChannel>>>>,
+    free_chans: Mutex<KVec<Arc<G15Chan>>>,
     /// The compute channels the live queues hold, with their VM (its user
     /// allocator's address), for `G15_CL_ORDER`.
     #[pin]
-    cl_vm: Mutex<KVec<(usize, Arc<Mutex<G15ClChannel>>)>>,
+    cl_vm: Mutex<KVec<(usize, Arc<G15Chan>)>>,
     /// Held under `G15_CL_ORDER` from reading a VM's other compute channels'
     /// last jobs until the compute job that waits for them is rung.
     #[pin]
@@ -344,6 +354,8 @@ impl G15State {
             rings <- new_mutex!([0; fw::g15::RINGS], "g15_rings"),
             selftest <- new_mutex!(None, "g15_selftest"),
             pending <- new_mutex!(KVec::new(), "g15_pending"),
+            incoming <- new_mutex!(KVec::new(), "g15_incoming"),
+            retire_wanted: AtomicBool::new(false),
             transit: AtomicU32::new(0),
             drain_lock <- new_mutex!((), "g15_drain_lock"),
             resumes <- new_mutex!(0, "g15_resumes"),

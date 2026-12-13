@@ -12,7 +12,7 @@ impl GpuManager::ver {
     /// holding unconsumed entries and the driver's counters, for a job that
     /// a queue teardown cancels.
     pub(crate) fn g15_cl_dump_pending(&self) {
-        for p in self.g15.pending.lock().iter() {
+        for p in self.g15_pending().iter() {
             let ch = p.chan.lock();
             let (host, fwst) = ch.words();
             dev_warn!(
@@ -216,7 +216,7 @@ impl GpuManager::ver {
     pub(crate) fn g15_crash_dump(&self) {
         let dev = self.dev.as_ref();
         {
-            let pending = self.g15.pending.lock();
+            let pending = self.g15_pending();
             dev_err!(dev, "G15: crash: {} pending job(s)\n", pending.len());
             for p in pending.iter().take(8) {
                 let ch = p.chan.lock();
