@@ -172,6 +172,23 @@ int apple_rtkit_send_ap_asleep(struct apple_rtkit *rtk, bool asleep);
 int apple_rtkit_ap_asleep_acked(struct apple_rtkit *rtk, bool asleep);
 
 /*
+ * The same sleep and wake in steps, for a client whose endpoint handlers take
+ * a lock it holds around each call (the G15 GPU), with the IOP's 0x201 alone
+ * and no AP state either way, as macOS's RTBuddy sleeps the GPU's IOP.
+ * apple_rtkit_send_iop_sleep(), then apple_rtkit_iop_sleep_acked() until it
+ * is 1 (0 while not acked, or an error), then apple_rtkit_rx_stop() without
+ * that lock (it waits for the handlers); the client then stops the CPU. The
+ * CPU restarts only from a reset (its domain's power cycle): before it,
+ * apple_rtkit_prepare_resume(); after it, apple_rtkit_iop_resumed() until it
+ * is back (1 in place, 2 through a hello, its started endpoints started
+ * again; 0 while not, or an error).
+ */
+int apple_rtkit_send_iop_sleep(struct apple_rtkit *rtk);
+int apple_rtkit_iop_sleep_acked(struct apple_rtkit *rtk);
+void apple_rtkit_rx_stop(struct apple_rtkit *rtk);
+int apple_rtkit_iop_resumed(struct apple_rtkit *rtk);
+
+/*
  * Shutdown the co-processor
  */
 int apple_rtkit_shutdown(struct apple_rtkit *rtk);
@@ -237,5 +254,15 @@ int apple_rtkit_poll(struct apple_rtkit *rtk);
  * @ep:             endpoint to check for
  */
 bool apple_rtkit_has_endpoint(struct apple_rtkit *rtk, u8 ep);
+
+/* pd-cycle.c: a power cycle of a device's domains after a system sleep */
+struct apple_pd_cycle;
+
+struct apple_pd_cycle *apple_pd_cycle_register(struct device *dev,
+					       void (*after)(void *data, bool on),
+					       void *data);
+void apple_pd_cycle_unregister(struct apple_pd_cycle *c);
+void apple_pd_cycle_request(struct apple_pd_cycle *c);
+bool apple_pd_cycle_powered(struct device *dev);
 
 #endif /* _LINUX_APPLE_RTKIT_H_ */

@@ -1467,13 +1467,14 @@ static void genpd_sync_power_off(struct generic_pm_domain *genpd, bool use_lock,
  * transitions. The "noirq" callbacks may be executed asynchronously, thus in
  * these cases the lock must be held.
  */
-static void genpd_sync_power_on(struct generic_pm_domain *genpd, bool use_lock,
+static int genpd_sync_power_on(struct generic_pm_domain *genpd, bool use_lock,
 				unsigned int depth)
 {
 	struct gpd_link *link;
+	int ret;
 
 	if (genpd_status_on(genpd))
-		return;
+		return 0;
 
 	list_for_each_entry(link, &genpd->child_links, child_node) {
 		genpd_sd_counter_inc(link->parent);
@@ -1481,14 +1482,34 @@ static void genpd_sync_power_on(struct generic_pm_domain *genpd, bool use_lock,
 		if (use_lock)
 			genpd_lock_nested(link->parent, depth + 1);
 
-		genpd_sync_power_on(link->parent, use_lock, depth + 1);
+		ret = genpd_sync_power_on(link->parent, use_lock, depth + 1);
 
 		if (use_lock)
 			genpd_unlock(link->parent);
+
+		if (ret) {
+			genpd_sd_counter_dec(link->parent);
+			goto err;
+		}
 	}
 
-	_genpd_power_on(genpd, false);
+	/*
+	 * A power-on that failed leaves the domain off, as genpd_power_on()
+	 * does: a driver checking dev_pm_genpd_is_on() before it touches its
+	 * registers sees the truth, and the next runtime resume tries again
+	 * instead of taking the domain for on.
+	 */
+	ret = _genpd_power_on(genpd, false);
+	if (ret)
+		goto err;
 	genpd->status = GENPD_STATE_ON;
+	return 0;
+
+err:
+	pr_err("%s: power-on at resume failed: %d\n", dev_name(&genpd->dev), ret);
+	list_for_each_entry_continue_reverse(link, &genpd->child_links, child_node)
+		genpd_sd_counter_dec(link->parent);
+	return ret;
 }
 
 /**
