@@ -165,6 +165,16 @@ pub(crate) fn sync() {
 /// point of coherency (`DC CIVAC`), then `DSB SY`: the next read of the
 /// range comes from memory.
 pub(crate) fn dc_civac(ptr: *const u8, len: usize) {
+    dc_civac_nb(ptr, len);
+    // SAFETY: a barrier.
+    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
+}
+
+/// `dc_civac` with no barrier, for what the firmware reads only once a
+/// later `sync()` has completed every clean issued before it (a ring's
+/// publish). Each barrier waits out a trip to memory; a submission's
+/// records share one.
+pub(crate) fn dc_civac_nb(ptr: *const u8, len: usize) {
     const LINE: usize = 64;
     let mut p = (ptr as usize) & !(LINE - 1);
     let end = ptr as usize + len;
@@ -173,8 +183,6 @@ pub(crate) fn dc_civac(ptr: *const u8, len: usize) {
         unsafe { core::arch::asm!("dc civac, {0}", in(reg) p, options(nostack)) };
         p += LINE;
     }
-    // SAFETY: a barrier.
-    unsafe { core::arch::asm!("dsb sy", options(nostack)) };
 }
 
 /// Clean and invalidate the data cache line of each pointer (`DC CIVAC`), then one
