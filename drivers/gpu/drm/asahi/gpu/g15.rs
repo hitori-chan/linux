@@ -1077,13 +1077,25 @@ impl GpuManager::ver {
 
     /// Sends a mailbox message to the firmware.
     pub(super) fn g15_send(&self, ep: u8, msg: u64) -> Result {
+        // Every clean and store before the message (ring entries, job
+        // buffers) completes first: `fence(Release)` is a `dmb ish`, which
+        // does not order them for the firmware's core.
+        crate::mem::sync();
+        self.g15_send_ordered(ep, msg)
+    }
+
+    /// Sends a mailbox message whose caller has completed its cleans with a
+    /// `dsb` (a publish's `sync()`): its stores since, the scratch's write
+    /// indices among them, reach the firmware ahead of the mailbox write by
+    /// `apple_rtkit_send_message`'s `dma_wmb()` (`dmb oshst`; device memory
+    /// is outer shareable). The kext has no barrier at all from
+    /// `setWriteIndex` to the mailbox store (27.2: `RTBuddy::_postMailbox`,
+    /// `AppleA7IOP::postMailbox` `0xfffffe0008c2720c`, its `STP` in
+    /// `AppleASCWrapV6::_inbox` `0xfffffe0008c229d8`).
+    pub(super) fn g15_send_ordered(&self, ep: u8, msg: u64) -> Result {
         if self.is_crashed() {
             return Err(ENODEV);
         }
-        // Every store before the message (ring entries, job buffers) must
-        // complete first: `fence(Release)` is a `dmb ish`, which does not
-        // order them for the firmware's core.
-        crate::mem::sync();
         let mut guard = self.rtkit.lock();
         let mut rtk = guard.as_mut().as_pin_mut().ok_or(EIO)?;
         // The idle release dropped the reference: take it again first. A
@@ -1174,12 +1186,13 @@ impl GpuManager::ver {
     }
 
     /// Rings class `class`'s doorbell on row `row` for entries already
-    /// published. Their
-    /// jobs count as submitted either way, as the firmware may already read
-    /// their buffers: a lost ring leaves the entries to the class's next
-    /// doorbell or the stall check's host stop.
+    /// published, whose cleans the publish's `sync()` completed
+    /// (`g15_send_ordered`). Their jobs count as submitted either way, as
+    /// the firmware may already read their buffers: a lost ring leaves the
+    /// entries to the class's next doorbell or the stall check's host stop.
     pub(super) fn g15_bell(&self, row: usize, class: u64) {
-        if let Err(e) = self.g15_send(EP_DOORBELL, MSG_TX_DOORBELL | fw::g15::bell(row, class)) {
+        let msg = MSG_TX_DOORBELL | fw::g15::bell(row, class);
+        if let Err(e) = self.g15_send_ordered(EP_DOORBELL, msg) {
             dev_err!(
                 self.dev.as_ref(),
                 "G15: doorbell {row}.{class} failed: {e:?}\n"
