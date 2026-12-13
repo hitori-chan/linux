@@ -21,6 +21,8 @@
 //! - [`uma`]: the UMA page pools, one per data master.
 //! - [`perf`]: the GPU time of jobs, the performance state's residency and
 //!   the submit path's time.
+//! - [`ce`]: CLPC's GPU effort, the clock's floor from the queues' deadlines
+//!   and serial work.
 //! - [`abi`]: the job, channel and control layouts by firmware version.
 //! - [`perfctr`]: the hardware performance counters' test path
 //!   (`asahi.perfctr`).
@@ -31,6 +33,7 @@
 //! uma.md.
 
 mod abi;
+mod ce;
 mod channel;
 mod completion;
 mod compute;
@@ -48,6 +51,7 @@ mod ta;
 mod uma;
 
 use abi::*;
+use ce::*;
 use channel::{
     reached, G15ChanShared, G15Notifier, G15Recs, G15_CL_ORDER_MAX, G15_CL_PREEMPT_SLOTS,
 };
@@ -60,6 +64,7 @@ use rt::*;
 use uma::*;
 
 pub(crate) use self::{
+    ce::{G15CeFence, G15CeGroup},
     channel::{
         G15After, G15Chan, G15ClChannel, G15Dead, G15Prio, G15_CL_ORDER, G15_CL_ORDER_WAITS,
         G15_XQ_MAX,
@@ -288,6 +293,9 @@ pub(crate) struct G15State {
     /// The performance counters.
     #[pin]
     pub(super) perf: G15Perf,
+    /// CLPC's GPU effort: the queues' groups and the effort sent.
+    #[pin]
+    ce: Mutex<G15Ce>,
     /// `asahi.perfctr`, read at probe: the job streams carry the perf
     /// markers and the job states the counters' range words.
     perfctr: bool,
@@ -360,6 +368,10 @@ impl G15State {
             crate::module_parameters::g15_idle_release_ms.value(),
             Ordering::Relaxed,
         );
+        G15_CE_MODE.store(
+            crate::module_parameters::g15_ce.value() & (G15_CE_SERIAL | G15_CE_DEADLINE),
+            Ordering::Relaxed,
+        );
         try_pin_init!(Self {
             trace <- new_mutex!((KVec::<[u64; 7]>::new(), 0usize), "g15_trace"),
             rings <- new_mutex!([0; fw::g15::RINGS], "g15_rings"),
@@ -419,6 +431,7 @@ impl G15State {
             poll_parked: AtomicBool::new(false),
             awake_released: AtomicBool::new(false),
             perf <- G15Perf::new(),
+            ce <- new_mutex!(G15Ce::new(), "g15_ce"),
             perfctr,
             perfctr_mem: kernel::sync::SetOnce::new(),
             scratch: G15Scratch::new(),

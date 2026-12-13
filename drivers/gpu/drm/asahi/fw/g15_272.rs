@@ -376,10 +376,12 @@ pub(crate) struct PBTableV27_2 {
     /// (T offsets; zero as on 14.8.3, the dead zone's t6034 value not
     /// verified)
     pub(crate) fw_util: [u8; 0x40],
-    /// +0xe8 CLPC's deadline control effort (`setCLPCDeadlineControlEffort`,
-    /// the kext's override first; 0 floors the clock at state 1), +0xec
-    /// `updateDeadlineControllerOverride`'s (was +0xc8, T)
-    pub(crate) deadline_override: [u32; 2],
+    /// +0xe8 CLPC's deadline control effort (`setCLPCDeadlineControlEffort`
+    /// 0xfffffe0008b906a4, a plain store, the kext's override first; 0
+    /// floors the clock at state 1; was +0xc8, T)
+    pub(crate) deadline_ce: AtomicU32,
+    /// +0xec `updateDeadlineControllerOverride`'s (was +0xcc, T)
+    pub(crate) deadline_override: u32,
     /// +0xf0…+0x7c7 the DPEPPT mirror of HwDataA +0x8bec… (was +0xd0, T)
     pub(crate) dpeppt: [u8; 0x6d8],
     /// +0x7c8…+0x7ef the idle-off predictor, `chip+0x10690…` (was +0x7a8,
@@ -1212,7 +1214,8 @@ at!(PBTableV27_2, override_controller, 0x94);
 at!(PBTableV27_2, chip_0x6bc, 0x98);
 at!(PBTableV27_2, zero_0xa0, 0xa0);
 at!(PBTableV27_2, fw_util, 0xa8);
-at!(PBTableV27_2, deadline_override, 0xe8);
+at!(PBTableV27_2, deadline_ce, 0xe8);
+at!(PBTableV27_2, deadline_override, 0xec);
 at!(PBTableV27_2, dpeppt, 0xf0);
 at!(PBTableV27_2, idleoff, 0x7c8);
 at!(PBTableV27_2, one_0x7f0, 0x7f0);

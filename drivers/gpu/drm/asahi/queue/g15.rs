@@ -155,13 +155,14 @@ impl G15Run::ver {
         ts: KVec<fw::job::UserTimestamp>,
     ) -> Result<KBox<dyn FnMut(Option<Error>) + Send>> {
         let fence = self.fence.clone();
+        let gpu = self.gpu.clone();
         Ok(KBox::new(
             move |err: Option<Error>| {
                 let _ts = &ts;
                 if let Some(err) = err {
                     fence.set_error(err);
                 }
-                fence.command_complete()
+                Self::complete(&gpu, &fence)
             },
             GFP_KERNEL,
         )?)
@@ -236,12 +237,22 @@ impl G15Run::ver {
         }
     }
 
+    /// Completes one command of `fence`; once that signals it, the job ends
+    /// for its queue's effort group.
+    fn complete(gpu: &gpu::GpuManager::ver, fence: &UserFence<JobFence::ver>) {
+        if fence.command_complete() {
+            if let Some(g) = fence.ce.as_ref() {
+                gpu.g15_ce_end(g, &fence.ce_at);
+            }
+        }
+    }
+
     /// Fails the commands not submitted yet.
     pub(super) fn cancel(&mut self, err: Error) {
         self.cancelled = true;
         for _ in self.next..self.steps.len() {
             self.fence.set_error(err);
-            self.fence.command_complete();
+            Self::complete(&self.gpu, &self.fence);
         }
         self.next = self.steps.len();
     }
@@ -408,6 +419,10 @@ impl QueueJob::ver {
             cancelled: false,
         };
         let held = job.g15_held.clone().ok_or(EIO)?;
+        // From here every command completes, rung or cancelled.
+        if let Some(g) = job.fence.ce.as_ref() {
+            gpu.g15_ce_begin(g, &job.fence.ce_at);
+        }
         let mut list = held.lock();
         // Before its first command is rung: its commands may complete at once.
         if let Some(order) = &job.fence.order {
@@ -1045,17 +1060,21 @@ impl Queue::ver {
 
         // The VM's identity, as `gpu::G15_CL_ORDER`'s list keys it.
         let vm_id = Arc::as_ptr(&self.inner.ualloc) as usize;
+        if self.g15_ce.is_none() {
+            self.g15_ce = Some(gpu.g15_ce_group()?);
+        }
         let fence: UserFence<JobFence::ver> = self
             .fence_ctx
             .new_fence::<JobFence::ver>(
                 0,
                 JobFence::ver {
                     id,
-                    pending: Default::default(),
                     order: (G15_FENCE_ORDER.load(Ordering::Relaxed) != 0)
                         .then(|| self.g15_order.clone()),
                     g15_vm: vm_id,
                     g15_marks: Default::default(),
+                    ce: self.g15_ce.clone(),
+                    ..Default::default()
                 },
             )?
             .into();
