@@ -1,0 +1,5 @@
+# SPDX-License-Identifier: GPL-2.0-only
+# The driver parses as edition 2024 and keeps the kernel's 2021 style.
+edition = "2024"
+style_edition = "2021"
+newline_style = "Unix"

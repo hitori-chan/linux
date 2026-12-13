@@ -200,18 +200,18 @@ pub(crate) struct G15RtShared {
     pub(super) meshpay: SetOnce<fw::types::GpuArray<u8>>,
     /// The recovery generation (`G15State::rt_gen`) the TA-only buffers were
     /// last zeroed for.
-    gen: AtomicU32,
+    epoch: AtomicU32,
 }
 
 impl G15RtShared {
-    /// Zeroes the TA-only buffers once for recovery generation `gen`: the
+    /// Zeroes the TA-only buffers once for recovery generation `epoch`: the
     /// tail-pointer cache, the cluster tilemaps and layer metadata, and
     /// meta1 to meta4, as macOS's `AGXCommandQueue::affectedByHardwareReset`
     /// zeroes a queue's resource B at its first submission after any
     /// restart. Only while no TA job of the set runs: at a recovery, the
     /// firmware stopped, or before the first pass staged after it.
-    pub(super) fn clear_ta_state(&self, gen: u32) -> bool {
-        if self.gen.swap(gen, Ordering::Relaxed) == gen {
+    pub(super) fn clear_ta_state(&self, epoch: u32) -> bool {
+        if self.epoch.swap(epoch, Ordering::Relaxed) == epoch {
             return false;
         }
         for a in [
@@ -335,7 +335,7 @@ impl GpuManager::ver {
             scissor: g.array_empty_tagged::<u8>(0x100, b"SCIS")?,
             dbias: g.array_empty_tagged::<u8>(0x100, b"DBIA")?,
             meshpay: SetOnce::new(),
-            gen: AtomicU32::new(self.g15.rt_gen.load(Ordering::Relaxed)),
+            epoch: AtomicU32::new(self.g15.rt_gen.load(Ordering::Relaxed)),
         };
         W::of(&sh.vdm).u32(0, 0xC000_0000);
         Ok(sh)

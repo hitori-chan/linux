@@ -238,7 +238,7 @@ pub(crate) struct G15ClChannel {
     /// The allocator the stamp index returns to when the channel goes.
     pub(super) stamp_ids: Option<Arc<Mutex<u128>>>,
     /// The host stop the channel was last set up after (`G15State::reset_gen`).
-    pub(super) gen: u32,
+    pub(super) epoch: u32,
     /// A kill command was sent on the channel: the firmware marks its
     /// job-slot object dead for good, so the channel is never reused
     /// (`g15_kill_queue`).
@@ -425,7 +425,7 @@ impl GpuManager::ver {
             submitted_records: 0,
             stamp_index,
             stamp_ids: Some(self.g15.stamp_ids.clone()),
-            gen: self.g15.reset_gen.load(Ordering::Relaxed),
+            epoch: self.g15.reset_gen.load(Ordering::Relaxed),
             kill_unsure: false,
             prio,
         };
@@ -518,6 +518,7 @@ impl GpuManager::ver {
         n.u64(16, 0);
         n.u64(24, chan_list_va + 0x20); // +0x18 P[3] = R
         n.u64(32, 0); // +0x20 *R = 0 (the walk stops)
+
         // The firmware reads the header and the uncached channel memory
         // (`fw_nc`, its capacity at +0x50, where it later writes its last
         // command ID) from memory, not this CPU's cache; the stamp words'
@@ -576,7 +577,7 @@ impl GpuManager::ver {
         crate::mem::dc_civac(ch.fw_word_ptr().cast::<u8>().cast_const(), 4);
         ch.completed = stamp;
         ch.submitted_records = 0;
-        ch.gen = self.g15.reset_gen.load(Ordering::Relaxed);
+        ch.epoch = self.g15.reset_gen.load(Ordering::Relaxed);
     }
 
     /// Takes a firmware stamp word line no channel had (`G15State::fw_words`),
@@ -616,7 +617,7 @@ impl GpuManager::ver {
 
     /// Sets `ch` up again if a host stop came since it last was.
     pub(super) fn g15_chan_fresh(&self, ch: &mut G15ClChannel) {
-        if ch.gen != self.g15.reset_gen.load(Ordering::Relaxed) {
+        if ch.epoch != self.g15.reset_gen.load(Ordering::Relaxed) {
             self.g15_chan_reset(ch);
         }
     }
@@ -901,7 +902,7 @@ impl GpuManager::ver {
     /// reads the channel's tables. A channel set up before the last host
     /// stop counts as drained, as the restart forgot its jobs.
     fn g15_chan_drained(&self, c: &G15ClChannel) -> bool {
-        c.gen != self.g15.reset_gen.load(Ordering::Relaxed)
+        c.epoch != self.g15.reset_gen.load(Ordering::Relaxed)
             || self.g15_cl_host_done(c, c.submitted << 8)
     }
 
@@ -927,7 +928,7 @@ impl GpuManager::ver {
     /// for a channel set up before the last host stop, which needs none:
     /// the firmware's restart forgot its tables.
     fn g15_chan_release(&self, ch: &G15ClChannel) -> Result<Option<u32>> {
-        if ch.gen != self.g15.reset_gen.load(Ordering::Relaxed) {
+        if ch.epoch != self.g15.reset_gen.load(Ordering::Relaxed) {
             return Ok(None);
         }
         let p = ch.job_slot.raw_ptr();
@@ -1042,12 +1043,12 @@ impl GpuManager::ver {
         if !busy.contains(&true) {
             return 0;
         }
-        let gen = self.g15.reset_gen.load(Ordering::Relaxed);
+        let epoch = self.g15.reset_gen.load(Ordering::Relaxed);
         let mut sent = 0;
         let mut end = None;
         for (c, _) in chans.iter().zip(busy).filter(|&(_, b)| b) {
             let mut ch = c.lock();
-            if ch.gen != gen {
+            if ch.epoch != epoch {
                 continue;
             }
             let p = ch.job_slot.raw_ptr();

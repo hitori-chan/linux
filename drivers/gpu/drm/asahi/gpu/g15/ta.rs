@@ -240,9 +240,7 @@ impl GpuManager::ver {
         // mesh payloads renders in parts as macOS's mesh passes do
         // (Metal asks for the wait in memoryless passes only): mesh
         // groups launched after the host's grow read all-zero payloads.
-        if (pb.published.load(Ordering::Relaxed) as usize) < self.g15.pb_cap
-            && !cmd.mesh_payload
-        {
+        if (pb.published.load(Ordering::Relaxed) as usize) < self.g15.pb_cap && !cmd.mesh_payload {
             j.u32(o.grow_wait, 1);
         }
         j.u64(c.host_word, words_va); // host stamp word

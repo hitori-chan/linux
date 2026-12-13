@@ -641,7 +641,7 @@ impl GpuManager::ver {
         let mode = G15_CL_ORDER.load(Ordering::Relaxed);
         let order = mode != 0;
         let rq_only = mode == 2 && !job.rq;
-        let (gen, pid, transit) = loop {
+        let (epoch, pid, transit) = loop {
             self.g15_wait_stamp_room(&[chan])?;
             let held = order.then(|| self.g15.cl_order.lock());
             let others = if order {
@@ -662,7 +662,7 @@ impl GpuManager::ver {
                     if waits != 0 {
                         G15_CL_ORDER_WAITS.fetch_add(waits, Ordering::Relaxed);
                     }
-                    break (ch.gen, Self::g15_chan_pid(&ch), transit);
+                    break (ch.epoch, Self::g15_chan_pid(&ch), transit);
                 }
             }
         };
@@ -693,7 +693,7 @@ impl GpuManager::ver {
                 late: false,
                 kicks: job_kicks,
             },
-            gen,
+            epoch,
             transit,
         );
         Ok(())

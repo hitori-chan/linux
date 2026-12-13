@@ -206,7 +206,7 @@ impl GpuManager::ver {
     }
 
     /// Tracks a rung job until it completes; `transit` is its submission's.
-    /// `gen` is the host stop its channel was set up after
+    /// `epoch` is the host stop its channel was set up after
     /// (`G15State::reset_gen`), read under the channel lock: a later one did
     /// not see the job, may have set the channel's stamp words past it and
     /// skipped its ring entry, so the job fails as that stop's own jobs did,
@@ -214,9 +214,9 @@ impl GpuManager::ver {
     /// done (`G15State::orphans`). With no memory for the list, the job
     /// fails and its buffers, which the firmware may already read, are
     /// leaked rather than freed under it.
-    pub(super) fn g15_track(&self, mut p: G15ClPending, gen: u32, transit: G15Transit<'_>) {
+    pub(super) fn g15_track(&self, mut p: G15ClPending, epoch: u32, transit: G15Transit<'_>) {
         let mut list = self.g15.pending.lock();
-        let e = if self.g15.reset_gen.load(Ordering::Relaxed) != gen {
+        let e = if self.g15.reset_gen.load(Ordering::Relaxed) != epoch {
             ECANCELED
         } else if list.reserve(1, GFP_KERNEL).is_ok() {
             // Room reserved under the lock: the push cannot fail.
@@ -773,7 +773,9 @@ impl GpuManager::ver {
             Some(kernel::time::msecs_to_jiffies(ms))
         } else {
             let next = self.g15_idle_release();
-            self.g15.poll_parked.store(next.is_some(), Ordering::Relaxed);
+            self.g15
+                .poll_parked
+                .store(next.is_some(), Ordering::Relaxed);
             next
         }
     }

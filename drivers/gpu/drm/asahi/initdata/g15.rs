@@ -508,11 +508,12 @@ impl<'a> InitDataBuilder::ver<'a> {
         let s = event_page.as_mut_slice();
         s[one / 4] = 1;
         s[0x4 / 4] = 1; // feature-word bit 2
-                        // The secure cache flush ring. macOS publishes a NULL head and ring,
-                        // and its firmware never enters the flush, but this one does. A
-                        // zeroed head (head == tail) and ring at the top of the page make
-                        // the flush find no work, which is right: the driver submits no
-                        // secure cache flushes, as there is no secure monitor.
+
+        // The secure cache flush ring. macOS publishes a NULL head and ring,
+        // and its firmware never enters the flush, but this one does. A
+        // zeroed head (head == tail) and ring at the top of the page make
+        // the flush find no work, which is right: the driver submits no
+        // secure cache flushes, as there is no secure monitor.
         let head = ep + place as u64;
         let ring = ep + (place + 0x20) as u64;
         s[head_at / 4] = head as u32;
