@@ -197,185 +197,181 @@ impl GpuManager::ver {
             (0x16C39, slot_elem), // the PM's: 40-bit
             (0x1C910, r1c910),
         ];
-        // SAFETY: every store is in bounds of the job's own fresh buffers:
-        // the 0x940-byte job state (its 0x700-byte list body holds the 77
-        // entries' 0x39C bytes at most), the 0x400-byte stream (0x300 bytes
-        // used, 0x328 with the perf markers) and the 0x40-byte record.
-        unsafe {
-            let j = W(job_state.raw_ptr());
-            j.u32(0x00, 0); // tag = TA
-            j.u64(0x04, 1); // the queue's job counter
-            j.u32(0x0C, ctx);
-            j.u64(c.ntf, ntf);
-            j.u32(o.pbid, pb.id);
-            j.u32(o.zero, 0);
-            j.u64(o.info, info);
-            j.u64(o.scene, scene);
-            j.u64(o.trailer, pb.trailer());
-            // With a ray query, `0x17E0` = 1 first, as the kext's TA list
-            // has it when its stage has an SCS (`desc+0x13E8` != 0).
-            let n = match cmd.rq_ta {
-                Some(_) => j.reglist(0x40, &[(0x17E1, 1)]),
-                None => 0,
-            };
-            let n = n + j.reglist(0x40 + n as usize * 12, &entries[..n_entries]);
-            let n = n + j.reglist(0x40 + n as usize * 12, meshpay.as_slice());
-            let n = n + j.reglist(
-                0x40 + n as usize * 12,
-                kick.as_ref().map_or(&[][..], |k| &k[..]),
+        // The job's own fresh buffers: the 0x940-byte job state (its
+        // 0x700-byte list body holds the 77 entries' 0x39C bytes at most), the
+        // 0x400-byte stream (0x300 bytes used, 0x328 with the perf markers)
+        // and the 0x40-byte record.
+        let j = W::of(&job_state);
+        j.u32(0x00, 0); // tag = TA
+        j.u64(0x04, 1); // the queue's job counter
+        j.u32(0x0C, ctx);
+        j.u64(c.ntf, ntf);
+        j.u32(o.pbid, pb.id);
+        j.u32(o.zero, 0);
+        j.u64(o.info, info);
+        j.u64(o.scene, scene);
+        j.u64(o.trailer, pb.trailer());
+        // With a ray query, `0x17E0` = 1 first, as the kext's TA list
+        // has it when its stage has an SCS (`desc+0x13E8` != 0).
+        let n = match cmd.rq_ta {
+            Some(_) => j.reglist(0x40, &[(0x17E1, 1)]),
+            None => 0,
+        };
+        let n = n + j.reglist(0x40 + n as usize * 12, &entries[..n_entries]);
+        let n = n + j.reglist(0x40 + n as usize * 12, meshpay.as_slice());
+        let n = n + j.reglist(
+            0x40 + n as usize * 12,
+            kick.as_ref().map_or(&[][..], |k| &k[..]),
+        );
+        let n = n + j.reglist(0x40 + n as usize * 12, &tail);
+        j.u64(0x740, js + 0x40);
+        j.u32(0x748, (n * 12) << 16 | n);
+        j.u64(0x760, va(&rt.tpc));
+        j.u64(0x768, g.tpc_size() as u64);
+        j.u64(0x770, strm);
+        j.u32(0x778, perf_slot(st.term + 4, m)); // slot size
+        j.u32(0x77C, link.other_index); // the partner 3D's stamp index
+        j.u32(0x780, link.other_stamp); // and stamp
+        j.u64(0x7A8, h(&rt.preempt1));
+        // Out of pages, the TA waits for the host to grow the buffer
+        // (event 6, `g15_pb_grow_pending`) where it would otherwise
+        // render in parts, as macOS's do in passes that must not
+        // (`desc+0xE0C`). At the cap it renders in parts. A pass with
+        // mesh payloads renders in parts as macOS's mesh passes do
+        // (Metal asks for the wait in memoryless passes only): mesh
+        // groups launched after the host's grow read all-zero payloads.
+        if (pb.published.load(Ordering::Relaxed) as usize) < self.g15.pb_cap && !cmd.mesh_payload {
+            j.u32(o.grow_wait, 1);
+        }
+        j.u64(c.host_word, words_va); // host stamp word
+        j.u64(c.fw_word, fw_word_va); // FW stamp word
+        j.u32(c.stamp, stamp);
+        j.u32(c.stamp_index, ch.stamp_index);
+        j.u32(c.chan_index, 0); // channel index
+        j.u32(c.io_fences, 0);
+        j.id(c.job_id, id);
+        j.u32(o.counter, 0); // the queue's TA counter
+        j.u64(c.gpu_start, va(&times)); // the GPU start
+        j.u64(c.gpu_start + 8, va(&times) + 8); // and end
+        j.u64(c.user_ts, cmd.ts_ta.0); // the user timestamps
+        j.u64(c.user_ts + 8, cmd.ts_ta.1);
+        if m != 0 {
+            // The first and last batch the counters count: Metal's 0 and
+            // ~0 but in a session with a range (`g15_perf_pass`).
+            j.u32(c.perf_range, pw.range.0);
+            j.u32(c.perf_range + 4, pw.range.1);
+        }
+
+        // The UMA pool, which the kick registers unconditionally (a NULL
+        // descriptor crashes the firmware): its state, the
+        // clean+invalidate flag and the metrics slot.
+        j.u64(c.uma, uma_state);
+        j.u8(c.uma_flag, 1);
+        j.u64(c.metrics, metrics_va);
+
+        if m != 0 {
+            perf_markers(W::of(&stream), st.ts2 + m, 0, id, js);
+        }
+        let s = W::of(&stream).at(m);
+        let s2 = W::of(&stream).at(2 * m);
+        // Type 5: the TA context record, payload at +4 (0x1CC bytes).
+        s.u32(0x00, 5);
+        let p = |o: usize| 4 + o;
+        s.u64(p(0x10), js + 0x40);
+        s.u64(p(0x18), info);
+        s.u64(p(0x20), scene);
+        s.u64(p(0x28), b218 + 4);
+        s.u64(p(0x30), state_va);
+        s.u64(p(0x38), js + o.flags as u64);
+        s.u32(p(0x40), ctx);
+        s.u32(p(0x44), g15_soft_faults()); // isHWSoftFaultEnabled
+        s.u32(p(0x48), key);
+        s.u32(p(0x4C), pb.id);
+        s.u32(p(0x50), 0);
+        s.u32(p(0x54), 0);
+        s.u32(p(0x58), 0);
+        // `desc+0x1420`: the vertex stage has an SCS (macOS: P != 0). The
+        // firmware's TA kick then sets the slot's bit in its ray mask
+        // (`armfw_g15c_273` `0xfffffc000001a740`, BSS `0xC4498`), and
+        // `AGFA_KickFlush` appends `0x17D9` = 1 (`0xfffffc0000024da4`).
+        s.u32(p(0x5C), u32::from(cmd.rq_ta.is_some()));
+        s.u64(p(0x60), js + 0x784);
+        s.u64(p(0x68), js + o.barrier as u64);
+        s.id(p(st.ctx_job_id), id);
+        s.u32(p(st.ctx_count), 0); // no items
+        s.u64(p(st.ctx_uma), uma_state); // the command-data descriptor
+        s.u64(p(st.ctx_metrics), metrics_va);
+        s.u64(p(st.ctx_counter), 1); // js+0x04
+        if let Some(a) = st.ctx_stamp_index {
+            s.u32(p(a), ch.stamp_index);
+        }
+        // Type 3: the TA timestamps, around the WFI (`TS_REC`).
+        for (off, first) in [(st.ts1, true), (st.ts2, false)] {
+            // The first points at the start twice, the second at the end.
+            let end = if first { c.gpu_start } else { c.gpu_start + 8 };
+            let s = if first { s } else { s2 };
+            s.u32(off, if first { 0x8000_0003 } else { 3 });
+            s.u64(off + 0x04, js + c.ts_slot as u64);
+            s.u64(off + 0x0C, js + c.gpu_start as u64);
+            s.u64(off + 0x14, js + end as u64);
+            s.u64(off + 0x1C, state_va);
+            s.u64(off + 0x24, if user_ts { js + c.user_ts as u64 } else { 0 });
+            s.u64(off + 0x2C, js + c.end_slot as u64);
+            if let Some(b) = TS_REC::ver.block {
+                s.u64(off + b, js + c.ts_block as u64); // the tick block
+            }
+            s.id(off + TS_REC::ver.job_id, id);
+        }
+        s.u32(st.wfi, 1); // WFI
+
+        // Type 6: the TA finish record (0x8C bytes; 27.2: 0x94).
+        let s = s2;
+        let f = st.fin;
+        s.u32(f, 6);
+        s.u64(f + 0x04, scene);
+        s.u64(f + 0x0C, info);
+        s.u64(f + 0x14, b218 + 4);
+        s.u64(f + 0x1C, state_va);
+        s.u64(f + 0x24, js + o.flags as u64);
+        s.u32(f + 0x2C, ctx);
+        s.u64(f + 0x34, js + 0x784);
+        s.id(f + st.fin_job_id, id);
+        s.u64(f + st.fin_fw_word, fw_word_va);
+        s.u32(f + st.fin_stamp, stamp);
+        s.u64(f + st.fin_payload, strm + m as u64 + 4 + st.ctx_uma as u64);
+        // A stopped job rewinds to the stream's start: its context
+        // record, or the first perf marker before it, as macOS's.
+        s.u32(f + st.fin_rewind, 0u32.wrapping_sub((f + 2 * m) as u32));
+        s.u64(f + st.fin_word, js + o.fin_word as u64);
+        s.u32(st.term, 0x4000_0002); // terminator
+
+        let r = W::of(&pre);
+        if pm == G15Pm::Grow {
+            // Type 5: the PMGrow record (0x18 bytes).
+            r.u32(0x00, 5);
+            r.u32(0x04, ctx);
+            r.u32(0x08, pb.id);
+            r.u64(0x0C, info);
+            r.u32(0x14, stamp);
+        } else {
+            // Type 6: the PMRebuild record (0x20 bytes).
+            r.u32(0x00, 6);
+            r.u32(0x04, ctx);
+            r.u32(0x08, pb.id);
+            // The PM's start and head: a head of 0 sends the firmware
+            // into its full rebuild (`G15Pm::Full`), which rebuilds the
+            // page list from block `start` to the published count.
+            r.u32(0x0C, 0);
+            r.u32(
+                0x10,
+                if pm == G15Pm::Full {
+                    0
+                } else {
+                    pb.published.load(Ordering::Relaxed)
+                },
             );
-            let n = n + j.reglist(0x40 + n as usize * 12, &tail);
-            j.u64(0x740, js + 0x40);
-            j.u32(0x748, (n * 12) << 16 | n);
-            j.u64(0x760, va(&rt.tpc));
-            j.u64(0x768, g.tpc_size() as u64);
-            j.u64(0x770, strm);
-            j.u32(0x778, perf_slot(st.term + 4, m)); // slot size
-            j.u32(0x77C, link.other_index); // the partner 3D's stamp index
-            j.u32(0x780, link.other_stamp); // and stamp
-            j.u64(0x7A8, h(&rt.preempt1));
-            // Out of pages, the TA waits for the host to grow the buffer
-            // (event 7, `g15_pb_grow_pending`) where it would otherwise
-            // render in parts, as macOS's do in passes that must not
-            // (`desc+0xE0C`). At the cap it renders in parts. A pass with
-            // mesh payloads renders in parts as macOS's mesh passes do
-            // (Metal asks for the wait in memoryless passes only): mesh
-            // groups launched after the host's grow read all-zero payloads.
-            if (pb.published.load(Ordering::Relaxed) as usize) < self.g15.pb_cap
-                && !cmd.mesh_payload
-            {
-                j.u32(o.grow_wait, 1);
-            }
-            j.u64(c.host_word, words_va); // host stamp word
-            j.u64(c.fw_word, fw_word_va); // FW stamp word
-            j.u32(c.stamp, stamp);
-            j.u32(c.stamp_index, ch.stamp_index);
-            j.u32(c.chan_index, 0); // channel index
-            j.u32(c.io_fences, 0);
-            j.id(c.job_id, id);
-            j.u32(o.counter, 0); // the queue's TA counter
-            j.u64(c.gpu_start, va(&times)); // the GPU start
-            j.u64(c.gpu_start + 8, va(&times) + 8); // and end
-            j.u64(c.user_ts, cmd.ts_ta.0); // the user timestamps
-            j.u64(c.user_ts + 8, cmd.ts_ta.1);
-            if m != 0 {
-                // The first and last batch the counters count: Metal's 0 and
-                // ~0 but in a session with a range (`g15_perf_pass`).
-                j.u32(c.perf_range, pw.range.0);
-                j.u32(c.perf_range + 4, pw.range.1);
-            }
-
-            // The UMA pool, which the kick registers unconditionally (a NULL
-            // descriptor crashes the firmware): its state, the
-            // clean+invalidate flag and the metrics slot.
-            j.u64(c.uma, uma_state);
-            j.0.add(c.uma_flag).write_volatile(1);
-            j.u64(c.metrics, metrics_va);
-
-            if m != 0 {
-                perf_markers(W(stream.raw_ptr()), st.ts2 + m, 0, id, js);
-            }
-            let s = W(stream.raw_ptr().wrapping_add(m));
-            let s2 = W(stream.raw_ptr().wrapping_add(2 * m));
-            // Type 5: the TA context record, payload at +4 (0x1CC bytes).
-            s.u32(0x00, 5);
-            let p = |o: usize| 4 + o;
-            s.u64(p(0x10), js + 0x40);
-            s.u64(p(0x18), info);
-            s.u64(p(0x20), scene);
-            s.u64(p(0x28), b218 + 4);
-            s.u64(p(0x30), state_va);
-            s.u64(p(0x38), js + o.flags as u64);
-            s.u32(p(0x40), ctx);
-            s.u32(p(0x44), g15_soft_faults()); // isHWSoftFaultEnabled
-            s.u32(p(0x48), key);
-            s.u32(p(0x4C), pb.id);
-            s.u32(p(0x50), 0);
-            s.u32(p(0x54), 0);
-            s.u32(p(0x58), 0);
-            // `desc+0x1420`: the vertex stage has an SCS (macOS: P != 0). The
-            // firmware's TA kick then sets the slot's bit in its ray mask
-            // (`armfw_g15c_272` `0xfffffc000001a6f0`, BSS `0xC4498`), and
-            // `AGFA_KickFlush` appends `0x17D9` = 1 (`0xfffffc0000024d54`).
-            s.u32(p(0x5C), u32::from(cmd.rq_ta.is_some()));
-            s.u64(p(0x60), js + 0x784);
-            s.u64(p(0x68), js + o.barrier as u64);
-            s.id(p(st.ctx_job_id), id);
-            s.u32(p(st.ctx_count), 0); // no items
-            s.u64(p(st.ctx_uma), uma_state); // the command-data descriptor
-            s.u64(p(st.ctx_metrics), metrics_va);
-            s.u64(p(st.ctx_counter), 1); // js+0x04
-            if let Some(a) = st.ctx_stamp_index {
-                s.u32(p(a), ch.stamp_index);
-            }
-            // Type 3: the TA timestamps, around the WFI (`TS_REC`).
-            for (off, first) in [(st.ts1, true), (st.ts2, false)] {
-                // The first points at the start twice, the second at the end.
-                let end = if first { c.gpu_start } else { c.gpu_start + 8 };
-                let s = if first { s } else { s2 };
-                s.u32(off, if first { 0x8000_0003 } else { 3 });
-                s.u64(off + 0x04, js + c.ts_slot as u64);
-                s.u64(off + 0x0C, js + c.gpu_start as u64);
-                s.u64(off + 0x14, js + end as u64);
-                s.u64(off + 0x1C, state_va);
-                s.u64(off + 0x24, if user_ts { js + c.user_ts as u64 } else { 0 });
-                s.u64(off + 0x2C, js + c.end_slot as u64);
-                if let Some(b) = TS_REC::ver.block {
-                    s.u64(off + b, js + c.ts_block as u64); // the tick block
-                }
-                s.id(off + TS_REC::ver.job_id, id);
-            }
-            s.u32(st.wfi, 1); // WFI
-
-            // Type 6: the TA finish record (0x8C bytes; 27.2: 0x94).
-            let s = s2;
-            let f = st.fin;
-            s.u32(f, 6);
-            s.u64(f + 0x04, scene);
-            s.u64(f + 0x0C, info);
-            s.u64(f + 0x14, b218 + 4);
-            s.u64(f + 0x1C, state_va);
-            s.u64(f + 0x24, js + o.flags as u64);
-            s.u32(f + 0x2C, ctx);
-            s.u64(f + 0x34, js + 0x784);
-            s.id(f + st.fin_job_id, id);
-            s.u64(f + st.fin_fw_word, fw_word_va);
-            s.u32(f + st.fin_stamp, stamp);
-            s.u64(f + st.fin_payload, strm + m as u64 + 4 + st.ctx_uma as u64);
-            // A stopped job rewinds to the stream's start: its context
-            // record, or the first perf marker before it, as macOS's.
-            s.u32(f + st.fin_rewind, 0u32.wrapping_sub((f + 2 * m) as u32));
-            s.u64(f + st.fin_word, js + o.fin_word as u64);
-            s.u32(st.term, 0x4000_0002); // terminator
-
-            let r = W(pre.raw_ptr());
-            if pm == G15Pm::Grow {
-                // Type 5: the PMGrow record (0x18 bytes).
-                r.u32(0x00, 5);
-                r.u32(0x04, ctx);
-                r.u32(0x08, pb.id);
-                r.u64(0x0C, info);
-                r.u32(0x14, stamp);
-            } else {
-                // Type 6: the PMRebuild record (0x20 bytes).
-                r.u32(0x00, 6);
-                r.u32(0x04, ctx);
-                r.u32(0x08, pb.id);
-                // The PM's start and head: a head of 0 sends the firmware
-                // into its full rebuild (`G15Pm::Full`), which rebuilds the
-                // page list from block `start` to the published count.
-                r.u32(0x0C, 0);
-                r.u32(
-                    0x10,
-                    if pm == G15Pm::Full {
-                        0
-                    } else {
-                        pb.published.load(Ordering::Relaxed)
-                    },
-                );
-                r.u64(0x14, info);
-                r.u32(0x1C, stamp);
-            }
+            r.u64(0x14, info);
+            r.u32(0x1C, stamp);
         }
         // The stamp barrier on the queue's previous 3D job, if unfinished.
         let wait = self.g15_stamp_barrier(&link, stamp, id)?;
