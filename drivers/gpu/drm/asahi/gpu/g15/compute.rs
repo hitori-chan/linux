@@ -565,7 +565,8 @@ impl GpuManager::ver {
             w.u64((slot.wrapping_add(i as u32) % 256) as usize * 8, va(b)); // a barrier's record slot
         }
         w.u64((slot.wrapping_add(records - 1) % 256) as usize * 8, js); // the job's
-        W::of(&job.times).u64(16, self.g15.perf.fw_now());
+        let now = self.g15.perf.fw_now();
+        W::of(&job.times).u64(16, now);
         // The job state, stream, barriers and notifier node are write-back
         // for the firmware, whose fills snoop this CPU's caches: no clean
         // (`g15_rd_stage`). `times` is `fw_nc`: cleaned, completed by the
@@ -579,7 +580,7 @@ impl GpuManager::ver {
         self.g15_ring_entry(
             cl_ring,
             idx,
-            self.g15.perf.fw_now(),
+            now,
             state_va,
             2, // class = CL
             (slot.wrapping_add(records) % 256) as u16,

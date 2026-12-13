@@ -536,7 +536,8 @@ impl GpuManager::ver {
         // Both wrap (`g15_cl_submit`).
         ch.submitted_records = slot;
         ch.submitted = ch.submitted.wrapping_add(1);
-        W::of(&job.times).u64(16, self.g15.perf.fw_now());
+        let now = self.g15.perf.fw_now();
+        W::of(&job.times).u64(16, now);
         // The job state, stream and records need no clean: the firmware maps
         // them write-back (Attr0), cleans and invalidates each before it
         // reads it, and its line fills snoop this CPU's caches, as the
@@ -552,7 +553,7 @@ impl GpuManager::ver {
         self.g15_ring_entry(
             ring,
             idx,
-            self.g15.perf.fw_now(),
+            now,
             va(&ch.state),
             class,
             (slot % 256) as u16,
@@ -1133,9 +1134,9 @@ impl GpuManager::ver {
             for (r, a) in tj.xq.iter_mut().zip(xq) {
                 *r = Some(self.g15_barrier_rec(*a, true, ta_stamp, id + 1)?);
             }
-            self.g15_submit_in_progress(true);
+            // The run holds the submit-in-progress word up while it is rung
+            // (`run_g15`).
             let r = self.g15_rd_submit_pass(&pb, &mut d3, &dj, &mut ta, &tj, &ntf, rt_gen);
-            self.g15_submit_in_progress(false);
             let (kicks, transit) = match r {
                 Err(e) if e == EAGAIN => {
                     drop((ta, d3, dj, tj, ntf));
