@@ -331,7 +331,7 @@ impl GpuManager::ver {
             rq.apply(G15RqStage::Cl, &mut entries);
         }
         let n_entries = variant_list(&mut entries, self.cfg.gpu_variant);
-        let j = W::of(&job_state);
+        let j = W::of(&job_state).sized(c.size)?;
         j.u32(0, 3); // +0x00 tag = CL
         j.u32(o.ctx, ctx); // the context ID
         j.u64(c.ntf, notifier_va); // the notifier
@@ -515,6 +515,9 @@ impl GpuManager::ver {
             Iterator::chain([after, prev].into_iter(), others),
             xq.iter().copied().map(Some),
         );
+        // Checked before the submission changes anything (the notifier's
+        // key and kicks below).
+        let j = W::of(&job.job_state).sized(CL_JS::ver.c.size)?;
         job.recs.clear();
         for a in waits.flatten() {
             self.g15_barrier_put(&mut job.recs, a, a.host, stamp, n)?;
@@ -537,7 +540,6 @@ impl GpuManager::ver {
         let js = job.job_state.gpu_va().get();
         let o = &CL_JS::ver;
         let st = &CL_STRM::ver;
-        let j = W::of(&job.job_state);
         j.u64(4, u64::from(n)); // +0x04 the queue's job counter
         j.u32(o.c.stamp, stamp); // stamp value
         j.id(o.c.job_id, n); // job ID (unique)

@@ -515,7 +515,7 @@ impl G15Recs {
             return Err(EINVAL);
         }
         self.n += 1;
-        Ok(W::of(&self.block).part(off, Self::REC))
+        W::of(&self.block).at(off).sized(Self::REC)
     }
 
     /// Forgets the records ahead, for a job staged again.

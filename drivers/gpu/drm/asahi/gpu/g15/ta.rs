@@ -213,7 +213,7 @@ impl GpuManager::ver {
         // 0x700-byte list body holds the 77 entries' 0x39C bytes at most), the
         // 0x400-byte stream (0x300 bytes used, 0x328 with the perf markers)
         // and the 0x40-byte record.
-        let j = W::of(&job_state);
+        let j = W::of(&job_state).sized(c.size)?;
         j.u32(0x00, 0); // tag = TA
         j.u64(0x04, 1); // the queue's job counter
         j.u32(0x0C, ctx);
