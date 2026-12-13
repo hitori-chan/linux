@@ -137,18 +137,14 @@ pub(super) const BARRIER: Barrier = {
 
 /// The notifier node (spec/agx-g15c/completion.md#the-notifier-list).
 pub(super) struct Ntf {
-    /// The node's allocation, and how much of it the firmware copies and
-    /// cleans.
+    /// The node's allocation (the firmware copies and cleans its first 0xC8
+    /// bytes).
     pub(super) size: usize,
-    pub(super) used: usize,
 }
 
 #[versions(AGX)]
 pub(super) const NTF: Ntf = {
-    let t = Ntf {
-        size: 0x100,
-        used: 0xC8,
-    };
+    let t = Ntf { size: 0x100 };
     t
 };
 
