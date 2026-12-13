@@ -12,6 +12,15 @@
 
 use super::*;
 
+/// The jobs a run stages before it rings (a render pass is two, TA and 3D),
+/// the count at which the firmware's scheduler wakes its executor at stages 1-3
+/// (27.2: `byte_FFFFFC0000058A00`), so the scan the ring wakes takes them
+/// for one wake. Rung at the first of 8 render passes, that scan, about 40 us on, took 5-7
+/// of an 8-pass run and its last ran a wake later: 1211-1216 against
+/// 1278-1296 such runs a second from one client, 2139-2371 against
+/// 3043-3053 from two (test kernel #913, one boot, two mirrored cycles).
+const BELL_JOBS: usize = 8;
+
 /// One command of a submission. `after` makes it wait for the queue's work
 /// of the other kind before it: its header's `cdm_barrier` (for a render
 /// command) or `vdm_barrier` (for a compute command) is set. Commands of one
@@ -159,8 +168,9 @@ impl G15Run::ver {
     }
 
     /// Submits `step`. A command that waits for the other kind's work waits
-    /// on a stamp barrier on that kind's last job.
-    fn submit(&mut self, step: G15Step) -> Result {
+    /// on a stamp barrier on that kind's last job. It rings its doorbell when
+    /// `bell`; returns that doorbell's row and class, owed when not `bell`.
+    fn submit(&mut self, step: G15Step, bell: bool) -> Result<(usize, u64)> {
         match step {
             G15Step::Cl {
                 job,
@@ -180,7 +190,7 @@ impl G15Run::ver {
                 } else {
                     &self.xq
                 };
-                self.gpu.g15_cl_run(
+                let row = self.gpu.g15_cl_run(
                     self.chan.as_ref().ok_or(EIO)?,
                     job,
                     self.vm.clone(),
@@ -188,7 +198,9 @@ impl G15Run::ver {
                     wait_stores,
                     xq,
                     self.done(ts)?,
-                )
+                    bell,
+                )?;
+                Ok((row, 2))
             }
             G15Step::Rd {
                 cmd,
@@ -209,7 +221,7 @@ impl G15Run::ver {
                     &self.xq
                 };
                 let rd = self.rd.as_ref().ok_or(EIO)?;
-                self.gpu.g15_rd_pass_run(
+                let row = self.gpu.g15_rd_pass_run(
                     &mut rd.lock(),
                     self.vm.clone(),
                     &cmd,
@@ -218,7 +230,9 @@ impl G15Run::ver {
                     xq,
                     join,
                     self.done(ts)?,
-                )
+                    bell,
+                )?;
+                Ok((row, 0))
             }
         }
     }
@@ -236,23 +250,58 @@ impl G15Run::ver {
     /// Submits the commands whose wait is met, in order. Returns what the
     /// next command waits for, or None once all are submitted. A command
     /// that fails to submit fails itself and every one after it.
+    ///
+    /// A doorbell rings once [`BELL_JOBS`] jobs are staged and at the run's
+    /// last command; one ring as this returns early covers the rest. The
+    /// firmware's doorbell handler only sets its class's event bit, the scan
+    /// it wakes takes every entry up to the write indices it reads as it
+    /// starts, on every row and class, and a ring during a scan brings another
+    /// (27.3: `sub_FFFFFC0000038974`, `sub_FFFFFC0000039330`), as does the
+    /// scan a job's finish starts: so every entry is taken at that last ring
+    /// at the latest, and a pass taken earlier runs no later.
     fn advance(&mut self) -> Option<gpu::G15Hold> {
         // A crashed firmware completes nothing: a wait would never be met.
         if self.gpu.is_crashed() {
             self.cancel(ENODEV);
             return None;
         }
-        while self.next < self.steps.len() {
+        let mut jobs = 0usize;
+        let mut owed = None;
+        let hold = loop {
+            if self.next >= self.steps.len() {
+                break None;
+            }
             if let Some(h) = self.steps[self.next].as_ref().and_then(|s| self.acquire(s)) {
-                return Some(h);
+                break Some(h);
             }
             if let Some(step) = self.steps[self.next].take() {
-                if let Err(e) = self.submit(step) {
-                    self.cancel(e);
-                    break;
+                jobs += match step {
+                    G15Step::Cl { .. } => 1,
+                    G15Step::Rd { .. } => 2,
+                };
+                let bell = jobs >= BELL_JOBS || self.next + 1 == self.steps.len();
+                match self.submit(step, bell) {
+                    // A ring covers every entry published before it.
+                    Ok(_) if bell => {
+                        jobs = 0;
+                        owed = None;
+                    }
+                    Ok(ring) => owed = Some(ring),
+                    Err(e) => {
+                        self.cancel(e);
+                        break None;
+                    }
                 }
             }
             self.next += 1;
+        };
+        // Before the hold is returned or the run is done: the entries
+        // published since the last ring.
+        if let Some((row, class)) = owed {
+            self.gpu.g15_bell(row, class);
+        }
+        if hold.is_some() {
+            return hold;
         }
         if !self.cancelled {
             self.mark();
