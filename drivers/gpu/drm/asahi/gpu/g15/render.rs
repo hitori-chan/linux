@@ -471,7 +471,8 @@ impl GpuManager::ver {
             }
             r.u32(o.last, 0);
         }
-        crate::mem::dc_civac(b.raw_ptr().cast_const(), 0x40);
+        // Read only after its job's publish, whose `sync()` completes this.
+        crate::mem::dc_civac_nb(b.raw_ptr().cast_const(), 0x40);
         Ok(b)
     }
 
@@ -496,8 +497,10 @@ impl GpuManager::ver {
             f.u32(0x10, 80);
             f.u32(0x94, 0);
         }
-        crate::mem::dc_civac(count.raw_ptr().cast_const(), 4);
-        // The firmware invalidates the node at the kick.
+        // The firmware invalidates the node at the kick. One barrier for
+        // both, not the publish's: a compute job's notifier is made in the
+        // submit ioctl, on another CPU than its publish may run on.
+        crate::mem::dc_civac_nb(count.raw_ptr().cast_const(), 4);
         crate::mem::dc_civac(node.raw_ptr().cast_const(), NTF::ver.used);
         Ok(G15Notifier {
             node,
@@ -544,9 +547,10 @@ impl GpuManager::ver {
         // SAFETY: an in-bounds u64 store after the job's times (the timeline's
         // submit time).
         unsafe { W(job.times.raw_ptr()).u64(16, self.g15.perf.fw_now()) };
-        crate::mem::dc_civac(job.times.raw_ptr().cast_const(), TIMES_SIZE);
         // The firmware invalidates the job state, stream and records before
-        // it reads them: clean them to memory.
+        // it reads them: clean them to memory, completed by the publish's
+        // `sync()`.
+        crate::mem::dc_civac_nb(job.times.raw_ptr().cast_const(), TIMES_SIZE);
         for a in Iterator::chain(
             [
                 Some(&job.job_state),
@@ -560,7 +564,7 @@ impl GpuManager::ver {
         )
         .flatten()
         {
-            crate::mem::dc_civac(a.raw_ptr().cast_const(), a.len());
+            crate::mem::dc_civac_nb(a.raw_ptr().cast_const(), a.len());
         }
         core::sync::atomic::fence(Ordering::Release);
         job.uma.count_submit();
@@ -570,16 +574,15 @@ impl GpuManager::ver {
         // SAFETY: the ring entry (slot idx % 256 of the ring's 0x1800 bytes)
         // is in bounds of the 128 KiB ring area.
         unsafe {
-            let e = W(base.add(ring * fw::g15::RING_STRIDE + 8 + (idx % 256) as usize * 24));
-            e.u64(0x00, self.g15.perf.fw_now());
-            e.u64(0x08, va(&ch.state));
-            e.u32(0x10, class);
-            e.0.add(0x14)
-                .cast::<u16>()
-                .write_unaligned((slot % 256) as u16);
-            e.0.add(0x16).write_volatile(ch.stamp_index as u8);
-            e.0.add(0x17).write_volatile(1);
-            self.g15_ring_clean(ring, e.0, 24);
+            self.g15_ring_entry(
+                ring,
+                base.add(ring * fw::g15::RING_STRIDE + 8 + (idx % 256) as usize * 24),
+                self.g15.perf.fw_now(),
+                va(&ch.state),
+                class,
+                (slot % 256) as u16,
+                ch.stamp_index as u8,
+            );
         }
         (idx + 1) % 256
     }
@@ -593,6 +596,9 @@ impl GpuManager::ver {
     /// 3D entry with the TA entry still unseen stops there for good, so the
     /// two indices change within a few tens of nanoseconds.
     pub(super) fn g15_rd_publish(&self, rings: &[(usize, u32)]) {
+        // Every clean and scratch store of the pass's records and entries,
+        // issued with no barrier, completes before an index shows them.
+        crate::mem::sync();
         let mut words = [core::ptr::null::<u8>(); 2];
         for (i, (ring, next)) in rings.iter().enumerate() {
             let w = self

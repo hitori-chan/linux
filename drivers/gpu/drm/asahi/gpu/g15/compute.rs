@@ -580,16 +580,17 @@ impl GpuManager::ver {
         // SAFETY: an in-bounds u64 store after the job's times (the timeline's
         // submit time).
         unsafe { W(job.times.raw_ptr()).u64(16, self.g15.perf.fw_now()) };
-        crate::mem::dc_civac(job.times.raw_ptr().cast_const(), TIMES_SIZE);
         // The firmware invalidates the job state, stream, barrier and
-        // notifier before it reads them: clean them to memory.
-        crate::mem::dc_civac(job.job_state.raw_ptr().cast_const(), job.job_state.len());
+        // notifier before it reads them: clean them to memory, completed by
+        // the `sync()` before the index.
+        crate::mem::dc_civac_nb(job.times.raw_ptr().cast_const(), TIMES_SIZE);
+        crate::mem::dc_civac_nb(job.job_state.raw_ptr().cast_const(), job.job_state.len());
         if first {
-            crate::mem::dc_civac(job.notifier.node.raw_ptr().cast_const(), 0x40);
+            crate::mem::dc_civac_nb(job.notifier.node.raw_ptr().cast_const(), 0x40);
         }
-        crate::mem::dc_civac(job.stream.raw_ptr().cast_const(), job.stream.len());
+        crate::mem::dc_civac_nb(job.stream.raw_ptr().cast_const(), job.stream.len());
         for b in job.wait.iter().flatten() {
-            crate::mem::dc_civac(b.raw_ptr().cast_const(), b.len());
+            crate::mem::dc_civac_nb(b.raw_ptr().cast_const(), b.len());
         }
         core::sync::atomic::fence(Ordering::Release);
         job.uma.count_submit();
@@ -600,14 +601,18 @@ impl GpuManager::ver {
         // SAFETY: the ring entry (slot idx % 256 of the ring's storage) and
         // the write index are within the 128 KiB ring region.
         unsafe {
-            let e = W(ring.add(cl_ring * fw::g15::RING_STRIDE + 8 + (idx % 256) as usize * 24));
-            e.u64(0x00, self.g15.perf.fw_now()); // submit time
-            e.u64(0x08, state_va); // state FWVA
-            e.u32(0x10, 2); // class = CL
-            e.u16(0x14, (slot.wrapping_add(records) % 256) as u16); // command ID
-            e.u8(0x16, ch.stamp_index as u8); // stamp index
-            e.u8(0x17, 1); // flag (processed when != 0)
-            self.g15_ring_clean(cl_ring, e.0, 24); // the entry first, then the index
+            self.g15_ring_entry(
+                cl_ring,
+                ring.add(cl_ring * fw::g15::RING_STRIDE + 8 + (idx % 256) as usize * 24),
+                self.g15.perf.fw_now(),
+                state_va,
+                2, // class = CL
+                (slot.wrapping_add(records) % 256) as u16,
+                ch.stamp_index as u8,
+            );
+            // The records' and the entry's cleans and stores complete
+            // before the index shows them.
+            crate::mem::sync();
             ring.add(cl_ring * fw::g15::RING_STRIDE)
                 .cast::<u32>()
                 .write_volatile((idx + 1) % 256);
