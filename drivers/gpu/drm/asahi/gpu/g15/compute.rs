@@ -180,10 +180,10 @@ pub(crate) struct G15ClJob {
     pub(crate) job_state: fw::types::GpuArray<u8>,
     /// The job's times (`perf::TIMES_SIZE`).
     pub(crate) times: fw::types::GpuArray<u8>,
-    /// The job's firmware stream (`CL_STRM`): 0x2B8 bytes in a 0x2C0-byte
-    /// slot (27.2: 0x2D8 in 0x300), allocated as 0x400 so that every record
-    /// stays in bounds.
-    pub(crate) stream: fw::types::GpuArray<u8>,
+    /// The job's firmware stream (`CL_STRM`: 0x2B8 bytes in a 0x2C0-byte
+    /// slot, 27.2's 0x2D8 in 0x300, given 0x400 so that every record stays
+    /// in bounds), then the stamp barriers published ahead of the job.
+    pub(super) recs: G15Recs,
     /// The job's notifier, shared with the compute jobs next to it in its
     /// submission.
     pub(crate) notifier: Arc<G15Notifier>,
@@ -193,10 +193,6 @@ pub(crate) struct G15ClJob {
     /// Terminate block, for a job without a launch). Only held: the job's
     /// register list points the CDM at it.
     pub(super) _cdm_stream: Option<fw::types::GpuArray<u8>>,
-    /// The stamp barrier records published ahead of the job: on its queue's
-    /// last render pass, on its channel's last job, then on its VM's other
-    /// compute channels' last jobs (`G15_CL_ORDER`).
-    pub(super) wait: [Option<fw::types::GpuArray<u8>>; 2 + G15_CL_ORDER_MAX + G15_XQ_MAX],
     /// The job's number on its channel (from 1; 0 until submitted).
     pub(crate) n: u32,
     /// The job's stamp: n * 0x100.
@@ -241,7 +237,7 @@ impl GpuManager::ver {
             Some(n) => n,
             None => Arc::new(self.g15_notifier_new(0, 0)?, GFP_KERNEL)?,
         };
-        let (job_state, times, cdm_stream, stream) = {
+        let (job_state, times, cdm_stream, recs) = {
             let mut guard = self.alloc.lock();
             let job_state = guard
                 .job
@@ -251,8 +247,16 @@ impl GpuManager::ver {
                 Some(_) => None,
                 None => Some(guard.gpu.array_empty_tagged::<u8>(0x80, b"CDMS")?),
             };
-            let stream = guard.job_fw.array_empty_tagged::<u8>(0x400, b"STRM")?;
-            (job_state, times, cdm_stream, stream)
+            // The stream, and the stamp barriers ahead of the job
+            // (`g15_cl_submit`): on its queue's last render pass, on its
+            // channel's last job, on its VM's other compute channels' last
+            // jobs (`G15_CL_ORDER`), on other queues' jobs (`G15_XQ`).
+            let recs = G15Recs::new(
+                &mut guard.job_fw,
+                2 + G15_CL_ORDER_MAX + G15_XQ_MAX,
+                b"STRM",
+            )?;
+            (job_state, times, cdm_stream, recs)
         };
         let (cdm_gva, cdm_end) = match (&cdm_stream, cdm) {
             (Some(c), _) => {
@@ -271,7 +275,7 @@ impl GpuManager::ver {
             return Err(EINVAL);
         }
         let js = job_state.gpu_va().get();
-        let strm = stream.gpu_va().get();
+        let strm = recs.stream_va();
         let notifier_va = notifier.node.gpu_va().get();
         let state_va = ch.state.gpu_va().get();
         let ctx_store_va = ch.ctx_store.as_ref().ok_or(EINVAL)?.gpu_va().get();
@@ -383,10 +387,10 @@ impl GpuManager::ver {
         // With the perf markers, the first before the context record
         // and the second after the WFI (their job IDs: `g15_cl_submit`).
         if m != 0 {
-            perf_markers(W::of(&stream), st.ts2 + m, 2, 0, js);
+            perf_markers(recs.stream(), st.ts2 + m, 2, 0, js);
         }
-        let s = W::of(&stream).at(m);
-        let s2 = W::of(&stream).at(2 * m);
+        let s = recs.stream().at(m);
+        let s2 = recs.stream().at(2 * m);
         // Type 0xB, the context record (payload offsets + 4).
         s.u8(0, 0x0B);
         s.u64(0x14, js + 0x20); // +0x10 the command list
@@ -463,10 +467,9 @@ impl GpuManager::ver {
         Ok(G15ClJob {
             job_state,
             times,
-            stream,
+            recs,
             notifier,
             _cdm_stream: cdm_stream,
-            wait: [const { None }; 2 + G15_CL_ORDER_MAX + G15_XQ_MAX],
             n: 0,
             stamp: 0,
             kicks: 0,
@@ -512,12 +515,11 @@ impl GpuManager::ver {
             Iterator::chain([after, prev].into_iter(), others),
             xq.iter().copied().map(Some),
         );
-        for (w, a) in job.wait.iter_mut().zip(waits) {
-            *w = a
-                .map(|a| self.g15_barrier_rec(a, a.host, stamp, n))
-                .transpose()?;
+        job.recs.clear();
+        for a in waits.flatten() {
+            self.g15_barrier_put(&mut job.recs, a, a.host, stamp, n)?;
         }
-        let records = 1 + job.wait.iter().flatten().count() as u32;
+        let records = 1 + job.recs.len();
         let mut rings = self.g15.rings.lock();
         self.g15_ring_room(cl_ring, rings[cl_ring], ch, ch.submitted_records, records)?;
         let transit = self.g15_transit();
@@ -546,10 +548,10 @@ impl GpuManager::ver {
         // The records past the perf markers, when there are
         // (`g15_cl_job_new`), and the markers' job IDs.
         let m = if self.g15.perfctr { PERF_MARKER } else { 0 };
-        let s = W::of(&job.stream).at(m);
-        let s2 = W::of(&job.stream).at(2 * m);
+        let s = job.recs.stream().at(m);
+        let s2 = job.recs.stream().at(2 * m);
         if m != 0 {
-            let s0 = W::of(&job.stream);
+            let s0 = job.recs.stream();
             s0.u32(8, n);
             s0.u32(st.ts2 + m + 8, n);
         }
@@ -561,8 +563,8 @@ impl GpuManager::ver {
         s2.id(st.fin + st.fin_job_id, n); // start +0x24 job ID
         s2.u32(st.fin + st.fin_stamp, stamp); // start +0x30 the stamp value
         let w = W::of(&ch.chan_cached);
-        for (i, b) in job.wait.iter().flatten().enumerate() {
-            w.u64((slot.wrapping_add(i as u32) % 256) as usize * 8, va(b)); // a barrier's record slot
+        for (i, r) in job.recs.ahead().enumerate() {
+            w.u64((slot.wrapping_add(i as u32) % 256) as usize * 8, r); // a barrier's record slot
         }
         w.u64((slot.wrapping_add(records - 1) % 256) as usize * 8, js); // the job's
         let now = self.g15.perf.fw_now();

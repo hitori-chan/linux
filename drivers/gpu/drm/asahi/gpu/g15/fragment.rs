@@ -30,19 +30,22 @@ impl GpuManager::ver {
     ) -> Result<G15RdJob> {
         let g = &cmd.geom;
         let stamp = ch.submitted.wrapping_add(1) << 8;
-        let (job_state, times, stream) = {
+        let (job_state, times, mut recs) = {
             let mut guard = self.alloc.lock();
             (
                 guard
                     .job
                     .array_empty_tagged::<u8>(D3_JS::ver.c.size, b"JS3D")?,
                 guard.fw_nc.array_empty_tagged::<u8>(TIMES_SIZE, b"TIMS")?,
-                guard.job_fw.array_empty_tagged::<u8>(0x400, b"ST3D")?,
+                G15Recs::new(&mut guard.job_fw, 1, b"ST3D")?,
             )
         };
+        // The stamp barrier on the TA job: the 3D job parks until the TA
+        // channel's firmware stamp word reaches the TA job's stamp.
+        self.g15_stamp_barrier(&mut recs, &link, stamp, id)?;
         let own = match link.ntf {
             Some(_) => None,
-            None => Some(self.g15_notifier_new(key, 1)?),
+            None => Some(KBox::new(self.g15_notifier_new(key, 1)?, GFP_KERNEL)?),
         };
         let ntf = link
             .ntf
@@ -51,7 +54,7 @@ impl GpuManager::ver {
         let metrics_va = uma.metrics_slot();
         let uma_state = va(&uma.state);
         let js = va(&job_state);
-        let strm = va(&stream);
+        let strm = recs.stream_va();
         let state_va = va(&ch.state);
         let words_va = va(&ch.shared.words);
         let fw_word_va = ch.fw_word_va();
@@ -275,10 +278,10 @@ impl GpuManager::ver {
         j.u64(c.metrics, metrics_va);
 
         if m != 0 {
-            perf_markers(W::of(&stream), st.ts2 + m, 1, id, js);
+            perf_markers(recs.stream(), st.ts2 + m, 1, id, js);
         }
-        let s = W::of(&stream).at(m);
-        let s2 = W::of(&stream).at(2 * m);
+        let s = recs.stream().at(m);
+        let s2 = recs.stream().at(2 * m);
         // Type 7: the 3D context record, payload at +4 (0x1DC bytes;
         // 27.2: 0x1E4).
         s.u32(0x00, 7);
@@ -375,18 +378,11 @@ impl GpuManager::ver {
         }
         s.u32(st.term, 0x4000_0002); // terminator
 
-        // The stamp barrier on the TA job: the 3D job parks until the TA
-        // channel's firmware stamp word reaches the TA job's stamp.
-        let wait = self.g15_stamp_barrier(&link, stamp, id)?;
         Ok(G15RdJob {
             job_state,
             times,
-            _stream: stream,
+            recs,
             _notifier: own,
-            wait,
-            after: None,
-            xq: [const { None }; G15_XQ_MAX],
-            pre: None,
             stamp,
             uma: G15UmaRef::new(uma.clone()),
         })
