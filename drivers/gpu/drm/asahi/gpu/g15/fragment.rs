@@ -181,7 +181,7 @@ impl GpuManager::ver {
         // 0xCA0; the 83 entries take 0x3E4 bytes of its 0x700-byte list body)
         // and the 0x400-byte stream (0x338 bytes used, 0x360 with the perf
         // markers).
-        let j = W::of(&job_state);
+        let j = W::of(&job_state).sized(c.size)?;
         j.u32(0x00, 1); // tag = 3D normal
         j.u64(0x04, 1);
         j.u32(0x0C, ctx);
