@@ -374,6 +374,7 @@ impl GpuManager::ver {
             s.u32(f + a, ch.stamp_index);
         }
         s.u32(st.term, 0x4000_0002); // terminator
+
         // The stamp barrier on the TA job: the 3D job parks until the TA
         // channel's firmware stamp word reaches the TA job's stamp.
         let wait = self.g15_stamp_barrier(&link, stamp, id)?;

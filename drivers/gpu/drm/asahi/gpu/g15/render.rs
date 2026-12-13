@@ -303,7 +303,7 @@ pub(crate) struct G15RdQueue {
     pub(super) rt: Option<Arc<G15RtShared>>,
     /// The host stop the queue's parameter buffer was last started after
     /// (`G15State::reset_gen`).
-    pub(super) gen: u32,
+    pub(super) epoch: u32,
     /// The process that made the queue: its channels' owner. A queue takes
     /// them from a worker, whose pid is not the submitter's.
     owner: u32,
@@ -593,7 +593,10 @@ impl GpuManager::ver {
                 .cast_const();
         }
         // Both rings of one row: in RAM or both in the scratch.
-        if rings.iter().any(|(k, _)| self.g15.scratch.ring(*k).is_some()) {
+        if rings
+            .iter()
+            .any(|(k, _)| self.g15.scratch.ring(*k).is_some())
+        {
             crate::mem::sync();
         } else {
             crate::mem::dc_civac_each(&words[..rings.len()]);
@@ -706,7 +709,7 @@ impl GpuManager::ver {
             grown: false,
             ntf: None,
             rt: None,
-            gen: self.g15.reset_gen.load(Ordering::Relaxed),
+            epoch: self.g15.reset_gen.load(Ordering::Relaxed),
             owner: kernel::current!().group_leader().pid() as u32,
             dead: false,
             prio,
@@ -988,13 +991,13 @@ impl GpuManager::ver {
         // A pass that meets a firmware stop is built again after the resume,
         // which is waited for without the channel locks: `g15_ring_room`
         // returns `EAGAIN` before anything is staged.
-        let (pending, gen, old_ntf, transit) = loop {
+        let (pending, epoch, old_ntf, transit) = loop {
             // The firmware's rebuild at a host stop forgot the parameter
             // buffer: it starts again from a PMRebuild record.
-            let gen = self.g15.reset_gen.load(Ordering::Relaxed);
-            if q.gen != gen {
+            let epoch = self.g15.reset_gen.load(Ordering::Relaxed);
+            if q.epoch != epoch {
                 q.passes = 0;
-                q.gen = gen;
+                q.epoch = epoch;
                 q.ntf = None;
             }
             // A set with no pass in flight at the last recovery, which
@@ -1185,12 +1188,12 @@ impl GpuManager::ver {
                     late: false,
                     kicks,
                 },
-                d3.gen,
+                d3.epoch,
                 old_ntf,
                 transit,
             );
         };
-        self.g15_track(pending, gen, transit);
+        self.g15_track(pending, epoch, transit);
         drop(old_ntf);
         Ok(())
     }

@@ -312,7 +312,8 @@ impl G15Scratch {
     pub(super) fn ring(&self, k: usize) -> Option<*mut u8> {
         let host = self.host.load(Ordering::Relaxed);
         let rows = self.rows.load(Ordering::Relaxed);
-        (!host.is_null() && k < fw::g15::RINGS && rows & (1 << (k % fw::g15::ROWS)) != 0).then_some(host)
+        (!host.is_null() && k < fw::g15::RINGS && rows & (1 << (k % fw::g15::ROWS)) != 0)
+            .then_some(host)
     }
 }
 
@@ -558,6 +559,7 @@ impl<'a> W<'a> {
     }
 
     /// The bytes from `off` on (none past the end).
+    #[inline(always)]
     fn at(self, off: usize) -> Self {
         let off = off.min(self.len);
         // INVARIANT: a part of `self`'s bytes.
@@ -568,72 +570,81 @@ impl<'a> W<'a> {
         }
     }
 
-    /// Where `[off, off + n)` is, if it is within the bytes.
+    /// Where `[off, off + n)` is, if it is within the bytes. Inlined, the
+    /// check folds into the caller's offsets; the report is out of line.
+    #[inline(always)]
     fn span(self, off: usize, n: usize) -> Option<*mut u8> {
         match off.checked_add(n) {
             Some(end) if end <= self.len => Some(self.p.wrapping_add(off)),
             _ => {
-                static REPORTED: core::sync::atomic::AtomicBool =
-                    core::sync::atomic::AtomicBool::new(false);
-                if !REPORTED.swap(true, Ordering::Relaxed) {
-                    pr_err!(
-                        "G15: a {n}-byte record store at {off:#x} past its object's {:#x} bytes\n",
-                        self.len
-                    );
-                }
+                Self::overflow(off, n, self.len);
                 None
             }
         }
     }
 
-    /// Stores `b` at `off` byte by byte.
-    fn bytes(self, off: usize, b: &[u8]) {
-        if let Some(p) = self.span(off, b.len()) {
-            for (i, x) in b.iter().enumerate() {
-                // SAFETY: within the bytes (`span`), which are mapped and
-                // writable (the type's invariant).
-                unsafe { p.add(i).write_volatile(*x) };
+    #[cold]
+    #[inline(never)]
+    fn overflow(off: usize, n: usize, len: usize) {
+        static REPORTED: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        if !REPORTED.swap(true, Ordering::Relaxed) {
+            pr_err!("G15: a {n}-byte record store at {off:#x} past its object's {len:#x} bytes\n");
+        }
+    }
+
+    /// Stores `v`'s low `N` bytes little-endian at `off`: one store when it
+    /// is aligned, u32 halves when only 4-aligned (a register list's
+    /// values), else bytes.
+    #[inline(always)]
+    fn put<const N: usize>(self, off: usize, v: u64) {
+        let Some(p) = self.span(off, N) else {
+            return;
+        };
+        // SAFETY: `[p, p + N)` is within the bytes (`span`), which are mapped
+        // and writable (the type's invariant), and each store is aligned to
+        // its size.
+        unsafe {
+            match N {
+                2 if p.cast::<u16>().is_aligned() => p.cast::<u16>().write_volatile(v as u16),
+                4 if p.cast::<u32>().is_aligned() => p.cast::<u32>().write_volatile(v as u32),
+                8 if p.cast::<u64>().is_aligned() => p.cast::<u64>().write_volatile(v),
+                8 if p.cast::<u32>().is_aligned() => {
+                    let w = p.cast::<u32>();
+                    w.write_volatile(v as u32);
+                    w.add(1).write_volatile((v >> 32) as u32);
+                }
+                _ => {
+                    for i in 0..N {
+                        p.add(i).write_volatile((v >> (8 * i)) as u8);
+                    }
+                }
             }
         }
     }
 
+    #[inline(always)]
     fn u8(self, off: usize, v: u8) {
-        self.bytes(off, &[v]);
+        self.put::<1>(off, v.into());
     }
 
+    #[inline(always)]
     fn u16(self, off: usize, v: u16) {
-        match self.span(off, 2).map(|p| p.cast::<u16>()) {
-            // SAFETY: within the bytes (`span`), mapped and writable (the
-            // type's invariant), and aligned.
-            Some(p) if p.is_aligned() => unsafe { p.write_volatile(v) },
-            Some(_) => self.bytes(off, &v.to_le_bytes()),
-            None => {}
-        }
+        self.put::<2>(off, v.into());
     }
 
+    #[inline(always)]
     fn u32(self, off: usize, v: u32) {
-        match self.span(off, 4).map(|p| p.cast::<u32>()) {
-            // SAFETY: as `u16`'s.
-            Some(p) if p.is_aligned() => unsafe { p.write_volatile(v) },
-            Some(_) => self.bytes(off, &v.to_le_bytes()),
-            None => {}
-        }
+        self.put::<4>(off, v.into());
     }
 
+    #[inline(always)]
     fn u64(self, off: usize, v: u64) {
-        match self.span(off, 8).map(|p| p.cast::<u64>()) {
-            // SAFETY: as `u16`'s.
-            Some(p) if p.is_aligned() => unsafe { p.write_volatile(v) },
-            // A register list's values are 4-aligned (12-byte entries).
-            Some(_) => {
-                self.u32(off, v as u32);
-                self.u32(off + 4, (v >> 32) as u32);
-            }
-            None => {}
-        }
+        self.put::<8>(off, v);
     }
 
     /// Zeroes `[off, off + n)`.
+    #[inline(always)]
     fn zero(self, off: usize, n: usize) {
         if let Some(p) = self.span(off, n) {
             // SAFETY: within the bytes (`span`), mapped and writable (the
@@ -643,6 +654,7 @@ impl<'a> W<'a> {
     }
 
     /// Cleans and invalidates `[off, off + n)` to memory (`mem::dc_civac`).
+    #[inline(always)]
     fn clean(self, off: usize, n: usize) {
         if let Some(p) = self.span(off, n) {
             crate::mem::dc_civac(p.cast_const(), n);
@@ -652,12 +664,31 @@ impl<'a> W<'a> {
     /// Writes a register list at `off` and returns its entry count. An
     /// entry is 12 bytes: the u32 header `(register & 0x3FFF8) |
     /// write-enable`, then the u64 value.
+    ///
+    /// The list is bounds-checked once, its entries stored as u32 words.
     fn reglist(self, off: usize, entries: &[(u32, u64)]) -> u32 {
-        for (i, &(h, v)) in entries.iter().enumerate() {
-            self.u32(off + i * 12, h);
-            self.u64(off + i * 12 + 4, v);
+        let n = entries.len();
+        if let Some(p) = self.span(off, n * 12)
+            && p.cast::<u32>().is_aligned()
+        {
+            let p = p.cast::<u32>();
+            for (i, &(h, v)) in entries.iter().enumerate() {
+                // SAFETY: entry `i`'s three words are within the list's span
+                // (`span`), mapped and writable (the type's invariant), and
+                // 4-aligned.
+                unsafe {
+                    p.add(3 * i).write_volatile(h);
+                    p.add(3 * i + 1).write_volatile(v as u32);
+                    p.add(3 * i + 2).write_volatile((v >> 32) as u32);
+                }
+            }
+        } else {
+            for (i, &(h, v)) in entries.iter().enumerate() {
+                self.u32(off + i * 12, h);
+                self.u64(off + i * 12 + 4, v);
+            }
         }
-        entries.len() as u32
+        n as u32
     }
 }
 
@@ -833,8 +864,8 @@ impl GpuManager::ver {
             return Err(EINVAL);
         }
         // SAFETY: the window's physical range, the GPU's own SRAM.
-        let host = unsafe { kernel::bindings::ioremap_np(pa, fw::g15::RING_REGION_SIZE) }
-            .cast::<u8>();
+        let host =
+            unsafe { kernel::bindings::ioremap_np(pa, fw::g15::RING_REGION_SIZE) }.cast::<u8>();
         if host.is_null() {
             return Err(ENOMEM);
         }
@@ -857,21 +888,24 @@ impl GpuManager::ver {
             }
         }
         crate::mem::sync();
-        this.as_mut().initdata_mut().channel_table.with_mut(|raw, _| {
-            for (row, e) in raw.ring.iter_mut().enumerate() {
-                if rows & (1 << row) == 0 {
-                    continue;
+        this.as_mut()
+            .initdata_mut()
+            .channel_table
+            .with_mut(|raw, _| {
+                for (row, e) in raw.ring.iter_mut().enumerate() {
+                    if rows & (1 << row) == 0 {
+                        continue;
+                    }
+                    let at = |k: usize| {
+                        let read = base + (fw::g15::RING_REGION2_OFF + 16 * k) as u64;
+                        let bell = base + (k * fw::g15::RING_STRIDE) as u64;
+                        (U64(read), U64(read + 8), U64(bell), U64(bell + 8))
+                    };
+                    (e.ta_read, e.ta_cfi, e.ta_write, e.ta_storage) = at(fw::g15::ring(row, 0));
+                    (e.d3_read, e.d3_cfi, e.d3_write, e.d3_storage) = at(fw::g15::ring(row, 1));
+                    (e.cl_read, e.cl_cfi, e.cl_write, e.cl_storage) = at(fw::g15::ring(row, 2));
                 }
-                let at = |k: usize| {
-                    let read = base + (fw::g15::RING_REGION2_OFF + 16 * k) as u64;
-                    let bell = base + (k * fw::g15::RING_STRIDE) as u64;
-                    (U64(read), U64(read + 8), U64(bell), U64(bell + 8))
-                };
-                (e.ta_read, e.ta_cfi, e.ta_write, e.ta_storage) = at(fw::g15::ring(row, 0));
-                (e.d3_read, e.d3_cfi, e.d3_write, e.d3_storage) = at(fw::g15::ring(row, 1));
-                (e.cl_read, e.cl_cfi, e.cl_write, e.cl_storage) = at(fw::g15::ring(row, 2));
-            }
-        });
+            });
         this.g15.scratch.host.store(host, Ordering::Relaxed);
         this.g15.scratch.rows.store(rows, Ordering::Relaxed);
         dev_info!(

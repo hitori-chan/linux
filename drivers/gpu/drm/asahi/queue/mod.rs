@@ -272,8 +272,13 @@ impl JobFence::ver {
         if self.g15_vm != vm || self.g15_marks.set.load(Ordering::Acquire) == 0 {
             return None;
         }
-        let w = |i: usize| core::array::from_fn(|k| self.g15_marks.w[i * 3 + k].load(Ordering::Relaxed));
-        Some([gpu::G15After::from_words(w(0)), gpu::G15After::from_words(w(1))])
+        let w = |i: usize| {
+            core::array::from_fn(|k| self.g15_marks.w[i * 3 + k].load(Ordering::Relaxed))
+        };
+        Some([
+            gpu::G15After::from_words(w(0)),
+            gpu::G15After::from_words(w(1)),
+        ])
     }
 
     fn add_command(self: &FenceObject<Self>) {

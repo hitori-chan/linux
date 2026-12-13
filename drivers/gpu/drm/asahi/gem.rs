@@ -279,7 +279,10 @@ impl DriverObject for AsahiObject {
             static FAILED: AtomicU64 = AtomicU64::new(0);
             let n = FAILED.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 8 || n % 65536 == 0 {
-                pr_err!("AsahiObject::close: Failed to unbind GEM object ({} so far)\n", n);
+                pr_err!(
+                    "AsahiObject::close: Failed to unbind GEM object ({} so far)\n",
+                    n
+                );
             }
         }
     }

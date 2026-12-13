@@ -239,7 +239,7 @@ struct VmBinding {
     gens: KVec<(u64, usize)>,
     /// The newest bind generation, and whether an unmap was held back in it, so
     /// that the next binding opens a new one.
-    gen: u64,
+    epoch: u64,
     gen_closed: bool,
     /// A `DeferredUnmapWork` is queued and has not yet found the list empty or
     /// waiting.
@@ -253,21 +253,21 @@ impl VmBinding {
     /// was held back since; returns the generation.
     fn join_gen(&mut self) -> Result<u64> {
         if self.gen_closed {
-            self.gen += 1;
+            self.epoch += 1;
             self.gen_closed = false;
         }
-        let gen = self.gen;
+        let epoch = self.epoch;
         match self.gens.last_mut() {
-            Some(last) if last.0 == gen => last.1 += 1,
-            _ => self.gens.push((gen, 1), GFP_KERNEL)?,
+            Some(last) if last.0 == epoch => last.1 += 1,
+            _ => self.gens.push((epoch, 1), GFP_KERNEL)?,
         }
-        Ok(gen)
+        Ok(epoch)
     }
 
-    /// Count a job binding of generation `gen` gone, and drop the generations
+    /// Count a job binding of generation `epoch` gone, and drop the generations
     /// left with none from the front.
-    fn leave_gen(&mut self, gen: u64) {
-        if let Some(g) = self.gens.iter_mut().find(|g| g.0 == gen) {
+    fn leave_gen(&mut self, epoch: u64) {
+        if let Some(g) = self.gens.iter_mut().find(|g| g.0 == epoch) {
             g.1 -= 1;
         }
         while self.gens.first().is_some_and(|g| g.1 == 0) {
@@ -1268,10 +1268,10 @@ impl Handoff {
 
         self.unlock();
 
-        for i in 0..=UAT_NUM_CTX {
-            self.flush[i].state.store(0, Ordering::Relaxed);
-            self.flush[i].addr.store(0, Ordering::Relaxed);
-            self.flush[i].size.store(0, Ordering::Relaxed);
+        for f in &self.flush {
+            f.state.store(0, Ordering::Relaxed);
+            f.addr.store(0, Ordering::Relaxed);
+            f.size.store(0, Ordering::Relaxed);
         }
         fence(Ordering::SeqCst);
         Ok(())
@@ -1370,7 +1370,7 @@ impl Vm {
                     ttb: page_table.ttb(),
                     deferred: KVec::new(),
                     gens: KVec::new(),
-                    gen: 0,
+                    epoch: 0,
                     gen_closed: false,
                     work_queued: false,
                     bind_seq: 0,
@@ -1817,18 +1817,18 @@ impl Vm {
             return Ok(false);
         }
         let seq = binding.bind_seq;
-        let gen = binding.gen;
+        let epoch = binding.epoch;
         // One list a generation: a ready generation leaves the front whole, so
         // draining costs nothing per unmap however many a burst of closes
         // holds back (one flat list drained from its front shifted the rest
         // at each unmap: GravityMark's closes outran it until its 64 MiB
         // krealloc failed, #711, 2026-11-24)
         match binding.deferred.last_mut() {
-            Some((g, ops)) if *g == gen => ops.push(op(seq), GFP_KERNEL)?,
+            Some((g, ops)) if *g == epoch => ops.push(op(seq), GFP_KERNEL)?,
             _ => {
                 let mut ops = KVec::new();
                 ops.push(op(seq), GFP_KERNEL)?;
-                binding.deferred.push((gen, ops), GFP_KERNEL)?;
+                binding.deferred.push((epoch, ops), GFP_KERNEL)?;
             }
         }
         binding.gen_closed = true;
@@ -1856,9 +1856,7 @@ impl Vm {
             };
             for op in ops.iter() {
                 let ret = match op {
-                    DeferredUnmap::Bo(gem, closed) => {
-                        self.drop_mappings_since(gem, Some(*closed))
-                    }
+                    DeferredUnmap::Bo(gem, closed) => self.drop_mappings_since(gem, Some(*closed)),
                     DeferredUnmap::Range(iova, size) => self.unmap_range(None, *iova, *size),
                 };
                 if ret.is_err() {
@@ -2015,10 +2013,10 @@ impl Uat {
     /// Binds a `Vm` to a slot, preferring the last used one.
     pub(crate) fn bind(&self, vm: &Vm) -> Result<VmBind> {
         let mut binding = vm.binding.lock();
-        let gen = binding.join_gen()?;
+        let epoch = binding.join_gen()?;
         let bound = self.bind_slot(vm, &mut binding);
         if bound.is_err() {
-            binding.leave_gen(gen);
+            binding.leave_gen(epoch);
         }
         bound?;
 
@@ -2026,12 +2024,11 @@ impl Uat {
 
         let slot = binding.binding.as_ref().unwrap().slot() + UAT_USER_CTX_START as u32;
         mod_pr_debug!("MMU: slot {} active users {}\n", slot, binding.active_users);
-        Ok(VmBind(vm.clone(), slot, gen))
+        Ok(VmBind(vm.clone(), slot, epoch))
     }
 
     /// Give `vm` a slot unless it has one.
     fn bind_slot(&self, vm: &Vm, binding: &mut VmBinding) -> Result {
-
         if binding.binding.is_none() {
             assert_eq!(binding.active_users, 0);
 
