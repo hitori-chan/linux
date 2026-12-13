@@ -814,15 +814,10 @@ pub(super) const EV_PROC_EXIT: u32 = {
 /// for field.
 pub(super) const STATS_272: [(u32, u32); 2] = [(0x13, 4), (0x1C, 0xF)];
 
-impl W {
+impl W<'_> {
     /// Stores a job ID, a u64 in the job states, the stream records and the
     /// stamp barrier (spec/agx-g15c/README.md, summary).
-    ///
-    /// # Safety
-    ///
-    /// `off + 8` must be within the buffer.
-    pub(super) unsafe fn id(self, off: usize, id: u32) {
-        // SAFETY: in bounds per the caller.
-        unsafe { self.u64(off, u64::from(id)) };
+    pub(super) fn id(self, off: usize, id: u32) {
+        self.u64(off, u64::from(id));
     }
 }

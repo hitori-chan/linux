@@ -256,14 +256,11 @@ impl GpuManager::ver {
         };
         let (cdm_gva, cdm_end) = match (&cdm_stream, cdm) {
             (Some(c), _) => {
-                // SAFETY: two in-bounds u32 stores into the job's own
-                // 0x80-byte buffer: a CDM Stream Terminate block (type 2 in
-                // bits 31:29).
-                unsafe {
-                    let p = W(c.raw_ptr());
-                    p.u32(0, 0x4000_0000);
-                    p.u32(4, 0);
-                }
+                // The job's own 0x80-byte buffer: a CDM Stream Terminate
+                // block (type 2 in bits 31:29).
+                let p = W::of(c);
+                p.u32(0, 0x4000_0000);
+                p.u32(4, 0);
                 let va = c.gpu_va().get() & G15_GPU_VA_MASK;
                 (va, va + 8)
             }
@@ -280,7 +277,7 @@ impl GpuManager::ver {
         let ctx_store_va = ch.ctx_store.as_ref().ok_or(EINVAL)?.gpu_va().get();
         let (cs_s, cs_t) = self.g15_ctx_store_layout();
         let uma_state_va = uma.state.gpu_va().get();
-        let metrics_va = uma.metrics_slot();
+        let metrics_va = uma.metrics_slot_synced();
         let words_va = ch.words.gpu_va().get();
         let fw_word_va = ch.fw_word_va();
         let preempt_gva = ch.preempt.gpu_va().get() & G15_GPU_VA_MASK;
@@ -330,144 +327,139 @@ impl GpuManager::ver {
             rq.apply(G15RqStage::Cl, &mut entries);
         }
         let n_entries = variant_list(&mut entries, self.cfg.gpu_variant);
-        // SAFETY: every write is one in-bounds field of the job's own
-        // freshly allocated buffers or of the channel's.
-        unsafe {
-            let j = W(job_state.raw_ptr());
-            j.u32(0, 3); // +0x00 tag = CL
-            j.u32(o.ctx, ctx); // the context ID
-            j.u64(c.ntf, notifier_va); // the notifier
+        let j = W::of(&job_state);
+        j.u32(0, 3); // +0x00 tag = CL
+        j.u32(o.ctx, ctx); // the context ID
+        j.u64(c.ntf, notifier_va); // the notifier
 
-            // With a ray query, `0x17E0` = 1 first, as the kext's list
-            // has it with an SCS.
-            let n0 = match rq {
-                Some(_) => j.reglist(0x20, &[(0x17E1, 1)]),
-                None => 0,
-            };
-            let n = n0 + j.reglist(0x20 + n0 as usize * 12, &entries[..n_entries]);
-            let count = n + j.reglist(0x20 + n as usize * 12, extra);
-            j.u64(0x720, js + 0x20); // self-address
+        // With a ray query, `0x17E0` = 1 first, as the kext's list
+        // has it with an SCS.
+        let n0 = match rq {
+            Some(_) => j.reglist(0x20, &[(0x17E1, 1)]),
+            None => 0,
+        };
+        let n = n0 + j.reglist(0x20 + n0 as usize * 12, &entries[..n_entries]);
+        let count = n + j.reglist(0x20 + n as usize * 12, extra);
+        j.u64(0x720, js + 0x20); // self-address
 
-            // The list's size in bytes << 16 | its entry count (27.2: the
-            // u16 count alone).
-            if o.list_size {
-                j.u32(0x728, (count * 12) << 16 | count);
-            } else {
-                j.u16(0x728, count as u16);
-            }
-            j.u64(0x760, strm); // stream FWVA (slot start)
-            j.u32(0x768, perf_slot(st.term + 4, m)); // slot size
-            j.u64(o.preempt, preempt_gva); // Metal's raw+0x58: the save area (0x1A510's)
-            j.u64(o.preempt + 8, cdm_end); // raw+0x60: the CDM stream's end, as the kext copies them
-            j.u64(o.chip_cfg, 0x154024201); // chip config word (qword)
-            j.u64(c.host_word, words_va); // host stamp word (stamp index 0)
-            j.u64(c.fw_word, fw_word_va); // firmware stamp word
-            j.u8(c.stamp_index, ch.stamp_index as u8); // stamp index
-            j.u32(c.chan_index, 0); // channel index
-            j.u32(c.io_fences, 0); // no IO fences
-            j.u64(c.gpu_start, times.gpu_va().get()); // the GPU start
-            j.u64(c.gpu_start + 8, times.gpu_va().get() + 8); // and end
-            j.u64(c.user_ts, ts.0); // the user timestamps
-            j.u64(c.user_ts + 8, ts.1);
-            if m != 0 {
-                // The first and last batch the counters count: Metal's 0 and
-                // ~0 but in a session with a range (`g15_perf_cl`).
-                let (lo, hi) = self.g15_perf_cl();
-                j.u32(c.perf_range, lo);
-                j.u32(c.perf_range + 4, hi);
-            }
-
-            // The UMA pool: its state, the clean-and-invalidate flag and the
-            // job's metrics slot.
-            j.u64(c.uma, uma_state_va);
-            j.u8(c.uma_flag, 1);
-            j.u64(c.metrics, metrics_va);
-
-            // The stream, 0x2B8 bytes: the context record (0x1BC), a
-            // timestamp (0x3C), a wait for idle (4), a timestamp (0x3C), the
-            // start record (0x7C) and the terminator (4); 27.2's timestamps
-            // are 0x4C.
-            // With the perf markers, the first before the context record
-            // and the second after the WFI (their job IDs: `g15_cl_submit`).
-            if m != 0 {
-                perf_markers(W(stream.raw_ptr()), st.ts2 + m, 2, 0, js);
-            }
-            let s = W(stream.raw_ptr().wrapping_add(m));
-            let s2 = W(stream.raw_ptr().wrapping_add(2 * m));
-            // Type 0xB, the context record (payload offsets + 4).
-            s.u8(0, 0x0B);
-            s.u64(0x14, js + 0x20); // +0x10 the command list
-            s.u64(0x1C, stats_va); // +0x18 conv(*(fw+0x268))
-            s.u64(0x24, state_va); // +0x20 the state
-            s.u32(0x2C, ctx); // +0x28 context ID
-            s.u32(0x30, g15_soft_faults()); // +0x2C HW soft faults
-            s.u32(0x38, 0); // +0x34 desc+0x48C
-            s.u32(0x3C, 0); // +0x38 channel index
-            s.u32(0x40, u32::from(rq.is_some())); // +0x3C desc+0x460 != 0: an SCS
-            s.u64(0x44, js + 0x76C); // +0x40 jobState+0x76C
-
-            // +0x158 the UMA group: the pool state, no grow (+0x160,
-            // +0x168), the metrics slot (never 0), +0x178 0.
-            s.u64(st.ctx_uma, uma_state_va);
-            s.u64(st.ctx_metrics, metrics_va);
-            // +0x180…+0x198 the CDM context store A, B, C, D
-            // (`encodeCLCommandSKUStream`): A, A + S, A + 2S, A + 2S + T.
-            let cs = (ctx_store_va + 0x3FF) & !0x3FF;
-            s.u64(st.ctx_store, cs); // +0x180
-            s.u64(st.ctx_store + 8, cs + cs_s); // +0x188
-            s.u64(st.ctx_store + 0x10, cs + 2 * cs_s); // +0x190
-            s.u64(st.ctx_store + 0x18, cs + 2 * cs_s + cs_t); // +0x198
-            s.u64(st.ctx_stale, js + o.stale as u64); // +0x1A0 the stale flag
-            if let Some(a) = st.ctx_stamp_index {
-                s.u32(a, ch.stamp_index); // 27.2's job state stamp index
-            }
-
-            // Type 3, the first timestamp (bit 31 set, the start pointer
-            // twice; `TS_REC`).
-            s.u32(st.ts1, 0x80000003);
-            s.u64(st.ts1 + 0x04, js + c.ts_slot as u64);
-            s.u64(st.ts1 + 0x0C, js + c.gpu_start as u64);
-            s.u64(st.ts1 + 0x14, js + c.gpu_start as u64);
-            s.u64(st.ts1 + 0x1C, state_va);
-            s.u64(st.ts1 + 0x24, user_ts); // the user timestamps, if any
-            s.u64(st.ts1 + 0x2C, js + c.end_slot as u64);
-            if let Some(b) = TS_REC::ver.block {
-                s.u64(st.ts1 + b, js + c.ts_block as u64); // the tick block
-            }
-            // The wait for idle: the single word 1.
-            s.u32(st.wfi, 1);
-            // Type 3, the second timestamp (the start, then the end).
-            let s = s2;
-            s.u32(st.ts2, 3);
-            s.u64(st.ts2 + 0x04, js + c.ts_slot as u64);
-            s.u64(st.ts2 + 0x0C, js + c.gpu_start as u64);
-            s.u64(st.ts2 + 0x14, js + (c.gpu_start + 8) as u64);
-            s.u64(st.ts2 + 0x1C, state_va);
-            s.u64(st.ts2 + 0x24, user_ts); // the user timestamps, if any
-            s.u64(st.ts2 + 0x2C, js + c.end_slot as u64);
-            if let Some(b) = TS_REC::ver.block {
-                s.u64(st.ts2 + b, js + c.ts_block as u64); // the tick block
-            }
-            // Type 0xC, the start record, 0x7C bytes. A stopped job rewinds
-            // to the stream's start: the context record, or the first perf
-            // marker before it, as macOS's.
-            let f = st.fin;
-            s.u32(f, 0x0C);
-            s.u64(f + 0x04, stats_va);
-            s.u64(f + 0x0C, state_va);
-            s.u32(f + 0x14, ctx); // the job state's context ID
-            s.u64(f + 0x18, js + 0x76C);
-            s.u64(f + st.fin_fw_word, fw_word_va); // the firmware stamp word
-            s.u32(f + st.fin_dep, 0); // dependency flag
-            s.u64(f + st.fin_payload, strm + (m + st.ctx_uma) as u64); // the context's UMA group
-            s.u32(f + st.fin_rewind, 0u32.wrapping_sub((f + 2 * m) as u32)); // the rewind
-            s.u8(f + st.fin_flags, 0); // flags (no deps)
-            s.u64(f + st.fin_stale, js + o.stale as u64);
-            s.u64(f + st.fin_word, js + o.fin_word as u64);
-
-            // Type 2, the terminator.
-            s.u32(st.term, 0x40000002);
+        // The list's size in bytes << 16 | its entry count (27.2: the
+        // u16 count alone).
+        if o.list_size {
+            j.u32(0x728, (count * 12) << 16 | count);
+        } else {
+            j.u16(0x728, count as u16);
         }
+        j.u64(0x760, strm); // stream FWVA (slot start)
+        j.u32(0x768, perf_slot(st.term + 4, m)); // slot size
+        j.u64(o.preempt, preempt_gva); // Metal's raw+0x58: the save area (0x1A510's)
+        j.u64(o.preempt + 8, cdm_end); // raw+0x60: the CDM stream's end, as the kext copies them
+        j.u64(o.chip_cfg, 0x154024201); // chip config word (qword)
+        j.u64(c.host_word, words_va); // host stamp word (stamp index 0)
+        j.u64(c.fw_word, fw_word_va); // firmware stamp word
+        j.u8(c.stamp_index, ch.stamp_index as u8); // stamp index
+        j.u32(c.chan_index, 0); // channel index
+        j.u32(c.io_fences, 0); // no IO fences
+        j.u64(c.gpu_start, times.gpu_va().get()); // the GPU start
+        j.u64(c.gpu_start + 8, times.gpu_va().get() + 8); // and end
+        j.u64(c.user_ts, ts.0); // the user timestamps
+        j.u64(c.user_ts + 8, ts.1);
+        if m != 0 {
+            // The first and last batch the counters count: Metal's 0 and
+            // ~0 but in a session with a range (`g15_perf_cl`).
+            let (lo, hi) = self.g15_perf_cl();
+            j.u32(c.perf_range, lo);
+            j.u32(c.perf_range + 4, hi);
+        }
+
+        // The UMA pool: its state, the clean-and-invalidate flag and the
+        // job's metrics slot.
+        j.u64(c.uma, uma_state_va);
+        j.u8(c.uma_flag, 1);
+        j.u64(c.metrics, metrics_va);
+
+        // The stream, 0x2D8 bytes: the context record (0x1BC), a
+        // timestamp (0x4C), a wait for idle (4), a timestamp (0x4C), the
+        // start record (0x7C) and the terminator (4).
+        // With the perf markers, the first before the context record
+        // and the second after the WFI (their job IDs: `g15_cl_submit`).
+        if m != 0 {
+            perf_markers(W::of(&stream), st.ts2 + m, 2, 0, js);
+        }
+        let s = W::of(&stream).at(m);
+        let s2 = W::of(&stream).at(2 * m);
+        // Type 0xB, the context record (payload offsets + 4).
+        s.u8(0, 0x0B);
+        s.u64(0x14, js + 0x20); // +0x10 the command list
+        s.u64(0x1C, stats_va); // +0x18 conv(*(fw+0x268))
+        s.u64(0x24, state_va); // +0x20 the state
+        s.u32(0x2C, ctx); // +0x28 context ID
+        s.u32(0x30, g15_soft_faults()); // +0x2C HW soft faults
+        s.u32(0x38, 0); // +0x34 desc+0x48C
+        s.u32(0x3C, 0); // +0x38 channel index
+        s.u32(0x40, u32::from(rq.is_some())); // +0x3C desc+0x460 != 0: an SCS
+        s.u64(0x44, js + 0x76C); // +0x40 jobState+0x76C
+
+        // +0x15C the UMA group: the pool state, no grow (+0x164,
+        // +0x16C), the metrics slot (never 0; +0x174).
+        s.u64(st.ctx_uma, uma_state_va);
+        s.u64(st.ctx_metrics, metrics_va);
+        // +0x184…+0x19C the CDM context store A, B, C, D
+        // (`encodeCLCommandSKUStream`): A, A + S, A + 2S, A + 2S + T.
+        let cs = (ctx_store_va + 0x3FF) & !0x3FF;
+        s.u64(st.ctx_store, cs); // +0x184
+        s.u64(st.ctx_store + 8, cs + cs_s); // +0x18C
+        s.u64(st.ctx_store + 0x10, cs + 2 * cs_s); // +0x194
+        s.u64(st.ctx_store + 0x18, cs + 2 * cs_s + cs_t); // +0x19C
+        s.u64(st.ctx_stale, js + o.stale as u64); // +0x1A4 the stale flag
+        if let Some(a) = st.ctx_stamp_index {
+            s.u32(a, ch.stamp_index); // 27.2's job state stamp index
+        }
+
+        // Type 3, the first timestamp (bit 31 set, the start pointer
+        // twice; `TS_REC`).
+        s.u32(st.ts1, 0x80000003);
+        s.u64(st.ts1 + 0x04, js + c.ts_slot as u64);
+        s.u64(st.ts1 + 0x0C, js + c.gpu_start as u64);
+        s.u64(st.ts1 + 0x14, js + c.gpu_start as u64);
+        s.u64(st.ts1 + 0x1C, state_va);
+        s.u64(st.ts1 + 0x24, user_ts); // the user timestamps, if any
+        s.u64(st.ts1 + 0x2C, js + c.end_slot as u64);
+        if let Some(b) = TS_REC::ver.block {
+            s.u64(st.ts1 + b, js + c.ts_block as u64); // the tick block
+        }
+        // The wait for idle: the single word 1.
+        s.u32(st.wfi, 1);
+        // Type 3, the second timestamp (the start, then the end).
+        let s = s2;
+        s.u32(st.ts2, 3);
+        s.u64(st.ts2 + 0x04, js + c.ts_slot as u64);
+        s.u64(st.ts2 + 0x0C, js + c.gpu_start as u64);
+        s.u64(st.ts2 + 0x14, js + (c.gpu_start + 8) as u64);
+        s.u64(st.ts2 + 0x1C, state_va);
+        s.u64(st.ts2 + 0x24, user_ts); // the user timestamps, if any
+        s.u64(st.ts2 + 0x2C, js + c.end_slot as u64);
+        if let Some(b) = TS_REC::ver.block {
+            s.u64(st.ts2 + b, js + c.ts_block as u64); // the tick block
+        }
+        // Type 0xC, the start record, 0x7C bytes. A stopped job rewinds
+        // to the stream's start: the context record, or the first perf
+        // marker before it, as macOS's.
+        let f = st.fin;
+        s.u32(f, 0x0C);
+        s.u64(f + 0x04, stats_va);
+        s.u64(f + 0x0C, state_va);
+        s.u32(f + 0x14, ctx); // the job state's context ID
+        s.u64(f + 0x18, js + 0x76C);
+        s.u64(f + st.fin_fw_word, fw_word_va); // the firmware stamp word
+        s.u32(f + st.fin_dep, 0); // dependency flag
+        s.u64(f + st.fin_payload, strm + (m + st.ctx_uma) as u64); // the context's UMA group
+        s.u32(f + st.fin_rewind, 0u32.wrapping_sub((f + 2 * m) as u32)); // the rewind
+        s.u8(f + st.fin_flags, 0); // flags (no deps)
+        s.u64(f + st.fin_stale, js + o.stale as u64);
+        s.u64(f + st.fin_word, js + o.fin_word as u64);
+
+        // Type 2, the terminator.
+        s.u32(st.term, 0x40000002);
         Ok(G15ClJob {
             job_state,
             times,
@@ -541,45 +533,39 @@ impl GpuManager::ver {
         job.n = n;
         job.stamp = stamp;
         let js = job.job_state.gpu_va().get();
-        // SAFETY: in-bounds fields of the job's own buffers and the
-        // channel's record slots.
-        unsafe {
-            let o = &CL_JS::ver;
-            let st = &CL_STRM::ver;
-            let j = W(job.job_state.raw_ptr());
-            j.u64(4, u64::from(n)); // +0x04 the queue's job counter
-            j.u32(o.c.stamp, stamp); // stamp value
-            j.id(o.c.job_id, n); // job ID (unique)
-            j.u32(o.counter, n.wrapping_sub(1)); // the queue's CL counter
-            if first {
-                W(job.notifier.node.raw_ptr()).u32(8, key); // the notifier key
-            }
-            // The records past the perf markers, when there are
-            // (`g15_cl_job_new`), and the markers' job IDs.
-            let m = if self.g15.perfctr { PERF_MARKER } else { 0 };
-            let s = W(job.stream.raw_ptr().wrapping_add(m));
-            let s2 = W(job.stream.raw_ptr().wrapping_add(2 * m));
-            if m != 0 {
-                let s0 = W(job.stream.raw_ptr());
-                s0.u32(8, n);
-                s0.u32(st.ts2 + m + 8, n);
-            }
-            s.u32(0x34, key); // context +0x30 the notifier key
-            s.id(st.ctx_job_id, n); // context +0x4C job ID
-            s.u64(st.ctx_counter, u64::from(n)); // context +0x1A8 jobState+0x04
-            s.id(st.ts1 + TS_REC::ver.job_id, n); // first timestamp: job ID
-            s2.id(st.ts2 + TS_REC::ver.job_id, n); // second timestamp: job ID
-            s2.id(st.fin + st.fin_job_id, n); // start +0x24 job ID
-            s2.u32(st.fin + st.fin_stamp, stamp); // start +0x30 the stamp value
-            let w = W(ch.chan_cached.raw_ptr());
-            for (i, b) in job.wait.iter().flatten().enumerate() {
-                w.u64((slot.wrapping_add(i as u32) % 256) as usize * 8, va(b)); // a barrier's record slot
-            }
-            w.u64((slot.wrapping_add(records - 1) % 256) as usize * 8, js); // the job's
+        let o = &CL_JS::ver;
+        let st = &CL_STRM::ver;
+        let j = W::of(&job.job_state);
+        j.u64(4, u64::from(n)); // +0x04 the queue's job counter
+        j.u32(o.c.stamp, stamp); // stamp value
+        j.id(o.c.job_id, n); // job ID (unique)
+        j.u32(o.counter, n.wrapping_sub(1)); // the queue's CL counter
+        if first {
+            W::of(&job.notifier.node).u32(8, key); // the notifier key
         }
-        // SAFETY: an in-bounds u64 store after the job's times (the timeline's
-        // submit time).
-        unsafe { W(job.times.raw_ptr()).u64(16, self.g15.perf.fw_now()) };
+        // The records past the perf markers, when there are
+        // (`g15_cl_job_new`), and the markers' job IDs.
+        let m = if self.g15.perfctr { PERF_MARKER } else { 0 };
+        let s = W::of(&job.stream).at(m);
+        let s2 = W::of(&job.stream).at(2 * m);
+        if m != 0 {
+            let s0 = W::of(&job.stream);
+            s0.u32(8, n);
+            s0.u32(st.ts2 + m + 8, n);
+        }
+        s.u32(0x34, key); // context +0x30 the notifier key
+        s.id(st.ctx_job_id, n); // context +0x4C job ID
+        s.u64(st.ctx_counter, u64::from(n)); // context +0x1A8 jobState+0x04
+        s.id(st.ts1 + TS_REC::ver.job_id, n); // first timestamp: job ID
+        s2.id(st.ts2 + TS_REC::ver.job_id, n); // second timestamp: job ID
+        s2.id(st.fin + st.fin_job_id, n); // start +0x24 job ID
+        s2.u32(st.fin + st.fin_stamp, stamp); // start +0x30 the stamp value
+        let w = W::of(&ch.chan_cached);
+        for (i, b) in job.wait.iter().flatten().enumerate() {
+            w.u64((slot.wrapping_add(i as u32) % 256) as usize * 8, va(b)); // a barrier's record slot
+        }
+        w.u64((slot.wrapping_add(records - 1) % 256) as usize * 8, js); // the job's
+        W::of(&job.times).u64(16, self.g15.perf.fw_now());
         // The firmware invalidates the job state, stream, barrier and
         // notifier before it reads them: clean them to memory, completed by
         // the `sync()` before the index.
@@ -597,27 +583,23 @@ impl GpuManager::ver {
         let state_va = ch.state.gpu_va().get();
         let idx = rings[cl_ring];
         rings[cl_ring] = (idx + 1) % 256;
-        let ring = self.g15_ring_base(cl_ring);
-        // SAFETY: the ring entry (slot idx % 256 of the ring's storage) and
-        // the write index are within the 128 KiB ring region.
-        unsafe {
-            self.g15_ring_entry(
-                cl_ring,
-                ring.add(cl_ring * fw::g15::RING_STRIDE + 8 + (idx % 256) as usize * 24),
-                self.g15.perf.fw_now(),
-                state_va,
-                2, // class = CL
-                (slot.wrapping_add(records) % 256) as u16,
-                ch.stamp_index as u8,
-            );
-            // The records' and the entry's cleans and stores complete
-            // before the index shows them.
-            crate::mem::sync();
-            ring.add(cl_ring * fw::g15::RING_STRIDE)
-                .cast::<u32>()
-                .write_volatile((idx + 1) % 256);
-            self.g15_ring_clean(cl_ring, ring.add(cl_ring * fw::g15::RING_STRIDE), 4);
-        }
+        self.g15_ring_entry(
+            cl_ring,
+            idx,
+            self.g15.perf.fw_now(),
+            state_va,
+            2, // class = CL
+            (slot.wrapping_add(records) % 256) as u16,
+            ch.stamp_index as u8,
+        );
+        // The records' and the entry's cleans and stores complete before the
+        // index shows them.
+        crate::mem::sync();
+        self.g15_ring_index(cl_ring, (idx + 1) % 256);
+        let index = self
+            .g15_ring_base(cl_ring)
+            .wrapping_add(cl_ring * fw::g15::RING_STRIDE);
+        self.g15_ring_clean(cl_ring, index, 4);
         drop(rings);
         ch.submitted = job.n;
         if job.rq {

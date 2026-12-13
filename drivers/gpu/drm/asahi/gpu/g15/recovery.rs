@@ -556,9 +556,8 @@ impl GpuManager::ver {
         let mut pbs = 0;
         for (id, st) in self.g15.pb_states.lock().iter().enumerate() {
             let Some(st) = st else { continue };
-            let desc = ini.pb_desc_table.raw_ptr().wrapping_add(16 * id);
-            // SAFETY: entry `id` of the 64-entry table, the state's own.
-            unsafe { st.reset_counts(desc) };
+            // Entry `id` of the 64-entry table, the state's own.
+            st.reset_counts(W::of(&ini.pb_desc_table).at(16 * id));
             pbs += 1;
         }
         self.g15_uma_each(|uma| uma.reset());
