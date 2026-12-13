@@ -574,13 +574,15 @@ impl GpuManager::ver {
                 .wrapping_add(ring * fw::g15::RING_STRIDE)
                 .cast_const();
         }
-        // Both rings of one row: in RAM or both in the scratch.
+        // Both rings of one row: in RAM or both in the scratch. RAM's indices
+        // are cleaned, complete before the doorbell. The scratch is device
+        // memory: the bell's `dmb oshst` orders the stores before its mailbox
+        // write (`g15_send_ordered`), and the rings lock's release before a
+        // later publish's on another CPU.
         if rings
             .iter()
-            .any(|(k, _)| self.g15.scratch.ring(*k).is_some())
+            .all(|(k, _)| self.g15.scratch.ring(*k).is_none())
         {
-            crate::mem::sync();
-        } else {
             crate::mem::dc_civac_each(&words[..rings.len()]);
         }
     }
