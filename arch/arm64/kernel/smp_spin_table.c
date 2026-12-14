@@ -2095,7 +2095,9 @@ static void apple_s2ram_lower_restore(void)
  * AppleT6031PCIe). Both ADT bridges carry manual-enable-s2r,
  * and pcie-apple has no suspend: the links stay in L1 with PERST# released and the clocks on. Not done: the root port's
  * command and bus numbers, the DARTs' error masks, INTR2AXI +0x20 and the root complex's PHY park. A port the driver
- * left disabled is skipped. Nothing brings a port back: an entry that returns comes back without them.
+ * left disabled is skipped. Nothing brings a port back: the radios' resume would reach them through a disabled port
+ * with PERST# asserted and the refclk off, so an entry that returns after a port went down keeps the deadline armed
+ * and the Mac resets (apple_s2ram_way_kept()).
  */
 #define APPLE_S2RAM_PCIE_PORTS		2
 #define APPLE_S2RAM_PCIE_PORT_PA(p)	(0x594008000ULL + (p) * 0x1000000ULL)	/* the DT's port0, port1 */
@@ -2181,7 +2183,7 @@ static void apple_s2ram_pcie_down(unsigned int p)
 	apple_s2ram_pcie_rmw(phy, 0, BIT(4));
 	apple_s2ram_pcie_rmw(phy, BIT(0), 0);
 	apple_s2ram_pcie_rmw(phy, BIT(1), 0);
-	/* setPortEnable(false), the ready bit's wait (10 ms here, none in macOS), the AXI2AF's dynamic enable back */
+	/* setPortEnable(false) and its wait for STATUS_READY clear (10 ms here, no limit in macOS), AXI2AF's dynamic enable */
 	apple_s2ram_pcie_rmw(port + S2RAM_PCIE_APPCLK, BIT(0), 0);
 	t = read_sysreg(cntvct_el0);
 	v = apple_s2ram_poll_ms(port + S2RAM_PCIE_STATUS, BIT(0), 0, 10);
@@ -2716,6 +2718,10 @@ static int apple_s2ram_enter(suspend_state_t state)
 			apple_s2ram_lowered, apple_s2ram_lower_to);
 		apple_s2ram_lowered = 0;
 	}
+	if ((apple_s2ram_pcie_seen[0] | apple_s2ram_pcie_seen[1]) >> 63)
+		pr_info("apple_s2ram: b53: the PCIe ports went down (%#llx %#llx; the park %#llx %#llx): not brought back, the deadline stays armed, the Mac resets\n",
+			apple_s2ram_pcie_seen[0], apple_s2ram_pcie_seen[1], apple_s2ram_pcie_park_seen[0],
+			apple_s2ram_pcie_park_seen[1]);
 	apple_s2ram_clusters_on();
 	/* the ACCs are the clusters': put back once they are on */
 	if (apple_s2ram_acc_set) {
@@ -2758,6 +2764,12 @@ static int apple_s2ram_enter(suspend_state_t state)
 	return ret;
 }
 
+/* the deadline is never cleared: the PMP's domain or a PCIe port (b53) went down, and nothing brings it back */
+static bool apple_s2ram_way_kept(void)
+{
+	return apple_s2ram_pmp_lowered || ((apple_s2ram_pcie_seen[0] | apple_s2ram_pcie_seen[1]) >> 63);
+}
+
 /*
  * The ways back stay armed through the devices' resume, to ->end: the SEP takes its DART back and runs the ROM's
  * resume there (flag 8192), after ->finish, and a wait that never ends there would otherwise hang the Mac.
@@ -2766,7 +2778,7 @@ static void apple_s2ram_ways_off(void)
 {
 	if (!apple_s2ram_ways)
 		return;
-	if (apple_s2ram_dl && !(apple_s2ram_dbg & 2) && !apple_s2ram_pmp_lowered)
+	if (apple_s2ram_dl && !(apple_s2ram_dbg & 2) && !apple_s2ram_way_kept())
 		writel(0, apple_s2ram_dl);
 	if (!(apple_s2ram_dbg & 1))
 		apple_s2ram_wdt_restore();
@@ -2797,7 +2809,7 @@ static void apple_s2ram_end(void)
 	if (apple_s2ram_apwd_set) {
 		u32 v = readl(apple_s2ram_apwd);
 
-		if (apple_s2ram_dl && !(apple_s2ram_dbg & 2) && !apple_s2ram_pmp_lowered)
+		if (apple_s2ram_dl && !(apple_s2ram_dbg & 2) && !apple_s2ram_way_kept())
 			writel(0, apple_s2ram_dl);
 		writel((v & ~0xffU) | (apple_s2ram_apwd_was & 0xff), apple_s2ram_apwd);
 		apple_s2ram_apwd_set = false;
