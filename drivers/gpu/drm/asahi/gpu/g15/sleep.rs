@@ -81,9 +81,13 @@ impl Drop for G15RunGate<'_> {
 
 /// How long the GPU gets to finish its work before a sleep is refused.
 const IDLE_WAIT_MS: i64 = 3000;
-/// How long the firmware gets to acknowledge SetIOPPower 0x201 (RTBuddy's
-/// default `timeout` is 20 s; RTKit's own waits are 1 s).
-const ACK_WAIT_MS: i64 = 1000;
+/// How long the firmware gets to acknowledge SetIOPPower 0x201: RTBuddy's
+/// watchdog period, its node's `timeout` or 20 s (`_initConfigEDT`), which
+/// `_waitForRemoteStateBlocking` waits for the ack a period at a time. The
+/// firmware acks once its MCW is idle and parks right after, so a host that
+/// gave up sooner could leave it parked while it believes it runs, which
+/// only a power cycle restarts.
+const ACK_WAIT_MS: i64 = 20000;
 /// How long the restarted firmware gets to ack on (RTBuddy's `_iopValidate`
 /// waits the nub's `timeout`, 20 s by default).
 const WAKE_WAIT_MS: i64 = 2000;
@@ -153,7 +157,18 @@ impl GpuManager::ver {
         self.g15.running.load(Ordering::Acquire) == 0
             && self.g15.transit.load(Ordering::Acquire) == 0
             && self.g15.pending.lock().is_empty()
-            && self.g15.deferred.lock().is_empty()
+            && {
+                // A tracked job sits here until a walk merges it (`g15_track`).
+                let incoming = self.g15.incoming.lock();
+                incoming.is_empty()
+            }
+            && {
+                // An advance the poller has taken out empties the list while
+                // it stages: its count, set and cleared under this lock, keeps
+                // it seen until it is done.
+                let deferred = self.g15.deferred.lock();
+                deferred.is_empty() && self.g15.deferred_out.load(Ordering::Relaxed) == 0
+            }
             && self.g15.pb_grow_reqs.lock().is_empty()
             && self.g15.chan_errs.lock().is_empty()
             && !self.g15_fw_stopped()
