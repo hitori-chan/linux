@@ -259,6 +259,8 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
  * 128  FPWM1-2, I2C5, DPA1-4, MCA3, PMGR_SOC_OCLA, MSG (DPA0 and DWI stay: on at macOS's t6030 commit)
  *   Build 53: 1024 the PCIe ports 1 and 0 down first (apple_s2ram_pcie_down(), work/scratch/agents/s2rquiesce.md).
  *   Build 54: 2048 the root complex's PHY parked just before the words are lowered (apple_s2ram_pcie_park()).
+ *   Build 56: INTSTAT acknowledged with macOS's constant, not read; each PCIe access named in the observer's
+ *   heartbeat (apple_s2ram_sub).
  */
 #define S2RAM_B46_PMP_OFF	BIT(0)
 #define S2RAM_B46_KEEPALIVE	BIT(1)
@@ -1109,6 +1111,14 @@ static const u64 apple_s2ram_obs_pa[] = {
 static void __iomem *apple_s2ram_obsm[ARRAY_SIZE(apple_s2ram_obs_pa)];
 /* [tr] the boot core's last step, stage by stage (apple_s2ram_down()), for the observer */
 static u32 apple_s2ram_step;
+/* [tr] build 56: within a step, the access the boot core is about to make (PCIe: port << 8 | n,
+ * apple_s2ram_pcie_down(); 0x200 | n apple_s2ram_pcie_park()), in the observer's heartbeat 0x2fe (arg2 bits 47:32):
+ * a stalled access names itself */
+static u32 apple_s2ram_sub;
+#define APPLE_S2RAM_SUB(n)	do {								\
+		WRITE_ONCE(apple_s2ram_sub, (n));						\
+		dsb(sy);									\
+	} while (0)
 #define APPLE_S2RAM_STEP(n)	do {								\
 		WRITE_ONCE(apple_s2ram_step, (n));						\
 		dsb(sy);									\
@@ -1346,6 +1356,7 @@ static bool apple_s2ram_observe(unsigned int cpu)
 	if ((apple_s2ram & S2RAM_OBS_SLEEP) && (!apple_s2ram_cpups || !apple_s2ram_clu))
 		return true;
 	WRITE_ONCE(apple_s2ram_step, 0);
+	WRITE_ONCE(apple_s2ram_sub, 0);
 	cpumask_set_cpu(cpu, &apple_cpus_parked);
 	apple_s2ram_socd_mark(0x200, 0, 0);
 	if (apple_s2ram & S2RAM_OBS_SLEEP)
@@ -1366,7 +1377,7 @@ static bool apple_s2ram_observe(unsigned int cpu)
 			goto report;
 		}
 		if (now > beat) {
-			apple_s2ram_socd_beat(0x2fe, (u64)st << 8, 0);
+			apple_s2ram_socd_beat(0x2fe, (u64)st << 8 | (u64)READ_ONCE(apple_s2ram_sub) << 32, 0);
 			beat = now + f / 10;
 		}
 		cpu_relax();
@@ -2146,37 +2157,52 @@ static void apple_s2ram_pcie_down(unsigned int p)
 	u32 v;
 
 	apple_s2ram_pcie_seen[p] = 0;
+	APPLE_S2RAM_SUB(p << 8 | 1);
 	if (!(readl(port + S2RAM_PCIE_APPCLK) & BIT(0)))
 		return;
+	APPLE_S2RAM_SUB(p << 8 | 2);
 	seen = (readl(port + S2RAM_PCIE_LINKSTS) & 0xffff) | (u64)(readl(apple_s2ram_pcie_pin[p]) & 0xff) << 16;
 	/* the port's suspend: its refclk gating off, AER masked, PME_Turn_Off (10 ms for the ack), L2 */
+	APPLE_S2RAM_SUB(p << 8 | 3);
 	apple_s2ram_pcie_rmw(phy, GENMASK(31, 30), 0);
+	APPLE_S2RAM_SUB(p << 8 | 4);
 	apple_s2ram_pcie_rmw(port + S2RAM_PCIE_INTMSK, 0, 0xf0);
 	writel(0xf0, port + S2RAM_PCIE_INTSTAT);
+	APPLE_S2RAM_SUB(p << 8 | 5);
 	apple_s2ram_pcie_rmw(port + S2RAM_PCIE_APPCLK, 0, BIT(8));
 	writel(0x11, port + S2RAM_PCIE_PME_TO);
+	APPLE_S2RAM_SUB(p << 8 | 6);
 	t = read_sysreg(cntvct_el0);
 	v = apple_s2ram_poll_ms(port + S2RAM_PCIE_PME_TO, BIT(0), 0, 10);
 	seen |= apple_s2ram_since_100us(t, v & BIT(0)) << 32;
+	APPLE_S2RAM_SUB(p << 8 | 7);
 	t = read_sysreg(cntvct_el0);
 	v = apple_s2ram_poll_ms(port + S2RAM_PCIE_LINKSTS, BIT(6), BIT(6), 10);
 	seen |= apple_s2ram_since_100us(t, !(v & BIT(6))) << 40;
 	/* setEndpointReset: PERST# (the pin is already an output: clearing DATA asserts it, as gpiod_set_value) */
+	APPLE_S2RAM_SUB(p << 8 | 8);
 	apple_s2ram_pcie_rmw(apple_s2ram_pcie_pin[p], BIT(0), 0);
 	/* disablePortHardware */
+	APPLE_S2RAM_SUB(p << 8 | 9);
 	apple_s2ram_pcie_rmw(apple_s2ram_pcie_axi2af, APPLE_S2RAM_PCIE_AXI2AF_DYN, 0);
+	APPLE_S2RAM_SUB(p << 8 | 10);
 	t = read_sysreg(cntvct_el0);
 	while (v = readl(port + S2RAM_PCIE_DRAIN), (v & 0xff) && (v & 0xff0000) && read_sysreg(cntvct_el0) - t < f / 100)
 		cpu_relax();
 	seen |= apple_s2ram_since_100us(t, (v & 0xff) && (v & 0xff0000)) << 24;
+	APPLE_S2RAM_SUB(p << 8 | 11);
 	apple_s2ram_pcie_rmw(port + S2RAM_PCIE_GUARD, 0, BIT(8));
+	APPLE_S2RAM_SUB(p << 8 | 12);
 	t = read_sysreg(cntvct_el0);
 	while (v = readl(apple_s2ram_pcie_ltssm[p]) & 0x3f, v == 0x14 && read_sysreg(cntvct_el0) - t < f / 200)
 		cpu_relax();
 	seen |= (u64)v << 56 | (u64)(v == 0x14) << 62;
+	APPLE_S2RAM_SUB(p << 8 | 13);
 	apple_s2ram_pcie_rmw(port + S2RAM_PCIE_PERST, BIT(0), 0);
+	APPLE_S2RAM_SUB(p << 8 | 14);
 	apple_s2ram_pcie_rmw(port + S2RAM_PCIE_GUARD, BIT(8), 0);
 	/* _disableRefclkBuffer: gating, REFCLKEN (10, then 9), the buffer off (4), the two refclk requests (0, then 1) */
+	APPLE_S2RAM_SUB(p << 8 | 15);
 	apple_s2ram_pcie_rmw(phy, GENMASK(31, 30), 0);
 	apple_s2ram_pcie_rmw(phy, BIT(10), 0);
 	apple_s2ram_pcie_rmw(phy, BIT(9), 0);
@@ -2184,13 +2210,22 @@ static void apple_s2ram_pcie_down(unsigned int p)
 	apple_s2ram_pcie_rmw(phy, BIT(0), 0);
 	apple_s2ram_pcie_rmw(phy, BIT(1), 0);
 	/* setPortEnable(false) and its wait for STATUS_READY clear (10 ms here, no limit in macOS), AXI2AF's dynamic enable */
+	APPLE_S2RAM_SUB(p << 8 | 16);
 	apple_s2ram_pcie_rmw(port + S2RAM_PCIE_APPCLK, BIT(0), 0);
+	APPLE_S2RAM_SUB(p << 8 | 17);
 	t = read_sysreg(cntvct_el0);
 	v = apple_s2ram_poll_ms(port + S2RAM_PCIE_STATUS, BIT(0), 0, 10);
 	seen |= apple_s2ram_since_100us(t, v & BIT(0)) << 48;
-	/* the port's interrupts the link's going down raised, acknowledged (macOS's capture: 0x30004200 after the clock) */
-	writel(readl(port + S2RAM_PCIE_INTSTAT), port + S2RAM_PCIE_INTSTAT);
+	/*
+	 * the port's interrupts the link's going down raised, acknowledged as macOS's capture writes them after the
+	 * clock: the constant 0x30004200 (LINK_DOWN, bit 14, among them), no read (build 54's read of INTSTAT, with the
+	 * port's clock off, is build 55's suspect: its 4095 entry stalled in this step)
+	 */
+	APPLE_S2RAM_SUB(p << 8 | 18);
+	writel(0x30004200, port + S2RAM_PCIE_INTSTAT);
+	APPLE_S2RAM_SUB(p << 8 | 19);
 	apple_s2ram_pcie_rmw(apple_s2ram_pcie_axi2af, 0, APPLE_S2RAM_PCIE_AXI2AF_DYN);
+	APPLE_S2RAM_SUB(p << 8 | 20);
 	apple_s2ram_pcie_seen[p] = seen | BIT_ULL(63);
 }
 
@@ -2214,13 +2249,16 @@ static void apple_s2ram_pcie_park(void)
 	u64 t;
 	u32 v;
 
+	APPLE_S2RAM_SUB(0x201);
 	apple_s2ram_pcie_park_seen[0] = readl(phy) | (u64)readl(phy + 4) << 32;
 	udelay(10);
 	apple_s2ram_pcie_rmw(phy, 0, BIT(9));
 	udelay(10);
+	APPLE_S2RAM_SUB(0x202);
 	apple_s2ram_pcie_rmw(ip + 0x6c, 0xc, 0);
 	apple_s2ram_pcie_rmw(ip + 0x7c, 0, 0x0f000000);
 	udelay(5);
+	APPLE_S2RAM_SUB(0x203);
 	apple_s2ram_pcie_rmw(phy, 0, BIT(7));
 	udelay(1);
 	apple_s2ram_pcie_rmw(phy, BIT(1), 0);
@@ -2228,16 +2266,20 @@ static void apple_s2ram_pcie_park(void)
 	v = apple_s2ram_poll_ms(phy, BIT(3), 0, 10);
 	apple_s2ram_pcie_park_seen[1] = apple_s2ram_since_100us(t, v & BIT(3));
 	udelay(1);
+	APPLE_S2RAM_SUB(0x204);
 	apple_s2ram_pcie_rmw(phy, BIT(0), 0);
 	t = read_sysreg(cntvct_el0);
 	v = apple_s2ram_poll_ms(phy, BIT(2), 0, 10);
 	apple_s2ram_pcie_park_seen[1] |= apple_s2ram_since_100us(t, v & BIT(2)) << 8;
 	udelay(1);
+	APPLE_S2RAM_SUB(0x205);
 	apple_s2ram_pcie_rmw(phy, BIT(9), 0);
 	udelay(10);
 	apple_s2ram_pcie_rmw(phy + 4, BIT(4), 0);
 	apple_s2ram_pcie_rmw(phy + 4, BIT(0), 0);
+	APPLE_S2RAM_SUB(0x206);
 	apple_s2ram_pcie_park_seen[1] |= (u64)readl(phy) << 16 | (u64)(readl(phy + 4) & 0xffff) << 48;
+	APPLE_S2RAM_SUB(0x207);
 }
 
 u32 apple_s2ram_vdd_cio(void)
