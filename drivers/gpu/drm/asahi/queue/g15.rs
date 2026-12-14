@@ -572,6 +572,7 @@ impl Queue::ver {
                 != 0,
             barrier_retire: flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_BARRIER_RETIRE
                 != 0,
+            cdm_fragment: flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_CDM_FRAGMENT != 0,
             mesh_payload: flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_MESH_PAYLOAD != 0,
             multisamplectl: r.ppp_multisamplectl,
             zls_pixels: u64::from(r.isp_zls_pixels),

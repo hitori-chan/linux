@@ -172,6 +172,9 @@ pub(crate) struct G15RdCmd {
     /// A barrier on the queue's compute work is met at that work's retire
     /// (`DRM_ASAHI_RENDER_BARRIER_RETIRE`).
     pub(crate) barrier_retire: bool,
+    /// A barrier on the queue's compute work holds the 3D job alone
+    /// (`DRM_ASAHI_RENDER_CDM_FRAGMENT`).
+    pub(crate) cdm_fragment: bool,
     /// The vertex stage passes object (task) payloads to mesh programs: the
     /// TA job names the queue's payload buffer
     /// (`DRM_ASAHI_RENDER_MESH_PAYLOAD`).
@@ -1118,8 +1121,18 @@ impl GpuManager::ver {
                     self.g15_uma_get(G15UmaDm::D3)?,
                 ),
             };
-            let dj =
-                self.g15_3d_job_new(&d3, &pb, &rt, ctx, id, key, scene, dl, cmd, &du, d3_words)?;
+            // A barrier into the fragment stages alone holds the 3D job, as
+            // macOS 27.2's processRenderSetup builds the TA's wait from the
+            // barriers into its TA stages and the 3D's from those into its
+            // 3D stages (spec: render-firmware.md).
+            let (ta_after, d3_after) = if cmd.cdm_fragment {
+                (None, after)
+            } else {
+                (after, None)
+            };
+            let dj = self.g15_3d_job_new(
+                &d3, &pb, &rt, ctx, id, key, scene, dl, d3_after, cmd, &du, d3_words,
+            )?;
             let tj = self.g15_ta_job_new(
                 &ta,
                 &pb,
@@ -1129,7 +1142,7 @@ impl GpuManager::ver {
                 key,
                 scene,
                 tl,
-                (after, xq),
+                (ta_after, xq),
                 pm,
                 cmd,
                 &tu,
