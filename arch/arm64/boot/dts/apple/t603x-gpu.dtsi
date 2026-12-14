@@ -145,7 +145,7 @@
 	};
 
 	/* The PMP, the power coprocessor the GPU's firmware power path needs
-	 * (spec/agx-g15c/pmp.md). The kernel boots it: its DART (iBoot leaves
+	 * (spec/t6034/pmp.md). The kernel boots it: its DART (iBoot leaves
 	 * it locked; Linux keeps its tables), its mailbox (ASC +0x8000), the
 	 * PTD request/ack window and the ASC + firmware region. Its PMGR
 	 * domains (ps_pmp, ps_pms_sram) stay as iBoot leaves them: nothing
