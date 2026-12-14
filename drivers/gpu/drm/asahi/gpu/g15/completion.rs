@@ -751,12 +751,7 @@ impl GpuManager::ver {
             msg[2] = va as u32;
             msg[3] = (va >> 32) as u32;
             msg[4] = e.stamp;
-            if let Err(err) = self.g15_ctl_send(&msg) {
-                dev_err!(
-                    self.dev.as_ref(),
-                    "G15: channel error answer not sent ({err:?})\n"
-                );
-            }
+            self.g15_ctl_answer(&msg, "a channel error's answer");
         }
     }
 
@@ -790,7 +785,9 @@ impl GpuManager::ver {
         self.g15_check_restart();
         if !self.g15_fw_stopped() {
             // First: a held-back submission can wait for ring room behind a
-            // TA that waits for pages or a stalled channel.
+            // TA that waits for pages or a stalled channel. The answers the
+            // ring refused before go ahead of new ones.
+            self.g15_ctl_unsent_pending();
             self.g15_chan_errs_pending();
             self.g15_pb_grow_pending();
             self.g15_run_deferred();
@@ -854,6 +851,7 @@ impl GpuManager::ver {
             || !self.g15.deferred.lock().is_empty()
             || !self.g15.pb_grow_reqs.lock().is_empty()
             || !self.g15.chan_errs.lock().is_empty()
+            || !self.g15.ctl_unsent.lock().is_empty()
             || self.g15.restarting.load(Ordering::Relaxed);
         let urgent = owed || reaping;
         let busy = owed || pending;

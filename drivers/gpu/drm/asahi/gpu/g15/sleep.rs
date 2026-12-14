@@ -83,10 +83,12 @@ impl Drop for G15RunGate<'_> {
 const IDLE_WAIT_MS: i64 = 3000;
 /// How long the firmware gets to acknowledge SetIOPPower 0x201: RTBuddy's
 /// watchdog period, its node's `timeout` or 20 s (`_initConfigEDT`), which
-/// `_waitForRemoteStateBlocking` waits for the ack a period at a time. The
+/// `_waitForRemoteStateBlocking` waits a period at a time while the IOP's
+/// messages keep coming (`IOSlaveEndpoint::checkForWork` handled one); one
+/// period here, the host's work all done before the send. The
 /// firmware acks once its MCW is idle and parks right after, so a host that
 /// gave up sooner could leave it parked while it believes it runs, which
-/// only a power cycle restarts.
+/// only a power cycle restarts; past the wait the GPU is taken for crashed.
 const ACK_WAIT_MS: i64 = 20000;
 /// How long the restarted firmware gets to ack on (RTBuddy's `_iopValidate`
 /// waits the nub's `timeout`, 20 s by default).
@@ -171,6 +173,7 @@ impl GpuManager::ver {
             }
             && self.g15.pb_grow_reqs.lock().is_empty()
             && self.g15.chan_errs.lock().is_empty()
+            && self.g15.ctl_unsent.lock().is_empty()
             && !self.g15_fw_stopped()
             && (0..fw::g15::RINGS).all(|k| self.g15_ring_unconsumed(k).is_none())
             && self.g15_ctl_consumed(Some(ctl_next))
@@ -178,7 +181,8 @@ impl GpuManager::ver {
 
     /// Puts the firmware to sleep for a system sleep, with `stop_cpu`
     /// stopping the coprocessor's CPU: an error refuses the sleep, the
-    /// firmware left running.
+    /// firmware left running, or marked crashed once it has the 0x201 and
+    /// does not ack it or cannot be stopped.
     pub(crate) fn g15_sleep_enter(&self, stop_cpu: &dyn Fn() -> Result<(u32, bool)>) -> Result {
         let dev = self.dev.as_ref();
         if self.is_crashed() {
@@ -292,11 +296,20 @@ impl GpuManager::ver {
                     fsleep(Delta::from_millis(1));
                 }
                 r => {
-                    // What the firmware did is not known: left as it is.
+                    // macOS takes a missing ack for a crashed coprocessor:
+                    // "No response to AP power notification" is an NMI to the
+                    // IOP and its status set to 0x8001 (`_signalApPowerGated`
+                    // 0xfffffe000b79fb08, `RTBuddy::_signalNmi`
+                    // 0xfffffe000b78e6e0, rda `RTBuddy_272`). A firmware
+                    // that acks later parks with RUN set, where no doorbell
+                    // reaches it: taken for crashed here too, so no job waits
+                    // on it.
                     dev_err!(
                         dev,
-                        "G15: sleep refused: SetIOPPower 0x201 not acked ({r:?}); the firmware is left as it is\n"
+                        "G15: sleep refused: SetIOPPower 0x201 not acked in {ACK_WAIT_MS} ms ({r:?}); GPU marked crashed\n"
                     );
+                    self.crashed.store(true, Ordering::Relaxed);
+                    self.event_manager.fail_all(workqueue::WorkError::NoDevice);
                     self.g15_scratch_back(false);
                     self.g15_sleep_open();
                     return Err(EBUSY);

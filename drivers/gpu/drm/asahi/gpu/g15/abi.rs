@@ -61,6 +61,9 @@ pub(super) const CHAN: Chan = {
     t
 };
 
+/// A device-control entry's u32 words, the same in every firmware.
+pub(super) const CTL_WORDS: usize = 16;
+
 /// Device control: the control ring's entries, the doorbell and the
 /// command numbers the driver sends (spec/agx-g15c/submission.md#device-control-on-272).
 pub(super) struct Ctl {
@@ -81,7 +84,7 @@ pub(super) struct Ctl {
 pub(super) const CTL: Ctl = {
     let t = Ctl {
         entry: 0x40,
-        words: 16,
+        words: CTL_WORDS,
         bell: 0x84 << 48 | DOORBELL_DEVCTRL,
         pb_grow_ack: 8,
         chan_err_answer: 9,

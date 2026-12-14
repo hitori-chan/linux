@@ -201,6 +201,11 @@ pub(crate) struct G15State {
     /// The channel errors (event 8) the poller has not answered.
     #[pin]
     chan_errs: Mutex<KVec<G15ChanErr>>,
+    /// Answers the firmware waits for (a grow ack, a channel error's answer)
+    /// that the control ring refused, full or held quiet by a sleep, oldest
+    /// first: the poller sends them before any new one ([`g15_ctl_answer`]).
+    #[pin]
+    ctl_unsent: Mutex<KVec<[u32; CTL_WORDS]>>,
     /// The control ring's next entry: entry 0 is the self-test's.
     #[pin]
     ctl_next: Mutex<u32>,
@@ -535,6 +540,7 @@ impl G15State {
             pb_cap: pb_cap(),
             pb_grow_reqs <- new_mutex!(KVec::new(), "g15_pb_grow_reqs"),
             chan_errs <- new_mutex!(KVec::new(), "g15_chan_errs"),
+            ctl_unsent <- new_mutex!(KVec::new(), "g15_ctl_unsent"),
             ctl_next <- new_mutex!(1, "g15_ctl_next"),
             rd_ids: AtomicU32::new(0x10_0000),
             ntf_keys: AtomicU32::new(0x23),

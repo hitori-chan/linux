@@ -1589,6 +1589,56 @@ impl GpuManager::ver {
         after
     }
 
+    /// Sends an answer the firmware waits for (a grow ack, a channel error's
+    /// answer), or keeps it for the poller when the control ring refuses it
+    /// (full, or held quiet by a sleep): a lost answer leaves a TA or a data
+    /// master stalled for good. Behind an answer already kept, it is kept
+    /// too, so they go in the order they were made.
+    pub(super) fn g15_ctl_answer(&self, words: &[u32; CTL::ver.words], what: &str) {
+        let mut unsent = self.g15.ctl_unsent.lock();
+        let r = if unsent.is_empty() {
+            self.g15_ctl_send(words).map(|_| ())
+        } else {
+            Err(EBUSY)
+        };
+        match r {
+            Ok(()) => {}
+            Err(e) if e == EBUSY => {
+                if unsent.push(*words, GFP_KERNEL).is_err() {
+                    dev_err!(self.dev.as_ref(), "G15: {what} lost: no memory to keep it\n");
+                }
+            }
+            Err(e) => dev_err!(
+                self.dev.as_ref(),
+                "G15: {what}: its doorbell not sent ({e:?}); in the ring for the next\n"
+            ),
+        }
+    }
+
+    /// Sends the answers the control ring refused before, oldest first,
+    /// keeping from the first it refuses again. Runs in the poller.
+    pub(super) fn g15_ctl_unsent_pending(&self) {
+        let mut unsent = self.g15.ctl_unsent.lock();
+        let mut sent = 0;
+        while sent < unsent.len() {
+            match self.g15_ctl_send(&unsent[sent]) {
+                Ok(_) => {}
+                Err(e) if e == EBUSY => break,
+                // In the ring, its doorbell not sent: not sent again.
+                Err(e) => dev_err!(
+                    self.dev.as_ref(),
+                    "G15: a kept answer's doorbell not sent ({e:?}); in the ring for the next\n"
+                ),
+            }
+            sent += 1;
+        }
+        if sent > 0 {
+            let rest = unsent.len() - sent;
+            unsent.copy_within(sent.., 0);
+            unsent.truncate(rest);
+        }
+    }
+
     /// Sends a device-control command: its 0x38 bytes (27.2: 0x40) into the
     /// control ring's next entry, the ring's write index and the
     /// device-control doorbell, as the kext's `submitDeviceControl`. Under
@@ -1597,7 +1647,10 @@ impl GpuManager::ver {
     /// `incrementSchedulerGPUCorePwrAssertCounter`. The firmware consumes it
     /// at its own pace; returns the write index past it, for
     /// `g15_ctl_consumed`. EBUSY, with nothing written, for a full ring or
-    /// from a sleep's idle to its wake (`ctl_quiet`): tried again later.
+    /// from a sleep's idle to its wake (`ctl_quiet`): tried again later. Any
+    /// other error is the doorbell's message failing with the entry already
+    /// in the ring, which the next doorbell delivers. An answer the firmware
+    /// waits for goes through [`Self::g15_ctl_answer`].
     pub(super) fn g15_ctl_send(&self, words: &[u32; CTL::ver.words]) -> Result<u32> {
         let storage = self.initdata.special_ring.raw_ptr();
         let ring = self.initdata.ring_area.raw_ptr();
@@ -1641,7 +1694,10 @@ impl GpuManager::ver {
         unsafe { w.cast::<u32>().write_volatile(end) };
         crate::mem::dc_civac(w.cast_const(), 4);
         drop(next);
-        self.g15_send(EP_DOORBELL, CTL::ver.bell)?;
+        // The entry is in the ring: an EBUSY from here would read as nothing
+        // written, and the entry would go twice.
+        self.g15_send(EP_DOORBELL, CTL::ver.bell)
+            .map_err(|e| if e == EBUSY { EIO } else { e })?;
         Ok(end)
     }
 
