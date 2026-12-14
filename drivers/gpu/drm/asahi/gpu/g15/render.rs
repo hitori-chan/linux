@@ -214,9 +214,10 @@ pub(crate) struct G15RdCmd {
 /// One job of a render pass, TA or 3D: its job state, its own notifier
 /// when it has no pass notifier, and its stream and the records published
 /// ahead of it (`recs`): a stamp barrier (a 3D job's on its TA job, a TA
-/// job's on the queue's previous 3D job), a TA job's on the queue's last
-/// compute job and on other queues' jobs (`queue::G15_XQ`), then a TA job's
-/// parameter-manager record (PMRebuild or PMGrow).
+/// job's on the queue's previous 3D job), one on the queue's last compute job
+/// (the TA job's, or the 3D job's under `CDM_FRAGMENT`), a TA job's on other
+/// queues' jobs (`queue::G15_XQ`), then a TA job's parameter-manager record
+/// (PMRebuild or PMGrow).
 pub(crate) struct G15RdJob {
     pub(crate) job_state: fw::types::GpuArray<u8>,
     /// The job's times (`perf::TIMES_SIZE`).
@@ -953,8 +954,10 @@ impl GpuManager::ver {
     /// (`AGXTACommandDescriptor::prepare`), so that a parameter buffer has
     /// one TA job in flight at most. With none, Firefox's passes put 19 to 21
     /// TA jobs in flight on one buffer, and they stopped finishing. It also
-    /// waits for `after`, the queue's last compute job, on a second barrier,
-    /// and for `xq`, other queues' jobs (`queue::G15_XQ`), on more.
+    /// waits for `after`, the queue's last compute job, on a second barrier
+    /// (under `CDM_FRAGMENT` the 3D job waits for it instead, so only the
+    /// fragment stage is held), and for `xq`, other queues' jobs
+    /// (`queue::G15_XQ`), on more.
     ///
     /// Rings the TA class's doorbell when `bell`; returns the row whose
     /// doorbell the caller owes otherwise.
