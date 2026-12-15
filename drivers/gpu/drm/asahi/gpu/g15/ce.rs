@@ -221,12 +221,19 @@ impl G15CeGroup {
     pub(crate) fn set_deadline(&self, f: &G15CeFence, deadline: i64) {
         let now = now_ns();
         if deadline <= now {
+            // Deadline 0 is a blocking wait's (`DRM_SYNCOBJ_WAIT_FLAGS_WAIT_DEADLINE`
+            // with libdrm's `deadline_nsec` 0), which drm_sched holds until
+            // `run_job` returns: the waiter blocked after the submission, how
+            // long before this is not known. So it counts from the submission
+            // (`g15_ce_end` from the job's begin at the earliest); the
+            // process's CPU time in between is `beside`, not the GPU's alone.
+            let from = if deadline == 0 { f.submit } else { now };
             let _ = f
                 .wait
-                .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+                .compare_exchange(0, from, Ordering::Relaxed, Ordering::Relaxed);
             let _ = self
                 .blocked
-                .compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+                .compare_exchange(0, from, Ordering::Relaxed, Ordering::Relaxed);
         } else {
             f.deadline.fetch_min(deadline, Ordering::Relaxed);
         }
