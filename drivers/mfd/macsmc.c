@@ -14,7 +14,6 @@
 #include <linux/mfd/core.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/mfd/syscon.h>
-#include <linux/moduleparam.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
@@ -416,50 +415,55 @@ static void apple_smc_rtkit_shutdown(void *data)
  * root domain's change, ApplePMGR_272 0xfffffe0009bdc898 and 0xfffffe0009bdcba0). So after a wake with the ports
  * empty macOS idles with the rail requested off, and a port powered later still works.
  *
- * WIP build 1: vdd_cio=1 requests it by that rule at s2idle's entry (->suspend_late, the ports' controllers
- * suspended) and wake (->resume_early); 0, the default, never. Setting the parameter writes at once: 1 the rule, as
- * macOS idles after a wake, 0 the rail on.
+ * Requested by that rule at s2idle's entry (->suspend_late, the ports' controllers suspended) and wake
+ * (->resume_early). The SMC is one per system: the states are found again at each probe.
  */
 #define SMC_CIO_ON		0x101
 #define SMC_CIO_OFF		0x100
 #define SMC_CIO_PORTS		4
 
-static struct apple_smc *apple_smc_cio;
 static struct regmap *apple_smc_cio_map[SMC_CIO_PORTS];
 static u32 apple_smc_cio_reg[SMC_CIO_PORTS];
-static unsigned int apple_smc_cio_n;
-static bool apple_smc_vdd_cio;
 
 static u32 apple_smc_cio_rule(void)
 {
 	unsigned int i, v;
 
-	for (i = 0; i < apple_smc_cio_n; i++)
+	for (i = 0; i < SMC_CIO_PORTS; i++)
 		if (regmap_read(apple_smc_cio_map[i], apple_smc_cio_reg[i], &v) || (v & 0xf) == 0xf)
 			return SMC_CIO_ON;
 	return SMC_CIO_OFF;
 }
 
-static int apple_smc_cio_write(struct apple_smc *smc, u32 val, const char *why)
+static void apple_smc_cio_write(struct apple_smc *smc, const char *why)
 {
-	int ret = apple_smc_write_u32(smc, SMC_KEY(pmVC), val);
+	u32 val;
+	int ret;
 
-	/* WIP: the A/B's proof line */
-	dev_info(smc->dev, "pmVC %#x (%s): %d\n", val, why, ret);
-	return ret;
+	/* the states found: all four or none (apple_smc_cio_init) */
+	if (!apple_smc_cio_map[0])
+		return;
+	val = apple_smc_cio_rule();
+	ret = apple_smc_write_u32(smc, SMC_KEY(pmVC), val);
+	if (ret)
+		dev_warn(smc->dev, "pmVC %#x (%s) failed: %d\n", val, why, ret);
+	else
+		dev_dbg(smc->dev, "pmVC %#x (%s)\n", val, why);
 }
 
 static void apple_smc_cio_init(struct apple_smc *smc)
 {
 	struct device_node *np;
+	unsigned int port, n = 0;
 	const char *label;
-	unsigned int port;
 	u32 reg;
+
+	memset(apple_smc_cio_map, 0, sizeof(apple_smc_cio_map));
 
 	/* die 0's atc0..3_usb_aon, macOS's PMGR mini words 0xd0..0xe8 */
 	for_each_compatible_node(np, NULL, "apple,t8103-pmgr-pwrstate") {
-		if (apple_smc_cio_n == SMC_CIO_PORTS || of_property_read_string(np, "label", &label) ||
-		    sscanf(label, "atc%u_usb_aon", &port) != 1 || !strends(label, "_usb_aon") ||
+		if (of_property_read_string(np, "label", &label) || sscanf(label, "atc%u_usb_aon", &port) != 1 ||
+		    !strends(label, "_usb_aon") || port >= SMC_CIO_PORTS || apple_smc_cio_map[port] ||
 		    of_property_read_u32(np, "reg", &reg))
 			continue;
 		struct device_node *parent __free(device_node) = of_get_parent(np);
@@ -467,39 +471,29 @@ static void apple_smc_cio_init(struct apple_smc *smc)
 
 		if (IS_ERR(map))
 			continue;
-		apple_smc_cio_map[apple_smc_cio_n] = map;
-		apple_smc_cio_reg[apple_smc_cio_n++] = reg;
+		apple_smc_cio_reg[port] = reg;
+		apple_smc_cio_map[port] = map;
+		n++;
 	}
-	if (apple_smc_cio_n)
-		WRITE_ONCE(apple_smc_cio, smc);
-	dev_info(smc->dev, "vdd_cio: %u usb_aon states (%#x %#x %#x %#x)\n", apple_smc_cio_n,
-		 apple_smc_cio_reg[0], apple_smc_cio_reg[1], apple_smc_cio_reg[2], apple_smc_cio_reg[3]);
+
+	/* A port not found would leave the rail on at every sleep: request it only with all four */
+	if (n != SMC_CIO_PORTS) {
+		if (n)
+			dev_warn(smc->dev, "vdd_cio: %u of %u usb_aon states found, the rail left on\n", n,
+				 SMC_CIO_PORTS);
+		memset(apple_smc_cio_map, 0, sizeof(apple_smc_cio_map));
+		return;
+	}
+	dev_info(smc->dev, "vdd_cio: %u usb_aon states (%#x %#x %#x %#x)\n", n, apple_smc_cio_reg[0],
+		 apple_smc_cio_reg[1], apple_smc_cio_reg[2], apple_smc_cio_reg[3]);
 }
-
-static int apple_smc_vdd_cio_set(const char *val, const struct kernel_param *kp)
-{
-	struct apple_smc *smc = READ_ONCE(apple_smc_cio);
-	int ret = param_set_bool(val, kp);
-
-	if (ret || !smc)
-		return ret;
-	ret = apple_smc_cio_write(smc, apple_smc_vdd_cio ? apple_smc_cio_rule() : SMC_CIO_ON, "set");
-	return ret < 0 ? ret : 0;
-}
-
-static const struct kernel_param_ops apple_smc_vdd_cio_ops = {
-	.set = apple_smc_vdd_cio_set,
-	.get = param_get_bool,
-};
-module_param_cb(vdd_cio, &apple_smc_vdd_cio_ops, &apple_smc_vdd_cio, 0644);
-MODULE_PARM_DESC(vdd_cio, "WIP: request the VDD_CIO rail as macOS at each sleep and wake (set: write now; 0 the rail on)");
 
 static int apple_smc_suspend_late(struct device *dev)
 {
 	struct apple_smc *smc = dev_get_drvdata(dev);
 
-	if (apple_smc_vdd_cio && smc && READ_ONCE(apple_smc_cio))
-		apple_smc_cio_write(smc, apple_smc_cio_rule(), "sleep");
+	if (smc)
+		apple_smc_cio_write(smc, "sleep");
 	return 0;
 }
 
@@ -507,8 +501,8 @@ static int apple_smc_resume_early(struct device *dev)
 {
 	struct apple_smc *smc = dev_get_drvdata(dev);
 
-	if (apple_smc_vdd_cio && smc && READ_ONCE(apple_smc_cio))
-		apple_smc_cio_write(smc, apple_smc_cio_rule(), "wake");
+	if (smc)
+		apple_smc_cio_write(smc, "wake");
 	return 0;
 }
 
