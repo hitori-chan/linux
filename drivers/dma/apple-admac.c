@@ -83,6 +83,25 @@
 #define CHAN_FIFOCTL_LIMIT	GENMASK(31, 16)
 #define CHAN_FIFOCTL_THRESHOLD	GENMASK(15, 0)
 
+/*
+ * Three words of a channel's block that the T603x controller's macOS driver
+ * sets at each transfer's start (AudioDMAChannel::_prepareForTransfer); their
+ * meanings are not documented. UNK04's CLTR field is what macOS's "CLTR send"
+ * switch (on by default) fills, its WA bits are two workaround masks, clear
+ * by default.
+ */
+#define REG_CHAN_UNK04(ch)	(0x8004 + (ch) * 0x200)
+#define CHAN_UNK04_CLTR		GENMASK(29, 16)
+#define CHAN_UNK04_WA		GENMASK(2, 1)
+#define T603X_CLTR_VAL		0x29b
+
+#define REG_CHAN_UNK30(ch)	(0x8030 + (ch) * 0x200)
+#define CHAN_UNK30_LO		GENMASK(3, 0)
+#define T603X_UNK30_LO_VAL	2
+
+#define REG_CHAN_UNKA0(ch)	(0x80a0 + (ch) * 0x200)
+#define CHAN_UNKA0_EN		GENMASK(1, 0)
+
 #define REG_DESC_WRITE(ch)	(0x10000 + ((ch) / 2) * 0x4 + ((ch) & 1) * 0x4000)
 #define REG_REPORT_READ(ch)	(0x10100 + ((ch) / 2) * 0x4 + ((ch) & 1) * 0x4000)
 
@@ -819,6 +838,23 @@ static int admac_device_config(struct dma_chan *chan,
 	writel_relaxed(FIELD_PREP(CHAN_FIFOCTL_LIMIT, 0x30 * wordsize)
 		       | FIELD_PREP(CHAN_FIFOCTL_THRESHOLD, 0x18 * wordsize),
 		       ad->base + REG_CHAN_FIFOCTL(adchan->no));
+
+	if (ad->set_unk28) {
+		u32 v;
+
+		v = readl_relaxed(ad->base + REG_CHAN_UNK04(adchan->no));
+		v &= ~(CHAN_UNK04_CLTR | CHAN_UNK04_WA);
+		v |= FIELD_PREP(CHAN_UNK04_CLTR, T603X_CLTR_VAL);
+		writel_relaxed(v, ad->base + REG_CHAN_UNK04(adchan->no));
+
+		v = readl_relaxed(ad->base + REG_CHAN_UNK30(adchan->no));
+		v &= ~CHAN_UNK30_LO;
+		v |= FIELD_PREP(CHAN_UNK30_LO, T603X_UNK30_LO_VAL);
+		writel_relaxed(v, ad->base + REG_CHAN_UNK30(adchan->no));
+
+		v = readl_relaxed(ad->base + REG_CHAN_UNKA0(adchan->no));
+		writel_relaxed(v | CHAN_UNKA0_EN, ad->base + REG_CHAN_UNKA0(adchan->no));
+	}
 
 	return 0;
 }
