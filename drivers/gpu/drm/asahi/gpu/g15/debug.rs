@@ -75,6 +75,48 @@ impl GpuManager::ver {
         );
     }
 
+    /// `[tr]` debugfs `asahi/fwtrace` reads: at offset 0 the records taken
+    /// since the last read are set aside and served, 56 bytes each (the
+    /// record's first seven u64s, little-endian), so one `cat` gets each
+    /// record once.
+    pub(crate) fn g15_fwtrace_read(
+        &self,
+        w: &mut kernel::uaccess::UserSliceWriter,
+        off: &mut kernel::fs::file::Offset,
+    ) -> Result<usize> {
+        const REC: usize = 56;
+        let mut rb = self.g15.trace_read.lock();
+        if *off == 0 {
+            let mut k = self.g15.trace_take.lock();
+            if k.0.capacity() == 0 {
+                return Err(ENODEV);
+            }
+            core::mem::swap(&mut k.0, &mut *rb);
+            k.0.clear();
+            let dropped = core::mem::take(&mut k.1);
+            drop(k);
+            if dropped != 0 {
+                dev_warn!(self.dev.as_ref(), "G15 fwtrace: {} record(s) dropped\n", dropped);
+            }
+        }
+        let start = usize::try_from(*off).map_err(|_| EINVAL)?;
+        let total = rb.len() * REC;
+        let mut pos = start;
+        while pos < total && !w.is_empty() {
+            let mut b = [0u8; REC];
+            for (j, q) in rb[pos / REC].iter().enumerate() {
+                b[j * 8..j * 8 + 8].copy_from_slice(&q.to_le_bytes());
+            }
+            let within = pos % REC;
+            let n = (REC - within).min(w.len());
+            w.write_slice(&b[within..within + n])?;
+            pos += n;
+        }
+        let n = pos.saturating_sub(start);
+        *off += n as kernel::fs::file::Offset;
+        Ok(n)
+    }
+
     /// Logs the last `last` records of the firmware's trace ring.
     pub(super) fn g15_trace_dump(&self, last: usize) {
         let t = self.g15.trace.lock();

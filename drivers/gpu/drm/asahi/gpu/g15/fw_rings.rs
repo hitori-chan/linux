@@ -241,6 +241,15 @@ impl GpuManager::ver {
                                     t.0[i] = r;
                                 }
                                 t.1 += 1;
+                                drop(t);
+                                // [tr] the take buffer never grows here: a
+                                // full one counts the record as dropped
+                                let mut k = self.g15.trace_take.lock();
+                                if k.0.len() < k.0.capacity() {
+                                    let _ = k.0.push(r, GFP_ATOMIC);
+                                } else if k.0.capacity() != 0 {
+                                    k.1 += 1;
+                                }
                             }
                         }
                         n += 1;

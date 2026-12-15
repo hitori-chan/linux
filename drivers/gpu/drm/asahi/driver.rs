@@ -62,6 +62,20 @@ impl debugfs::BinaryWriter for PerfRings {
     }
 }
 
+/// `[tr]` debugfs `asahi/fwtrace`: the firmware trace records since the last
+/// read, with `DebugFlags::Debug4` only.
+struct FwTrace(Arc<dyn gpu::GpuManager>);
+
+impl debugfs::BinaryWriter for FwTrace {
+    fn write_to_slice(
+        &self,
+        w: &mut kernel::uaccess::UserSliceWriter,
+        off: &mut kernel::fs::file::Offset,
+    ) -> Result<usize> {
+        self.0.fwtrace_read(w, off)
+    }
+}
+
 // #[pin_data(PinnedDrop)]
 pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// debugfs `asahi/perf`: the performance counters.
@@ -73,6 +87,8 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     _perfctr: Option<GpuFile>,
     /// debugfs `asahi/perfctr_rings`: its rings, with `asahi.perfctr` only.
     _perfctr_rings: Option<Pin<KBox<debugfs::File<PerfRings>>>>,
+    /// `[tr]` debugfs `asahi/fwtrace`, with `DebugFlags::Debug4` only.
+    _fwtrace: Option<Pin<KBox<debugfs::File<FwTrace>>>>,
     /// debugfs `asahi/g15_poll_slow_ms`: the poller's slow tick
     /// (`gpu::G15_POLL_SLOW_MS`), read and set at runtime.
     _poll_slow: Pin<KBox<debugfs::File<()>>>,
@@ -507,6 +523,14 @@ impl platform::Driver for AsahiPlatformDriver {
         } else {
             None
         };
+        let fwtrace = if crate::debug::debug_enabled(crate::debug::DebugFlags::Debug4) {
+            Some(KBox::pin_init(
+                debugfs.read_binary_file(c"fwtrace", Ok::<_, Error>(FwTrace(gpu.clone()))),
+                GFP_KERNEL,
+            )?)
+        } else {
+            None
+        };
         let perfctr_rings = if crate::module_parameters::perfctr.value() {
             Some(KBox::pin_init(
                 debugfs.read_binary_file(c"perfctr_rings", Ok::<_, Error>(PerfRings(gpu.clone()))),
@@ -784,6 +808,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _jobs: jobs,
             _perfctr: perfctr,
             _perfctr_rings: perfctr_rings,
+            _fwtrace: fwtrace,
             _poll_slow: poll_slow,
             _cl_order: cl_order,
             _pb_ahead: pb_ahead,
