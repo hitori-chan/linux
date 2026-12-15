@@ -18,13 +18,16 @@ use super::*;
 /// which the firmware writes once the job's stores have landed: the kext
 /// does the same for an index that last ran another context, as a compute
 /// job's is.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct G15After {
     pub(super) word: u64,
     pub(super) host_word: u64,
     pub(super) index: u32,
     pub(super) stamp: u32,
     pub(super) host: bool,
+    /// Another queue's compute job (`G15_XQ`): its channel's ring row, where
+    /// a barrier from a channel on the same row may take the firmware word.
+    pub(super) xq_row: Option<u8>,
 }
 
 impl G15After {
@@ -37,30 +40,72 @@ impl G15After {
         }
     }
 
+    /// A compute channel's last job on ring row `row`, for `G15_XQ`'s
+    /// firmware-word barriers (`xq_word`).
+    pub(crate) fn on_row(self, row: usize) -> Self {
+        Self {
+            xq_row: Some(row as u8),
+            ..self
+        }
+    }
+
     /// As three words for a job fence to keep (`queue::G15XqMarks`): the
-    /// firmware word's VA, the host word's, the index above the stamp. A
-    /// stamp index is never 0.
+    /// firmware word's VA, the host word's, the index above the stamp, and
+    /// above both a compute job's ring row plus one. A stamp index is never
+    /// 0 and below 0x80.
     pub(crate) fn to_words(self) -> [u64; 3] {
+        let row = self.xq_row.map_or(0, |r| u64::from(r) + 1);
         [
             self.word,
             self.host_word,
-            (u64::from(self.index) << 32) | u64::from(self.stamp),
+            (row << 56) | (u64::from(self.index) << 32) | u64::from(self.stamp),
         ]
     }
 
-    /// Back from `to_words`, on the host word: a barrier across queues, whose
-    /// channels may sit on other ring rows, where the firmware-word variant
-    /// could link the waiter to a stale node; the host word also says the
-    /// stores have landed. None for an index of 0.
+    /// Back from `to_words`, on the host word (`xq_word` may move it to the
+    /// firmware word). None for an index of 0.
     pub(crate) fn from_words(w: [u64; 3]) -> Option<Self> {
-        let index = (w[2] >> 32) as u32;
+        let index = ((w[2] >> 32) & 0xFF) as u32;
+        let row = (w[2] >> 56) as u8;
         (index != 0).then_some(Self {
             word: w[0],
             host_word: w[1],
             index,
             stamp: w[2] as u32,
             host: true,
+            xq_row: row.checked_sub(1),
         })
+    }
+
+    /// The barrier of a command on ring row `row` on another queue's job
+    /// (`G15_XQ`): on the firmware word, met at the job's retire, when
+    /// `fw` and the job is a compute job of a channel on the same row; else
+    /// on the host word, at its post-process. The firmware word is the
+    /// kext's for an index its process last ran (`setupBarrierCommand`).
+    /// - Same row: one ring a class a row, so the awaited compute job's
+    ///   entry, rung first, is consumed before a compute waiter's; a
+    ///   waiter of another class or row (a TA, read before the row's
+    ///   compute ring) may be read first and links to the awaited index's
+    ///   table entry before the job registers there. That entry's job, 128
+    ///   back, was post-processed before this one was rung (`g15_ring_room`),
+    ///   which leaves it with no children, unregistered and `+0x45` 0
+    ///   (`sub_FFFFFC000001F288`); the dispatcher lists the waiter and
+    ///   raises its count as on a registered job not yet started (case 4,
+    ///   `sub_FFFFFC000001D7F4`; its abort needs the record's `last`, 0
+    ///   here), and the registration keeps the list (`sub_FFFFFC000001E5EC`
+    ///   keeps +0x04's bits 0-13 and +0x45's 0x10). The row is kept anyway,
+    ///   as pi's clretire audit asked.
+    /// - A compute job's stores have landed at its retire (a queue's next
+    ///   compute job starts there); its end timestamps have not, which a
+    ///   waiter with `WAIT_STORES` reads (`fw` false). A render's vertex
+    ///   stores, query results and timestamps land at its post-process, and
+    ///   the waiter cannot say it reads none: a 3D job keeps the host word.
+    pub(crate) fn xq_word(self, row: usize, fw: bool) -> Self {
+        let on_fw = fw && self.xq_row == Some(row as u8);
+        if on_fw {
+            crate::queue::G15_XQ_FWWORD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        self.at_retire(on_fw)
     }
 }
 
@@ -1511,6 +1556,7 @@ impl GpuManager::ver {
             index: ch.stamp_index,
             stamp: ch.submitted << 8,
             host: true,
+            xq_row: None,
         })
     }
 
@@ -1549,6 +1595,7 @@ impl GpuManager::ver {
             index: ch.stamp_index,
             stamp: last,
             host: true,
+            xq_row: None,
         })
     }
 

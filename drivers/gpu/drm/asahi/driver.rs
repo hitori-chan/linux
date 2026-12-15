@@ -616,7 +616,8 @@ impl platform::Driver for AsahiPlatformDriver {
                     let n = crate::queue::G15_XQ_SEEN.load(Ordering::Relaxed);
                     let fw = crate::queue::G15_XQ_FW.load(Ordering::Relaxed);
                     let w = crate::queue::G15_XQ_WAITED.load(Ordering::Relaxed);
-                    writeln!(f, "{v} {n} {w} {fw}")
+                    let ww = crate::queue::G15_XQ_FWWORD.load(Ordering::Relaxed);
+                    writeln!(f, "{v} {n} {w} {fw} {ww}")
                 },
                 &|(): &(), r| {
                     let mut buf = [0u8; 12];
@@ -630,7 +631,7 @@ impl platform::Driver for AsahiPlatformDriver {
                         .trim()
                         .parse::<u32>()
                         .map_err(|_| EINVAL)?;
-                    if v > 1 {
+                    if v > 2 {
                         return Err(EINVAL);
                     }
                     crate::queue::G15_XQ.store(v, core::sync::atomic::Ordering::Relaxed);

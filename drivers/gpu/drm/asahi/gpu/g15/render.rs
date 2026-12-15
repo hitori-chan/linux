@@ -328,6 +328,11 @@ impl G15RdQueue {
         self.res.as_ref().map(|r| &r.d3)
     }
 
+    /// The ring row of the queue's TA and 3D jobs.
+    pub(crate) fn row(&self) -> usize {
+        self.prio.row()
+    }
+
     /// The queue's TA-only render-target buffers, for `g15_rt_new`.
     pub(crate) fn rt_cache(&mut self) -> &mut Option<Arc<G15RtShared>> {
         &mut self.rt
@@ -436,6 +441,7 @@ impl GpuManager::ver {
             index: link.wait_index,
             stamp: link.wait_stamp,
             host: link.wait_host,
+            xq_row: None,
         };
         self.g15_barrier_put(recs, a, a.host, stamp, id)
     }

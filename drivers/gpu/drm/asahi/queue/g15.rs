@@ -185,18 +185,27 @@ impl G15Run::ver {
                         .and_then(|d3| self.gpu.g15_chan_after(&d3.lock()))
                         .map(|a| a.at_retire(retire))
                 });
-                let xq: &[gpu::G15After] = if core::mem::replace(&mut self.xq_cl, true) {
-                    &[]
+                let chan = self.chan.as_ref().ok_or(EIO)?;
+                let mut xq = [gpu::G15After::default(); gpu::G15_XQ_MAX];
+                let n = if core::mem::replace(&mut self.xq_cl, true) {
+                    0
                 } else {
-                    &self.xq
+                    // A command that reads the other job's end timestamps
+                    // waits for its post-process.
+                    let row = chan.lock().prio.row();
+                    let fw = G15_XQ.load(Ordering::Relaxed) == 2 && !wait_stores;
+                    for (x, a) in xq.iter_mut().zip(self.xq.iter()) {
+                        *x = a.xq_word(row, fw);
+                    }
+                    self.xq.len().min(gpu::G15_XQ_MAX)
                 };
                 self.gpu.g15_cl_run(
-                    self.chan.as_ref().ok_or(EIO)?,
+                    chan,
                     job,
                     self.vm.clone(),
                     after,
                     wait_stores,
-                    xq,
+                    &xq[..n],
                     self.done(ts)?,
                 )?;
                 Ok(None)
@@ -214,19 +223,25 @@ impl G15Run::ver {
                     .filter(|_| after)
                     .and_then(|ch| self.gpu.g15_chan_after(&ch.lock()))
                     .map(|a| a.at_retire(cmd.barrier_retire));
-                let xq: &[gpu::G15After] = if core::mem::replace(&mut self.xq_rd, true) {
-                    &[]
-                } else {
-                    &self.xq
-                };
                 let rd = self.rd.as_ref().ok_or(EIO)?;
+                let mut xq = [gpu::G15After::default(); gpu::G15_XQ_MAX];
+                let n = if core::mem::replace(&mut self.xq_rd, true) {
+                    0
+                } else {
+                    let row = rd.lock().row();
+                    let fw = G15_XQ.load(Ordering::Relaxed) == 2;
+                    for (x, a) in xq.iter_mut().zip(self.xq.iter()) {
+                        *x = a.xq_word(row, fw);
+                    }
+                    self.xq.len().min(gpu::G15_XQ_MAX)
+                };
                 let row = self.gpu.g15_rd_pass_run(
                     &mut rd.lock(),
                     self.vm.clone(),
                     &cmd,
                     rt,
                     after,
-                    xq,
+                    &xq[..n],
                     join,
                     self.done(ts)?,
                     bell,
@@ -308,10 +323,10 @@ impl G15Run::ver {
     /// queues' jobs that wait for it (`G15_XQ`). The queue's later runs ring
     /// under the same held-back list's lock, so the stamps are this job's.
     fn mark(&self) {
-        let cl = self
-            .chan
-            .as_ref()
-            .and_then(|c| self.gpu.g15_chan_after(&c.lock()));
+        let cl = self.chan.as_ref().and_then(|c| {
+            let c = c.lock();
+            self.gpu.g15_chan_after(&c).map(|a| a.on_row(c.prio.row()))
+        });
         let d3 = self.rd.as_ref().and_then(|rd| {
             rd.lock()
                 .d3()

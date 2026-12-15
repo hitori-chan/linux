@@ -97,17 +97,22 @@ pub(crate) static G15_FENCE_HELD: AtomicU32 = AtomicU32::new(0);
 /// command rung just in time waits its 0.2-1 ms of the firmware's ring and
 /// kick with the GPU idle (Cyberpunk 2077 RT with the compute queue: 2.5 % of
 /// the time, none without it). A job not all rung yet is waited for whole.
+/// 2: a barrier on another queue's compute job from a channel on the same
+/// ring row takes its firmware word, met at the job's retire rather than
+/// once the firmware has post-processed it (`G15After::xq_word`).
 /// Set at runtime (debugfs `asahi/g15_xq`); read, the switch and the counts.
 pub(crate) static G15_XQ: AtomicU32 = AtomicU32::new(1);
 /// The in-syncs taken as other queues' jobs, those met with stamp barriers,
-/// and those waited for whole after all.
+/// and those waited for whole after all; the barriers on a firmware word.
 pub(crate) static G15_XQ_SEEN: AtomicU32 = AtomicU32::new(0);
 pub(crate) static G15_XQ_FW: AtomicU32 = AtomicU32::new(0);
 pub(crate) static G15_XQ_WAITED: AtomicU32 = AtomicU32::new(0);
+pub(crate) static G15_XQ_FWWORD: AtomicU32 = AtomicU32::new(0);
 
 /// G15: the stamps a job's commands left on its queue's channels once all
-/// were rung (`G15_XQ`): its compute channel's last job then and its 3D
-/// channel's, each as `G15After::to_words` (index 0: none, or complete).
+/// were rung (`G15_XQ`): its compute channel's last job then (with the
+/// channel's ring row) and its 3D channel's, each as `G15After::to_words`
+/// (index 0: none, or complete).
 /// Written once by the job's run, then `set`; read by other queues' jobs.
 #[derive(Default)]
 pub(crate) struct G15XqMarks {
