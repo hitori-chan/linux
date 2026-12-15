@@ -39,12 +39,30 @@ fn pow_1_2(mv: u32) -> u64 {
     mv * lo / 1000
 }
 
-/// V · min(V^1.2 · `k10` / 10 · MHz · `n` / `d`, `clamp`) in mW, truncated.
-fn max_power(mv: u32, mhz: u32, k10: u64, n: u32, d: u64, clamp: u64) -> u32 {
+/// V · min(`leak`'s L · a · e^(b · mV + c) + V^1.2 · `k10` / 10 · MHz · `n`
+/// / `d`, `clamp`) in mW, truncated, with a, b and c `bands`' for the mV;
+/// `leak` is L in Q30.
+#[allow(clippy::too_many_arguments)]
+fn max_power(
+    mv: u32,
+    mhz: u32,
+    k10: u64,
+    n: u32,
+    d: u64,
+    clamp: u64,
+    leak: u64,
+    bands: &[(u32, (u64, u64, u64)); 3],
+) -> u32 {
     let mv = mv.min(5000);
+    let clamp = clamp << 30;
     let dynamic = pow_1_2(mv) * k10 * u64::from(mhz) * u64::from(n) / (10 * d);
-    let p = u64::from(mv) * dynamic.min(clamp << 30) / 1000;
+    let p = u64::from(mv) * (leakage(leak, band(bands, mv), mv, clamp) + dynamic).min(clamp) / 1000;
     (p >> 30) as u32
+}
+
+/// The a, b and c of `bands` for `mv`.
+fn band(bands: &[(u32, (u64, u64, u64)); 3], mv: u32) -> (u64, u64, u64) {
+    bands.iter().find(|r| mv < r.0).map_or(bands[2].1, |r| r.1)
 }
 
 /// A positive f32 below 2^33 (its bits) in Q30, truncated; 0 otherwise.
@@ -100,13 +118,22 @@ fn leakage(leak: u64, (a, b, c): (u64, u64, u64), mv: u32, cap: u64) -> u64 {
     ((la * u128::from(exp_q48(x))) >> 48).min(u128::from(cap)) as u64
 }
 
-/// G15X's `populateMaximumPerformancePower` (G15C's leakage is 0): the
-/// bands of mV (below 700, below 900, the rest), then a, b and c of
-/// L · a · e^(b · mV + c), the f32 constants in Q48.
+/// 27.2's G15X `populateMaximumPerformancePower` (AGXG15C_272
+/// `0xfffffe0008bbcaac`): the bands of mV (below 700, below 900, the rest),
+/// then a, b and c of the GPU's L · a · e^(b · mV + c), L a cluster's
+/// fused leakage, the f32 constants in Q48 (truncated).
 const G15X_LEAK: [(u32, (u64, u64, u64)); 3] = [
-    (700, (0x26fe0f40000, 0x7197200000, 0x3daf108000000)),
-    (900, (0x22193fc0000, 0x8484c40000, 0x39a6f24000000)),
-    (u32::MAX, (0xdb3b820000, 0xfda3190000, 0x2c4538c000000)),
+    (700, (0x2b6ef300000, 0x7165680000, 0x3227078000000)),
+    (900, (0x1b7ab9a0000, 0xa3ab1e0000, 0x3138a60000000)),
+    (u32::MAX, (0x9a573a0000, 0xf80f9b0000, 0x2f11b30000000)),
+];
+
+/// The CS's, as `G15X_LEAK` (`populateMaximumPerformancePowerCS`,
+/// `0xfffffe0008bbc760`), L a die's fused CS leakage.
+const G15X_CS_LEAK: [(u32, (u64, u64, u64)); 3] = [
+    (700, (0x2a6999c0000, 0x6da62d0000, 0x33140cc000000)),
+    (900, (0x1aa41d60000, 0xa5c84b0000, 0x3152a80000000)),
+    (u32::MAX, (0x9843b20000, 0xfc24f10000, 0x2e62e9c000000)),
 ];
 
 /// G15S's (core 0x17) one power for the GPU, in mW, truncated:
@@ -115,10 +142,7 @@ const G15X_LEAK: [(u32, (u64, u64, u64)); 3] = [
 fn max_power_g15s(mv: u32, mhz: u32, n: u32, leak: u64) -> u32 {
     let mv = mv.min(5000);
     let clamp = 70000u64 << 30;
-    let k = G15X_LEAK
-        .iter()
-        .find(|r| mv < r.0)
-        .map_or(G15X_LEAK[2].1, |r| r.1);
+    let k = band(&G15X_LEAK, mv);
     let dynamic = pow_1_2(mv) * 320 * u64::from(mhz) * u64::from(n) / 200;
     let p = u64::from(mv) * (leakage(leak, k, mv, clamp) + dynamic).min(clamp) / 1000;
     (p >> 30) as u32
@@ -153,8 +177,9 @@ fn max_power_g15g(mv: u32, mhz: u32, n: u32, leak: u64) -> u32 {
 /// Builds tables A and B from `raw` (`apple,perf-states`) with the maps
 /// `map` (table A's 16 entries, then table B's), each state with
 /// `clusters` volts; table A's states carry their maximum power. `leak` is
-/// the chip's (cluster 0's) leakage in Q30, which G15S's and G15G's power
-/// use.
+/// each cluster's fused leakage in Q30 (`apple,core-leak-coef`): G15C's
+/// power takes each cluster's, G15S's and G15G's the chip's (cluster 0's);
+/// the CS's is `csafr`'s per die.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build(
     raw: &[u32],
@@ -164,7 +189,7 @@ pub(super) fn build(
     map: &[u32; 32],
     id: &GpuIdConfig,
     csafr: Option<&CsAfrPwrConfig>,
-    leak: u64,
+    leak: &[u64; 8],
 ) -> Result<(KVec<PState>, KVec<PState>)> {
     let tables = tables as usize;
     if tables == 0 || tables > 8 || raw.len() % (2 * tables) != 0 {
@@ -227,6 +252,10 @@ pub(super) fn build(
             id.g15_cs_mask.count_ones(),
             16,
             37000,
+            csafr
+                .and_then(|c| c.leak_coef_cs.get(d))
+                .map_or(0, |c| f32_q30(c.to_bits())),
+            &G15X_CS_LEAK,
         )
     };
 
@@ -249,15 +278,15 @@ pub(super) fn build(
                 // One power for the GPU, from table 0's volts
                 if m == 0 {
                     let all = id.core_masks.iter().map(|c| c.count_ones()).sum();
-                    pwr_mw = max_power_g15s(mv, mhz, all, leak);
+                    pwr_mw = max_power_g15s(mv, mhz, all, leak[0]);
                 }
                 continue;
             }
             if id.gpu_variant == GpuVariant::G {
-                pwr_mw += max_power_g15g(mv, mhz, n, leak);
+                pwr_mw += max_power_g15g(mv, mhz, n, leak[0]);
                 continue;
             }
-            pwr_mw += max_power(mv, mhz, 199, n, 10, 34000);
+            pwr_mw += max_power(mv, mhz, 199, n, 10, 34000, leak.get(m).copied().unwrap_or(0), &G15X_LEAK);
             pwr_mw += cs_power(s, m / k as usize) / k;
         }
         a.push(
@@ -289,10 +318,12 @@ pub(super) fn build(
     Ok((a, b))
 }
 
-/// Whether two tables have the same clocks, volts and power.
+/// Whether two tables have the same clocks and volts (their power may
+/// differ: the DT's has no leakage, which is the chip's fuses').
 pub(super) fn same(x: &[PState], y: &[PState]) -> bool {
     x.len() == y.len()
-        && x.iter().zip(y.iter()).all(|(p, q)| {
-            p.freq_hz == q.freq_hz && p.pwr_mw == q.pwr_mw && p.volt_mv[..] == q.volt_mv[..]
-        })
+        && x
+            .iter()
+            .zip(y.iter())
+            .all(|(p, q)| p.freq_hz == q.freq_hz && p.volt_mv[..] == q.volt_mv[..])
 }
