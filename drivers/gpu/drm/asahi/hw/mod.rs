@@ -728,6 +728,10 @@ impl PwrConfig {
                 }
                 None => None,
             };
+            let mut leak_q30 = [0u64; 8];
+            for (l, c) in leak_q30.iter_mut().zip(core_leak_coef.iter()) {
+                *l = g15_pstates::f32_q30(c.to_bits());
+            }
             let built = map.ok_or(EINVAL).and_then(|map| {
                 let (a, b) = g15_pstates::build(
                     &raw,
@@ -737,7 +741,7 @@ impl PwrConfig {
                     &map,
                     id,
                     csafr.as_ref(),
-                    g15_pstates::f32_q30(core_leak_coef.first().map_or(0, |c| c.to_bits())),
+                    &leak_q30,
                 )?;
                 Ok((a, b, map))
             });
@@ -759,7 +763,19 @@ impl PwrConfig {
                     } else if g15_pstates::same(&a, &perf_states)
                         && g15_pstates::same(&b, &perf_states_2)
                     {
-                        dev_info!(dev, "GPU perf states: the live ADT's are the DT's\n");
+                        // The same states: their power is the built one,
+                        // which has the chip's fused leakage (the DT's is
+                        // computed without, as 27.2 does not).
+                        let dt_mw = perf_states.last().map_or(0, |p| p.pwr_mw);
+                        for (p, q) in perf_states.iter_mut().zip(a.iter()) {
+                            p.pwr_mw = q.pwr_mw;
+                        }
+                        dev_info!(
+                            dev,
+                            "GPU perf states: the live ADT's are the DT's; the top state's power {} mW (the DT's {})\n",
+                            perf_states.last().map_or(0, |p| p.pwr_mw),
+                            dt_mw
+                        );
                     } else {
                         dev_warn!(
                             dev,
