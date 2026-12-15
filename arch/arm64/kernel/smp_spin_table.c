@@ -2135,6 +2135,31 @@ static void __iomem *apple_s2ram_pcie_ltssm[APPLE_S2RAM_PCIE_PORTS];
 static void __iomem *apple_s2ram_pcie_pin[APPLE_S2RAM_PCIE_PORTS];
 static void __iomem *apple_s2ram_pcie_axi2af;
 /*
+ * build 57: the port-down's PERST# read stalled the boot core with ps_gpio (pinctrl_ap's domain, pmgr1 +0x160)
+ * off: genpd powers it off at suspend_noirq, before this step; macOS asserts PERST# with the GPIO block up. Build 58
+ * powers it on first with apple_pmgr_ps_set()'s write (the disable, reset, auto-enable and flag bits cleared, target
+ * 0xf), polled 1 ms for the actual state. The pins' registers after a power-off: not verified (the PERST# pin's
+ * output may have reset).
+ */
+#define APPLE_S2RAM_PS_GPIO_PA		0x292800160ULL
+static void __iomem *apple_s2ram_ps_gpio;
+/* [tr] the word before and after, for the heartbeat */
+static u64 apple_s2ram_ps_gpio_seen;
+
+static void apple_s2ram_ps_gpio_on(void)
+{
+	u64 f = read_sysreg(cntfrq_el0), t;
+	u32 v = readl(apple_s2ram_ps_gpio), w = v;
+
+	if (((v >> 4) & 0xf) != 0xf) {
+		writel((v & ~(BIT(10) | BIT(12) | BIT(28) | GENMASK(9, 8) | GENMASK(3, 0))) | 0xf, apple_s2ram_ps_gpio);
+		t = read_sysreg(cntvct_el0);
+		while (w = readl(apple_s2ram_ps_gpio), ((w >> 4) & 0xf) != 0xf && read_sysreg(cntvct_el0) - t < f / 1000)
+			cpu_relax();
+	}
+	apple_s2ram_ps_gpio_seen = v | (u64)w << 32;
+}
+/*
  * [tr] mark 0x1a3, a word a port: LINKSTS before (bits 15:0), the pin's word before (23:16); the waits in 100 us units,
  * 0xff timed out: the transactions' drain (31:24), the PME_Turn_Off's ack (39:32), L2 (47:40), the port's ready off
  * (55:48); the LTSSM after the guard (61:56), still S_L1_IDLE after 5 ms (62); the port taken down (63)
@@ -2335,7 +2360,9 @@ static int apple_s2ram_down(unsigned long unused)
 	memset(apple_s2ram_pcie_park_seen, 0, sizeof(apple_s2ram_pcie_park_seen));
 	if (apple_s2ram & S2RAM_MACOS_ORDER) {
 		/* b53 1024: the PCIe ports, as macOS's drivers at sleep, before its platform's steps */
-		if ((apple_s2ram_b46 & S2RAM_B46_PCIE) && own && apple_s2ram_pcie_axi2af) {
+		if ((apple_s2ram_b46 & S2RAM_B46_PCIE) && own && apple_s2ram_pcie_axi2af && apple_s2ram_ps_gpio) {
+			APPLE_S2RAM_SUB(0x301);
+			apple_s2ram_ps_gpio_on();
 			apple_s2ram_pcie_down(1);
 			apple_s2ram_pcie_down(0);
 		}
@@ -3230,6 +3257,7 @@ static int __init apple_s2ram_init(void)
 	    apple_s2ram_pcie_ltssm[0] && apple_s2ram_pcie_ltssm[1] && apple_s2ram_pcie_pin[0] && apple_s2ram_pcie_pin[1])
 		apple_s2ram_pcie_axi2af = ioremap_np(APPLE_S2RAM_PCIE_AXI2AF_PA, 4);
 	apple_s2ram_pcie_aus4l = ioremap_np(APPLE_S2RAM_PCIE_AUS4L_PA, 0x80);
+	apple_s2ram_ps_gpio = ioremap_np(APPLE_S2RAM_PS_GPIO_PA, 4);
 	if (apple_s2ram_pcie_axi2af && apple_s2ram_pcie_aus4l)
 		apple_s2ram_pcie_phyphy = ioremap_np(APPLE_S2RAM_PCIE_PHYPHY_PA, 8);
 	apple_s2ram_ptd = ioremap_np(APPLE_S2RAM_PTD_PA, APPLE_S2RAM_DVFS_SLOT + 8 * APPLE_S2RAM_ACCS);
