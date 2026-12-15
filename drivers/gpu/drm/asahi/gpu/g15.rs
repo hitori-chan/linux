@@ -99,6 +99,20 @@ struct G15Poll {
     idle_since: Option<Instant<Monotonic>>,
 }
 
+/// `[tr]` The trace records `asahi/fwtrace` holds between reads: about a
+/// second of a game's.
+const TRACE_TAKE: usize = 65536;
+
+/// `[tr]` A take buffer for `asahi/fwtrace`, allocated with
+/// `DebugFlags::Debug4` only.
+fn trace_buf() -> Result<VVec<[u64; 7]>> {
+    if crate::debug::debug_enabled(crate::debug::DebugFlags::Debug4) {
+        Ok(VVec::with_capacity(TRACE_TAKE, GFP_KERNEL)?)
+    } else {
+        Ok(VVec::new())
+    }
+}
+
 /// The G15 part of the GPU manager: channels, jobs in flight and the
 /// poller's state.
 #[pin_data]
@@ -107,6 +121,14 @@ pub(crate) struct G15State {
     /// (with `DebugFlags::Debug4`).
     #[pin]
     trace: Mutex<(KVec<[u64; 7]>, usize)>,
+    /// `[tr]` Every trace record since debugfs `asahi/fwtrace`'s last read
+    /// and the records dropped for want of room (`TRACE_TAKE`, allocated
+    /// with `DebugFlags::Debug4` only).
+    #[pin]
+    trace_take: Mutex<(VVec<[u64; 7]>, u64)>,
+    /// `[tr]` The records a read of `asahi/fwtrace` serves.
+    #[pin]
+    trace_read: Mutex<VVec<[u64; 7]>>,
     /// Each command ring's next entry index, held from an entry's
     /// reservation to the store of the ring's write index. All queues share
     /// the rings, and a write index published out of order would show the
@@ -362,6 +384,8 @@ impl G15State {
         );
         try_pin_init!(Self {
             trace <- new_mutex!((KVec::<[u64; 7]>::new(), 0usize), "g15_trace"),
+            trace_take <- new_mutex!((trace_buf()?, 0u64), "g15_trace_take"),
+            trace_read <- new_mutex!(trace_buf()?, "g15_trace_read"),
             rings <- new_mutex!([0; fw::g15::RINGS], "g15_rings"),
             ring_read: [const { AtomicU32::new(0) }; fw::g15::RINGS],
             selftest <- new_mutex!(None, "g15_selftest"),

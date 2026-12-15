@@ -441,6 +441,13 @@ pub(crate) trait GpuManager: Send + Sync {
         w: &mut kernel::uaccess::UserSliceWriter,
         off: &mut kernel::fs::file::Offset,
     ) -> Result<usize>;
+    /// `[tr]` Copies the firmware trace records taken since the last read
+    /// (debugfs `asahi/fwtrace`).
+    fn fwtrace_read(
+        &self,
+        w: &mut kernel::uaccess::UserSliceWriter,
+        off: &mut kernel::fs::file::Offset,
+    ) -> Result<usize>;
     /// Get the dynamic GPU configuration for this SoC.
     fn get_dyncfg(&self) -> &hw::DynConfig;
     /// Register an unused context as garbage
@@ -2111,6 +2118,14 @@ impl GpuManager for GpuManager::ver {
         off: &mut kernel::fs::file::Offset,
     ) -> Result<usize> {
         self.g15_perfctr_rings(w, off)
+    }
+
+    fn fwtrace_read(
+        &self,
+        w: &mut kernel::uaccess::UserSliceWriter,
+        off: &mut kernel::fs::file::Offset,
+    ) -> Result<usize> {
+        self.g15_fwtrace_read(w, off)
     }
 
     fn get_cfg(&self) -> &'static hw::HwConfig {
