@@ -1107,13 +1107,15 @@ static void apple_s2ram_socd_begin(void)
  */
 static const u64 apple_s2ram_obs_pa[] = {
 	0x292800030, 0x292800098, 0x2a02d0114, 0x2a02d0120, 0x2a02d0044, 0x2a05c4008, 0x2a02d0118, 0x2a02d0040,
+	/* build 57: the PS words of ps_gpio (pinctrl_ap's domain, PERST#'s pins) and its parent ps_sbr (pmgr1) */
+	0x292800160, 0x292800110,
 };
 static void __iomem *apple_s2ram_obsm[ARRAY_SIZE(apple_s2ram_obs_pa)];
 /* [tr] the boot core's last step, stage by stage (apple_s2ram_down()), for the observer */
 static u32 apple_s2ram_step;
 /* [tr] build 56: within a step, the access the boot core is about to make (PCIe: port << 8 | n,
  * apple_s2ram_pcie_down(); 0x200 | n apple_s2ram_pcie_park()), in the observer's heartbeat 0x2fe (arg2 bits 47:32):
- * a stalled access names itself */
+ * a stalled access names itself; build 57: arg3 ps_gpio's PS word (31:0) and ps_sbr's (63:32) */
 static u32 apple_s2ram_sub;
 #define APPLE_S2RAM_SUB(n)	do {								\
 		WRITE_ONCE(apple_s2ram_sub, (n));						\
@@ -1377,7 +1379,8 @@ static bool apple_s2ram_observe(unsigned int cpu)
 			goto report;
 		}
 		if (now > beat) {
-			apple_s2ram_socd_beat(0x2fe, (u64)st << 8 | (u64)READ_ONCE(apple_s2ram_sub) << 32, 0);
+			apple_s2ram_socd_beat(0x2fe, (u64)st << 8 | (u64)READ_ONCE(apple_s2ram_sub) << 32,
+					      readl(apple_s2ram_obsm[8]) | (u64)readl(apple_s2ram_obsm[9]) << 32);
 			beat = now + f / 10;
 		}
 		cpu_relax();
@@ -2161,7 +2164,10 @@ static void apple_s2ram_pcie_down(unsigned int p)
 	if (!(readl(port + S2RAM_PCIE_APPCLK) & BIT(0)))
 		return;
 	APPLE_S2RAM_SUB(p << 8 | 2);
-	seen = (readl(port + S2RAM_PCIE_LINKSTS) & 0xffff) | (u64)(readl(apple_s2ram_pcie_pin[p]) & 0xff) << 16;
+	seen = readl(port + S2RAM_PCIE_LINKSTS) & 0xffff;
+	/* build 57: build 56 stalled at access 2 (port 1); the pin's read alone is 21 */
+	APPLE_S2RAM_SUB(p << 8 | 21);
+	seen |= (u64)(readl(apple_s2ram_pcie_pin[p]) & 0xff) << 16;
 	/* the port's suspend: its refclk gating off, AER masked, PME_Turn_Off (10 ms for the ack), L2 */
 	APPLE_S2RAM_SUB(p << 8 | 3);
 	apple_s2ram_pcie_rmw(phy, GENMASK(31, 30), 0);
