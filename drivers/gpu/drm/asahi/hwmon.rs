@@ -112,7 +112,7 @@ impl Hwmon {
                 c"asahi".as_char_ptr(),
                 core::ptr::from_ref::<Inner>(&inner).cast_mut().cast::<c_void>(),
                 &CHIP.0,
-                core::ptr::null(),
+                core::ptr::null_mut(),
             )
         })?;
         Ok(Self {
