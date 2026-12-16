@@ -288,11 +288,11 @@ static void dcpep_handle_cb(struct apple_dcp *dcp, enum dcp_context_id context,
 	}
 
 	/*
-	 * The DCP waits for every callback's ack. On 27.2, whose callbacks are
+	 * The DCP waits for every callback's ack. On 27.3, whose callbacks are
 	 * not all known, an unknown one is acked with its output zeroed rather
 	 * than left to stall the DCP.
 	 */
-	if (!known && dcp->fw_compat < DCP_FIRMWARE_V_27_2) {
+	if (!known && dcp->fw_compat < DCP_FIRMWARE_V_27_3) {
 		dev_warn(dev, "received unknown callback %c%c%c%c\n",
 			 hdr->tag[3], hdr->tag[2], hdr->tag[1], hdr->tag[0]);
 		return;
@@ -440,7 +440,7 @@ static const struct drm_edid *dcp_panel_edid(struct apple_dcp *dcp)
 	u32 hbl, hfp, hsw, vbl, vfp, vsw;
 	u8 *raw = (u8 *)&e, *c = raw + offsetof(struct edid, red_green_lo);
 	u8 *db = e.cta + 4, sum;
-	bool peak = dcp->fw_compat >= DCP_FIRMWARE_V_27_2 && hdr_sdr_white;
+	bool peak = dcp->fw_compat >= DCP_FIRMWARE_V_27_3 && hdr_sdr_white;
 	unsigned int i, j;
 
 	/* A DTD holds 655.35 MHz: the preferred mode if it fits, else the fastest */
@@ -649,9 +649,6 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	case DCP_FIRMWARE_V_14_7:
 		ret = iomfb_modeset_v14_7_0(dcp, crtc_state);
 		break;
-	case DCP_FIRMWARE_V_27_2:
-		ret = iomfb_modeset_v27_2_0(dcp, crtc_state);
-		break;
 	case DCP_FIRMWARE_V_27_3:
 		ret = iomfb_modeset_v27_3_0(dcp, crtc_state);
 		break;
@@ -707,9 +704,6 @@ void dcp_flush(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 	case DCP_FIRMWARE_V_14_7:
 		iomfb_flush_v14_7_0(dcp, crtc, commit);
 		break;
-	case DCP_FIRMWARE_V_27_2:
-		iomfb_flush_v27_2_0(dcp, crtc, commit);
-		break;
 	case DCP_FIRMWARE_V_27_3:
 		iomfb_flush_v27_3_0(dcp, crtc, commit);
 		break;
@@ -730,9 +724,6 @@ static void iomfb_start(struct apple_dcp *dcp)
 		break;
 	case DCP_FIRMWARE_V_14_7:
 		iomfb_start_v14_7_0(dcp);
-		break;
-	case DCP_FIRMWARE_V_27_2:
-		iomfb_start_v27_2_0(dcp);
 		break;
 	case DCP_FIRMWARE_V_27_3:
 		iomfb_start_v27_3_0(dcp);
@@ -790,9 +781,6 @@ void iomfb_shutdown(struct apple_dcp *dcp)
 		break;
 	case DCP_FIRMWARE_V_14_7:
 		iomfb_shutdown_v14_7_0(dcp);
-		break;
-	case DCP_FIRMWARE_V_27_2:
-		iomfb_shutdown_v27_2_0(dcp);
 		break;
 	case DCP_FIRMWARE_V_27_3:
 		iomfb_shutdown_v27_3_0(dcp);

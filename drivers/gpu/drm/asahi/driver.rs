@@ -396,14 +396,12 @@ impl platform::Driver for AsahiPlatformDriver {
         let drm = drm::UnregisteredDevice::<AsahiDrmDriver>::new(pdev, Ok(()))?;
 
         let gpu = match (cfg.gpu_gen, cfg.gpu_variant, compat.as_slice()) {
-            // macOS 27.2's firmware: G15C only, as 27.2's G15S and G15G
-            // magics and layouts are not known (spec/agx-g15c/boot.md#the-boot-handshake-on-272).
-            (hw::GpuGen::G15, hw::GpuVariant::C, &[27, 2, 0]) => {
-                gpu::GpuManagerG15V27_2::new(&drm, &resources, cfg)? as Arc<dyn gpu::GpuManager>
-            }
-            // 27.3's: 27.2's ABI with a new FMC magic, the PB table's five
-            // words at +0x66 and HwDataB's forced-idle timeout at +0x2720
-            // (`fw/g15_272.rs`). m1n1 reports the stub's version.
+            // macOS 27.3's firmware: 27.2's ABI with a new FMC magic, the PB
+            // table's five words at +0x66 and HwDataB's forced-idle timeout
+            // at +0x2720 (`fw/g15_272.rs`); G15C only, as the G15S and G15G
+            // magics and layouts are not known
+            // (spec/agx-g15c/boot.md#the-boot-handshake-on-272). m1n1
+            // reports the stub's version.
             (hw::GpuGen::G15, hw::GpuVariant::C, &[27, 3, 0]) => {
                 gpu::GpuManagerG15V27_3::new(&drm, &resources, cfg)? as Arc<dyn gpu::GpuManager>
             }

@@ -125,7 +125,7 @@ int afk_start(struct apple_dcp_afkep *ep)
 
 	/* Allow firmware to instantiate the endpoint after RTKit START_ENDPOINT. */
 	usleep_range(10000, 11000);
-	if (ep->dcp->fw_compat >= DCP_FIRMWARE_V_27_2)
+	if (ep->dcp->fw_compat >= DCP_FIRMWARE_V_27_3)
 		afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_INIT) |
 			     FIELD_PREP(INIT_PROTOCOL, INIT_PROTOCOL_EPIC_V1));
 	else
@@ -960,7 +960,7 @@ int afk_send_command(struct apple_epic_service *service, u8 type,
 	 * copy into it, as setProperty's has none (rda t603xdcp_272 0x2EB08).
 	 * A command whose caller wants no output goes without one there.
 	 */
-	if (!output && ep->dcp->fw_compat >= DCP_FIRMWARE_V_27_2)
+	if (!output && ep->dcp->fw_compat >= DCP_FIRMWARE_V_27_3)
 		output_len = 0;
 
 	rxbuf = NULL;

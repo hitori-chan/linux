@@ -76,7 +76,7 @@ static const struct dcp_block_ids dcp_blocks_27_2 = {
 
 static const struct dcp_block_ids *dcp_blocks(struct apple_dcp *dcp)
 {
-	if (dcp->fw_compat >= DCP_FIRMWARE_V_27_2)
+	if (dcp->fw_compat >= DCP_FIRMWARE_V_27_3)
 		return &dcp_blocks_27_2;
 	return NULL;
 }

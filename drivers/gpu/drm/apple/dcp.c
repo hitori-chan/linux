@@ -771,9 +771,6 @@ static void _dcp_poweroff(struct apple_dcp *dcp)
 	case DCP_FIRMWARE_V_14_7:
 		iomfb_poweroff_v14_7_0(dcp);
 		break;
-	case DCP_FIRMWARE_V_27_2:
-		iomfb_poweroff_v27_2_0(dcp);
-		break;
 	case DCP_FIRMWARE_V_27_3:
 		iomfb_poweroff_v27_3_0(dcp);
 		break;
@@ -839,9 +836,6 @@ static void __maybe_unused dcp_sleep(struct apple_dcp *dcp)
 	case DCP_FIRMWARE_V_14_7:
 		iomfb_sleep_v14_7_0(dcp);
 		break;
-	case DCP_FIRMWARE_V_27_2:
-		iomfb_sleep_v27_2_0(dcp);
-		break;
 	case DCP_FIRMWARE_V_27_3:
 		iomfb_sleep_v27_3_0(dcp);
 		break;
@@ -883,9 +877,6 @@ void dcp_poweron(struct platform_device *pdev)
 		break;
 	case DCP_FIRMWARE_V_14_7:
 		iomfb_poweron_v14_7_0(dcp);
-		break;
-	case DCP_FIRMWARE_V_27_2:
-		iomfb_poweron_v27_2_0(dcp);
 		break;
 	case DCP_FIRMWARE_V_27_3:
 		iomfb_poweron_v27_3_0(dcp);
@@ -1277,8 +1268,6 @@ static enum dcp_firmware_version dcp_check_firmware_version(struct device *dev)
 		return DCP_FIRMWARE_V_13_5;
 	else if (strncmp(compat_str, "14.7.0", sizeof(compat_str)) == 0)
 		return DCP_FIRMWARE_V_14_7;
-	else if (strncmp(compat_str, "27.2.0", sizeof(compat_str)) == 0)
-		return DCP_FIRMWARE_V_27_2;
 	else if (strncmp(compat_str, "27.3.0", sizeof(compat_str)) == 0)
 		return DCP_FIRMWARE_V_27_3;
 
@@ -1516,14 +1505,11 @@ static int dcp_runtime_suspend(struct device *dev)
 	int ret;
 
 	if (dcp->crashed || dcp->sleep_failed || IS_ERR_OR_NULL(dcp->rtk) ||
-	    dcp->fw_compat < DCP_FIRMWARE_V_27_2)
+	    dcp->fw_compat < DCP_FIRMWARE_V_27_3)
 		return -EBUSY;
 
 	/* the link first: the firmware echoes the AP's 0x201 only once it is closed */
-	if (dcp->fw_compat == DCP_FIRMWARE_V_27_3)
-		ret = iomfb_link_shutdown_v27_3_0(dcp);
-	else
-		ret = iomfb_link_shutdown_v27_2_0(dcp);
+	ret = iomfb_link_shutdown_v27_3_0(dcp);
 	if (ret == -EAGAIN || ret == -ENOMEM) {
 		/* busy: tried again an autosuspend delay from here */
 		pm_runtime_mark_last_busy(dev);
