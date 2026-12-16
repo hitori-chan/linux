@@ -116,6 +116,8 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     _debugfs: debugfs::Dir,
     /// The GPU as a thermal cooling device, when it could register.
     _cooling: Option<crate::cooling::Cooling>,
+    /// The GPU's energy as a hwmon sensor, when it could register.
+    _hwmon: Option<crate::hwmon::Hwmon>,
     _device: ARef<AsahiDrmDevice>,
     _reg: drm::Registration<'bound, AsahiDrmDriver>,
     /// G15's interrupts 0 and 4, freed after the DRM device goes.
@@ -751,6 +753,13 @@ impl platform::Driver for AsahiPlatformDriver {
                 None
             }
         };
+        let hwmon = match crate::hwmon::Hwmon::new(pdev.as_ref().as_raw(), gpu.clone()) {
+            Ok(h) => Some(h),
+            Err(e) => {
+                dev_warn!(pdev.as_ref(), "No hwmon device: {:?}\n", e);
+                None
+            }
+        };
 
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
 
@@ -772,6 +781,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _in_own: in_own,
             _idle_release: idle_release,
             _cooling: cooling,
+            _hwmon: hwmon,
             _debugfs: debugfs,
             _device: reg.device().into(),
             _reg: reg,
