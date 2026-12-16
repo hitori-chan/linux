@@ -89,7 +89,7 @@ pub(crate) struct RingEntry {
 #[derive(Debug)]
 #[repr(C)]
 pub(crate) struct FmcHeader {
-    /// +0x00 magic (`super::g15_272::FMC_MAGIC_V27_2`)
+    /// +0x00 magic (`super::g15_272::FMC_MAGIC_V27_3`)
     pub(crate) magic: u64,
     /// +0x08 the ring2 GPU address: `AGXMemoryMap(this+0x1638)` vtbl
     /// 0x158 (identity on G15)
