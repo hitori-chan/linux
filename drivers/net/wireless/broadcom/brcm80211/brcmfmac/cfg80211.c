@@ -2278,8 +2278,10 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 		bool is_sae_akm = akm == WLAN_AKM_SUITE_SAE ||
 			akm == WLAN_AKM_SUITE_FT_OVER_SAE;
 
+		/* brcmf_set_key_mgmt() already chose the PSK offload for FT-PSK */
 		if (params->crypto.psk && !is_sae_akm &&
-		    profile->use_fwsup != BRCMF_PROFILE_FWSUP_SAE) {
+		    profile->use_fwsup != BRCMF_PROFILE_FWSUP_SAE &&
+		    profile->use_fwsup != BRCMF_PROFILE_FWSUP_PSK) {
 			if (WARN_ON(profile->use_fwsup !=
 				    BRCMF_PROFILE_FWSUP_NONE)) {
 				err = -EINVAL;
@@ -2298,10 +2300,17 @@ brcmf_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev,
 		} else {
 			err = brcmf_fil_iovar_int_set(ifp, "sup_wpa", 0);
 		}
-		if (profile->use_fwsup == BRCMF_PROFILE_FWSUP_PSK)
+		if (profile->use_fwsup == BRCMF_PROFILE_FWSUP_PSK) {
+			/* the offload needs the key, which brcmf_set_key_mgmt()
+			 * does not check before choosing it for FT-PSK
+			 */
+			if (!params->crypto.psk) {
+				err = -EINVAL;
+				goto done;
+			}
 			err = brcmf_set_pmk(ifp, params->crypto.psk,
 					    BRCMF_WSEC_MAX_PSK_LEN);
-		else if (profile->use_fwsup == BRCMF_PROFILE_FWSUP_SAE &&
+		} else if (profile->use_fwsup == BRCMF_PROFILE_FWSUP_SAE &&
 			 params->crypto.sae_pwd &&
 			 brcmf_feat_is_enabled(ifp, BRCMF_FEAT_SAE)) {
 			/* clean up user-space RSNE */
