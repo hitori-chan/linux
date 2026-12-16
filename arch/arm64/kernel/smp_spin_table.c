@@ -602,7 +602,7 @@ core_param(apple_s2ram_deadline, apple_s2ram_deadline, uint, 0644);
 /*
  * [tr] build 59: with WD_OFF, the deadline's seconds from the boot core's first step (10 before): past an RTC alarm,
  * so that an engine that lets the SoC down shows as a wake or a dark Mac rather than the deadline's reset (with the
- * owner at the Mac: the power button is the way back then)
+ * owner at the Mac: the power button is the way back then). Build 61: 0, no deadline at all (the word cleared).
  */
 static unsigned int apple_s2ram_wdoff_s = 10;
 core_param(apple_s2ram_wdoff_s, apple_s2ram_wdoff_s, uint, 0644);
@@ -2446,7 +2446,10 @@ static int apple_s2ram_down(unsigned long unused)
 		writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
 	if ((apple_s2ram & S2RAM_WD_OFF) && apple_s2ram_wdt && apple_s2ram_dl) {
 		/* ->finish counts WD1 again and ->end puts it back as prepare found it */
-		writel(div_u64(read_sysreg(cntvct_el0), read_sysreg(cntfrq_el0)) + clamp(apple_s2ram_wdoff_s, 5U, 120U),
+		/* build 61: 0 clears the word, no deadline, as m1n1 does at every boot
+		 * (aon-misc + 8 = 0x2_a02c_0008) */
+		writel(apple_s2ram_wdoff_s ?
+		       div_u64(read_sysreg(cntvct_el0), read_sysreg(cntfrq_el0)) + clamp(apple_s2ram_wdoff_s, 5U, 120U) : 0,
 		       apple_s2ram_dl);
 		writel(0, apple_s2ram_wdt + APPLE_WDT_WD0_CTRL);
 		writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
