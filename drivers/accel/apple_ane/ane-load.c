@@ -36,11 +36,13 @@
 #include "ane.h"
 
 /*
- * The image of the stub's macOS, 27.2's from its IPSW (t603x_ane0_fw_erebus_pc5x.im4p). Its
- * window: 0x380000 (ANEHWDeviceConfig::initializeANESoCConfig, ane-type 0xE0; the image ends at
- * 0x36c000).
+ * The image of the stub's own macOS, from its IPSW (27.3's t603x_ane0_fw_erebus_pc5x_release.im4p), named
+ * by the version m1n1 reports: apple/ane-t603x-27.3.macho. Another version's image does not boot under a
+ * stub: 27.2's under 27.3's stub gives no first handshake. Its __TEXT is 0xc8000 bytes against 27.3's 0xcc000
+ * (inferred: iBoot splits the window at its own image's __TEXT). The window: 0x380000
+ * (ANEHWDeviceConfig::initializeANESoCConfig, ane-type 0xE0; 27.2's and 27.3's images end at 0x36c000).
  */
-#define ANE_FW_NAME_27		"apple/ane-t603x-27.2.macho"
+#define ANE_FW_NAME_FMT		"apple/ane-t603x-%u.%u.macho"
 #define ANE_FW_WINDOW_27	0x380000
 
 #define MH_MAGIC_64		0xfeedfacf
@@ -303,25 +305,30 @@ static void ane_seg_free(struct apple_ane *ane, struct ane_seg *s)
 
 /*
  * By the OS firmware m1n1 reports: ane0's apple,firmware-compat if m1n1 sets it, else /chosen's
- * asahi,os-fw-version ("27.2"). An older stub's image is not the file's: no ANE under it.
+ * asahi,os-fw-version ("27.3"). The image is that version's; a stub before 27 has none the driver speaks.
  */
 int ane_fw_select(struct apple_ane *ane)
 {
-	u32 ver[5];
-	unsigned int major = 0;
+	u32 ver[5] = {};
+	unsigned int major = 0, minor = 0;
 	const char *s;
 
-	if (of_property_read_variable_u32_array(ane->dev->of_node, "apple,firmware-compat", ver, 1,
-						ARRAY_SIZE(ver)) > 0)
+	if (of_property_read_variable_u32_array(ane->dev->of_node, "apple,firmware-compat", ver, 2,
+						ARRAY_SIZE(ver)) > 0) {
 		major = ver[0];
-	else if (of_property_read_string(of_chosen, "asahi,os-fw-version", &s) || sscanf(s, "%u", &major) != 1)
+		minor = ver[1];
+	} else if (of_property_read_string(of_chosen, "asahi,os-fw-version", &s) ||
+		   sscanf(s, "%u.%u", &major, &minor) != 2) {
 		major = 0;
+	}
 
 	if (major < 27)
 		return dev_err_probe(ane->dev, -ENODEV, "OS firmware %u: no ANE firmware for it\n", major);
-	ane->fw_name = ANE_FW_NAME_27;
+	ane->fw_name = devm_kasprintf(ane->dev, GFP_KERNEL, ANE_FW_NAME_FMT, major, minor);
+	if (!ane->fw_name)
+		return -ENOMEM;
 	ane->fw_window = ANE_FW_WINDOW_27;
-	dev_info(ane->dev, "OS firmware %u: %s\n", major, ane->fw_name);
+	dev_info(ane->dev, "OS firmware %u.%u: %s\n", major, minor, ane->fw_name);
 	return 0;
 }
 
@@ -405,4 +412,4 @@ void ane_fw_unload(struct apple_ane *ane)
 	ane->data_image = NULL;
 }
 
-MODULE_FIRMWARE(ANE_FW_NAME_27);
+MODULE_FIRMWARE("apple/ane-t603x-27.3.macho");
