@@ -16,6 +16,7 @@ mod fw;
 mod gem;
 mod gpu;
 mod hw;
+mod hwmon;
 mod initdata;
 mod mem;
 mod microseq;
