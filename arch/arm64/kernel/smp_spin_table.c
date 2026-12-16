@@ -35,6 +35,7 @@
 #include <asm/smp_plat.h>
 #include <asm/suspend.h>
 #include <asm/sysreg.h>
+#include <asm/virt.h>
 
 extern void secondary_holding_pen(void);
 volatile unsigned long __section(".mmuoff.data.read")
@@ -85,6 +86,10 @@ static void write_pen_release(u64 val)
 #define IPI_RR_CPU			GENMASK(7, 0)
 #define IPI_RR_CLUSTER			GENMASK(23, 16)
 #define SYS_IMP_APL_IPI_SR_EL1		sys_reg(3, 5, 15, 1, 1)
+/* build 59: the core's and the uncore's PMC (apple_m1_pmu.h, irq-apple-aic.c) */
+#define S2RAM_PMCR0_EL1			sys_reg(3, 1, 15, 0, 0)
+#define S2RAM_UPMCR0_EL1			sys_reg(3, 7, 15, 0, 4)
+#define S2RAM_UPMSR_EL1			sys_reg(3, 7, 15, 6, 4)
 #define IPI_SR_PENDING			BIT(0)
 
 /* Written by XNU's arm64_prepare_for_sleep() before a core's last WFI of a system sleep; unnamed */
@@ -274,6 +279,7 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 #define S2RAM_B46_OCLA		BIT(9)	/* build 52: NUB_OCLA, on at the engine's wait, off from macOS's boot and at its commit */
 #define S2RAM_B46_PCIE		BIT(10)	/* build 53: PCIe ports 1 and 0 down as macOS's sleep takes them, first of the steps */
 #define S2RAM_B46_PCIE_RC	BIT(11)	/* build 54: the root complex's PHY parked before the commit (needs 1024) */
+#define S2RAM_B46_QUIET		BIT(12)	/* build 59: before a core's last WFIs, its timers and PMC off */
 #define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE | \
 				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC | S2RAM_B46_ATC | S2RAM_B46_GATED | \
 				 S2RAM_B46_AESPHY | S2RAM_B46_OCLA | S2RAM_B46_PCIE | S2RAM_B46_PCIE_RC)
@@ -380,6 +386,75 @@ static bool apple_s2ram_clu_in(unsigned int cpu)
 	return apple_s2ram_clu_mask & BIT(MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1));
 }
 
+/*
+ * [tr] build 59: what can end a core's WFI (a pending timer, even a masked one, may abort
+ * the power down), packed: bits 2:0 ISR_EL1's F, I, A; 6:4 and 10:8 CNTP_CTL and CNTV_CTL (the EL2 timers under VHE:
+ * ENABLE, IMASK, ISTATUS); 14:12 and 18:16 their EL02 views; 23:20 PMCR0's IMODE and IACT; 26:24 UPMCR0's IMODE, 27
+ * UPMSR's IACT; 28 IPI_SR's pending bit; 31 a reading taken.
+ */
+static u32 apple_s2ram_fiqsrc(void)
+{
+	u32 v = BIT(31);
+
+	v |= (read_sysreg(isr_el1) >> 6) & 7;
+	v |= (read_sysreg(cntp_ctl_el0) & 7) << 4;
+	v |= (read_sysreg(cntv_ctl_el0) & 7) << 8;
+	if (is_kernel_in_hyp_mode()) {
+		v |= (read_sysreg_s(SYS_CNTP_CTL_EL02) & 7) << 12;
+		v |= (read_sysreg_s(SYS_CNTV_CTL_EL02) & 7) << 16;
+	}
+	v |= ((read_sysreg_s(S2RAM_PMCR0_EL1) >> 8) & 0xf) << 20;
+	v |= ((read_sysreg_s(S2RAM_UPMCR0_EL1) >> 16) & 7) << 24;
+	v |= (read_sysreg_s(S2RAM_UPMSR_EL1) & 1) << 27;
+	v |= (read_sysreg_s(SYS_IMP_APL_IPI_SR_EL1) & IPI_SR_PENDING) << 28;
+	return v;
+}
+
+/*
+ * b46 4096 (build 59): before a core's last WFIs: the timers'
+ * controls 0 (the EL2 views and, under VHE, the EL02 ones), PMCR0 0 (its counters and their interrupt off), the
+ * fast IPI acked. Put back by apple_s2ram_unquiet() when the WFIs return.
+ */
+struct apple_s2ram_quiet {
+	u64 cntp, cntv, cntp02, cntv02, pmcr0;
+	bool on;
+};
+
+static void apple_s2ram_quiet(struct apple_s2ram_quiet *q)
+{
+	q->on = apple_s2ram_b46 & S2RAM_B46_QUIET;
+	if (!q->on)
+		return;
+	q->cntp = read_sysreg(cntp_ctl_el0);
+	q->cntv = read_sysreg(cntv_ctl_el0);
+	q->pmcr0 = read_sysreg_s(S2RAM_PMCR0_EL1);
+	write_sysreg(0, cntp_ctl_el0);
+	write_sysreg(0, cntv_ctl_el0);
+	if (is_kernel_in_hyp_mode()) {
+		q->cntp02 = read_sysreg_s(SYS_CNTP_CTL_EL02);
+		q->cntv02 = read_sysreg_s(SYS_CNTV_CTL_EL02);
+		write_sysreg_s(0, SYS_CNTP_CTL_EL02);
+		write_sysreg_s(0, SYS_CNTV_CTL_EL02);
+	}
+	write_sysreg_s(0, S2RAM_PMCR0_EL1);
+	write_sysreg_s(IPI_SR_PENDING, SYS_IMP_APL_IPI_SR_EL1);
+	isb();
+}
+
+static void apple_s2ram_unquiet(const struct apple_s2ram_quiet *q)
+{
+	if (!q->on)
+		return;
+	write_sysreg(q->cntp, cntp_ctl_el0);
+	write_sysreg(q->cntv, cntv_ctl_el0);
+	if (is_kernel_in_hyp_mode()) {
+		write_sysreg_s(q->cntp02, SYS_CNTP_CTL_EL02);
+		write_sysreg_s(q->cntv02, SYS_CNTV_CTL_EL02);
+	}
+	write_sysreg_s(q->pmcr0, S2RAM_PMCR0_EL1);
+	isb();
+}
+
 static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 {
 	typeof(cpu_soft_restart) *restart;
@@ -387,6 +462,7 @@ static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 	u64 cyc = read_sysreg_s(SYS_IMP_APL_CYC_OVRD);
 	bool deep = apple_s2ram_entering && (apple_s2ram & S2RAM_SEC_DEEP);
 	bool late = deep && (apple_s2ram & S2RAM_SEC_LATE);
+	struct apple_s2ram_quiet q = {};
 	u64 c6 = 0;
 
 	/* [tr] the observer: back here only if no last step came (the entry ended first) */
@@ -400,6 +476,7 @@ static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 		c6 = read_sysreg_s(SYS_IMP_APL_S3_5_C15_C6_2);
 		write_sysreg_s(c6 | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
 		write_sysreg_s(cyc | CYC_OVRD_SLEEP, SYS_IMP_APL_CYC_OVRD);
+		apple_s2ram_quiet(&q);
 	} else {
 		write_sysreg_s(siq | SIQ_CFG_OFF, SYS_IMP_APL_SIQ_CFG_EL1);
 		write_sysreg_s((cyc & ~(CYC_OVRD_IRQ_MODE | CYC_OVRD_WFI_MODE)) |
@@ -431,11 +508,13 @@ static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 			write_sysreg_s(read_sysreg_s(SYS_IMP_APL_CYC_OVRD) | CYC_OVRD_SLEEP,
 				       SYS_IMP_APL_CYC_OVRD);
 			isb();
+			apple_s2ram_quiet(&q);
 			cpumask_set_cpu(cpu, &apple_cpus_late_deep);
 		}
 	} while (!cpumask_test_cpu(cpu, &apple_cpus_revive));
 
 	/* Still here after a sleep that did not power the core down */
+	apple_s2ram_unquiet(&q);
 	if (deep && (!late || cpumask_test_and_clear_cpu(cpu, &apple_cpus_late_deep))) {
 		write_sysreg_s(c6, SYS_IMP_APL_S3_5_C15_C6_2);
 		if ((apple_s2ram & S2RAM_SEC_MASK) && apple_cpu_start)
@@ -519,6 +598,13 @@ static u64 *apple_boot_release;
 #define APPLE_S2RAM_DEADLINE_PA	0x2a02c0008ULL
 static unsigned int apple_s2ram_deadline = 60;
 core_param(apple_s2ram_deadline, apple_s2ram_deadline, uint, 0644);
+/*
+ * [tr] build 59: with WD_OFF, the deadline's seconds from the boot core's first step (10 before): past an RTC alarm,
+ * so that an engine that lets the SoC down shows as a wake or a dark Mac rather than the deadline's reset (with the
+ * owner at the Mac: the power button is the way back then)
+ */
+static unsigned int apple_s2ram_wdoff_s = 10;
+core_param(apple_s2ram_wdoff_s, apple_s2ram_wdoff_s, uint, 0644);
 static void __iomem *apple_s2ram_dl;
 /* The SMC's AP watchdog configuration, the ADT wdt's reg[3] (flag 134217728); +0x10 the engines' word to the SMC */
 #define APPLE_S2RAM_APWD_PA	0x2a02c000cULL
@@ -1034,6 +1120,8 @@ static unsigned long apple_s2ram_wdt_rate;
  *   0x210, 0x218 build 44's observer at the end of its awake watch (apple_s2ram_look_mark()); 0x211, 0x219 the moment it
  *                saw the engine move on with it awake; 0x220 | i, 0x228 | i after its sleep i; in the last slot 0x2fc its
  *                watch (arg2 cores on, arg3 +0x44) and 0x2fd a sleep (arg2 i; arg3 0 about to sleep, 1 awake again)
+ *   0x1a5        build 59: what ended the boot core's first and last WFI (arg2, arg3: apple_s2ram_fiqsrc())
+ *   0x212        build 59: what ended the observer's dozes' first WFIs (arg2 dozes 0 | 1 << 32, arg3 2 | 3 << 32)
  *   0x400 | n    dbg 16's device n of the resume
  * The other slots are a ring from 0 at ->begin; the reader sorts by time. dbg 128: no SOCD marks (the control).
  */
@@ -1228,6 +1316,9 @@ static bool apple_s2ram_engine_moved(const struct apple_s2ram_look *l)
  * One sleep: the core's own timer @ms ahead and the daily idle's WFI until then. FIQ is masked, so the timer only ends
  * the WFI. The kernel's timer is off here (the CPU is offline) and off again after.
  */
+/* [tr] build 59: what ended each doze's first WFI (apple_s2ram_fiqsrc()), marked 0x212 after the dozes */
+static u32 apple_s2ram_obs_fiq[4];
+
 static void apple_s2ram_obs_doze(unsigned int cpu, unsigned int i, unsigned int ms)
 {
 	u64 f = read_sysreg(cntfrq_el0), t0, now;
@@ -1242,6 +1333,8 @@ static void apple_s2ram_obs_doze(unsigned int cpu, unsigned int i, unsigned int 
 	isb();
 	do {
 		lost += apple_cpu_sleep_wfi();
+		if (!n && i < ARRAY_SIZE(apple_s2ram_obs_fiq))
+			apple_s2ram_obs_fiq[i] = apple_s2ram_fiqsrc();
 		n++;
 		isb();
 		now = read_sysreg(cntpct_el0);
@@ -1268,6 +1361,7 @@ static bool apple_s2ram_obs_sleep(unsigned int cpu)
 	u64 c6 = read_sysreg_s(SYS_IMP_APL_S3_5_C15_C6_2), cyc = read_sysreg_s(SYS_IMP_APL_CYC_OVRD);
 	u64 f = read_sysreg(cntfrq_el0), end, beat = 0;
 	struct apple_s2ram_look *l = apple_s2ram_look_next();
+	struct apple_s2ram_quiet q = {};
 	bool moved = false;
 	unsigned int i;
 
@@ -1297,6 +1391,7 @@ static bool apple_s2ram_obs_sleep(unsigned int cpu)
 			writel(BIT(apple_cpu_start_bit[cpu]), apple_cpu_start);
 		write_sysreg_s(c6 | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
 		write_sysreg_s(cyc | CYC_OVRD_SLEEP, SYS_IMP_APL_CYC_OVRD);
+		apple_s2ram_quiet(&q);
 	} else {
 		write_sysreg_s(cyc | FIELD_PREP(CYC_OVRD_WFI_MODE, CYC_OVRD_WFI_MODE_DOWN), SYS_IMP_APL_CYC_OVRD);
 		isb();
@@ -1305,6 +1400,8 @@ static bool apple_s2ram_obs_sleep(unsigned int cpu)
 				break;
 			apple_s2ram_obs_doze(cpu, i, apple_s2ram_obs_ms[i]);
 		}
+		apple_s2ram_socd_mark(0x212, apple_s2ram_obs_fiq[0] | (u64)apple_s2ram_obs_fiq[1] << 32,
+				      apple_s2ram_obs_fiq[2] | (u64)apple_s2ram_obs_fiq[3] << 32);
 	}
 	isb();
 
@@ -1324,6 +1421,7 @@ static bool apple_s2ram_obs_sleep(unsigned int cpu)
 		if (apple_s2ram_clu_in(cpu) && (apple_s2ram & S2RAM_SEC_MASK) && apple_cpu_start)
 			writel(BIT(apple_cpu_start_bit[cpu]), apple_cpu_start + 0x4);
 	}
+	apple_s2ram_unquiet(&q);
 	write_sysreg_s(c6, SYS_IMP_APL_S3_5_C15_C6_2);
 	write_sysreg_s(cyc, SYS_IMP_APL_CYC_OVRD);
 	isb();
@@ -2333,6 +2431,8 @@ static int apple_s2ram_down(unsigned long unused)
 	u64 cyc = read_sysreg_s(SYS_IMP_APL_CYC_OVRD);
 	u64 end;
 	bool own = !(apple_s2ram & S2RAM_BOOT_AWAKE);
+	struct apple_s2ram_quiet q = {};
+	u32 fiq_first = 0, fiq_last = 0;
 	int (*late)(void);
 
 	/* The way back: m1n1's reset path jumps here with the MMU off (none from the package's m1n1: a cold boot) */
@@ -2345,7 +2445,8 @@ static int apple_s2ram_down(unsigned long unused)
 		writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
 	if ((apple_s2ram & S2RAM_WD_OFF) && apple_s2ram_wdt && apple_s2ram_dl) {
 		/* ->finish counts WD1 again and ->end puts it back as prepare found it */
-		writel(div_u64(read_sysreg(cntvct_el0), read_sysreg(cntfrq_el0)) + 10, apple_s2ram_dl);
+		writel(div_u64(read_sysreg(cntvct_el0), read_sysreg(cntfrq_el0)) + clamp(apple_s2ram_wdoff_s, 5U, 120U),
+		       apple_s2ram_dl);
 		writel(0, apple_s2ram_wdt + APPLE_WDT_WD0_CTRL);
 		writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
 	} else {
@@ -2481,6 +2582,7 @@ static int apple_s2ram_down(unsigned long unused)
 		write_sysreg_s(c6 | C6_2_SLEEP, SYS_IMP_APL_S3_5_C15_C6_2);
 		write_sysreg_s(cyc | CYC_OVRD_SLEEP, SYS_IMP_APL_CYC_OVRD);
 		isb();
+		apple_s2ram_quiet(&q);
 	}
 	apple_s2ram_ps_read(1);
 	/* [tr] dbg bits 23:20: the WFIs' seconds (0: 3), an awake rung's window for the S2R sequencer */
@@ -2522,6 +2624,10 @@ static int apple_s2ram_down(unsigned long unused)
 	}
 	do {
 		apple_s2ram_lost += apple_cpu_sleep_wfi();
+		/* [tr] build 59: what ended the first and the last WFI */
+		fiq_last = apple_s2ram_fiqsrc();
+		if (!apple_s2ram_wfis)
+			fiq_first = fiq_last;
 		apple_s2ram_wfis++;
 	} while (read_sysreg(cntvct_el0) < end && !(apple_s2ram_dry() && smp_load_acquire(&apple_s2ram_obs_done)));
 	if (apple_s2ram_dry()) {
@@ -2530,12 +2636,14 @@ static int apple_s2ram_down(unsigned long unused)
 		isb();
 	}
 	apple_s2ram_socd_mark(0x10e, apple_s2ram_wfis, apple_s2ram_lost);
+	apple_s2ram_socd_mark(0x1a5, fiq_first, fiq_last);
 	apple_s2ram_ps_read(2);
 	if (apple_s2ram_dbg & 32)
 		apple_s2ram_ps_putback();
 
 	/* Three seconds of WFIs that returned: the core never went through reset */
 	if (own) {
+		apple_s2ram_unquiet(&q);
 		write_sysreg_s(cyc, SYS_IMP_APL_CYC_OVRD);
 		write_sysreg_s(c6, SYS_IMP_APL_S3_5_C15_C6_2);
 		isb();
