@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! G15 firmware init-data structures, macOS 27.2's firmware (V27_2) and
-//! 27.3's (V27_3).
+//! G15 firmware init-data structures, macOS 27.3's firmware (V27_3), given
+//! at 27.2's offsets with 27.3's beside them.
 //!
 //! 27.2's init data is a new ABI, not 14.8.3's with fields appended: the FMC
 //! header, the channel table, the PB table, HwDataB (and its window record)
@@ -38,15 +38,12 @@ use crate::default_zeroed;
 use crate::float::F32;
 use core::sync::atomic::AtomicU32;
 
-/// The FMC channel header's magic for 27.2's G15C firmware, which the
-/// firmware compares exactly at its boot (`AGFA_InitDataGrab` cmp at
-/// 0xfffffc0000032cd8; kext `MOV X8` at 0xfffffe0008ba7a28, T). Its low
-/// 16 bits are the channel table's size. 27.2's G15S magic is unknown.
-pub(crate) const FMC_MAGIC_V27_2: u64 = 0x0c8a_836f_0496_04b8;
-/// 27.3's (`armfw_g15c_273rc` `AGFA_InitDataGrab` `MOV` at
-/// 0xfffffc0000032d28; kext `AGXG15C_273rc`
-/// `AGXArmFirmware::initFirmwareData` 0xfffffe0008bbbc70, T): the channel
-/// table's size unchanged.
+/// The FMC channel header's magic for 27.3's G15C firmware, which the
+/// firmware compares exactly at its boot (`armfw_g15c_273rc`
+/// `AGFA_InitDataGrab` `MOV` at 0xfffffc0000032d28; kext `AGXG15C_273rc`
+/// `AGXArmFirmware::initFirmwareData` 0xfffffe0008bbbc70, T). Its low 16
+/// bits are the channel table's size, as in 27.2's `0x0c8a_836f_0496_04b8`.
+/// The G15S and G15G magics are unknown.
 pub(crate) const FMC_MAGIC_V27_3: u64 = 0x0c8a_836f_049a_04b8;
 
 /// TA slot records (`buf_0x218`), 0xc10 → 0xc18, zeroed (spec/agx-g15c/README.md#272s-interface
@@ -192,7 +189,7 @@ pub(crate) const FW_RINGS: [(usize, &[u8; 4]); 9] = [
 #[repr(C)]
 pub(crate) struct FmcHeaderV27_2 {
     /// +0x00…+0xbf 14.8.3's header, unchanged but for its magic
-    /// (`FMC_MAGIC_V27_2`): ring 2, the channel table, the PB table, the
+    /// (`FMC_MAGIC_V27_3`): ring 2, the channel table, the PB table, the
     /// 0x1_0000_0000 word, the GART table (`initGartInfo`
     /// 0xfffffe0008bb7d40, the same values), the control block, the event
     /// page and the power-control block (T)
@@ -364,7 +361,6 @@ pub(crate) struct PBTable {
     // firmware copies them with +0x62 to its globals (`armfw_g15c_273rc`
     // sub_3010+0x108…0x130, T); their reader is not traced (I:
     // QoS-billing parameters).
-    #[ver(V >= V27_3)]
     pub(crate) qos_0x66: [[u8; 4]; 5],
     /// +0x66 `(chip+0x19920 & 3) == 0` (was +0x5a `chip+0xa218`, T)
     pub(crate) chip_0x19920_eq0: u8,
@@ -476,9 +472,6 @@ pub(crate) struct PBTable {
     /// +0x1245 new: 0 (T)
     pub(crate) zero_0x1245: [u8; 4],
     /// +0x1249…+0x1257 unwritten (27.3: +0x125d…+0x1267)
-    #[ver(V < V27_3)]
-    tail_0x1249: [u8; 0xf],
-    #[ver(V >= V27_3)]
     tail_0x1249: [u8; 0xb],
 }
 
@@ -766,7 +759,6 @@ pub(crate) struct HwDataB {
     // GPU for recovery with kill 6 when the GPU has not reached forced idle
     // this long after a sleep request (`armfw_g15c_273rc` sub_38AB0
     // 0xfffffc0000039144…391ac, T); 0 disables the check.
-    #[ver(V >= V27_3)]
     pub(crate) forced_idle_timeout_ms: u32,
     /// +0x2720 a u64 0 (27.3: +0x2724; T)
     zero_0x2720: Pad<8>,
@@ -785,9 +777,6 @@ pub(crate) struct HwDataB {
     /// +0x278a 1 (T; 2-aligned)
     pub(crate) one_0x278a: [u8; 4],
     /// +0x278e…+0x278f (27.3: +0x2792…+0x2797, the size 0x2798)
-    #[ver(V < V27_3)]
-    pad_0x278e: Pad<2>,
-    #[ver(V >= V27_3)]
     pad_0x278e: Pad<6>,
 }
 
@@ -1156,15 +1145,12 @@ macro_rules! at {
 
 const _: () = assert!(size_of::<FmcHeaderV27_2>() == 0xc8);
 const _: () = assert!(size_of::<ChannelTableV27_2>() == 0x4b8);
-const _: () = assert!(size_of::<PBTableG15V27_2>() == 0x1258);
 const _: () = assert!(size_of::<PBTableG15V27_3>() == 0x1268);
 const _: () = assert!(size_of::<WindowRecordV27_2>() == 0x28);
-const _: () = assert!(size_of::<HwDataBG15V27_2>() == 0x2790);
 const _: () = assert!(size_of::<HwDataBG15V27_3>() == 0x2798);
 const _: () = assert!(size_of::<HwDataAV27_2>() == 0x9c68);
 const _: () = assert!(AONPTD_SIZE == 0xe4);
 // The magic's low 16 bits are the channel table's size.
-const _: () = assert!(FMC_MAGIC_V27_2 & 0xffff == 0x4b8);
 const _: () = assert!(FMC_MAGIC_V27_3 & 0xffff == 0x4b8);
 
 // A PB-table or HwDataB field at 27.2's offset `off` and at 27.3's: +0x14
@@ -1185,13 +1171,11 @@ const fn hwb_273(off: usize) -> usize {
 }
 macro_rules! pb_at {
     ($f:ident, $off:expr) => {
-        at!(PBTableG15V27_2, $f, $off);
         at!(PBTableG15V27_3, $f, pb_273($off));
     };
 }
 macro_rules! hwb_at {
     ($f:ident, $off:expr) => {
-        at!(HwDataBG15V27_2, $f, $off);
         at!(HwDataBG15V27_3, $f, hwb_273($off));
     };
 }
@@ -1452,17 +1436,17 @@ at!(PBTableG15V27_3, soft_fault, 0x1249);
 at!(HwDataBG15V27_3, const_0x2728, 0x272c);
 at!(HwDataBG15V27_3, cdm_progress_0x2786, 0x278a);
 // Table B's bzero (0x848) ends the perf-state block at +0x263c.
-const _: () = assert!(core::mem::offset_of!(HwDataBG15V27_2, perf2_max_pstate) + 0x848 == 0x263c);
+const _: () = assert!(core::mem::offset_of!(HwDataBG15V27_3, perf2_max_pstate) + 0x848 == 0x263c);
 // Record 17's fwva is the RGX base the firmware reads at +0x8f0; record
 // 41's, forced to 0, is +0xcb0.
 const _: () = assert!(
-    core::mem::offset_of!(HwDataBG15V27_2, windows)
+    core::mem::offset_of!(HwDataBG15V27_3, windows)
         + 17 * size_of::<WindowRecordV27_2>()
         + core::mem::offset_of!(WindowRecordV27_2, fwva)
         == 0x8f0
 );
 const _: () = assert!(
-    core::mem::offset_of!(HwDataBG15V27_2, windows)
+    core::mem::offset_of!(HwDataBG15V27_3, windows)
         + 41 * size_of::<WindowRecordV27_2>()
         + core::mem::offset_of!(WindowRecordV27_2, fwva)
         == 0xcb0

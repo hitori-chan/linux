@@ -19,7 +19,6 @@
 #include "iomfb_v12_3.h"
 #include "iomfb_v13_3.h"
 #include "iomfb_v14_7.h"
-#include "iomfb_v27_2.h"
 #include "iomfb_v27_3.h"
 #include "epic/dpavservep.h"
 #include "version_utils.h"
@@ -196,7 +195,6 @@ struct apple_dcp {
 		struct dcp_swap_submit_req_v12_3 v12_3;
 		struct dcp_swap_submit_req_v13_3 v13_3;
 		struct dcp_swap_submit_req_v14_7_0 v14_7_0;
-		struct dcp_swap_submit_req_v27_2_0 v27_2_0;
 		struct dcp_swap_submit_req_v27_3_0 v27_3_0;
 	} swap;
 

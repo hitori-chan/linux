@@ -22,7 +22,7 @@
 //! macOS 27.2's firmware (`V27_2`) takes the same buffer set in new layouts
 //! (`fw/g15_272.rs`; spec/agx-g15c/boot.md#272s-init-data-against-1483s, spec/agx-g15c/README.md#272s-interface). Its builders are
 //! the `g15_272_*` functions below; HwDataA is filled in 14.8.3's layout
-//! (`fw/g15.rs`) and moved to 27.2's. 27.3's firmware (`V27_3`) takes 27.2's
+//! (`fw/g15.rs`) and moved to 27.2's. 27.3's firmware (`V27_3`), the one built, takes 27.2's
 //! set with a new FMC magic, five new PB-table words and HwDataB's
 //! forced-idle timeout (`fw/g15_272.rs`).
 
@@ -937,10 +937,7 @@ impl<'a> InitDataBuilder::ver<'a> {
             raw.one_0x278a = 1u32.to_le_bytes();
             // 27.3's forced-idle timeout: `waitForGPUTimeoutSeconds` × 1000,
             // as macOS (`AGXG15C_273rc` 0xfffffe0008bbb528…544).
-            #[ver(V >= V27_3)]
-            {
-                raw.forced_idle_timeout_ms = gpu::G15_PROGRESS_MS as u32;
-            }
+            raw.forced_idle_timeout_ms = gpu::G15_PROGRESS_MS as u32;
         });
         Ok(hwdata_b)
     }
@@ -1003,10 +1000,7 @@ impl<'a> InitDataBuilder::ver<'a> {
             raw.fw_util_perf_tunables[..0x19].copy_from_slice(&G15X_FW_UTIL_TUNABLES);
             // 27.3's five new words, constants (`AGXG15C_273rc`
             // `AGXFirmware::initFirmwareData` 0xfffffe0008b95944…978).
-            #[ver(V >= V27_3)]
-            {
-                raw.qos_0x66 = [1u32, 0x78, 1, 0, 0].map(u32::to_le_bytes);
-            }
+            raw.qos_0x66 = [1u32, 0x78, 1, 0, 0].map(u32::to_le_bytes);
         });
         Ok(pb_table)
     }
@@ -1210,9 +1204,6 @@ impl<'a> InitDataBuilder::ver<'a> {
         let fw_ctl = self.g15_fw_ctl()?;
         let event_page = self.g15_event_page()?;
         let pwr_ctl = self.g15_pwr_ctl()?;
-        #[ver(V < V27_3)]
-        let magic = g15_272::FMC_MAGIC_V27_2;
-        #[ver(V >= V27_3)]
         let magic = g15_272::FMC_MAGIC_V27_3;
         let header = Self::g15_fmc_header(
             magic,
