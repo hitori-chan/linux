@@ -282,7 +282,8 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 #define S2RAM_B46_QUIET		BIT(12)	/* build 59: before a core's last WFIs, its timers and PMC off */
 #define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE | \
 				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC | S2RAM_B46_ATC | S2RAM_B46_GATED | \
-				 S2RAM_B46_AESPHY | S2RAM_B46_OCLA | S2RAM_B46_PCIE | S2RAM_B46_PCIE_RC)
+				 S2RAM_B46_AESPHY | S2RAM_B46_OCLA | S2RAM_B46_PCIE | S2RAM_B46_PCIE_RC | \
+				 S2RAM_B46_QUIET)
 static unsigned int apple_s2ram_b46;
 core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -2790,6 +2791,7 @@ static int apple_s2ram_prepare(void)
 	apple_s2ram_ka_nonzero = 0;
 	memset(apple_s2ram_psreq, 0xff, sizeof(apple_s2ram_psreq));
 	apple_s2ram_socdpe_on = 0;
+	memset(apple_s2ram_obs_fiq, 0, sizeof(apple_s2ram_obs_fiq));
 	apple_s2ram_obs_done = false;
 	if (!(apple_s2ram_dbg & 1))
 		apple_s2ram_wdt_arm();
