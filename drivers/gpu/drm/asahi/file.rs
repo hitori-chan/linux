@@ -1011,7 +1011,9 @@ impl File {
             data.flags,
         );
 
-        if data.flags != 0 || data.priority > uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME {
+        if data.flags & !uapi::drm_asahi_queue_create_flags_DRM_ASAHI_QUEUE_GRAPHICS != 0
+            || data.priority > uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME
+        {
             cls_pr_debug!(Errors, "queue_create: Invalid arguments\n");
             return Err(EINVAL);
         }
@@ -1054,6 +1056,7 @@ impl File {
             ualloc_priv,
             // TODO: Plumb deeper the enum
             uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME - data.priority,
+            data.flags & uapi::drm_asahi_queue_create_flags_DRM_ASAHI_QUEUE_GRAPHICS != 0,
             data.usc_exec_base,
         )?;
 

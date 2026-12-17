@@ -81,6 +81,15 @@ pub(crate) enum G15Prio {
     /// `DRM_ASAHI_PRIORITY_MEDIUM`: Metal's Normal (1) at QoS 2, a default
     /// queue's.
     Medium,
+    /// A MEDIUM queue's compute channel when the queue also renders
+    /// (`DRM_ASAHI_QUEUE_GRAPHICS`): `setChannelPriority`'s form for a
+    /// priority it has no case for, stage 1, a stage above the compute-only
+    /// queues' channels. A higher stage's job displaces a lower stage's
+    /// running compute (its workgroups drain, then the higher one's run),
+    /// where at one stage it gets a workgroup as each of a long kernel's
+    /// retires. The queue's renders keep stage 2, so they share the cores
+    /// with the compute-only queues' work as before.
+    MediumGfx,
     /// `DRM_ASAHI_PRIORITY_HIGH`: `MTLGPUPriorityHigh` (0).
     High,
     /// `DRM_ASAHI_PRIORITY_REALTIME`: `MTLGPUPriorityRealTime` (5), which
@@ -110,7 +119,17 @@ impl G15Prio {
             G15Prio::Realtime => (0, 0xFFFF_FFFF_FFFF_0000, 1, 0),
             G15Prio::High => (0, 0xFFFF_FFFF_FFFF_0000, 1, 1),
             G15Prio::Medium => (2, 0xFFFF_0000_0000_0000, 0, 2),
+            G15Prio::MediumGfx => (1, 0xFFFF_FFFF_0000_0000, 0, 0),
             G15Prio::Low => (3, 0, 0, 0),
+        }
+    }
+
+    /// The priority of a rendering queue's compute channel (`MediumGfx` for
+    /// MEDIUM; the others keep theirs).
+    pub(crate) const fn graphics_cl(self) -> G15Prio {
+        match self {
+            G15Prio::Medium => G15Prio::MediumGfx,
+            p => p,
         }
     }
 

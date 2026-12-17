@@ -365,6 +365,7 @@ pub(crate) trait GpuManager: Send + Sync {
     /// Bind a `Vm` to an available slot and return the `VmBind`.
     fn bind_vm(&self, vm: &mmu::Vm) -> Result<mmu::VmBind>;
     /// Create a new user command queue.
+    #[allow(clippy::too_many_arguments)]
     fn new_queue(
         &self,
         reg_data: &AsahiRegData<'_>,
@@ -372,6 +373,7 @@ pub(crate) trait GpuManager: Send + Sync {
         ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
         ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
         priority: u32,
+        graphics: bool,
         usc_exec_base: u64,
     ) -> Result<KBox<dyn queue::Queue>>;
     /// Return a reference to the global `SequenceIDs` instance.
@@ -1770,6 +1772,7 @@ impl GpuManager for GpuManager::ver {
         ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
         ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
         priority: u32,
+        graphics: bool,
         usc_exec_base: u64,
     ) -> Result<KBox<dyn queue::Queue>> {
         let mut kalloc = self.alloc();
@@ -1786,6 +1789,7 @@ impl GpuManager for GpuManager::ver {
                 &self.buffer_mgr,
                 id,
                 priority,
+                graphics,
                 usc_exec_base,
             )?,
             GFP_KERNEL,

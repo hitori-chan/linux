@@ -212,6 +212,9 @@ pub(crate) struct Queue {
     g15_order: Arc<Mutex<g15::G15Order::ver>>,
     /// The queue's priority: its G15 channels' form and ring row.
     g15_prio: gpu::G15Prio,
+    /// The queue also renders (`DRM_ASAHI_QUEUE_GRAPHICS`): its compute
+    /// channel takes `G15Prio::graphics_cl`'s form.
+    g15_gfx: bool,
     /// The finished fences of the submissions that may still be running;
     /// the queue's teardown waits for them.
     inflight: KVec<Fence>,
@@ -628,6 +631,7 @@ impl Queue::ver {
         mgr: &buffer::BufferManager::ver,
         id: u64,
         priority: u32,
+        graphics: bool,
         usc_exec_base: u64,
     ) -> Result<Queue::ver> {
         mod_dev_dbg!(dev, "[Queue {}] Creating queue\n", id);
@@ -696,6 +700,7 @@ impl Queue::ver {
             g15_prio: gpu::G15Prio::from_uapi(
                 uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME.saturating_sub(priority),
             ),
+            g15_gfx: graphics,
             g15_rd: None,
             g15_uma: None,
             g15_cl_uma: None,

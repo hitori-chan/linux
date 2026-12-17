@@ -981,7 +981,12 @@ impl Queue::ver {
         let vm_bind = gpu.bind_vm(&self.vm)?;
         let ctx = vm_bind.slot();
         if n_cl > 0 && self.g15_chan.is_none() {
-            let ch = gpu.g15_cl_channel_get(self.g15_prio)?;
+            let prio = if self.g15_gfx {
+                self.g15_prio.graphics_cl()
+            } else {
+                self.g15_prio
+            };
+            let ch = gpu.g15_cl_channel_get(prio)?;
             // Its VM's other compute channels, for `gpu::G15_CL_ORDER`; a
             // channel not listed waits for none.
             let _ = gpu.g15_cl_vm_add(Arc::as_ptr(&self.inner.ualloc) as usize, &ch);
