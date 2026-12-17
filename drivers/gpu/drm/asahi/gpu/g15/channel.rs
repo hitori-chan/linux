@@ -114,6 +114,17 @@ impl G15Prio {
         }
     }
 
+    /// The priority class that keys a VM's shared UMA pools: 0 REALTIME, 1
+    /// HIGH, 2 the rest, as `AGXAccelerator::createUMAPool`
+    /// (27.2 `0xfffffe0008b53448`) keys a client's (uma.md).
+    pub(crate) const fn uma_class(self) -> u8 {
+        match self {
+            G15Prio::Realtime => 0,
+            G15Prio::High => 1,
+            G15Prio::Medium | G15Prio::Low => 2,
+        }
+    }
+
     /// Whether a channel made for `self` may serve a queue of `want` once
     /// the stamp indices are all taken (channels are never freed): any but a
     /// stage-0 channel for a LOW or MEDIUM queue, whose compute kicks would
