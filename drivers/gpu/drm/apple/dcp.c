@@ -139,7 +139,7 @@ MODULE_PARM_DESC(dcp_sleep, "Put the internal DCP to sleep at display off, as ma
 
 static unsigned int sleep_after_ms = 1000;
 module_param(sleep_after_ms, uint, 0444);
-MODULE_PARM_DESC(sleep_after_ms, "The DCP's sleep this many ms after its display off (default 1000)");
+MODULE_PARM_DESC(sleep_after_ms, "A DCP's sleep this many ms after its display off, or an external one's after its last sink is gone (default 1000)");
 
 /*
  * genpd takes the domain off with the last of its devices, and looks only as
@@ -558,11 +558,19 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 		goto out_unlock;
 	}
 
+	/* awake while connected: dropped at the disconnect */
+	ret = dcp_pm_get(dcp);
+	if (ret) {
+		dev_warn(dcp->dev, "dcp_dptx_connect: DCP not woken: %d\n", ret);
+		goto out_unlock;
+	}
+
 	/* the pipe to the PHY before the link: the crossbar's power is held only while selected */
 	if (dcp->xbar && !dcp->xbar_selected) {
 		ret = mux_control_select(dcp->xbar, dcp->xbar_index);
 		if (ret) {
 			dev_warn(dcp->dev, "dcp_dptx_connect: crossbar not selected: %d\n", ret);
+			dcp_pm_put(dcp);
 			goto out_unlock;
 		}
 		dcp->xbar_selected = true;
@@ -618,10 +626,12 @@ static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 	if (dcp->dptxport[port].enabled && dcp->dptxport[port].connected) {
 		dptxport_release_display(dcp->dptxport[port].service);
 		dcp->dptxport[port].connected = false;
-	}
-	if (dcp->xbar_selected) {
-		mux_control_deselect(dcp->xbar);
-		dcp->xbar_selected = false;
+		if (dcp->xbar_selected) {
+			mux_control_deselect(dcp->xbar);
+			dcp->xbar_selected = false;
+		}
+		/* the connect's reference */
+		dcp_pm_put(dcp);
 	}
 	mutex_unlock(&dcp->hpd_mutex);
 
@@ -821,6 +831,15 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 	return 0;
 }
 
+/* an external DCP's start reference, once its firmware is up: it may sleep from here */
+static void dcp_pm_put_start(struct apple_dcp *dcp)
+{
+	if (!dcp->pm_start_held)
+		return;
+	dcp->pm_start_held = false;
+	dcp_pm_put(dcp);
+}
+
 int dcp_wait_ready(struct platform_device *pdev, u64 timeout)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
@@ -828,8 +847,11 @@ int dcp_wait_ready(struct platform_device *pdev, u64 timeout)
 
 	if (dcp->crashed)
 		return -ENODEV;
-	if (dcp->active)
-		return dcp_enable_dp2hdmi_hpd(dcp);
+	if (dcp->active) {
+		ret = dcp_enable_dp2hdmi_hpd(dcp);
+		dcp_pm_put_start(dcp);
+		return ret;
+	}
 	if (timeout <= 0)
 		return -ETIMEDOUT;
 
@@ -840,8 +862,10 @@ int dcp_wait_ready(struct platform_device *pdev, u64 timeout)
 	if (dcp->crashed)
 		return -ENODEV;
 
-	if (dcp->active)
+	if (dcp->active) {
 		dcp_enable_dp2hdmi_hpd(dcp);
+		dcp_pm_put_start(dcp);
+	}
 
 	return dcp->active ? 0 : -ETIMEDOUT;
 }
@@ -1721,7 +1745,15 @@ static int dcp_init_sleep(struct apple_dcp *dcp)
 	if (ret)
 		goto err_dart;
 	pm_runtime_get_noresume(dev);
-	dcp->pm_crtc_held = true;
+	/*
+	 * The internal panel, lit by the bootloader, holds its CRTC's reference;
+	 * an external DCP (its DPTX ports) has nothing lit: its start's instead,
+	 * dropped once its firmware is up (dcp_wait_ready).
+	 */
+	if (dcp->hw.num_dptx_ports)
+		dcp->pm_start_held = true;
+	else
+		dcp->pm_crtc_held = true;
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		goto err_dart;
@@ -1991,6 +2023,7 @@ static const struct apple_dcp_hw_data apple_dcp_hw_dcpext = {
 
 static const struct apple_dcp_hw_data apple_dcp_hw_t6031_dcpext = {
 	.num_dptx_ports = 2,
+	.sleeps = true,
 };
 
 static const struct of_device_id of_match[] = {

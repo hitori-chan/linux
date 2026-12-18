@@ -122,7 +122,10 @@ struct dcp_panel {
 
 struct apple_dcp_hw_data {
 	u32 num_dptx_ports;
-	/* sleeps, its domains off, while its panel is off (runtime PM) */
+	/*
+	 * sleeps, its domains off, while its panel is off, or an external
+	 * DCP while nothing is connected (runtime PM)
+	 */
 	bool sleeps;
 };
 
@@ -335,6 +338,8 @@ struct apple_dcp {
 	struct delayed_work domain_off_work;
 	int domain_off_tries;
 	bool pm_crtc_held;
+	/* an external DCP's start, until its firmware is up */
+	bool pm_start_held;
 	bool sys_asleep;
 	struct device *pipe_dart;
 	void __iomem *asc_idle;
