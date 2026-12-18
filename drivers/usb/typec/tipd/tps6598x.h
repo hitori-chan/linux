@@ -402,6 +402,7 @@ struct sn201202x {
 	struct completion sleep_completion;
 	struct completion wake_completion;
 	struct spmi_device *sdev;
+	bool s3_sent;	/* system power state S3 taken for a system sleep */
 };
 
 extern const struct tipd_data *tipd_hw_variants[];

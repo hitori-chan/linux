@@ -10,6 +10,7 @@
 #include <linux/cpumask.h>
 #include <linux/delay.h>
 #include <linux/init.h>
+#include <linux/iopoll.h>
 #include <linux/io.h>
 #include <linux/math64.h>
 #include <linux/of.h>
@@ -283,10 +284,13 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 #define S2RAM_B46_QUIET		BIT(12)	/* build 59: before a core's last WFIs, its timers and PMC off, nothing pending to end them */
 #define S2RAM_B46_DVFM		BIT(13)	/* build 62: quiesceACC's DVFM writes, each cluster's sleep p-state and APSC off (with 32) */
 #define S2RAM_B46_WITNESS	BIT(14)	/* build 63: the keyboard's light lit again just before the commit, the witness */
+#define S2RAM_B46_EL1		BIT(15)	/* build 64: every core's last WFI at EL1, the MMU off: nothing returns */
+#define S2RAM_B46_PTD0		BIT(16)	/* build 64: the PTD's request word written 0 (with 4), its actual awaited */
 #define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE | \
 				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC | S2RAM_B46_ATC | S2RAM_B46_GATED | \
 				 S2RAM_B46_AESPHY | S2RAM_B46_OCLA | S2RAM_B46_PCIE | S2RAM_B46_PCIE_RC | \
-				 S2RAM_B46_QUIET | S2RAM_B46_DVFM | S2RAM_B46_WITNESS)
+				 S2RAM_B46_QUIET | S2RAM_B46_DVFM | S2RAM_B46_WITNESS | S2RAM_B46_EL1 | \
+				 S2RAM_B46_PTD0)
 static unsigned int apple_s2ram_b46;
 core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -459,6 +463,112 @@ static void apple_s2ram_unquiet(const struct apple_s2ram_quiet *q)
 	isb();
 }
 
+/*
+ * b46 32768: a core's last WFI at EL1h, the MMU and stage 2 off, every exception masked, as Aurora's merged
+ * M3 Max entry takes it on every core (aurora linux#6131: sleep-t6031.h t6031_deep_wfi_arm, sleep.c
+ * t8142_el1_wfi), with their quiet set: SIQ_CFG 0, UPMCR0 3, the guest timers' FIQ enables 0xf, CYC_OVRD's
+ * bit 0 clear. Their trace under a hypervisor: macOS's own sleep completed with its cores' last WFI at EL1
+ * and reset when the same WFI was taken at EL2 for them, a complex asked off but busy. The stub is cleaned
+ * to the PoC at the entry's start. Nothing returns: the deadline's or the engine's reset, or the wake.
+ */
+extern char apple_s2ram_el1_stub[], apple_s2ram_el1_stub_end[];
+asm(".pushsection .text, \"ax\"\n"
+    ".balign 64\n"
+    ".global apple_s2ram_el1_stub\n"
+    "apple_s2ram_el1_stub:\n"
+    "1:	dsb	sy\n"
+    "	isb\n"
+    "	wfi\n"
+    "	b	1b\n"
+    ".global apple_s2ram_el1_stub_end\n"
+    "apple_s2ram_el1_stub_end:\n"
+    ".popsection\n");
+
+#define S2RAM_VM_TMR_FIQ_ENA_EL2	sys_reg(3, 5, 15, 1, 3)
+static cpumask_t apple_cpus_el1;
+
+/*
+ * b46 32768, the boot core: every data cache level it reaches cleaned by set and way before its drop, as macOS's
+ * CleanPoC_Dcache and Aurora's M3 Max pre-commit do (theirs: sleep-t6031.h t6031_sleep_clean). HID4 (P cores)
+ * and EHID4 (E cores) bits 11 and 44, which m1n1 sets on the M3's cores as XNU does (chickens.c, features_m3),
+ * keep DC by VA and set/way from the L2: both lifted for the walk, as XNU's clean does.
+ */
+#define S2RAM_HID4			sys_reg(3, 0, 15, 4, 0)
+#define S2RAM_EHID4			sys_reg(3, 0, 15, 4, 1)
+#define S2RAM_HID4_DC_BLOCK		(BIT_ULL(11) | BIT_ULL(44))
+
+static noinline void apple_s2ram_clean_sw(void)
+{
+	bool pcore = read_cpuid_mpidr() & BIT_ULL(16);
+	u64 hid4 = pcore ? read_sysreg_s(S2RAM_HID4) : read_sysreg_s(S2RAM_EHID4);
+	bool ccidx = (read_sysreg(id_aa64mmfr2_el1) >> 20) & 0xf;
+	u64 clidr = read_sysreg(clidr_el1);
+	unsigned int lvl;
+
+	if (pcore)
+		write_sysreg_s(hid4 & ~S2RAM_HID4_DC_BLOCK, S2RAM_HID4);
+	else
+		write_sysreg_s(hid4 & ~S2RAM_HID4_DC_BLOCK, S2RAM_EHID4);
+	isb();
+	dsb(sy);
+	for (lvl = 0; lvl < 7; lvl++) {
+		unsigned int ctype = (clidr >> (3 * lvl)) & 7, lshift, wshift;
+		u64 ccsidr, ways, sets, w, set;
+
+		if (!ctype)
+			break;
+		if (ctype < 2 || ctype > 4)	/* instructions only, or reserved */
+			continue;
+		write_sysreg((u64)lvl << 1, csselr_el1);
+		isb();
+		ccsidr = read_sysreg(ccsidr_el1);
+		lshift = (ccsidr & 7) + 4;
+		ways = ccidx ? (ccsidr >> 3) & GENMASK_ULL(20, 0) : (ccsidr >> 3) & GENMASK_ULL(9, 0);
+		sets = ccidx ? (ccsidr >> 32) & GENMASK_ULL(23, 0) : (ccsidr >> 13) & GENMASK_ULL(14, 0);
+		wshift = ways ? __builtin_clz((u32)ways) : 0;
+		for (w = 0; w <= ways; w++)
+			for (set = 0; set <= sets; set++)
+				asm volatile("dc csw, %0" : : "r"(w << wshift | set << lshift | (u64)lvl << 1) : "memory");
+	}
+	write_sysreg(0, csselr_el1);
+	dsb(sy);
+	isb();
+	if (pcore)
+		write_sysreg_s(hid4, S2RAM_HID4);
+	else
+		write_sysreg_s(hid4, S2RAM_EHID4);
+	isb();
+}
+
+/* a real entry whose boot core goes down too: a core at EL1 never comes back for a resume */
+static bool apple_s2ram_el1_due(void)
+{
+	return (apple_s2ram_b46 & S2RAM_B46_EL1) && apple_s2ram_entering && !apple_s2ram_dry() &&
+	       !(apple_s2ram & S2RAM_BOOT_AWAKE) && is_kernel_in_hyp_mode();
+}
+
+static void __noreturn apple_s2ram_el1_wfi(unsigned int cpu)
+{
+	cpumask_set_cpu(cpu, &apple_cpus_el1);
+	write_sysreg_s(0xf, S2RAM_VM_TMR_FIQ_ENA_EL2);
+	write_sysreg_s(0, SYS_IMP_APL_SIQ_CFG_EL1);
+	write_sysreg_s(3, S2RAM_UPMCR0_EL1);
+	write_sysreg_s(0, S2RAM_PMCR0_EL1);
+	write_sysreg_s(read_sysreg_s(SYS_IMP_APL_CYC_OVRD) & ~BIT_ULL(0), SYS_IMP_APL_CYC_OVRD);
+	isb();
+	dsb(sy);
+	write_sysreg_s(INIT_SCTLR_EL1_MMU_OFF, SYS_SCTLR_EL12);
+	isb();
+	write_sysreg(HCR_RW | HCR_E2H, hcr_el2);
+	write_sysreg(PSR_MODE_EL1h | PSR_D_BIT | PSR_A_BIT | PSR_I_BIT | PSR_F_BIT, spsr_el2);
+	write_sysreg(__pa_symbol(apple_s2ram_el1_stub), elr_el2);
+	/* the stub acks nothing: no fast IPI may be left pending to end its WFI */
+	write_sysreg_s(IPI_SR_PENDING, SYS_IMP_APL_IPI_SR_EL1);
+	isb();
+	asm volatile("eret" ::: "memory");
+	unreachable();
+}
+
 static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 {
 	typeof(cpu_soft_restart) *restart;
@@ -514,6 +624,8 @@ static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 			isb();
 			apple_s2ram_quiet(&q);
 			cpumask_set_cpu(cpu, &apple_cpus_late_deep);
+			if (apple_s2ram_el1_due())
+				apple_s2ram_el1_wfi(cpu);
 		}
 	} while (!cpumask_test_cpu(cpu, &apple_cpus_revive));
 
@@ -643,11 +755,12 @@ static bool apple_s2ram_ka_set;
 #define APPLE_S2RAM_PTD_PA	0x2903c0000ULL
 #define APPLE_S2RAM_PTD_STATUS	0x10
 #define APPLE_S2RAM_PSREQ_RD	0x2000
+#define APPLE_S2RAM_PTD_ACTUAL	0x2080
 #define APPLE_S2RAM_PSREQ_WR	0x11000
 #define APPLE_S2RAM_PSREQ_CLU	(BIT_ULL(10) | BIT_ULL(11) | BIT_ULL(12))
 #define APPLE_S2RAM_PSREQ_DISP	BIT_ULL(16)
 static void __iomem *apple_s2ram_ptd;
-static u64 apple_s2ram_psreq[3];	/* PS-REQ before, after; PMP-STATUS then */
+static u64 apple_s2ram_psreq[4];	/* PS-REQ before, after; PMP-STATUS then; with b46 65536, the actual */
 static bool apple_s2ram_psreq_set;
 
 /* b47 8: the SoC power estimator's channels, pmgr reg 0x30 */
@@ -2173,8 +2286,20 @@ static void apple_s2ram_psreq_sleep(bool on, bool disp)
 	}
 	apple_s2ram_psreq[2] = readq(apple_s2ram_ptd + APPLE_S2RAM_PTD_STATUS);
 	apple_s2ram_psreq[0] = readq(apple_s2ram_ptd + APPLE_S2RAM_PSREQ_RD);
-	writeq(apple_s2ram_psreq[0] & ~(APPLE_S2RAM_PSREQ_CLU | (disp ? APPLE_S2RAM_PSREQ_DISP : 0)),
-	       apple_s2ram_ptd + APPLE_S2RAM_PSREQ_WR);
+	if (apple_s2ram_b46 & S2RAM_B46_PTD0) {
+		/*
+		 * b46 65536: the word written whole, 0, as Aurora's merged M3 Max entry leaves it
+		 * (aurora linux#6131, sleep-t6031.h t6031_cpm_entry_p0): read-modify-write here
+		 * kept bits 13 and 33 (0x200002000, builds 47-63), which the stopped PMP never
+		 * withdraws. The actual follows the request (their wait, 10 ms here).
+		 */
+		writeq(0, apple_s2ram_ptd + APPLE_S2RAM_PSREQ_WR);
+		readq_poll_timeout_atomic(apple_s2ram_ptd + APPLE_S2RAM_PTD_ACTUAL,
+					  apple_s2ram_psreq[3], !apple_s2ram_psreq[3], 10, 10000);
+	} else {
+		writeq(apple_s2ram_psreq[0] & ~(APPLE_S2RAM_PSREQ_CLU | (disp ? APPLE_S2RAM_PSREQ_DISP : 0)),
+		       apple_s2ram_ptd + APPLE_S2RAM_PSREQ_WR);
+	}
 	apple_s2ram_psreq[1] = readq(apple_s2ram_ptd + APPLE_S2RAM_PSREQ_RD);
 	apple_s2ram_psreq_set = true;
 }
@@ -2563,6 +2688,10 @@ static int apple_s2ram_down(unsigned long unused)
 	u32 fiq_first = 0, fiq_last = 0;
 	int (*late)(void);
 
+	/* b46 32768: the EL1 stub runs with the MMU and the caches off */
+	cpumask_clear(&apple_cpus_el1);
+	if (apple_s2ram_el1_due())
+		dcache_clean_poc((unsigned long)apple_s2ram_el1_stub, (unsigned long)apple_s2ram_el1_stub_end);
 	/* The way back: m1n1's reset path jumps here with the MMU off (none from the package's m1n1: a cold boot) */
 	if (apple_boot_release) {
 		*apple_boot_release = __pa_symbol(cpu_resume);
@@ -2760,6 +2889,12 @@ static int apple_s2ram_down(unsigned long unused)
 		write_sysreg(ARCH_TIMER_CTRL_ENABLE, cntp_ctl_el0);
 		isb();
 	}
+	/* [tr] build 64: the cores already at EL1 | the PTD's actual after its 0 << 16 (b46 65536) */
+	if (own && apple_s2ram_el1_due()) {
+		apple_s2ram_socd_mark(0x1a7, cpumask_bits(&apple_cpus_el1)[0], apple_s2ram_psreq[3]);
+		apple_s2ram_clean_sw();
+		apple_s2ram_el1_wfi(smp_processor_id());
+	}
 	do {
 		apple_s2ram_lost += apple_cpu_sleep_wfi();
 		/* [tr] build 59: what ended the first and the last WFI */
@@ -2886,8 +3021,9 @@ static int apple_s2ram_begin(suspend_state_t state)
 		    ((apple_s2ram_b46 & S2RAM_B46_PSREQ) &&
 		     (apple_s2ram & (S2RAM_PMP_STOP | S2RAM_PMP_SLEEP)) != (S2RAM_PMP_STOP | S2RAM_PMP_SLEEP)) ||
 		    ((apple_s2ram_b46 & S2RAM_B46_PCIE_RC) && !(apple_s2ram_b46 & S2RAM_B46_PCIE)) ||
+		    ((apple_s2ram_b46 & S2RAM_B46_PTD0) && !(apple_s2ram_b46 & S2RAM_B46_PSREQ)) ||
 		    (apple_s2ram_b46 & ~S2RAM_B46_ALL)) {
-			pr_err("apple_s2ram: b46 %#x refused with flags %#x (needs 131072, 2097152 for the PMP's step, 512 and 2097152 for the requests; 2048 needs 1024)\n",
+			pr_err("apple_s2ram: b46 %#x refused with flags %#x (needs 131072, 2097152 for the PMP's step, 512 and 2097152 for the requests; 2048 needs 1024, 65536 needs 4)\n",
 			       apple_s2ram_b46, apple_s2ram);
 			return -EINVAL;
 		}
