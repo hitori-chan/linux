@@ -39,6 +39,7 @@
 #define REG_DOORBELL_BIT(idx) (2 + (idx))
 
 extern bool force_vrr;
+extern bool video_pbm;
 
 struct dcp_wait_cookie {
 	struct kref refcount;
@@ -1560,6 +1561,41 @@ static void do_swap(struct apple_dcp *dcp, void *data, void *cookie)
 		dcp_drm_crtc_vblank(dcp->crtc);
 }
 
+static void dcp_pbm_sent(struct apple_dcp *dcp, void *out, void *cookie)
+{
+	int ret = *(int *)out;
+
+	dcp->pbm_sent = cookie != NULL;
+	dev_dbg(dcp->dev, "pixel backlight modulation %s: %d\n",
+		cookie ? "on" : "off", ret);
+	if (ret)
+		dev_warn_once(dcp->dev, "pixel backlight modulation %s refused: %d\n",
+			      cookie ? "on" : "off", ret);
+	do_swap(dcp, NULL, NULL);
+}
+
+/*
+ * A508 sets the firmware's runtime property requestPixelBacklightModulation
+ * (rda t603xdcp_272 sub_1D1260, sub_2545DC: property 7), the backlight
+ * lowered and the pixels raised to match by the content. macOS's
+ * WindowServer requests it while a video image queue asks for it
+ * (QuartzCore_272 IOMFBDisplay::set_dpb_enabled 0x18e0c1440, from
+ * finish_update_), and leaves it off otherwise: here, while a layer shows a
+ * YUV surface, with video_pbm. The swap follows its answer.
+ */
+static void dcp_pbm_then_swap(struct apple_dcp *dcp)
+{
+	bool want = READ_ONCE(video_pbm) && dcp->pbm_yuv && dcp_has_panel(dcp);
+	u32 val = want;
+
+	if (want == dcp->pbm_sent) {
+		do_swap(dcp, NULL, NULL);
+		return;
+	}
+	dcp_enable_disable_video_power_savings(dcp, false, &val, dcp_pbm_sent,
+					       want ? (void *)1 : NULL);
+}
+
 static void complete_set_digital_out_mode(struct apple_dcp *dcp, void *data,
 					  void *cookie)
 {
@@ -2336,7 +2372,7 @@ static void dcp_curves_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
 		return;
 	}
 #endif
-	do_swap(dcp, NULL, NULL);
+	dcp_pbm_then_swap(dcp);
 }
 
 void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, struct drm_atomic_commit *commit)
@@ -2410,6 +2446,11 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 
 		l = apl_plane->iomfb_surf;
 		req->swap.swap_enabled |= BIT(l);
+
+		if (new_state->fb && new_state->fb->format->is_yuv)
+			dcp->pbm_yuv |= BIT(l);
+		else
+			dcp->pbm_yuv &= ~BIT(l);
 
 		if (old_state->fb && new_state->fb != old_state->fb) {
 			/*
@@ -2668,6 +2709,9 @@ static void init_2(struct apple_dcp *dcp, void *out, void *cookie)
 static void init_1(struct apple_dcp *dcp, void *out, void *cookie)
 {
 	u32 val = 0;
+
+	/* the firmware's start: the modulation off until a video layer asks */
+	dcp->pbm_sent = false;
 	dcp_enable_disable_video_power_savings(dcp, false, &val, init_2, NULL);
 }
 

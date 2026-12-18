@@ -224,6 +224,12 @@ struct apple_dcp {
 
 	/* clear all surfaces on init */
 	bool surfaces_cleared;
+	/*
+	 * The pixel backlight modulation (A508): the layers showing a YUV
+	 * surface, and the request last sent
+	 */
+	u32 pbm_yuv;
+	bool pbm_sent;
 
 	/* enable CRC calculation */
 	bool crc_enabled;

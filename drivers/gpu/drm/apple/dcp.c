@@ -208,6 +208,10 @@ static void dcp_pm_put(struct apple_dcp *dcp)
 	pm_runtime_put_autosuspend(dcp->dev);
 }
 
+bool video_pbm;
+module_param(video_pbm, bool, 0644);
+MODULE_PARM_DESC(video_pbm, "Request the panel's pixel backlight modulation while a video (YUV) layer is shown, as macOS does for a video (default false)");
+
 bool force_vrr;
 module_param(force_vrr, bool, 0644);
 MODULE_PARM_DESC(force_vrr, "Always enable Adaptive Sync/ProMotion on supported displays");
