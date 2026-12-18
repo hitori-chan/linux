@@ -282,10 +282,11 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 #define S2RAM_B46_PCIE_RC	BIT(11)	/* build 54: the root complex's PHY parked before the commit (needs 1024) */
 #define S2RAM_B46_QUIET		BIT(12)	/* build 59: before a core's last WFIs, its timers and PMC off, nothing pending to end them */
 #define S2RAM_B46_DVFM		BIT(13)	/* build 62: quiesceACC's DVFM writes, each cluster's sleep p-state and APSC off (with 32) */
+#define S2RAM_B46_WITNESS	BIT(14)	/* build 63: the keyboard's light lit again just before the commit, the witness */
 #define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE | \
 				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC | S2RAM_B46_ATC | S2RAM_B46_GATED | \
 				 S2RAM_B46_AESPHY | S2RAM_B46_OCLA | S2RAM_B46_PCIE | S2RAM_B46_PCIE_RC | \
-				 S2RAM_B46_QUIET | S2RAM_B46_DVFM)
+				 S2RAM_B46_QUIET | S2RAM_B46_DVFM | S2RAM_B46_WITNESS)
 static unsigned int apple_s2ram_b46;
 core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -2268,6 +2269,50 @@ static void apple_s2ram_lower_words(void)
 	}
 }
 
+/*
+ * b63 16384: the keyboard's light as the owner's witness. The LED core turns every pwm-leds light off at the
+ * devices' suspend (LED_CORE_SUSPENDRESUME), and genpd may power FPWM0's domain down after it, so the light went dark
+ * with the screen and could not show when the engine powers FPWM0 off after its bit-2 wait. Just before the commit,
+ * FPWM0's power word is written on as pmgr-pwrstate writes it (reset, DEV_DISABLE, AUTO_ENABLE, the flags and the
+ * target cleared, then the target 0xF; its parent SIO stays on to the engine's wait) and the PWM's three words as
+ * read at ->begin, the light at the script's 255 (pwm-apple's own writes). Then only the engine turns it off again.
+ */
+#define APPLE_S2RAM_FPWM0_PS_PA	0x292280218ULL	/* the DT's fpwm0 power-controller in pmgr */
+#define APPLE_S2RAM_FPWM0_PA	0x391040000ULL	/* fpwm0, the keyboard light's PWM (pwm-apple) */
+#define APPLE_S2RAM_PWM_CTRL	0x00
+#define APPLE_S2RAM_PWM_OFF	0x18
+#define APPLE_S2RAM_PWM_ON	0x1c
+static void __iomem *apple_s2ram_fpwm0_ps, *apple_s2ram_fpwm0;
+static u32 apple_s2ram_fpwm0_seen[3];	/* ->begin's CTRL, ON and OFF; CTRL 0: the light was off, nothing to restore */
+
+static void apple_s2ram_witness_read(void)
+{
+	if (!apple_s2ram_fpwm0 || !apple_s2ram_fpwm0_ps || (readl(apple_s2ram_fpwm0_ps) & 0xf0) != 0xf0) {
+		apple_s2ram_fpwm0_seen[0] = 0;
+		return;
+	}
+	apple_s2ram_fpwm0_seen[0] = readl(apple_s2ram_fpwm0 + APPLE_S2RAM_PWM_CTRL);
+	apple_s2ram_fpwm0_seen[1] = readl(apple_s2ram_fpwm0 + APPLE_S2RAM_PWM_ON);
+	apple_s2ram_fpwm0_seen[2] = readl(apple_s2ram_fpwm0 + APPLE_S2RAM_PWM_OFF);
+}
+
+static void apple_s2ram_witness_on(void)
+{
+	u32 v;
+
+	if (!apple_s2ram_fpwm0_seen[0])
+		return;
+	v = readl(apple_s2ram_fpwm0_ps) & ~(BIT(12) | BIT(10) | BIT(28) | BIT(9) | BIT(8) | 0xf);
+	writel(v | 0xf, apple_s2ram_fpwm0_ps);
+	v = apple_s2ram_poll_1ms(apple_s2ram_fpwm0_ps, 0xf0, 0xf0);
+	if ((v & 0xf0) != 0xf0)
+		return;
+	writel(apple_s2ram_fpwm0_seen[1], apple_s2ram_fpwm0 + APPLE_S2RAM_PWM_ON);
+	writel(apple_s2ram_fpwm0_seen[2], apple_s2ram_fpwm0 + APPLE_S2RAM_PWM_OFF);
+	/* ENABLE, OUTPUT_ENABLE and UPDATE, as pwm-apple's apply, whatever ->begin read beside them */
+	writel(BIT(0) | BIT(14) | BIT(5), apple_s2ram_fpwm0 + APPLE_S2RAM_PWM_CTRL);
+}
+
 /* the WFIs returned: each lowered word back to its target, AUTO_ENABLE, DEV_DISABLE and PS_RESET as read, last first */
 static void apple_s2ram_lower_restore(void)
 {
@@ -2633,6 +2678,9 @@ static int apple_s2ram_down(unsigned long unused)
 		/* b50 64, 128, b51 256 and b52 512: words off just before the commit, as macOS's M3 Pro commit has them (a capture) */
 		if (apple_s2ram_b46 & (S2RAM_B46_ATC | S2RAM_B46_GATED | S2RAM_B46_AESPHY | S2RAM_B46_OCLA))
 			apple_s2ram_lower_words();
+		/* b63 16384: the keyboard's light on again, the owner's witness of the engine */
+		if (apple_s2ram_b46 & S2RAM_B46_WITNESS)
+			apple_s2ram_witness_on();
 		APPLE_S2RAM_STEP(10);
 		/* 97000, the AIC; 98000, the PMU's suspend_helper: the timer again */
 		if ((apple_s2ram & S2RAM_WAKE_MASK) && apple_s2ram_wake)
@@ -2810,6 +2858,9 @@ static int apple_s2ram_valid(suspend_state_t state)
 static int apple_s2ram_begin(suspend_state_t state)
 {
 	apple_s2ram_entering = state == PM_SUSPEND_MEM;
+	/* b63: the keyboard light's PWM as lit now, before the LED core turns it off */
+	if (apple_s2ram_entering && (apple_s2ram_b46 & S2RAM_B46_WITNESS))
+		apple_s2ram_witness_read();
 	if (apple_s2ram_entering && (apple_s2ram & S2RAM_OBS_SLEEP)) {
 		const unsigned int ok = S2RAM_ENTER | S2RAM_BOOT_AWAKE | S2RAM_MACOS_ORDER | S2RAM_OBSERVER |
 					S2RAM_OBS_SLEEP;
@@ -3447,6 +3498,8 @@ static int __init apple_s2ram_init(void)
 	apple_s2ram_usbaon = ioremap_np(APPLE_S2RAM_USBAON_PA, 0x1c);
 	for (cpu = 0; cpu < APPLE_S2RAM_LOWER_N; cpu++)
 		apple_s2ram_lower[cpu] = ioremap_np(apple_s2ram_lower_pa[cpu], 4);
+	apple_s2ram_fpwm0_ps = ioremap_np(APPLE_S2RAM_FPWM0_PS_PA, 4);
+	apple_s2ram_fpwm0 = ioremap_np(APPLE_S2RAM_FPWM0_PA, APPLE_S2RAM_PWM_ON + 4);
 	for (cpu = 0; cpu < APPLE_S2RAM_PCIE_PORTS; cpu++) {
 		apple_s2ram_pcie_port[cpu] = ioremap_np(APPLE_S2RAM_PCIE_PORT_PA(cpu), S2RAM_PCIE_PERST + 4);
 		apple_s2ram_pcie_phy[cpu] = ioremap_np(APPLE_S2RAM_PCIE_PHY_PA(cpu), 4);
