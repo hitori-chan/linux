@@ -65,6 +65,15 @@
 })
 
 /*
+ * pte_table_clamped_end() is an inline function: its PMD_SIZE was expanded
+ * where <linux/pgtable.h> defines it, in the native geometry. A 4KB
+ * process's PTE table spans PMD_SIZE_4KB, so clamp in the context's own.
+ */
+#undef pte_table_clamped_end
+#define pte_table_clamped_end(addr, end) \
+	mm_pmd_addr_end(p3s_current_mm(), (addr), (end))
+
+/*
  * In opt-in translation units, assert that the active P3S context matches the
  * VMA's mm_struct before delegating to the underlying inline function.
  * Parenthesizing (vma_...) prevents recursive macro expansion.
