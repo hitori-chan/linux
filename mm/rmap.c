@@ -918,6 +918,8 @@ static bool folio_referenced_one(struct folio *folio,
 		struct vm_area_struct *vma, unsigned long address, void *arg)
 {
 	struct folio_referenced_arg *pra = arg;
+	/* The batch's bound in the geometry of the mapping's mm, not reclaim's */
+	P3S_CONTEXT_REMOTE_MM(vma->vm_mm);
 	DEFINE_FOLIO_VMA_WALK(pvmw, folio, vma, address, 0);
 	int ptes = 0, referenced = 0;
 	unsigned int nr;
