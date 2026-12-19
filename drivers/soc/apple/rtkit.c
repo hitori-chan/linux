@@ -409,7 +409,8 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 	 * to change the log while we're dumping it. this also ensures
 	 * the buffer is in normal memory and not iomem for e.g. the SMC
 	 */
-	bfr = kzalloc(rtk->crashlog_buffer.size, GFP_KERNEL);
+	/* no I/O: the crashed co-processor may be the ANS under the root filesystem */
+	bfr = kzalloc(rtk->crashlog_buffer.size, GFP_NOIO);
 	if (bfr) {
 		apple_rtkit_memcpy(rtk, bfr, &rtk->crashlog_buffer, 0,
 				   rtk->crashlog_buffer.size);
