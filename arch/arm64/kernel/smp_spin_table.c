@@ -2882,7 +2882,6 @@ static int apple_s2ram_down(unsigned long unused)
 	int (*late)(void);
 
 	/* b46 32768: the EL1 stub runs with the MMU and the caches off */
-	cpumask_clear(&apple_cpus_el1);
 	if (apple_s2ram_el1_due())
 		dcache_clean_poc((unsigned long)apple_s2ram_el1_stub, (unsigned long)apple_s2ram_el1_stub_end);
 	/* The way back: m1n1's reset path jumps here with the MMU off (none from the package's m1n1: a cold boot) */
@@ -3195,6 +3194,8 @@ static int apple_s2ram_valid(suspend_state_t state)
 static int apple_s2ram_begin(suspend_state_t state)
 {
 	apple_s2ram_entering = state == PM_SUSPEND_MEM;
+	/* [tr] b46 32768: the cores at EL1 counted from here, as the secondaries go down before the entry */
+	cpumask_clear(&apple_cpus_el1);
 	/* b63: the keyboard light's PWM as lit now, before the LED core turns it off */
 	if (apple_s2ram_entering && (apple_s2ram_b46 & S2RAM_B46_WITNESS))
 		apple_s2ram_witness_read();
