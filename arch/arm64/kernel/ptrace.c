@@ -41,6 +41,7 @@
 #include <asm/syscall.h>
 #include <asm/traps.h>
 #include <asm/system_misc.h>
+#include <linux/p3s/mm.h>
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/syscalls.h>
@@ -1331,7 +1332,9 @@ static int pac_mask_get(struct task_struct *target,
 	 * depending on TCR_EL1.TBID*, which we may make use of in future, so
 	 * we expose separate masks.
 	 */
-	unsigned long mask = ptrauth_user_pac_mask();
+	/* a 4 KB task's T0SZ gives it 39 bits of address, so its PAC field starts there */
+	unsigned long mask = mm_is_p3s_4k(target->mm) ? GENMASK_ULL(54, VA_BITS_4KB) :
+			     ptrauth_user_pac_mask();
 	struct user_pac_mask uregs = {
 		.data_mask = mask,
 		.insn_mask = mask,
