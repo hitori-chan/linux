@@ -1093,7 +1093,7 @@ impl AopData {
             }
         }
         let mut rtk_guard = self.rtkit.lock();
-        let mut rtk = rtk_guard.as_mut().as_pin_mut().unwrap();
+        let mut rtk = rtk_guard.as_mut().as_pin_mut().ok_or(ENODEV)?;
         let mut ep_guard = self.endpoints[ep_idx as usize].lock();
         ep_guard.epic_notify(self, rtk.as_mut(), svc.channel, subtype, msg_bytes, ret)
     }
@@ -1190,16 +1190,20 @@ impl AOP for AopData {
         false
     }
     fn remove(&self) {
+        // The sensors and the audio first: their removal stops their reports through the running
+        // AOP (the IMU's set_interval(0) while it streams)
+        {
+            let guard = self.subdevices.lock();
+            for pdev in &*guard {
+                unsafe {
+                    bindings::platform_device_unregister(*pdev);
+                }
+            }
+        }
         if let Err(e) = self.stop() {
             dev_err!(self.dev, "Failed to stop AOP {:?}", e);
         }
         self.rtkit.lock().as_mut().set(None);
-        let guard = self.subdevices.lock();
-        for pdev in &*guard {
-            unsafe {
-                bindings::platform_device_unregister(*pdev);
-            }
-        }
     }
     fn suspend(&self) {
         let mut sleep = self.sleep.lock();
