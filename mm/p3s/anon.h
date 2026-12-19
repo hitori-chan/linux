@@ -555,15 +555,20 @@ static inline void p3s_uffd_move_swap_siblings(struct mm_struct *mm,
 					       unsigned long dst_addr,
 					       unsigned long src_addr,
 					       pte_t *dst_pte, pte_t *src_pte,
-					       int nr)
+					       int nr, bool rwp)
 {
 	int i;
 
+	/* each slice as move_swap_pte() leaves the first: the source's uffd bit dropped, @rwp re-armed */
 	for (i = 1; i < nr; i++) {
 		pte_t pte = ptep_get_and_clear(mm,
 				src_addr + i * PAGE_SIZE_4KB, src_pte + i);
 
-		pte = pte_swp_mksoft_dirty(pte);
+		if (pgtable_supports_soft_dirty())
+			pte = pte_swp_mksoft_dirty(pte);
+		pte = pte_swp_clear_uffd(pte);
+		if (rwp)
+			pte = pte_swp_mkuffd(pte);
 		set_pte_at(mm, dst_addr + i * PAGE_SIZE_4KB, dst_pte + i, pte);
 	}
 }
@@ -997,7 +1002,7 @@ static inline void p3s_uffd_move_swap_siblings(struct mm_struct *mm,
 					       unsigned long dst_addr,
 					       unsigned long src_addr,
 					       pte_t *dst_pte, pte_t *src_pte,
-					       int nr)
+					       int nr, bool rwp)
 {
 }
 #endif
