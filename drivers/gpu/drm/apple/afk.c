@@ -181,7 +181,8 @@ static void afk_init_rxtx(struct apple_dcp_afkep *ep, u64 message,
 
 	bfr->hdr = ep->bfr + base;
 	bufsz = le32_to_cpu(bfr->hdr->bufsz);
-	if (bufsz + sizeof(*bfr->hdr) != size) {
+	/* a ring holds one entry's header at least: its bounds checks need it */
+	if (bufsz + sizeof(*bfr->hdr) != size || bufsz < sizeof(struct afk_qe)) {
 		dev_err(ep->dcp->dev,
 			"AFK[ep:%02x]: ring buffer size 0x%x != expected 0x%lx\n",
 			ep->endpoint, bufsz, sizeof(*bfr->hdr));
@@ -635,7 +636,8 @@ static bool afk_recv(struct apple_dcp_afkep *ep)
 	 * the current dummy queue entry and we have to advance to the next one
 	 * which will contain the real data.
 	*/
-	if (rptr + size + sizeof(*hdr) > ep->rxbfr.bufsz) {
+	/* size is the firmware's: compared with the room left, not summed */
+	if (size > ep->rxbfr.bufsz - sizeof(*hdr) - rptr) {
 		rptr = 0;
 		hdr = ep->rxbfr.buf + rptr;
 		magic = le32_to_cpu(hdr->magic);
@@ -652,10 +654,10 @@ static bool afk_recv(struct apple_dcp_afkep *ep)
 		ep->rxbfr.hdr->rptr = cpu_to_le32(rptr);
 	}
 
-	if (rptr + size + sizeof(*hdr) > ep->rxbfr.bufsz) {
+	if (size > ep->rxbfr.bufsz - sizeof(*hdr) - rptr) {
 		dev_warn(ep->dcp->dev,
-			 "AFK[ep:%02x]: queue entry out of bounds: 0x%lx > 0x%lx\n",
-			 ep->endpoint, rptr + size + sizeof(*hdr), ep->rxbfr.bufsz);
+			 "AFK[ep:%02x]: queue entry out of bounds: 0x%x+0x%x > 0x%lx\n",
+			 ep->endpoint, rptr, size, ep->rxbfr.bufsz - sizeof(*hdr));
 		return false;
 	}
 
@@ -1060,7 +1062,8 @@ static ssize_t service_call_write_file(struct file *file, const char __user *use
 		u32 command;
 	} call_info;
 
-	if (count < sizeof(call_info))
+	if (count < sizeof(call_info) ||
+	    count - sizeof(call_info) > AFK_DEBUGFS_MAX_REPLY)
 		return -EINVAL;
 	if (!srv->debugfs.scratch) {
 		srv->debugfs.scratch = \
@@ -1069,8 +1072,7 @@ static ssize_t service_call_write_file(struct file *file, const char __user *use
 			return -ENOMEM;
 	}
 
-	ret = copy_from_user(&call_info, user_buf, sizeof(call_info));
-	if (ret == sizeof(call_info))
+	if (copy_from_user(&call_info, user_buf, sizeof(call_info)))
 		return -EFAULT;
 	user_buf += sizeof(call_info);
 	count -= sizeof(call_info);
@@ -1078,8 +1080,7 @@ static ssize_t service_call_write_file(struct file *file, const char __user *use
 	buf = kmalloc(count, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
-	ret = copy_from_user(buf, user_buf, count);
-	if (ret == count) {
+	if (copy_from_user(buf, user_buf, count)) {
 		kfree(buf);
 		return -EFAULT;
 	}
@@ -1122,6 +1123,9 @@ static ssize_t service_raw_call_write_file(struct file *file, const char __user 
 	u32 retcode;
 	int ret;
 
+	if (count > AFK_DEBUGFS_MAX_REPLY)
+		return -EINVAL;
+
 	if (!srv->debugfs.scratch) {
 		srv->debugfs.scratch = \
 			devm_kzalloc(srv->ep->dcp->dev, AFK_DEBUGFS_MAX_REPLY, GFP_KERNEL);
@@ -1130,8 +1134,7 @@ static ssize_t service_raw_call_write_file(struct file *file, const char __user 
 	}
 
 	memset(srv->debugfs.scratch, 0, AFK_DEBUGFS_MAX_REPLY);
-	ret = copy_from_user(srv->debugfs.scratch, user_buf, count);
-	if (ret == count)
+	if (copy_from_user(srv->debugfs.scratch, user_buf, count))
 		return -EFAULT;
 
 	ret = afk_send_command(srv, EPIC_SUBTYPE_STD_SERVICE, srv->debugfs.scratch, count,
