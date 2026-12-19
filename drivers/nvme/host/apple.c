@@ -1838,6 +1838,12 @@ static int apple_nvme_suspend(struct device *dev)
 	if (apple_nvme_suspend_running(anv, dev))
 		return 0;
 
+	/*
+	 * A flush left deferred (flush_interval) goes out before the controller
+	 * stops, as at shutdown; a reset its timeout started ends first.
+	 */
+	flush_delayed_work(&anv->flush_dwork);
+	flush_work(&anv->ctrl.reset_work);
 	apple_nvme_disable(anv, true);
 
 	if (apple_rtkit_is_running(anv->rtk)) {
