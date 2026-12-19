@@ -935,23 +935,24 @@ free_rtk:
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_init);
 
+/*
+ * Not interruptible: each wait is a power-state or boot handshake the
+ * co-processor completes on its own, bounded at 1 s. Given up on for a signal
+ * to the calling task (the writer of /sys/power/state, a process whose open
+ * wakes the device), it would leave the co-processor half-way, and its next
+ * request crashes it ("Invalid AP power").
+ */
 static int apple_rtkit_wait_for_completion(struct apple_rtkit *rtk,
 					   struct completion *c)
 {
 	unsigned long timeout = jiffies + msecs_to_jiffies(1000);
-	long t;
 	int ret;
 
 	do {
 		ret = apple_rtkit_poll(rtk);
 		if (ret < 0)
 			return ret;
-
-		t = wait_for_completion_interruptible_timeout(c,
-							      msecs_to_jiffies(10));
-		if (t < 0)
-			return t;
-		if (t > 0)
+		if (wait_for_completion_timeout(c, msecs_to_jiffies(10)))
 			return 0;
 	} while (time_before(jiffies, timeout));
 
