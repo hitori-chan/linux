@@ -117,6 +117,10 @@ static void tas2764_reset(struct tas2764_priv *tas2764)
 	snd_soc_component_write(tas2764->component, TAS2764_SW_RST,
 				TAS2764_RST);
 	usleep_range(1000, 2000);
+
+	/* the reset dropped the SDOUT idle setup: the next set_tdm_idle writes it */
+	tas2764->idle_slot_config.tx_mask = 0;
+	tas2764->idle_slot_config.tx_mode = SND_SOC_DAI_TDM_IDLE_NONE;
 }
 
 static int tas2764_update_pwr_ctrl(struct tas2764_priv *tas2764)
