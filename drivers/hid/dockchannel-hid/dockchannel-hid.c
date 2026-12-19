@@ -715,9 +715,12 @@ static int dchid_open(struct hid_device *hdev)
 	int ret;
 
 	if (!completion_done(&iface->ready)) {
-		ret = dchid_start_interface(iface);
-		if (ret < 0)
-			return ret;
+		/* a start an earlier open gave up on may still finish: wait for it again */
+		if (!iface->starting) {
+			ret = dchid_start_interface(iface);
+			if (ret < 0)
+				return ret;
+		}
 
 		if (!wait_for_completion_timeout(&iface->ready, msecs_to_jiffies(START_TIMEOUT_MS))) {
 			dev_err(iface->dchid->dev, "iface %s start timed out\n", iface->name);
