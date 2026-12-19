@@ -1866,6 +1866,14 @@ static int apple_nvme_suspend(struct device *dev)
 	struct apple_nvme *anv = dev_get_drvdata(dev);
 	int ret = 0;
 
+	/*
+	 * A reset under way (an I/O timeout's) shuts the co-processor down and
+	 * boots it itself, on a workqueue the freezer leaves running: it ends
+	 * first, so the controller's state is settled and no two RTKit
+	 * handshakes run at once.
+	 */
+	flush_work(&anv->ctrl.reset_work);
+
 	if (apple_nvme_suspend_running(anv, dev))
 		return 0;
 
