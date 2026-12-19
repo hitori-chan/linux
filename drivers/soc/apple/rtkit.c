@@ -451,7 +451,8 @@ static void apple_rtkit_syslog_rx_init(struct apple_rtkit *rtk, u64 msg)
 	rtk->syslog_n_entries = FIELD_GET(APPLE_RTKIT_SYSLOG_N_ENTRIES, msg);
 	rtk->syslog_msg_size = FIELD_GET(APPLE_RTKIT_SYSLOG_MSG_SIZE, msg);
 
-	rtk->syslog_msg_buffer = kzalloc(rtk->syslog_msg_size, GFP_KERNEL);
+	/* a warm restart's init again; no buffer for an empty message size, so its log is refused */
+	rtk->syslog_msg_buffer = rtk->syslog_msg_size ? kzalloc(rtk->syslog_msg_size, GFP_KERNEL) : NULL;
 
 	dev_dbg(rtk->dev,
 		"RTKit: syslog initialized: entries: %zd, msg_size: %zd\n",
@@ -488,7 +489,8 @@ static void apple_rtkit_syslog_rx_log(struct apple_rtkit *rtk, u64 msg)
 			"RTKit: received syslog message but no syslog_buffer.buffer or syslog_buffer.iomem\n");
 		goto done;
 	}
-	if (idx > rtk->syslog_n_entries) {
+	/* entry idx: 8 bytes, its 24-byte context, then its message, entry_size in all */
+	if (idx >= rtk->syslog_n_entries || (idx + 1) * entry_size > rtk->syslog_buffer.size) {
 		dev_warn(rtk->dev, "RTKit: syslog index %d out of range\n",
 			 idx);
 		goto done;
