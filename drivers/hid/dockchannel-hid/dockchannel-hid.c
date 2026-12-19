@@ -206,6 +206,8 @@ struct dchid_iface {
 	int gpio_id;
 
 	struct mutex out_mutex;
+	/* the command's state against its ACK, which comes on the mailbox's thread */
+	spinlock_t resp_lock;
 	u32 out_flags;
 	int out_report;
 	u32 retcode;
@@ -294,6 +296,7 @@ dchid_get_interface(struct dockchannel_hid *dchid, int index, const char *name)
 	init_completion(&iface->out_complete);
 	init_completion(&iface->ready);
 	mutex_init(&iface->out_mutex);
+	spin_lock_init(&iface->resp_lock);
 	iface->wq = alloc_ordered_workqueue("dchid-%s", WQ_MEM_RECLAIM, iface->name);
 	if (!iface->wq)
 		return NULL;
@@ -390,14 +393,17 @@ static int dchid_cmd(struct dchid_iface *iface, u32 type, u32 req,
 {
 	int ret;
 	int report_id = *(u8*)data;
+	unsigned long fl;
 
 	mutex_lock(&iface->out_mutex);
 
+	spin_lock_irqsave(&iface->resp_lock, fl);
 	WARN_ON(iface->out_report != -1);
 	iface->out_report = report_id;
 	iface->out_flags = FIELD_PREP(FLAGS_GROUP, type) | FIELD_PREP(FLAGS_REQ, req);
 	iface->resp_buf = resp_buf;
 	iface->resp_size = resp_size;
+	spin_unlock_irqrestore(&iface->resp_lock, fl);
 	reinit_completion(&iface->out_complete);
 
 	ret = dchid_send(iface, iface->out_flags, data, size);
@@ -420,11 +426,14 @@ static int dchid_cmd(struct dchid_iface *iface, u32 type, u32 req,
 	}
 
 done:
+	/* an ACK late for its timeout finds nothing to write into once this returns */
+	spin_lock_irqsave(&iface->resp_lock, fl);
 	iface->tx_seq++;
 	iface->out_report = -1;
 	iface->out_flags = 0;
 	iface->resp_buf = NULL;
 	iface->resp_size = 0;
+	spin_unlock_irqrestore(&iface->resp_lock, fl);
 	mutex_unlock(&iface->out_mutex);
 	return ret;
 }
@@ -521,7 +530,7 @@ static int dchid_get_firmware(struct dchid_iface *iface, void **firmware, size_t
 
 	hdr = (struct fw_header *)fw->data;
 
-	if (hdr->magic != FW_MAGIC || hdr->version != FW_VER ||
+	if (fw->size < sizeof(*hdr) || hdr->magic != FW_MAGIC || hdr->version != FW_VER ||
 		hdr->hdr_length < sizeof(*hdr) || hdr->hdr_length > fw->size ||
 		(hdr->hdr_length + (size_t)hdr->data_length) > fw->size ||
 		hdr->iface_offset >= hdr->data_length) {
@@ -985,7 +994,7 @@ static void dchid_handle_init(struct dockchannel_hid *dchid, void *data, size_t 
 		case INIT_PRODUCT_NAME: {
 			char *product = data;
 
-			if (product[blk->length - 1] != 0) {
+			if (!blk->length || product[blk->length - 1] != 0) {
 				dev_warn(dchid->dev, "Unterminated product name for %s\n",
 					 iface->name);
 			} else {
@@ -1152,7 +1161,7 @@ static void dchid_packet_work(struct work_struct *ws)
 	if (shdr->length + sizeof(*shdr) > work->hdr.length) {
 		dev_err(dchid->dev, "Bad sub header length (%hu > %zu)\n",
 			shdr->length, work->hdr.length - sizeof(*shdr));
-		return;
+		goto out;
 	}
 
 	switch (type) {
@@ -1167,6 +1176,7 @@ static void dchid_packet_work(struct work_struct *ws)
 		break;
 	}
 
+out:
 	kfree(work);
 }
 
@@ -1174,41 +1184,50 @@ static void dchid_handle_ack(struct dchid_iface *iface, struct dchid_hdr *hdr, v
 {
 	struct dchid_subhdr *shdr = (void *)data;
 	u8 *payload = data + sizeof(*shdr);
+	unsigned long fl;
+	size_t n;
 
 	if (shdr->length + sizeof(*shdr) > hdr->length) {
 		dev_err(iface->dchid->dev, "Bad sub header length (%hu > %zu)\n",
 			shdr->length, hdr->length - sizeof(*shdr));
 		return;
 	}
-	if (shdr->flags != iface->out_flags) {
-		dev_err(iface->dchid->dev,
-			"Received unexpected flags 0x%x on ACK channel (expFected 0x%x)\n",
-			shdr->flags, iface->out_flags);
-		return;
-	}
-
 	if (shdr->length < 1) {
 		dev_err(iface->dchid->dev, "Received length 0 output report ack\n");
 		return;
 	}
+
+	spin_lock_irqsave(&iface->resp_lock, fl);
+	if (shdr->flags != iface->out_flags) {
+		dev_err(iface->dchid->dev,
+			"Received unexpected flags 0x%x on ACK channel (expected 0x%x)\n",
+			shdr->flags, iface->out_flags);
+		goto out;
+	}
 	if (iface->tx_seq != hdr->seq) {
 		dev_err(iface->dchid->dev, "Received ACK with bad seq (expected %d, got %d)\n",
 			iface->tx_seq, hdr->seq);
-		return;
+		goto out;
 	}
 	if (iface->out_report != payload[0]) {
-		dev_err(iface->dchid->dev, "Received ACK with bad report (expected %d, got %d\n",
+		dev_err(iface->dchid->dev, "Received ACK with bad report (expected %d, got %d)\n",
 			iface->out_report, payload[0]);
-		return;
+		goto out;
 	}
 
-	if (iface->resp_buf && iface->resp_size)
-		memcpy(iface->resp_buf, payload + 1, min((size_t)shdr->length - 1, iface->resp_size));
-
-	iface->resp_size = shdr->length;
+	if (iface->resp_buf) {
+		/* the report's ID and as much of its data as was asked for, its size what was stored */
+		n = min((size_t)shdr->length - 1, iface->resp_size);
+		memcpy(iface->resp_buf, payload + 1, n);
+		iface->resp_size = n + 1;
+	} else {
+		iface->resp_size = shdr->length;
+	}
 	iface->out_report = -1;
 	iface->retcode = shdr->retcode;
 	complete(&iface->out_complete);
+out:
+	spin_unlock_irqrestore(&iface->resp_lock, fl);
 }
 
 /* A whole packet: hdr, then hdr->length bytes and the checksum at body */
@@ -1230,6 +1249,12 @@ static void dchid_handle_packet(struct dockchannel_hid *dchid, struct dchid_hdr 
 
 	if (hdr->iface >= MAX_INTERFACES) {
 		dev_err(dchid->dev, "Bad iface %d\n", hdr->iface);
+		return;
+	}
+
+	/* every channel's body opens with its sub-header */
+	if (hdr->length < sizeof(struct dchid_subhdr)) {
+		dev_err(dchid->dev, "Packet too short (%hu) for iface %d\n", hdr->length, hdr->iface);
 		return;
 	}
 
@@ -1458,11 +1483,6 @@ static int dockchannel_hid_probe(struct platform_device *pdev)
 	return 0;
 }
 
-static void dockchannel_hid_remove(struct platform_device *pdev)
-{
-	BUG_ON(1);
-}
-
 static void dchid_set_mt_host_state(struct dockchannel_hid *dchid, u8 state)
 {
 	u8 msg[] = { MT_REPORT_HOST_STATE, state };
@@ -1557,11 +1577,18 @@ static struct platform_driver dockchannel_hid_driver = {
 		.name = "dockchannel-hid",
 		.of_match_table = dockchannel_hid_of_match,
 		.pm = pm_sleep_ptr(&dockchannel_hid_pm_ops),
+		/* nothing tears its interfaces down: the device stays bound */
+		.suppress_bind_attrs = true,
 	},
 	.probe = dockchannel_hid_probe,
-	.remove = dockchannel_hid_remove,
 };
-module_platform_driver(dockchannel_hid_driver);
+
+/* no exit: the module stays loaded, as its device stays bound */
+static int __init dockchannel_hid_init(void)
+{
+	return platform_driver_register(&dockchannel_hid_driver);
+}
+module_init(dockchannel_hid_init);
 
 MODULE_DESCRIPTION("Apple DockChannel HID transport driver");
 MODULE_AUTHOR("Hector Martin <marcan@marcan.st>");
