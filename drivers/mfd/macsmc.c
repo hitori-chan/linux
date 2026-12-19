@@ -250,6 +250,7 @@ EXPORT_SYMBOL(apple_smc_enter_atomic);
 int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, size_t size)
 {
 	guard(spinlock_irqsave)(&smc->lock);
+	unsigned int polls = 0;
 	u8 result;
 	int ret;
 	u64 msg;
@@ -276,7 +277,15 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 		return ret;
 	}
 
+	/*
+	 * Interrupts are off: the wait has the other commands' bound, so an SMC
+	 * that never answers cannot hold the CPU here for good.
+	 */
 	while (smc->atomic_pending) {
+		if (polls++ >= SMC_TIMEOUT_MS * 10) {
+			dev_err(smc->dev, "Atomic command timed out (%llx)", msg);
+			return -ETIMEDOUT;
+		}
 		ret = apple_rtkit_poll(smc->rtk);
 		if (ret < 0) {
 			dev_err(smc->dev, "RTKit poll failed (%llx)", msg);
@@ -422,6 +431,7 @@ static int apple_smc_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	mutex_init(&smc->mutex);
+	spin_lock_init(&smc->lock);
 	smc->dev = &pdev->dev;
 	smc->sram_base = devm_platform_get_and_ioremap_resource(pdev, 1, &smc->sram);
 	if (IS_ERR(smc->sram_base))
