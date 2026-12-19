@@ -239,16 +239,29 @@ int apple_mesa_lab_irq_count(void)
 }
 EXPORT_SYMBOL_GPL(apple_mesa_lab_irq_count);
 
-/* up to MS for an assertion after the count SINCE, or a kick: 1 an assertion, 0 none, -ENODEV no interrupt */
-int apple_mesa_lab_irq_wait(int since, unsigned int ms)
+/*
+ * up to MS for an assertion after the count SINCE, or a kick: 1 an assertion, 0 none, -ENODEV no interrupt. INTR: the
+ * sleep ends at a signal, the freezer's too (-ERESTARTSYS), so a capture's window does not hold a suspend
+ */
+int apple_mesa_lab_irq_wait(int since, unsigned int ms, int intr)
 {
 	int kicks = atomic_read(&mesa_irq_kicks);
+	long ret;
 
 	if (!mesa_irq)
 		return -ENODEV;
-	wait_event_timeout(mesa_irq_wq,
-			   atomic_read(&mesa_irq_seq) != since || atomic_read(&mesa_irq_kicks) != kicks,
-			   msecs_to_jiffies(ms));
+	if (intr)
+		ret = wait_event_interruptible_timeout(mesa_irq_wq,
+						       atomic_read(&mesa_irq_seq) != since ||
+						       atomic_read(&mesa_irq_kicks) != kicks,
+						       msecs_to_jiffies(ms));
+	else
+		ret = wait_event_timeout(mesa_irq_wq,
+					 atomic_read(&mesa_irq_seq) != since ||
+					 atomic_read(&mesa_irq_kicks) != kicks,
+					 msecs_to_jiffies(ms));
+	if (ret == -ERESTARTSYS)
+		return ret;
 	return atomic_read(&mesa_irq_seq) != since;
 }
 EXPORT_SYMBOL_GPL(apple_mesa_lab_irq_wait);

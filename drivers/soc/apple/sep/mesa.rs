@@ -34,7 +34,7 @@ mod ffi {
         pub(super) fn apple_mesa_lab_read_image(rx: *mut u8, len: usize) -> i32;
         pub(super) fn apple_mesa_lab_ticks() -> u64;
         pub(super) fn apple_mesa_lab_irq_count() -> i32;
-        pub(super) fn apple_mesa_lab_irq_wait(since: i32, ms: u32) -> i32;
+        pub(super) fn apple_mesa_lab_irq_wait(since: i32, ms: u32, intr: i32) -> i32;
         pub(super) fn apple_mesa_lab_irq_kick();
     }
 }
@@ -337,10 +337,11 @@ pub(crate) fn irq_count() -> Option<i32> {
     (n >= 0).then_some(n)
 }
 
-/// Up to `ms` for an interrupt after the count `since`, or [`irq_kick`]: whether one came.
-pub(crate) fn irq_wait(since: i32, ms: u32) -> bool {
+/// Up to `ms` for an interrupt after the count `since`, or [`irq_kick`]: whether one came. `intr`: a signal ends the
+/// sleep too (the caller looks for it).
+pub(crate) fn irq_wait(since: i32, ms: u32, intr: bool) -> bool {
     // SAFETY: plain values; the shim sleeps on its own wait queue.
-    unsafe { ffi::apple_mesa_lab_irq_wait(since, ms) == 1 }
+    unsafe { ffi::apple_mesa_lab_irq_wait(since, ms, intr.into()) == 1 }
 }
 
 /// Every [`irq_wait`] woken: a cancel, or the driver going away.
