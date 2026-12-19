@@ -491,7 +491,11 @@ impl platform::Driver for IIOAopImuDriver {
         let service = unsafe { *((*dev.as_raw()).platform_data as *const EPICService) };
         let data = ImuData::new(dev.into(), adata.clone(), service, kind)?;
         adata.add_fakehid_listener(service, data.clone())?;
+        // Only a registered driver's drop removes the listener
         IIOAopImuDriver::new(data, kernel::module::this_module::<crate::LocalModule>())
+            .inspect_err(|_| {
+                adata.remove_fakehid_listener(&service);
+            })
     }
 
     fn suspend<'bound>(
