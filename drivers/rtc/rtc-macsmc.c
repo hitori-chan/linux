@@ -165,7 +165,11 @@ static int macsmc_rtc_set_time(struct device *dev, struct rtc_time *tm)
 
 	/* This sets the offset such that the set second begins now */
 	off = (rtc_tm_to_time64(tm) << RTC_SEC_SHIFT) - ctr;
-	return nvmem_cell_write(rtc->rtc_offset, &off, RTC_BYTES);
+	ret = nvmem_cell_write(rtc->rtc_offset, &off, RTC_BYTES);
+	if (ret < 0)
+		return ret;
+	/* nvmem_cell_write() returns the bytes written */
+	return ret == RTC_BYTES ? 0 : -EIO;
 }
 
 static int macsmc_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *wkalrm)
