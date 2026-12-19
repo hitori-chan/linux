@@ -942,23 +942,24 @@ free_rtk:
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_init);
 
+/*
+ * Not interruptible: each wait is a power-state or boot handshake the
+ * co-processor completes on its own, bounded at 1 s. Given up on for a signal
+ * to the calling task (the writer of /sys/power/state, a process whose open
+ * wakes the device), it would leave the co-processor half-way, and its next
+ * request crashes it ("Invalid AP power").
+ */
 static int apple_rtkit_wait_for_completion(struct apple_rtkit *rtk,
 					   struct completion *c)
 {
 	unsigned long timeout = jiffies + msecs_to_jiffies(1000);
-	long t;
 	int ret;
 
 	do {
 		ret = apple_rtkit_poll(rtk);
 		if (ret < 0)
 			return ret;
-
-		t = wait_for_completion_interruptible_timeout(c,
-							      msecs_to_jiffies(10));
-		if (t < 0)
-			return t;
-		if (t > 0)
+		if (wait_for_completion_timeout(c, msecs_to_jiffies(10)))
 			return 0;
 	} while (time_before(jiffies, timeout));
 
@@ -1156,30 +1157,8 @@ int apple_rtkit_quiesce(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_quiesce);
 
-/*
- * apple_rtkit_wait_for_completion() for a runtime PM callback: not
- * interruptible, so a signal to the task that wakes the device does not leave
- * the co-processor half-way through its sleep or its wake.
- */
-static int apple_rtkit_wait_for_completion_nosig(struct apple_rtkit *rtk,
-						 struct completion *c)
-{
-	unsigned long timeout = jiffies + msecs_to_jiffies(1000);
-	int ret;
-
-	do {
-		ret = apple_rtkit_poll(rtk);
-		if (ret < 0)
-			return ret;
-		if (wait_for_completion_timeout(c, msecs_to_jiffies(10)))
-			return 0;
-	} while (time_before(jiffies, timeout));
-
-	return -ETIME;
-}
-
-static int apple_rtkit_set_ap_power_state_nosig(struct apple_rtkit *rtk,
-						unsigned int state)
+static int apple_rtkit_set_ap_power_state_echo(struct apple_rtkit *rtk,
+					       unsigned int state)
 {
 	int i, ret;
 
@@ -1193,8 +1172,7 @@ static int apple_rtkit_set_ap_power_state_nosig(struct apple_rtkit *rtk,
 	 * so an echo that lands between the wait and the re-arm is not lost.
 	 */
 	for (i = 0; i < 3; i++) {
-		ret = apple_rtkit_wait_for_completion_nosig(rtk,
-							    &rtk->ap_pwr_ack_completion);
+		ret = apple_rtkit_wait_for_completion(rtk, &rtk->ap_pwr_ack_completion);
 		if (ret)
 			return ret;
 		reinit_completion(&rtk->ap_pwr_ack_completion);
@@ -1214,7 +1192,7 @@ static int apple_rtkit_set_ap_power_state_nosig(struct apple_rtkit *rtk,
  */
 static int apple_rtkit_undo_ap_sleep(struct apple_rtkit *rtk)
 {
-	int ret = apple_rtkit_set_ap_power_state_nosig(rtk, APPLE_RTKIT_PWR_STATE_ON);
+	int ret = apple_rtkit_set_ap_power_state_echo(rtk, APPLE_RTKIT_PWR_STATE_ON);
 
 	if (ret) {
 		dev_err(rtk->dev, "RTKit: AP state not back to 0x20: %d\n", ret);
@@ -1257,8 +1235,8 @@ int apple_rtkit_sleep(struct apple_rtkit *rtk)
 		return -EINVAL;
 
 	if (rtk->ap_power_state != APPLE_RTKIT_PWR_STATE_IDLE) {
-		ret = apple_rtkit_set_ap_power_state_nosig(rtk,
-							   APPLE_RTKIT_PWR_STATE_IDLE);
+		ret = apple_rtkit_set_ap_power_state_echo(rtk,
+							  APPLE_RTKIT_PWR_STATE_IDLE);
 		if (ret) {
 			dev_err(rtk->dev, "RTKit: AP sleep not echoed: %d (state 0x%x)\n",
 				ret, rtk->ap_power_state);
@@ -1271,8 +1249,7 @@ int apple_rtkit_sleep(struct apple_rtkit *rtk)
 	ret = apple_rtkit_management_send(rtk, APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE,
 					  msg);
 	if (!ret)
-		ret = apple_rtkit_wait_for_completion_nosig(rtk,
-							    &rtk->iop_pwr_ack_completion);
+		ret = apple_rtkit_wait_for_completion(rtk, &rtk->iop_pwr_ack_completion);
 	if (!ret && !apple_rtkit_iop_asleep(rtk))
 		ret = -EINVAL;
 	if (ret) {
@@ -1327,8 +1304,7 @@ int apple_rtkit_resume(struct apple_rtkit *rtk)
 	unsigned int ep;
 	int ret;
 
-	ret = apple_rtkit_wait_for_completion_nosig(rtk,
-						    &rtk->iop_pwr_ack_completion);
+	ret = apple_rtkit_wait_for_completion(rtk, &rtk->iop_pwr_ack_completion);
 	/* the ack ends the restart: the messages before it are handled */
 	WRITE_ONCE(rtk->warm_restart, false);
 	if (!ret && rtk->crashed)
@@ -1361,8 +1337,8 @@ int apple_rtkit_resume(struct apple_rtkit *rtk)
 		 * has to be answered for them to return.
 		 */
 		rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
-		ret = apple_rtkit_set_ap_power_state_nosig(rtk,
-							   APPLE_RTKIT_PWR_STATE_ON);
+		ret = apple_rtkit_set_ap_power_state_echo(rtk,
+							  APPLE_RTKIT_PWR_STATE_ON);
 		if (ret)
 			goto err_stop;
 	}
