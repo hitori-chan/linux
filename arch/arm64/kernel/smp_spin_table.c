@@ -288,11 +288,12 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 #define S2RAM_B46_PTD0		BIT(16)	/* build 64: the PTD's request word written 0 (with 4), its actual awaited */
 #define S2RAM_B46_AURW		BIT(17)	/* build 65: Aurora's commit: GP clocks, PCIe words, its words off (with 32768) */
 #define S2RAM_B46_SPMIACK	BIT(18)	/* build 67: after the commit, every SPMI status acked, the notify enable, commit again */
+#define S2RAM_B46_STAGES	BIT(19)	/* [tr] build 68: the boot core's last step in the PMU's boot stage, 0x43-0x46 */
 #define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE | \
 				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC | S2RAM_B46_ATC | S2RAM_B46_GATED | \
 				 S2RAM_B46_AESPHY | S2RAM_B46_OCLA | S2RAM_B46_PCIE | S2RAM_B46_PCIE_RC | \
 				 S2RAM_B46_QUIET | S2RAM_B46_DVFM | S2RAM_B46_WITNESS | S2RAM_B46_EL1 | \
-				 S2RAM_B46_PTD0 | S2RAM_B46_AURW | S2RAM_B46_SPMIACK)
+				 S2RAM_B46_PTD0 | S2RAM_B46_AURW | S2RAM_B46_SPMIACK | S2RAM_B46_STAGES)
 static unsigned int apple_s2ram_b46;
 core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -1459,6 +1460,21 @@ static u64 apple_s2ram_spmi_ack_all(void __iomem *b, unsigned int bus)
 		seen |= BIT_ULL(9 * bus + j);
 	}
 	return seen;
+}
+
+/*
+ * [tr] b46 524288 (build 68): with every cluster down no SOCD mark outlives the watchdog's reset, but the PMU's boot
+ * stage does (0x42, the PMP's, read after every such entry): the boot core's last step writes it, polled, by the
+ * observer's writer: 0x43 its start, 0x44 after the step-11 commit, 0x45 after b46 262144's acks, 0x46 its last
+ * instruction before the EL1 drop. With 262144 the write's own statuses on nub-spmi0 are acked again after it.
+ */
+static void apple_s2ram_stage(u8 stage)
+{
+	if (!(apple_s2ram_b46 & S2RAM_B46_STAGES) || !apple_s2ram_spmi || !apple_s2ram_el1_due())
+		return;
+	apple_s2ram_spmi_write(0xb, 0xf801, stage);
+	if (apple_s2ram_b46 & S2RAM_B46_SPMIACK)
+		apple_s2ram_spmi_ack_all(apple_s2ram_spmi, 0);
 }
 
 /*
@@ -2916,6 +2932,8 @@ static int apple_s2ram_down(unsigned long unused)
 	/* b46 32768: the EL1 stub runs with the MMU and the caches off */
 	if (apple_s2ram_el1_due())
 		dcache_clean_poc((unsigned long)apple_s2ram_el1_stub, (unsigned long)apple_s2ram_el1_stub_end);
+	if (own)
+		apple_s2ram_stage(0x43);
 	/* The way back: m1n1's reset path jumps here with the MMU off (none from the package's m1n1: a cold boot) */
 	if (apple_boot_release) {
 		*apple_boot_release = __pa_symbol(cpu_resume);
@@ -3047,6 +3065,8 @@ static int apple_s2ram_down(unsigned long unused)
 		APPLE_S2RAM_STEP(11);
 		if ((apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt)
 			writel(1, apple_s2ram_s2rt);
+		if (own)
+			apple_s2ram_stage(0x44);
 		/*
 		 * b67 262144, only where nothing returns: Aurora's post_timer: 1.2 ms, the commit again, 510 us, every
 		 * bus's statuses acked and nub-spmi0's notify enable at 0x2000000 (the sleep's 0x2000001 less the
@@ -3072,6 +3092,7 @@ static int apple_s2ram_down(unsigned long unused)
 			writel(0x2000000, apple_s2ram_spmi + 0x40);
 			udelay(130);
 			writel(1, apple_s2ram_s2rt);
+			apple_s2ram_stage(0x45);
 		}
 		APPLE_S2RAM_STEP(12);
 		/* ml_arm_sleep: the others, then this core */
@@ -3154,6 +3175,7 @@ static int apple_s2ram_down(unsigned long unused)
 		/* [tr] build 67: the SPMI statuses acked after the commit (b46 262144) */
 		if (apple_s2ram_b46 & S2RAM_B46_SPMIACK)
 			apple_s2ram_socd_mark(0x1a9, apple_s2ram_spmiack_seen[0], apple_s2ram_spmiack_seen[1]);
+		apple_s2ram_stage(0x46);
 		apple_s2ram_clean_sw();
 		apple_s2ram_el1_wfi(smp_processor_id());
 	}
