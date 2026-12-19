@@ -3,6 +3,7 @@
 #define __MM_P3S_MLOCK_H
 
 #include <linux/p3s.h>
+#include "../internal.h"
 #include "rmap.h"
 
 /*
@@ -72,6 +73,21 @@ static inline void p3s_mlock_file_folio(struct folio *folio,
 	pte -= offset >> PAGE_SHIFT_4KB;
 	if (p3s_pte_maps_folio(vma, start, ptep_get(pte), folio))
 		p3s_mlock_folio(folio, vma, pte, start, start + size);
+}
+
+/*
+ * Sibling lookaround checks folio_ref_count() == folio_mapcount(), so an
+ * mlock batch reference left on this CPU blocks packing from other CPUs.
+ * Drain the local mlock batch after adding an anonymous rmap to a small
+ * folio in a VM_LOCKED 4KB VMA. Test VM_LOCKED first because the caller
+ * has just read vm_flags.
+ */
+static inline void p3s_mlock_drain_local(const struct folio *folio,
+					 const struct vm_area_struct *vma)
+{
+	if (unlikely((vma->vm_flags & VM_LOCKED) && vma_is_p3s_4k(vma) &&
+		     !folio_test_large(folio)))
+		mlock_drain_local();
 }
 
 #endif /* __MM_P3S_MLOCK_H */
