@@ -1132,6 +1132,8 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 	writel_relaxed(cpu_ctrl | APPLE_DCP_COPROC_CPU_CONTROL_RUN,
 		       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
 
+	/* a crash once the co-processor wakes completes it, before dcp_start() runs */
+	init_completion(&dcp->start_done);
 	dcp->rtk = devm_apple_rtkit_init(dev, dcp, "mbox", 0, &rtkit_ops);
 	if (IS_ERR(dcp->rtk))
 		return dev_err_probe(dev, PTR_ERR(dcp->rtk),
