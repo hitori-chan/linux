@@ -62,9 +62,14 @@ int ipc_bt_handle(struct apple_isp *isp, struct isp_channel *chan)
 	}
 
 	bl = apple_isp_translate(isp, isp->bt_surf, req->arg0, req->arg1);
+	if (!bl) {
+		dev_err(isp->dev, "%s: Bad list 0x%llx+0x%llx\n", chan->name,
+			req->arg0, req->arg1);
+		return -EIO;
+	}
 
 	count = bl->num_buffers;
-	if (count > (req->arg1 - sizeof(struct isp_buffer)) /
+	if (count > (req->arg1 - sizeof(struct isp_buflist)) /
 			    sizeof(struct isp_buflist_buffer)) {
 		dev_err(isp->dev, "%s: Bad length 0x%llx\n", chan->name,
 			req->arg1);
