@@ -92,6 +92,7 @@
 #include "p3s/memory.h"
 #include "swap.h"
 #include "p3s/mlock.h"
+#include "p3s/swap.h"
 #include <linux/p3s_user_pages.h>
 
 #if defined(LAST_CPUPID_NOT_IN_PAGE_FLAGS) && !defined(CONFIG_COMPILE_TEST)
@@ -5168,6 +5169,8 @@ vm_fault_t do_swap_page(struct vm_fault *vmf)
 		goto out_page;
 	} else if (folio != swapcache)
 		page = folio_page(folio, 0);
+	/* every swap-in passes the swap cache in 7.3: one drain for the direct and the cached read */
+	p3s_lru_add_drain(vma, folio);
 
 	folio_throttle_swaprate(folio, GFP_KERNEL);
 
