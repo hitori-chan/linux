@@ -256,8 +256,9 @@ struct AFKRingBuffer {
     buf_size: usize,
 }
 
+// A call's answer, or the error that ended it unanswered (a system sleep: cancel_calls)
 struct CallResult {
-    retcode: u32,
+    retcode: Result<u32>,
     extra_data: Option<KVec<u8>>,
 }
 
@@ -605,7 +606,7 @@ impl AFKEndpoint {
                     ret
                 });
                 call.future.complete(CallResult {
-                    retcode,
+                    retcode: Ok(retcode),
                     extra_data,
                 });
 
@@ -780,6 +781,19 @@ impl AFKEndpoint {
         Ok(call)
     }
 
+    // The calls in flight when a system sleep stopped the queue: each fails EBUSY, as a call made
+    // after the stop, and its tag answers nothing any more (an answer after the restart is
+    // dropped). The AOP may never answer a call across the stop, and an EPIC call waits for its
+    // answer with no deadline.
+    fn cancel_calls(&mut self) {
+        for call in self.calls.iter_mut().filter_map(Option::take) {
+            call.future.complete(CallResult {
+                retcode: Err(EBUSY),
+                extra_data: None,
+            });
+        }
+    }
+
     // A call given up on: its slot freed, its tag answering nothing any more
     fn forget_call(&mut self, call: &Arc<FutureValue<CallResult>>) {
         for c in self.calls.iter_mut() {
@@ -811,6 +825,10 @@ struct AopData {
     queue_acked: CondVar,
     // Whether a system sleep told the AOP the AP sleeps (AP power state 0x201)
     ap_asleep: AtomicBool,
+    // True from a system sleep's suspend to the end of its resume, held across each: a call
+    // restarts a queue resume left stopped (send_call) only outside them
+    #[pin]
+    sleep: Mutex<bool>,
     #[pin]
     hid_listeners: Mutex<KVec<ListenerEntry>>,
     #[pin]
@@ -905,6 +923,7 @@ impl AopData {
                     ep_shutdown <- FutureValue::pin_init(),
                     queue_acked <- new_condvar!(),
                     ap_asleep: AtomicBool::new(false),
+                    sleep <- new_mutex!(false),
                     hid_listeners <- new_mutex!(KVec::new()),
                     subdevices <- new_mutex!(KVec::new()),
                 }
@@ -1058,6 +1077,22 @@ impl AopData {
         ret: Option<KVec<u8>>,
     ) -> Result<Arc<FutureValue<CallResult>>> {
         let ep_idx = svc.endpoint - AFK_ENDPOINT_START;
+        // A queue resume left stopped restarts at its next call: RTKit refuses 0xA3 until the
+        // AP's wake echo (0x20), which can come after resume's wait. One still stopped fails the
+        // call below (EBUSY).
+        if self.endpoints[usize::from(ep_idx)].lock().queue_stopped {
+            let sleep = self.sleep.lock();
+            if !*sleep {
+                if let Err(e) = self.set_queue(usize::from(ep_idx), false) {
+                    dev_warn!(
+                        self.dev,
+                        "Failed to restart endpoint {:#x}'s queue: {:?}\n",
+                        svc.endpoint,
+                        e
+                    );
+                }
+            }
+        }
         let mut rtk_guard = self.rtkit.lock();
         let mut rtk = rtk_guard.as_mut().as_pin_mut().unwrap();
         let mut ep_guard = self.endpoints[ep_idx as usize].lock();
@@ -1102,7 +1137,7 @@ impl AopData {
 impl AOP for AopData {
     fn epic_call(&self, svc: &EPICService, subtype: u16, msg_bytes: &[u8]) -> Result<u32> {
         let call = self.send_call(svc, subtype, msg_bytes, None)?;
-        Ok(call.wait().retcode)
+        call.wait().retcode
     }
     fn epic_call_timeout(
         &self,
@@ -1113,7 +1148,7 @@ impl AOP for AopData {
     ) -> Result<u32> {
         let call = self.send_call(svc, subtype, msg_bytes, None)?;
         if let Some(res) = call.wait_timeout(timeout) {
-            return Ok(res.retcode);
+            return res.retcode;
         }
         // Given up on: its slot freed, as AppleSPUInterface::_sendCommandGated takes its command
         // off the pending set once its deadline passed (27.2, 0xfffffe0009e4840c), so calls that
@@ -1122,7 +1157,7 @@ impl AOP for AopData {
         self.endpoints[usize::from(svc.endpoint - AFK_ENDPOINT_START)]
             .lock()
             .forget_call(&call);
-        call.take().map(|res| res.retcode).ok_or(ETIMEDOUT)
+        call.take().map_or(Err(ETIMEDOUT), |res| res.retcode)
     }
     fn epic_call_ret(
         &self,
@@ -1135,7 +1170,7 @@ impl AOP for AopData {
         ret_buf.resize(ret_len, 0, GFP_KERNEL)?;
         let call = self.send_call(svc, subtype, msg_bytes, Some(ret_buf))?;
         let res = call.wait();
-        Ok((res.retcode, res.extra_data.unwrap()))
+        Ok((res.retcode?, res.extra_data.ok_or(EIO)?))
     }
     fn add_fakehid_listener(
         &self,
@@ -1168,6 +1203,8 @@ impl AOP for AopData {
         }
     }
     fn suspend(&self) {
+        let mut sleep = self.sleep.lock();
+        *sleep = true;
         for idx in 0..self.endpoints.len() {
             if let Err(e) = self.set_queue(idx, true) {
                 dev_err!(
@@ -1177,6 +1214,7 @@ impl AOP for AopData {
                     e
                 );
             }
+            self.endpoints[idx].lock().cancel_calls();
         }
         // As macOS's RTBuddy for the AOP, which it does not power-manage: the AP's state only
         // (0x201), the AOP's own untouched. Recorded before the echo: one that comes late still
@@ -1195,6 +1233,7 @@ impl AOP for AopData {
         }
     }
     fn resume(&self) {
+        let mut sleep = self.sleep.lock();
         // RTKit sends to an endpoint only once the AP state is 0x20 again
         if self.ap_asleep.swap(false, Ordering::Relaxed) {
             let sent = self
@@ -1217,6 +1256,7 @@ impl AOP for AopData {
                 );
             }
         }
+        *sleep = false;
     }
 }
 
