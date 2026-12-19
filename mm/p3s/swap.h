@@ -6,6 +6,8 @@
 #include <linux/p3s/vma.h>
 #include <linux/swap.h>
 
+#include "../internal.h"
+
 /*
  * P3S sibling lookaround checks folio_ref_count() == folio_mapcount(), while
  * lru_add_drain() only flushes the calling CPU's folio batch. Drain when a
