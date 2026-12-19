@@ -1488,7 +1488,8 @@ static int move_swap_pte(struct mm_struct *mm, struct vm_area_struct *dst_vma,
 	if (userfaultfd_rwp(dst_vma))
 		orig_src_pte = pte_swp_mkuffd(orig_src_pte);
 	set_pte_at(mm, dst_addr, dst_pte, orig_src_pte);
-	p3s_uffd_move_swap_siblings(mm, dst_addr, src_addr, dst_pte, src_pte, nr);
+	p3s_uffd_move_swap_siblings(mm, dst_addr, src_addr, dst_pte, src_pte, nr,
+				    userfaultfd_rwp(dst_vma));
 	double_pt_unlock(dst_ptl, src_ptl);
 
 	return nr * PAGE_SIZE;
