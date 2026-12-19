@@ -287,11 +287,12 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 #define S2RAM_B46_EL1		BIT(15)	/* build 64: every core's last WFI at EL1, the MMU off: nothing returns */
 #define S2RAM_B46_PTD0		BIT(16)	/* build 64: the PTD's request word written 0 (with 4), its actual awaited */
 #define S2RAM_B46_AURW		BIT(17)	/* build 65: Aurora's commit: GP clocks, PCIe words, its words off (with 32768) */
+#define S2RAM_B46_SPMIACK	BIT(18)	/* build 67: after the commit, every SPMI status acked, the notify enable, commit again */
 #define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE | \
 				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC | S2RAM_B46_ATC | S2RAM_B46_GATED | \
 				 S2RAM_B46_AESPHY | S2RAM_B46_OCLA | S2RAM_B46_PCIE | S2RAM_B46_PCIE_RC | \
 				 S2RAM_B46_QUIET | S2RAM_B46_DVFM | S2RAM_B46_WITNESS | S2RAM_B46_EL1 | \
-				 S2RAM_B46_PTD0 | S2RAM_B46_AURW)
+				 S2RAM_B46_PTD0 | S2RAM_B46_AURW | S2RAM_B46_SPMIACK)
 static unsigned int apple_s2ram_b46;
 core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -1427,6 +1428,37 @@ static u32 apple_s2ram_spmi_write(u8 sid, u16 reg, u8 val)
 	while ((readl(apple_s2ram_spmi) & BIT(24)) && read_sysreg(cntvct_el0) < end)
 		cpu_relax();
 	return readl(apple_s2ram_spmi + 0x8);
+}
+
+/*
+ * b67 262144: the SPMI buses' pending interrupt statuses, which Linux leaves set where it masks them (every bus
+ * read under Linux held some: nub-spmi0 +0x78, nub-spmi1 three words, nub-spmi-a0 four), acked after the commit
+ * as Aurora's T6031 post_timer does (sleep-t6031.h, 55c3e0b382a3): nub-spmi0, nub-spmi1 and nub-spmi-a0, and
+ * nub-spmi-a1, which Linux drives. Words 0-7 (+0x60) and the notify word (+0x80) are write-1-to-clear.
+ */
+#define APPLE_S2RAM_SPMI_BUSES	4
+static const u64 apple_s2ram_spmi_bus_pa[APPLE_S2RAM_SPMI_BUSES] = {
+	APPLE_S2RAM_SPMI_PA, 0x2a1054000ULL, 0x2a1188000ULL, 0x2a1198000ULL,
+};
+static void __iomem *apple_s2ram_spmi_bus[APPLE_S2RAM_SPMI_BUSES];
+/* [tr] mark 0x1a9: a2 the statuses acked, a bit each, bus i's words 0-8 at bits 9i..9i+8, and nub-spmi0's
+ * notify enable before: 40 its bit 0, 41 its bit 25, 42 any other; a3 nub-spmi0's word 6 and notify word before */
+static u64 apple_s2ram_spmiack_seen[2];
+
+static u64 apple_s2ram_spmi_ack_all(void __iomem *b, unsigned int bus)
+{
+	u64 seen = 0;
+	unsigned int j;
+
+	for (j = 0; j <= 8; j++) {
+		u32 pend = readl(b + 0x60 + 4 * j);
+
+		if (!pend)
+			continue;
+		writel(pend, b + 0x60 + 4 * j);
+		seen |= BIT_ULL(9 * bus + j);
+	}
+	return seen;
 }
 
 /*
@@ -3015,6 +3047,32 @@ static int apple_s2ram_down(unsigned long unused)
 		APPLE_S2RAM_STEP(11);
 		if ((apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt)
 			writel(1, apple_s2ram_s2rt);
+		/*
+		 * b67 262144, only where nothing returns: Aurora's post_timer: 1.2 ms, the commit again, 510 us, every
+		 * bus's statuses acked and nub-spmi0's notify enable at 0x2000000 (the sleep's 0x2000001 less the
+		 * done bit), 130 us, the commit again; no SPMI after it
+		 */
+		if ((apple_s2ram_b46 & S2RAM_B46_SPMIACK) && own && apple_s2ram_el1_due() && apple_s2ram_spmi &&
+		    (apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt) {
+			unsigned int i;
+			u32 en;
+
+			udelay(1200);
+			writel(1, apple_s2ram_s2rt);
+			udelay(510);
+			en = readl(apple_s2ram_spmi + 0x40);
+			apple_s2ram_spmiack_seen[0] = (u64)(en & 1) << 40 | (u64)((en >> 25) & 1) << 41 |
+						      (u64)!!(en & ~(BIT(0) | BIT(25))) << 42;
+			apple_s2ram_spmiack_seen[1] = readl(apple_s2ram_spmi + 0x78) |
+						      (u64)readl(apple_s2ram_spmi + 0x80) << 32;
+			for (i = 0; i < APPLE_S2RAM_SPMI_BUSES; i++)
+				if (apple_s2ram_spmi_bus[i])
+					apple_s2ram_spmiack_seen[0] |=
+						apple_s2ram_spmi_ack_all(apple_s2ram_spmi_bus[i], i);
+			writel(0x2000000, apple_s2ram_spmi + 0x40);
+			udelay(130);
+			writel(1, apple_s2ram_s2rt);
+		}
 		APPLE_S2RAM_STEP(12);
 		/* ml_arm_sleep: the others, then this core */
 		apple_s2ram_secondaries_down();
@@ -3093,6 +3151,9 @@ static int apple_s2ram_down(unsigned long unused)
 		/* [tr] build 65: Aurora's commit's steps (b46 131072) */
 		if (apple_s2ram_b46 & S2RAM_B46_AURW)
 			apple_s2ram_socd_mark(0x1a8, apple_s2ram_aurw_seen[0], apple_s2ram_aurw_seen[1]);
+		/* [tr] build 67: the SPMI statuses acked after the commit (b46 262144) */
+		if (apple_s2ram_b46 & S2RAM_B46_SPMIACK)
+			apple_s2ram_socd_mark(0x1a9, apple_s2ram_spmiack_seen[0], apple_s2ram_spmiack_seen[1]);
 		apple_s2ram_clean_sw();
 		apple_s2ram_el1_wfi(smp_processor_id());
 	}
@@ -3226,8 +3287,10 @@ static int apple_s2ram_begin(suspend_state_t state)
 		    ((apple_s2ram_b46 & S2RAM_B46_PCIE_RC) && !(apple_s2ram_b46 & S2RAM_B46_PCIE)) ||
 		    ((apple_s2ram_b46 & S2RAM_B46_PTD0) && !(apple_s2ram_b46 & S2RAM_B46_PSREQ)) ||
 		    ((apple_s2ram_b46 & S2RAM_B46_AURW) && !(apple_s2ram_b46 & S2RAM_B46_EL1)) ||
+		    ((apple_s2ram_b46 & S2RAM_B46_SPMIACK) &&
+		     (!(apple_s2ram_b46 & S2RAM_B46_EL1) || !(apple_s2ram & S2RAM_S2RT))) ||
 		    (apple_s2ram_b46 & ~S2RAM_B46_ALL)) {
-			pr_err("apple_s2ram: b46 %#x refused with flags %#x (needs 131072, 2097152 for the PMP's step, 512 and 2097152 for the requests; 2048 needs 1024, 65536 needs 4, 131072 needs 32768)\n",
+			pr_err("apple_s2ram: b46 %#x refused with flags %#x (needs 131072, 2097152 for the PMP's step, 512 and 2097152 for the requests; 2048 needs 1024, 65536 needs 4, 131072 needs 32768, 262144 needs 32768 and flag 64)\n",
 			       apple_s2ram_b46, apple_s2ram);
 			return -EINVAL;
 		}
@@ -3871,6 +3934,9 @@ static int __init apple_s2ram_init(void)
 		apple_s2ram_obsm[cpu] = ioremap_np(apple_s2ram_obs_pa[cpu], 4);
 	apple_s2ram_cpups = ioremap_np(APPLE_S2RAM_CPUPS_PA, APPLE_S2RAM_CPUPS_SZ);
 	apple_s2ram_spmi = ioremap_np(APPLE_S2RAM_SPMI_PA, 0x100);
+	apple_s2ram_spmi_bus[0] = apple_s2ram_spmi;
+	for (cpu = 1; cpu < APPLE_S2RAM_SPMI_BUSES; cpu++)
+		apple_s2ram_spmi_bus[cpu] = ioremap_np(apple_s2ram_spmi_bus_pa[cpu], 0x100);
 	if (apple_s2ram_obs < nr_cpu_ids)
 		pr_info("apple_s2ram: [tr] the observer CPU %u: MPIDR %#llx\n", apple_s2ram_obs,
 			cpu_logical_map(apple_s2ram_obs));
