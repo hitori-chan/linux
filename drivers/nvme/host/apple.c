@@ -939,8 +939,14 @@ static void apple_nvme_disable(struct apple_nvme *anv, bool shutdown)
 	if (csts & NVME_CSTS_CFS)
 		dead = true;
 
-	if (state == NVME_CTRL_LIVE ||
-	    state == NVME_CTRL_RESETTING) {
+	/*
+	 * The reset unfreezes the namespaces once, so only the first disable
+	 * since the controller came up freezes them: a later one (the reset's
+	 * own, when a dead controller's left CC.EN set) finds the admin queue
+	 * already disabled.
+	 */
+	if ((state == NVME_CTRL_LIVE || state == NVME_CTRL_RESETTING) &&
+	    apple_nvme_queue_enabled(&anv->adminq)) {
 		freeze = true;
 		nvme_start_freeze(&anv->ctrl);
 	}
@@ -1054,13 +1060,17 @@ static enum blk_eh_timer_return apple_nvme_timeout(struct request *req)
 
 	/*
 	 * aborting commands isn't supported which leaves a full reset as our
-	 * only option here
+	 * only option here. The state changes first: of two queues timing out
+	 * at once, only one disables and resets, and the other's request is
+	 * cancelled by that disable.
 	 */
 	dev_warn(anv->dev, "I/O %d(aq:%d) timeout: resetting controller\n",
 		 req->tag, q->is_adminq);
 	nvme_req(req)->flags |= NVME_REQ_CANCELLED;
+	if (!nvme_change_ctrl_state(&anv->ctrl, NVME_CTRL_RESETTING))
+		return BLK_EH_DONE;
 	apple_nvme_disable(anv, false);
-	nvme_reset_ctrl(&anv->ctrl);
+	nvme_try_sched_reset(&anv->ctrl);
 	return BLK_EH_DONE;
 }
 
