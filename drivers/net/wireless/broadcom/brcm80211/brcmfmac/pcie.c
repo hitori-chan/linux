@@ -7,6 +7,7 @@
 #include <linux/module.h>
 #include <linux/firmware.h>
 #include <linux/pci.h>
+#include <linux/suspend.h>
 #include <linux/vmalloc.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
@@ -394,6 +395,9 @@ struct brcmf_otp_params {
 
 struct brcmf_pciedev_info {
 	enum brcmf_pcie_state state;
+	/* the firmware setup (the probe's or a reset's) ended, either way; a sleep waits for it */
+	struct completion setup_done;
+	struct notifier_block pm_nb;
 	bool in_irq;
 	struct pci_dev *pdev;
 	char fw_name[BRCMF_FW_NAME_LEN];
@@ -1739,10 +1743,13 @@ static int brcmf_pcie_reset(struct device *dev)
 		return -ENOMEM;
 	}
 
+	/* a sleep waits for this setup as for the probe's */
+	reinit_completion(&devinfo->setup_done);
 	err = brcmf_fw_get_firmwares(dev, fwreq, brcmf_pcie_setup);
 	if (err) {
 		dev_err(dev, "Failed to prepare FW request\n");
 		kfree(fwreq);
+		complete_all(&devinfo->setup_done);
 	}
 
 	return err;
@@ -2599,6 +2606,7 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 	brcmf_pcie_bus_console_read(devinfo, false);
 
 	brcmf_pcie_fwcon_timer(devinfo, true);
+	complete_all(&devinfo->setup_done);
 
 	return;
 
@@ -2606,6 +2614,8 @@ fail:
 	brcmf_err(bus, "Dongle setup failed\n");
 	brcmf_pcie_bus_console_read(devinfo, true);
 	brcmf_fw_crashed(dev);
+	/* before the release frees devinfo */
+	complete_all(&devinfo->setup_done);
 	device_release_driver(dev);
 }
 
@@ -2817,6 +2827,25 @@ static const struct brcmf_pcie_drvdata drvdata[] = {
 /* Forward declaration for pci_match_id() call */
 static const struct pci_device_id brcmf_pcie_devid_table[];
 
+/*
+ * The probe only asks for the firmware: its download, the dongle's attach and
+ * the wiphy's registration run later from the loader's callback, unordered
+ * against a system sleep. A sleep that starts meanwhile puts the function in
+ * D3 under that setup, so it waits for it here, before the tasks are frozen,
+ * and is refused if the setup takes over 10 s.
+ */
+static int brcmf_pcie_pm_notify(struct notifier_block *nb, unsigned long action,
+				void *data)
+{
+	struct brcmf_pciedev_info *devinfo = container_of(nb, struct brcmf_pciedev_info, pm_nb);
+
+	if (action != PM_SUSPEND_PREPARE && action != PM_HIBERNATION_PREPARE)
+		return NOTIFY_DONE;
+	if (!wait_for_completion_timeout(&devinfo->setup_done, 10 * HZ))
+		return notifier_from_errno(-EBUSY);
+	return NOTIFY_OK;
+}
+
 static int
 brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 {
@@ -2932,9 +2961,14 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		goto fail_brcmf;
 	}
 
+	init_completion(&devinfo->setup_done);
+	devinfo->pm_nb.notifier_call = brcmf_pcie_pm_notify;
+	register_pm_notifier(&devinfo->pm_nb);
+
 	ret = brcmf_fw_get_firmwares(bus->dev, fwreq, brcmf_pcie_setup);
 	if (ret < 0) {
 		kfree(fwreq);
+		unregister_pm_notifier(&devinfo->pm_nb);
 		goto fail_brcmf;
 	}
 	return 0;
@@ -2970,6 +3004,7 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 		return;
 
 	devinfo = bus->bus_priv.pcie->devinfo;
+	unregister_pm_notifier(&devinfo->pm_nb);
 	brcmf_pcie_bus_console_read(devinfo, false);
 	brcmf_pcie_fwcon_timer(devinfo, false);
 
