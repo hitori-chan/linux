@@ -489,6 +489,7 @@ static int isp_configure_capture(struct apple_isp *isp)
 
 int apple_isp_start_camera(struct apple_isp *isp)
 {
+	unsigned long flags;
 	int err;
 
 	err = apple_isp_firmware_boot(isp);
@@ -496,6 +497,16 @@ int apple_isp_start_camera(struct apple_isp *isp)
 		dev_err(isp->dev, "failed to boot firmware: %d\n", err);
 		return err;
 	}
+
+	/*
+	 * A firmware just booted holds no meta surface, whatever the last
+	 * shutdown left unreturned: one marked submitted would never be
+	 * submitted again.
+	 */
+	spin_lock_irqsave(&isp->buf_lock, flags);
+	for (int i = 0; i < ARRAY_SIZE(isp->meta_surfs); i++)
+		isp->meta_surfs[i]->submitted = false;
+	spin_unlock_irqrestore(&isp->buf_lock, flags);
 
 	err = isp_configure_capture(isp);
 	if (err) {
