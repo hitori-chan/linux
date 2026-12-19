@@ -1867,6 +1867,56 @@ static void gl9763e_hw_setting(struct sdhci_pci_slot *slot)
 }
 
 #ifdef CONFIG_PM
+/* the GL9755's slot: whether it held a card when it was runtime-suspended */
+struct gl9755_slot {
+	bool card_at_suspend;
+};
+
+/*
+ * sdhci's runtime suspend masks the card-detect interrupts: the reader in
+ * D3hot sees an insertion or a removal only through its wake-up control, which
+ * signals PME, and the PCIe port's PME service resumes it. No interrupt is left
+ * to report the change, so the resume scans the slot when its state differs
+ * from the suspend's. (Not against the core's card: its own rescan resumes the
+ * reader before the card exists, and a card that fails its init would be
+ * scanned again at each resume.)
+ */
+static int gl9755_runtime_suspend(struct sdhci_pci_chip *chip)
+{
+	struct sdhci_pci_slot *slot = chip->slots[0];
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
+	struct mmc_host *mmc = slot->host->mmc;
+
+	gs->card_at_suspend = mmc->ops->get_cd(mmc) > 0;
+	sdhci_runtime_suspend_host(slot->host);
+	/* the resume resets the controller, so a tuned card is tuned again, as sdhci-pci's own suspend has it */
+	if (chip->rpm_retune && slot->host->tuning_mode != SDHCI_TUNING_MODE_3)
+		mmc_retune_needed(mmc);
+	sdhci_enable_irq_wakeups(slot->host);
+	return 0;
+}
+
+static int gl9755_runtime_resume(struct sdhci_pci_chip *chip)
+{
+	struct sdhci_pci_slot *slot = chip->slots[0];
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
+	struct sdhci_host *host = slot->host;
+	struct mmc_host *mmc = host->mmc;
+
+	/* the IRQ's wake is dropped only where it was taken; the controller's wake bits always */
+	if (host->irq_wake_enabled)
+		sdhci_disable_irq_wakeups(host);
+	else
+		sdhci_writeb(host, sdhci_readb(host, SDHCI_WAKE_UP_CONTROL) &
+			     ~(SDHCI_WAKE_ON_INSERT | SDHCI_WAKE_ON_REMOVE | SDHCI_WAKE_ON_INT),
+			     SDHCI_WAKE_UP_CONTROL);
+	sdhci_runtime_resume_host(host, 0);
+
+	if (mmc_card_is_removable(mmc) && (mmc->ops->get_cd(mmc) > 0) != gs->card_at_suspend)
+		mmc_detect_change(mmc, msecs_to_jiffies(200));
+	return 0;
+}
+
 static int gl9763e_runtime_suspend(struct sdhci_pci_chip *chip)
 {
 	struct sdhci_pci_slot *slot = chip->slots[0];
@@ -2051,8 +2101,14 @@ const struct sdhci_pci_fixes sdhci_gl9755 = {
 	.add_host	= sdhci_pci_uhs2_add_host,
 	.remove_host	= sdhci_pci_uhs2_remove_host,
 	.ops            = &sdhci_gl9755_ops,
+	.priv_size      = sizeof(struct gl9755_slot),
 #ifdef CONFIG_PM_SLEEP
 	.resume         = sdhci_pci_gli_resume,
+#endif
+#ifdef CONFIG_PM
+	.runtime_suspend = gl9755_runtime_suspend,
+	.runtime_resume  = gl9755_runtime_resume,
+	.allow_runtime_pm = true,
 #endif
 };
 
