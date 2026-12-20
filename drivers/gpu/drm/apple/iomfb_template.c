@@ -2653,6 +2653,7 @@ static void res_is_main_display(struct apple_dcp *dcp, void *out, void *cookie)
 
 	dcp->active = true;
 	complete(&dcp->start_done);
+	dcp_start_finish(dcp);
 }
 
 static void init_3(struct apple_dcp *dcp, void *out, void *cookie)

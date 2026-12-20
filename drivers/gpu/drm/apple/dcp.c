@@ -882,34 +882,62 @@ static void dcp_pm_put_start(struct apple_dcp *dcp)
 	dcp_pm_put(dcp);
 }
 
+/* A start that came after dcp_wait_ready gave up: what it would have done */
+static void dcp_start_work(struct work_struct *work)
+{
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, start_work);
+
+	dev_info(dcp->dev, "up after its start's wait\n");
+	dcp_enable_dp2hdmi_hpd(dcp);
+	dcp_pm_put_start(dcp);
+}
+
+/*
+ * The firmware's start, from its callback (again after each restart): the
+ * first after dcp_wait_ready gave up is finished here, once (3)
+ */
+void dcp_start_finish(struct apple_dcp *dcp)
+{
+	if (cmpxchg(&dcp->start_handoff, 0, 2) == 1 &&
+	    cmpxchg(&dcp->start_handoff, 1, 3) == 1)
+		schedule_work(&dcp->start_work);
+}
+
 int dcp_wait_ready(struct platform_device *pdev, u64 timeout)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 	int ret;
 
-	if (dcp->crashed)
+	/* a crashed DCP never sleeps (dcp_runtime_suspend): its start's reference goes */
+	if (dcp->crashed) {
+		dcp_pm_put_start(dcp);
 		return -ENODEV;
+	}
 	if (dcp->active) {
 		ret = dcp_enable_dp2hdmi_hpd(dcp);
 		dcp_pm_put_start(dcp);
 		return ret;
 	}
-	if (timeout <= 0)
-		return -ETIMEDOUT;
 
-	ret = wait_for_completion_timeout(&dcp->start_done, timeout);
-	if (ret < 0)
-		return ret;
-
-	if (dcp->crashed)
-		return -ENODEV;
-
-	if (dcp->active) {
-		dcp_enable_dp2hdmi_hpd(dcp);
-		dcp_pm_put_start(dcp);
+	if (timeout > 0) {
+		ret = wait_for_completion_timeout(&dcp->start_done, timeout);
+		if (ret < 0)
+			return ret;
 	}
 
-	return dcp->active ? 0 : -ETIMEDOUT;
+	if (dcp->crashed) {
+		dcp_pm_put_start(dcp);
+		return -ENODEV;
+	}
+
+	/* not up: dcp_start_finish finishes a later start */
+	if (!dcp->active && cmpxchg(&dcp->start_handoff, 0, 1) == 0)
+		return -ETIMEDOUT;
+
+	/* up, or its start came as the wait ended */
+	dcp_enable_dp2hdmi_hpd(dcp);
+	dcp_pm_put_start(dcp);
+	return 0;
 }
 
 static void __maybe_unused dcp_sleep(struct apple_dcp *dcp)
@@ -1460,6 +1488,8 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 	INIT_WORK(&dcp->vblank_wq, dcp_delayed_vblank);
 	mutex_init(&dcp->awake_lock);
 	INIT_DELAYED_WORK(&dcp->nap_work, dcp_nap_work);
+	INIT_WORK(&dcp->start_work, dcp_start_work);
+	dcp->start_handoff = 0;
 
 	dcp->swapped_out_fbs =
 		(struct list_head)LIST_HEAD_INIT(dcp->swapped_out_fbs);
@@ -1506,6 +1536,7 @@ static void dcp_comp_unbind(struct device *dev, struct device *main, void *data)
 
 	/* the shutdown below with the firmware held up, as before the nap */
 	cancel_delayed_work_sync(&dcp->nap_work);
+	cancel_work_sync(&dcp->start_work);
 	if (dcp->rtk && !dcp->crashed)
 		dcp_keep_awake(dcp, true);
 

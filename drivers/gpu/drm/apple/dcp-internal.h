@@ -340,6 +340,9 @@ struct apple_dcp {
 	bool pm_crtc_held;
 	/* an external DCP's start, until its firmware is up */
 	bool pm_start_held;
+	/* who of dcp_wait_ready (1: gave up) and the start (2: came) was first; 3: handed off */
+	int start_handoff;
+	struct work_struct start_work;
 	bool sys_asleep;
 	struct device *pipe_dart;
 	void __iomem *asc_idle;
@@ -370,6 +373,7 @@ int dcp_backlight_update(struct apple_dcp *dcp);
 extern const struct attribute_group dcp_panel_power_group;
 bool dcp_has_panel(struct apple_dcp *dcp);
 int dcp_keep_awake(struct apple_dcp *dcp, bool hold);
+void dcp_start_finish(struct apple_dcp *dcp);
 
 extern bool panel_srgb;
 extern bool yuv_bt1886;
