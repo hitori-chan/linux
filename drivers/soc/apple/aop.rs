@@ -1133,10 +1133,28 @@ impl AopData {
     }
 }
 
+/// Every command's deadline in AppleSPUInterface::_sendCommandGated: 10 s from its send (27.3,
+/// clock_interval_to_deadline(10, NSEC_PER_SEC) at 0xfffffe0009e745a8)
+const EPIC_CALL_DEADLINE: Delta = Delta::from_secs(10);
+
+impl AopData {
+    /// A call given up on: its slot freed, so a late answer matches no call (handle_ipc); one
+    /// that came before the lock is the result
+    fn give_up_call(
+        &self,
+        svc: &EPICService,
+        call: &Arc<FutureValue<CallResult>>,
+    ) -> Option<CallResult> {
+        self.endpoints[usize::from(svc.endpoint - AFK_ENDPOINT_START)]
+            .lock()
+            .forget_call(call);
+        call.take()
+    }
+}
+
 impl AOP for AopData {
     fn epic_call(&self, svc: &EPICService, subtype: u16, msg_bytes: &[u8]) -> Result<u32> {
-        let call = self.send_call(svc, subtype, msg_bytes, None)?;
-        call.wait().retcode
+        self.epic_call_timeout(svc, subtype, msg_bytes, EPIC_CALL_DEADLINE)
     }
     fn epic_call_timeout(
         &self,
@@ -1149,14 +1167,11 @@ impl AOP for AopData {
         if let Some(res) = call.wait_timeout(timeout) {
             return res.retcode;
         }
-        // Given up on: its slot freed, as AppleSPUInterface::_sendCommandGated takes its command
-        // off the pending set once its deadline passed (27.2, 0xfffffe0009e4840c), so calls that
-        // go unanswered no longer use the slots up. A late answer then matches no call
-        // (handle_ipc); one that came before the lock is the result.
-        self.endpoints[usize::from(svc.endpoint - AFK_ENDPOINT_START)]
-            .lock()
-            .forget_call(&call);
-        call.take().map_or(Err(ETIMEDOUT), |res| res.retcode)
+        // Given up on, as AppleSPUInterface::_sendCommandGated takes its command off the pending
+        // set once its deadline passed (27.3, 0xfffffe0009e743a8), so calls that go unanswered no
+        // longer use the slots up
+        self.give_up_call(svc, &call)
+            .map_or(Err(ETIMEDOUT), |res| res.retcode)
     }
     fn epic_call_ret(
         &self,
@@ -1168,7 +1183,10 @@ impl AOP for AopData {
         let mut ret_buf = KVec::new();
         ret_buf.resize(ret_len, 0, GFP_KERNEL)?;
         let call = self.send_call(svc, subtype, msg_bytes, Some(ret_buf))?;
-        let res = call.wait();
+        let res = match call.wait_timeout(EPIC_CALL_DEADLINE) {
+            Some(res) => res,
+            None => self.give_up_call(svc, &call).ok_or(ETIMEDOUT)?,
+        };
         Ok((res.retcode?, res.extra_data.ok_or(EIO)?))
     }
     fn add_fakehid_listener(

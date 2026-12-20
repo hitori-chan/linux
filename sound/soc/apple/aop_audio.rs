@@ -682,6 +682,21 @@ impl SndSocAopData {
             Ok(())
         }
     }
+    /// An open that failed past its first state undone as close does: back through "pw1 " if
+    /// "pwrd" was sent, the DMA channel released, then to "idle". Every step runs: a call the AOP
+    /// did not answer in time may still have been carried out.
+    fn undo_open(&self, chan: Option<*mut bindings::dma_chan>, sent_on: bool) {
+        if sent_on && self.set_audio_power(POWER_STATE_IDLE, 1).is_err() {
+            dev_err!(self.dev, "Unable to power mic off");
+        }
+        if let Some(chan) = chan {
+            // SAFETY: `chan` came from `request_dma_channel` and nothing else holds it
+            unsafe { bindings::dma_release_channel(chan) };
+        }
+        if self.set_audio_power(POWER_STATE_OFF, 0).is_err() {
+            dev_err!(self.dev, "Unable to enter 'idle' power state");
+        }
+    }
     fn epic_wrapped_call<T>(&self, data: &T) -> Result<u32> {
         let msg_bytes =
             unsafe { slice::from_raw_parts(data as *const T as *const u8, mem::size_of::<T>()) };
@@ -762,7 +777,10 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
     };
     let dma_chan = match data.request_dma_channel() {
         Ok(dc) => dc,
-        Err(e) => return e.to_errno(),
+        Err(e) => {
+            data.undo_open(None, false);
+            return e.to_errno();
+        }
     };
 
     if unsafe { (*substream).dma_buffer.dev.type_ == bindings::SNDRV_DMA_TYPE_UNKNOWN as _ } {
@@ -777,9 +795,7 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
         };
         if ret < 0 {
             dev_err!(data.dev, "Unable to allocate dma buffers");
-            unsafe {
-                bindings::dma_release_channel(dma_chan);
-            }
+            data.undo_open(Some(dma_chan), false);
             return ret;
         }
     }
@@ -795,16 +811,23 @@ unsafe extern "C" fn aop_pcm_open(substream: *mut bindings::snd_pcm_substream) -
     };
     if ret != 0 {
         dev_err!(data.dev, "Unable to refine hwparams");
+        data.undo_open(Some(dma_chan), false);
         return ret;
     }
     if let Err(e) = data.set_audio_power(POWER_STATE_ON, 1) {
         dev_err!(data.dev, "Unable to power mic on");
+        data.undo_open(Some(dma_chan), true);
         return e.to_errno();
     }
-    unsafe {
+    let ret = unsafe {
         (*(*substream).runtime).hw = hwparams;
         bindings::snd_dmaengine_pcm_open(substream, dma_chan)
+    };
+    if ret != 0 {
+        // A failed snd_dmaengine_pcm_open leaves the channel to its caller
+        data.undo_open(Some(dma_chan), true);
     }
+    ret
 }
 
 unsafe extern "C" fn aop_pcm_prepare(_: *mut bindings::snd_pcm_substream) -> i32 {
@@ -813,20 +836,27 @@ unsafe extern "C" fn aop_pcm_prepare(_: *mut bindings::snd_pcm_substream) -> i32
 
 unsafe extern "C" fn aop_pcm_close(substream: *mut bindings::snd_pcm_substream) -> i32 {
     let data = unsafe { Arc::<SndSocAopData>::borrow((*substream).private_data.cast()) };
+    // Every step runs whatever the one before returned (a call the AOP did not answer in time may
+    // still have been carried out); the first error is returned
+    let mut err = 0;
     if let Err(e) = data.set_audio_power(POWER_STATE_IDLE, 1) {
         dev_err!(data.dev, "Unable to power mic off");
-        return e.to_errno();
+        err = e.to_errno();
     }
     let ret = unsafe { bindings::snd_dmaengine_pcm_close_release_chan(substream) };
     if ret != 0 {
         dev_err!(data.dev, "Unable to close channel");
-        return ret;
+        if err == 0 {
+            err = ret;
+        }
     }
     if let Err(e) = data.set_audio_power(POWER_STATE_OFF, 0) {
         dev_err!(data.dev, "Unable to enter 'idle' power state");
-        return e.to_errno();
+        if err == 0 {
+            err = e.to_errno();
+        }
     }
-    0
+    err
 }
 
 unsafe extern "C" fn aop_pcm_free_private(pcm: *mut bindings::snd_pcm) {
