@@ -360,6 +360,9 @@ impl QueueJob::ver {
     /// still held back, of another VM or not this driver's, or past the
     /// command's records, is returned to be waited for whole.
     pub(super) fn g15_xq_prepare(job: &mut sched::Job<Self>) -> Option<Fence> {
+        if G15_XQ_MERGE.load(Ordering::Relaxed) != 0 {
+            Self::g15_xq_merge(&mut job.g15_xq);
+        }
         while let Some(f) = job.g15_xq.pop() {
             if f.is_signaled() {
                 continue;
@@ -386,6 +389,35 @@ impl QueueJob::ver {
             }
         }
         None
+    }
+
+    /// Drops each of `xq`'s fences another covers (`G15_XQ_MERGE`): the same
+    /// fence twice, or a later job's of its queue with both made in order
+    /// (`G15_FENCE_ORDER` on at their creation, whatever it reads now), which
+    /// signals only once the earlier has. Run once the scheduler waited for
+    /// their scheduled fences, so each one's job fence is known.
+    fn g15_xq_merge(xq: &mut KVec<Fence>) {
+        let ordered = |f: &Fence| {
+            sched::finished_parent(f)
+                .and_then(|p| UserFence::<JobFence::ver>::try_from_fence(&p))
+                .is_some_and(|jf| jf.order.is_some())
+        };
+        let mut i = 0;
+        while i < xq.len() {
+            let f = &xq[i];
+            let covered = xq.iter().enumerate().any(|(j, x)| {
+                j != i
+                    && x.context() == f.context()
+                    && ((j < i && x.raw() == f.raw())
+                        || (x.is_later(f) && ordered(f) && ordered(x)))
+            });
+            if covered {
+                G15_XQ_MERGED.fetch_add(1, Ordering::Relaxed);
+                xq.swap_remove(i);
+            } else {
+                i += 1;
+            }
+        }
     }
 
     /// Runs a G15 job: rings its commands in order, holding back from the
@@ -1122,9 +1154,6 @@ impl Queue::ver {
         // Another queue's job (G15_XQ): the scheduler waits for its scheduled
         // fence only, `g15_xq_prepare` then for its commands' stamps.
         let xq_on = G15_XQ.load(Ordering::Relaxed) != 0;
-        // Only while the queues' fences signal in order (`G15_FENCE_ORDER`).
-        let merge = G15_XQ_MERGE.load(Ordering::Relaxed) != 0
-            && G15_FENCE_ORDER.load(Ordering::Relaxed) != 0;
         let mut deps = KVec::new();
         let mut xqs: KVec<Fence> = KVec::new();
         let mut own = false;
@@ -1135,19 +1164,7 @@ impl Queue::ver {
                 if let Some(s) = sched::finished_scheduled(&leaf) {
                     G15_XQ_SEEN.fetch_add(1, Ordering::Relaxed);
                     deps.push(s, GFP_KERNEL)?;
-                    // One per queue (`G15_XQ_MERGE`): its latest job.
-                    let same = merge
-                        .then(|| xqs.iter_mut().find(|x| x.context() == leaf.context()))
-                        .flatten();
-                    match same {
-                        Some(x) => {
-                            G15_XQ_MERGED.fetch_add(1, Ordering::Relaxed);
-                            if leaf.is_later(x) {
-                                *x = leaf;
-                            }
-                        }
-                        None => xqs.push(leaf, GFP_KERNEL)?,
-                    }
+                    xqs.push(leaf, GFP_KERNEL)?;
                     continue;
                 }
             }

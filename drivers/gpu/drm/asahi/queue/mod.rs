@@ -105,10 +105,10 @@ pub(crate) static G15_XQ_SEEN: AtomicU32 = AtomicU32::new(0);
 pub(crate) static G15_XQ_FW: AtomicU32 = AtomicU32::new(0);
 pub(crate) static G15_XQ_WAITED: AtomicU32 = AtomicU32::new(0);
 /// G15: of a submission's in-syncs that are another queue's jobs (`G15_XQ`),
-/// only each queue's latest is waited for (1, the default) or every one (0).
-/// Fences of one context signal in order (with `G15_FENCE_ORDER` on, which
-/// the merge needs), and a queue's later job's stamps
-/// cover its earlier jobs' work on the same channels; each awaited job takes
+/// only each queue's latest is waited for (1, the default) or every one (0),
+/// where the latest's fence signals only once the earlier ones have (both
+/// made with `G15_FENCE_ORDER` on); a queue's later job's stamps also
+/// cover its earlier jobs' work on the same channels. Each awaited job takes
 /// up to two of a command's `gpu::G15_XQ_MAX` barriers, so three of one
 /// queue sent the command to wait for one whole. Cyberpunk 2077's compute
 /// queue: 327 of its 347 jobs in 4 s waited for a graphics-queue job whole,
