@@ -106,7 +106,8 @@ pub(crate) static G15_XQ_FW: AtomicU32 = AtomicU32::new(0);
 pub(crate) static G15_XQ_WAITED: AtomicU32 = AtomicU32::new(0);
 /// G15: of a submission's in-syncs that are another queue's jobs (`G15_XQ`),
 /// only each queue's latest is waited for (1, the default) or every one (0).
-/// Fences of one context signal in order, and a queue's later job's stamps
+/// Fences of one context signal in order (with `G15_FENCE_ORDER` on, which
+/// the merge needs), and a queue's later job's stamps
 /// cover its earlier jobs' work on the same channels; each awaited job takes
 /// up to two of a command's `gpu::G15_XQ_MAX` barriers, so three of one
 /// queue sent the command to wait for one whole. Cyberpunk 2077's compute
@@ -619,6 +620,13 @@ impl sched::JobImpl for QueueJob::ver {
 impl Drop for QueueJob::ver {
     fn drop(&mut self) {
         mod_dev_dbg!(self.dev, "QueueJob {}: Dropping\n", self.id);
+        // A G15 job that never ran gives back the room its submission
+        // reserved in the queue's fence order.
+        if !self.did_run {
+            if let Some(order) = &self.fence.order {
+                order.lock().unreserve();
+            }
+        }
     }
 }
 

@@ -74,14 +74,33 @@ pub(super) struct G15Held {
 #[derive(Default)]
 pub(super) struct G15Order {
     fences: KVec<(UserFence<JobFence::ver>, bool)>,
+    /// The room reserved by submissions whose jobs have not run yet: the
+    /// list's capacity is at least its length plus this.
+    owed: usize,
 }
 
 #[versions(AGX)]
 impl G15Order::ver {
-    /// Takes the fence of a job about to be rung.
-    pub(super) fn push(&mut self, fence: UserFence<JobFence::ver>) -> Result {
-        self.fences.push((fence, false), GFP_KERNEL)?;
+    /// At a submission: room for its job's fence, so the push at its run
+    /// cannot fail. A fence not taken would signal alone, and so could
+    /// signal before an earlier one of its context, which the scheduler's
+    /// and `G15_XQ_MERGE`'s merges of a context's fences take as done.
+    pub(super) fn reserve(&mut self) -> Result {
+        self.fences.reserve(self.owed + 1, GFP_KERNEL)?;
+        self.owed += 1;
         Ok(())
+    }
+
+    /// A submission's job dropped before its run: its room given back.
+    pub(super) fn unreserve(&mut self) {
+        self.owed = self.owed.saturating_sub(1);
+    }
+
+    /// Takes the fence of a job about to be rung, in the room its
+    /// submission reserved.
+    pub(super) fn push(&mut self, fence: UserFence<JobFence::ver>) -> Result {
+        self.owed = self.owed.saturating_sub(1);
+        self.fences.push_within_capacity((fence, false)).map_err(|_| ENOMEM)
     }
 
     /// `fence`'s commands are complete: it signals once every fence before
@@ -412,7 +431,7 @@ impl QueueJob::ver {
         // Before its first command is rung: its commands may complete at once.
         if let Some(order) = &job.fence.order {
             if order.lock().push(job.fence.clone()).is_err() {
-                pr_warn!("G15: no memory to order a job's fence\n");
+                pr_warn!("G15: no room reserved to order a job's fence\n");
             }
         }
         let hold = if list.dead {
@@ -1103,7 +1122,9 @@ impl Queue::ver {
         // Another queue's job (G15_XQ): the scheduler waits for its scheduled
         // fence only, `g15_xq_prepare` then for its commands' stamps.
         let xq_on = G15_XQ.load(Ordering::Relaxed) != 0;
-        let merge = G15_XQ_MERGE.load(Ordering::Relaxed) != 0;
+        // Only while the queues' fences signal in order (`G15_FENCE_ORDER`).
+        let merge = G15_XQ_MERGE.load(Ordering::Relaxed) != 0
+            && G15_FENCE_ORDER.load(Ordering::Relaxed) != 0;
         let mut deps = KVec::new();
         let mut xqs: KVec<Fence> = KVec::new();
         let mut own = false;
@@ -1189,6 +1210,11 @@ impl Queue::ver {
             fence.add_command();
         }
 
+        // Room in the queue's fence order for the fence at the job's run,
+        // given back by the job if it is dropped before (`G15Order::reserve`).
+        if let Some(order) = &fence.order {
+            order.lock().reserve()?;
+        }
         let mut job = self.entity.new_job(
             1,
             QueueJob::ver {
