@@ -362,6 +362,11 @@ impl GpuManager::ver {
     /// would need 10,000 such events in it.
     pub(crate) fn g15_irq_drain(&self, line: usize, irq: u32) {
         let n = self.g15_drain_fw_rings();
+        // The doorbells this drain's walk, or the RTKit worker's before it,
+        // owes polled waiters: rung here and not in the drain, as the RTKit
+        // worker must not wait for the RTKit lock, whose holder can wait for
+        // a reply that worker brings (`hold_awake`).
+        self.g15_ring_owed();
         let Some(l) = self.g15.irq_lines.get(line) else {
             return;
         };

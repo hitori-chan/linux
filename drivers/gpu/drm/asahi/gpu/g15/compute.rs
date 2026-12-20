@@ -204,6 +204,9 @@ pub(crate) struct G15ClJob {
     /// The job runs a ray query (`DRM_ASAHI_COMPUTE_RAY_QUERY`), so under
     /// `G15_CL_ORDER` 2 it runs alone among its VM's compute channels.
     pub(crate) rq: bool,
+    /// Its doorbell's row and class once a barrier of its tests a host
+    /// stamp word (`g15_cl_submit`; `G15_BELL_WAITERS`).
+    pub(super) bell: Option<(usize, u64)>,
 }
 
 #[versions(AGX)]
@@ -477,6 +480,7 @@ impl GpuManager::ver {
             ctx,
             uma: G15UmaRef::new(uma),
             rq: rq.is_some(),
+            bell: None,
         })
     }
 
@@ -519,9 +523,12 @@ impl GpuManager::ver {
         // key and kicks below).
         let j = W::of(&job.job_state).sized(CL_JS::ver.c.size)?;
         job.recs.clear();
+        let mut polled = false;
         for a in waits.flatten() {
+            polled |= a.host;
             self.g15_barrier_put(&mut job.recs, a, a.host, stamp, n)?;
         }
+        job.bell = polled.then_some((row, 2));
         let records = 1 + job.recs.len();
         let mut rings = self.g15.rings.lock();
         self.g15_ring_room(cl_ring, rings[cl_ring], ch, ch.submitted_records, records)?;
@@ -676,6 +683,7 @@ impl GpuManager::ver {
             job.stamp
         );
         let job_kicks = job.kicks;
+        let bell = job.bell;
         self.g15_track(
             G15ClPending {
                 chan: chan.clone(),
@@ -694,6 +702,7 @@ impl GpuManager::ver {
                 host_at: None,
                 late: false,
                 kicks: job_kicks,
+                bell,
             },
             epoch,
             transit,

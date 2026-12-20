@@ -1163,6 +1163,11 @@ impl GpuManager::ver {
             );
             let ta_stamp = tj.stamp;
             let row = ta.prio.row();
+            // The TA's barriers on a host word: the previous 3D's when the
+            // link asks it, `after`'s, every one of `xq`'s.
+            let polled = (prev_3d != 0 && wait_host)
+                || after.is_some_and(|a| a.host)
+                || !xq.is_empty();
             break (
                 G15ClPending {
                     chan: d3c.clone(),
@@ -1192,6 +1197,7 @@ impl GpuManager::ver {
                     host_at: None,
                     late: false,
                     kicks,
+                    bell: polled.then_some((row, 0)),
                 },
                 d3.epoch,
                 old_ntf,

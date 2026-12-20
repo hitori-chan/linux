@@ -27,6 +27,20 @@ use kernel::sync::MutexGuard;
 /// while the interrupt completes most jobs.
 pub(crate) static G15_POLL_SLOW_MS: AtomicU32 = AtomicU32::new(0);
 
+/// A completion's doorbells for polled waiters (1, the default; debugfs
+/// `asahi/g15_bell_waiters` at runtime): a walk that completes a job rings,
+/// once each, the doorbell of every row and class with an unsignaled job
+/// that waits on a host stamp word (`G15After::host`). The firmware tests
+/// such a barrier only in its scheduler's pass, which a doorbell or a retire
+/// of the waiter's class wakes, and the awaited job's host word comes in its
+/// post-process: a pass that tested the barrier before it leaves the waiter
+/// to the next wake (spec/agx-g15c/job-graph.md, type-4 stamp barriers). In
+/// Cyberpunk 2077 the GPU sat idle 1.47 ms (p50) with a graphics-queue job
+/// rung behind the compute queue's, 69 times in 4 s, 2.5 % of the time.
+/// Read, the switch and the doorbells rung so far.
+pub(crate) static G15_BELL_WAITERS: AtomicU32 = AtomicU32::new(1);
+pub(crate) static G15_BELL_WAITERS_RUNG: AtomicU32 = AtomicU32::new(0);
+
 /// The idle release's spell in ms, 0 for none (`asahi.g15_idle_release_ms`,
 /// at probe; debugfs `asahi/g15_idle_release_ms` at runtime). With one, the
 /// poller's last pass of a busy period waits out this long with nothing
@@ -218,6 +232,9 @@ pub(crate) struct G15ClPending {
     /// The notifier's kicks with this job's: a job with later kicks under its
     /// notifier waits for them for its host word.
     pub(super) kicks: u32,
+    /// The ring row and class of its doorbell when the job waits on a host
+    /// stamp word (`G15_BELL_WAITERS`).
+    pub(super) bell: Option<(usize, u64)>,
 }
 
 #[versions(AGX)]
@@ -284,6 +301,7 @@ impl GpuManager::ver {
             let soon = self
                 .g15_cl_retire(G15Retirer::Submit)
                 .is_some_and(|w| G15_POLL_SLOW_MS.load(Ordering::Relaxed) != 0 && w.late);
+            self.g15_ring_owed();
             self.g15_kick(soon);
             return;
         } else {
@@ -547,6 +565,20 @@ impl GpuManager::ver {
         true
     }
 
+    /// Rings the doorbells the walks owe polled waiters (`G15_BELL_WAITERS`),
+    /// each once: from the GPU's interrupt thread, the poller and a
+    /// submission, never from the RTKit worker, and with no lock held that
+    /// a doorbell's send takes.
+    pub(super) fn g15_ring_owed(&self) {
+        let mut owed = self.g15.bells_owed.swap(0, Ordering::Relaxed);
+        while owed != 0 {
+            let bit = owed.trailing_zeros() as usize;
+            owed &= owed - 1;
+            self.g15_bell(bit / 4, (bit % 4) as u64);
+            G15_BELL_WAITERS_RUNG.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
     /// Walks the pending jobs (`g15_cl_walk`), or, with a walk in progress,
     /// has that walker walk again once it is done: no caller waits for
     /// another's walk, and the requests during one make one more. Returns
@@ -582,6 +614,7 @@ impl GpuManager::ver {
     ) -> G15Walked {
         let mut retired = KVec::new();
         let mut words = G15WalkWords::new();
+        let mut signaled = false;
         // A job left in the incoming list waits for the next walk, which
         // its submitter asked for (`g15_track`).
         Self::g15_merge(&mut pending, &mut self.g15.incoming.lock());
@@ -601,6 +634,7 @@ impl GpuManager::ver {
             }
             self.g15_host_after(p);
             self.g15_signal(p, by, fresh);
+            signaled = true;
         }
         let mut i = 0;
         while i < pending.len() {
@@ -656,6 +690,7 @@ impl GpuManager::ver {
             }
             if host && !p.signaled {
                 self.g15_signal(p, by, fresh);
+                signaled = true;
             }
             if p.signaled && p.host_at.is_none() {
                 p.host_at = Some(Instant::<Monotonic>::now());
@@ -694,6 +729,18 @@ impl GpuManager::ver {
             unfinished: pending.iter().any(|p| !p.signaled),
             late: pending.iter().any(|p| !p.signaled && p.fw_at.is_some()),
         };
+        // A completed job's host word may be what a waiter's barrier tests:
+        // its doorbell, once the drain lock is dropped (`g15_ring_owed`).
+        if signaled && G15_BELL_WAITERS.load(Ordering::Relaxed) != 0 {
+            let owed = pending
+                .iter()
+                .filter(|p| !p.signaled)
+                .filter_map(|p| p.bell)
+                .fold(0u64, |m, (row, class)| m | 1 << (row * 4 + class as usize));
+            if owed != 0 {
+                self.g15.bells_owed.fetch_or(owed, Ordering::Relaxed);
+            }
+        }
         core::mem::drop(pending);
         // The retired jobs' buffers are freed here, outside the lock.
         core::mem::drop(retired);
@@ -783,6 +830,7 @@ impl GpuManager::ver {
             return None;
         }
         self.g15_cl_retire(G15Retirer::Poll);
+        self.g15_ring_owed();
         // Only this check ends a host stop's restart, and a held-back
         // submission that meets a stopped firmware waits in this worker for
         // the resume: check first, and hold the submissions back while the

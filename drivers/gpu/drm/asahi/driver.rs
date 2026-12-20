@@ -82,6 +82,11 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// none (0) (`gpu::G15_CL_ORDER`), set at runtime; read, it gives the
     /// switch and the barriers it added so far.
     _cl_order: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_bell_waiters`: a walk that completes a job rings the
+    /// doorbells of the jobs that wait on a host stamp word (1, the default,
+    /// `gpu::G15_BELL_WAITERS`) or not (0), set at runtime; read, the switch
+    /// and the doorbells rung so far.
+    _bell_waiters: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_pb_ahead`: each parameter buffer's host 3D count
     /// runs one past its jobs, so the firmware skips its cleanup at a command
     /// buffer's end (1, the default, `gpu::G15_PB_AHEAD`) or not (0), set at
@@ -549,6 +554,37 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let bell_waiters = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_bell_waiters",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    let v = gpu::G15_BELL_WAITERS.load(core::sync::atomic::Ordering::Relaxed);
+                    let n = gpu::G15_BELL_WAITERS_RUNG.load(core::sync::atomic::Ordering::Relaxed);
+                    writeln!(f, "{v} {n}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    gpu::G15_BELL_WAITERS.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let cl_order = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_cl_order",
@@ -799,6 +835,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _perfctr_rings: perfctr_rings,
             _poll_slow: poll_slow,
             _cl_order: cl_order,
+            _bell_waiters: bell_waiters,
             _pb_ahead: pb_ahead,
             _in_unwrap: in_unwrap,
             _fence_order: fence_order,

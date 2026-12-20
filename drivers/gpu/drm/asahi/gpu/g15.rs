@@ -64,7 +64,10 @@ pub(crate) use self::{
         G15After, G15Chan, G15ClChannel, G15Dead, G15Prio, G15_CL_ORDER, G15_CL_ORDER_WAITS,
         G15_XQ_MAX,
     },
-    completion::{G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS},
+    completion::{
+        G15_BELL_WAITERS, G15_BELL_WAITERS_RUNG, G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS,
+        G15_POLL_SLOW_MS,
+    },
     compute::{
         g15_ray_query, g15_rq_pool_blocks, G15ClJob, G15ClRq, G15RqStage, G15_RQ_MAX_THREAD_STACK,
     },
@@ -144,6 +147,9 @@ pub(crate) struct G15State {
     drain_lock: Mutex<()>,
     /// The drains so far that took records, of any kind.
     drained: AtomicU64,
+    /// The doorbells a walk owes polled waiters (`G15_BELL_WAITERS`): bit
+    /// `row * 4 + class`, rung past the drain lock (`g15_ring_owed`).
+    bells_owed: AtomicU64,
     /// GPU interrupt lines 0 and 4 (`g15_irq_drain`).
     irq_lines: [fw_rings::G15IrqLine; 2],
     /// Resumes from a firmware stop so far; `resume_cv` is signalled at
@@ -371,6 +377,7 @@ impl G15State {
             transit: AtomicU32::new(0),
             drain_lock <- new_mutex!((), "g15_drain_lock"),
             drained: AtomicU64::new(0),
+            bells_owed: AtomicU64::new(0),
             irq_lines: [const { fw_rings::G15IrqLine::new() }; 2],
             resumes <- new_mutex!(0, "g15_resumes"),
             resume_cv <- kernel::new_condvar!("g15_resume_cv"),
