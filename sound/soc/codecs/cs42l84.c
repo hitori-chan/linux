@@ -582,6 +582,9 @@ static int cs42l84_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 	unsigned int regval;
 	int ret;
 
+	/* A plug's type detection clamps the headphone: a stream starts after it */
+	guard(mutex)(&cs42l84->irq_lock);
+
 	if (mute) {
 		/* Mute the headphone */
 		if (stream == SNDRV_PCM_STREAM_PLAYBACK)
@@ -750,14 +753,15 @@ static bool cs42l84_detect_hs_omtp(struct cs42l84_private *cs42l84)
 	if (!omtp_detect)
 		return false;
 
-	/* The detection clamps the headphone output: not under a playing stream */
+	/* The detection clamps the headphone output: not under a playing stream (irq_lock) */
 	if (cs42l84->stream_use)
 		return false;
 
 	/* Both registers go back as they were: only the detection needs macOS's values */
-	regmap_read(cs42l84->regmap, CS42L84_HS_DET_CTL1, &ctl1);
+	if (regmap_read(cs42l84->regmap, CS42L84_HS_DET_CTL1, &ctl1) ||
+	    regmap_read(cs42l84->regmap, CS42L84_DAC_CTL2, &clamp))
+		return false;
 	regmap_write(cs42l84->regmap, CS42L84_HS_DET_CTL1, CS42L84_HS_DET_CTL1_MACOS);
-	regmap_read(cs42l84->regmap, CS42L84_DAC_CTL2, &clamp);
 	regmap_update_bits(cs42l84->regmap, CS42L84_DAC_CTL2,
 			   CS42L84_DAC_CTL2_HP_CLAMP, CS42L84_DAC_CTL2_HP_CLAMP_ON);
 	udelay(100);
