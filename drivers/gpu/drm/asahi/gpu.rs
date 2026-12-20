@@ -526,6 +526,7 @@ impl rtkit::Operations for GpuManager::ver {
         // rings, as macOS's handleEvent does.
         data.g15.perf.notifies.fetch_add(1, Ordering::Relaxed);
         data.g15_drain_fw_rings();
+        data.g15_ring_owed_nowait();
 
         #[ver(G != G15)]
         if true {

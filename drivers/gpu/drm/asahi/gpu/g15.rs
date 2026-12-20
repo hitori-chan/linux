@@ -1198,6 +1198,34 @@ impl GpuManager::ver {
         None
     }
 
+    /// `g15_bell` for a wake-up only (the entries were published and rung
+    /// by their submissions), from a context that cannot wait for the RTKit
+    /// lock or the keep-awake reference: false, nothing sent, when either
+    /// would be waited for. A host stop's firmware takes no doorbell: true,
+    /// as its restart rings every row and class.
+    pub(super) fn g15_bell_nowait(&self, row: usize, class: u64) -> bool {
+        if self.g15.restarting.load(Ordering::Acquire) || self.is_crashed() {
+            return true;
+        }
+        let Some(mut guard) = self.rtkit.try_lock() else {
+            return false;
+        };
+        let Some(rtk) = guard.as_mut().as_pin_mut() else {
+            return true;
+        };
+        if self.g15.awake_released.load(Ordering::Relaxed) {
+            return false;
+        }
+        let msg = MSG_TX_DOORBELL | fw::g15::bell(row, class);
+        if let Err(e) = rtk.send_message(EP_DOORBELL, msg) {
+            dev_err!(
+                self.dev.as_ref(),
+                "G15: waiters' doorbell {row}.{class} failed: {e:?}\n"
+            );
+        }
+        true
+    }
+
     /// Rings class `class`'s doorbell on row `row` for entries already
     /// published, whose cleans the publish's `sync()` completed
     /// (`g15_send_ordered`). Their jobs count as submitted either way, as

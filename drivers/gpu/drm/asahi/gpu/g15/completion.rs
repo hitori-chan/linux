@@ -567,8 +567,7 @@ impl GpuManager::ver {
 
     /// Rings the doorbells the walks owe polled waiters (`G15_BELL_WAITERS`),
     /// each once: from the GPU's interrupt thread, the poller and a
-    /// submission, never from the RTKit worker, and with no lock held that
-    /// a doorbell's send takes.
+    /// submission, with no lock held that a doorbell's send takes.
     pub(super) fn g15_ring_owed(&self) {
         let mut owed = self.g15.bells_owed.swap(0, Ordering::Relaxed);
         while owed != 0 {
@@ -576,6 +575,31 @@ impl GpuManager::ver {
             owed &= owed - 1;
             self.g15_bell(bit / 4, (bit % 4) as u64);
             G15_BELL_WAITERS_RUNG.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The RTKit worker's `g15_ring_owed`, after its drain: it cannot wait
+    /// for the RTKit lock, whose holder can wait for a reply this worker
+    /// brings (`hold_awake`), nor take the keep-awake reference again. So
+    /// it rings only with the lock free and the coprocessor held awake; a
+    /// doorbell it cannot ring stays owed, to the interrupt thread, the
+    /// poller or the next submission. Most completions reach the host
+    /// through this worker first, and the poller's next pass is a jiffy
+    /// away, as long as the idles the doorbells end.
+    pub(crate) fn g15_ring_owed_nowait(&self) {
+        let mut owed = self.g15.bells_owed.swap(0, Ordering::Relaxed);
+        let mut left = 0u64;
+        while owed != 0 {
+            let bit = owed.trailing_zeros() as usize;
+            owed &= owed - 1;
+            if self.g15_bell_nowait(bit / 4, (bit % 4) as u64) {
+                G15_BELL_WAITERS_RUNG.fetch_add(1, Ordering::Relaxed);
+            } else {
+                left |= 1 << bit;
+            }
+        }
+        if left != 0 {
+            self.g15.bells_owed.fetch_or(left, Ordering::Relaxed);
         }
     }
 
