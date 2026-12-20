@@ -567,8 +567,13 @@ impl GpuManager::ver {
 
     /// Rings the doorbells the walks owe polled waiters (`G15_BELL_WAITERS`),
     /// each once: from the GPU's interrupt thread, the poller and a
-    /// submission, with no lock held that a doorbell's send takes.
+    /// submission, with no lock held that a doorbell's send takes. A stopped
+    /// firmware takes none: they stay owed, and its restart rings every row
+    /// and class.
     pub(super) fn g15_ring_owed(&self) {
+        if self.g15_fw_stopped() {
+            return;
+        }
         let mut owed = self.g15.bells_owed.swap(0, Ordering::Relaxed);
         while owed != 0 {
             let bit = owed.trailing_zeros() as usize;
@@ -587,6 +592,9 @@ impl GpuManager::ver {
     /// through this worker first, and the poller's next pass is a jiffy
     /// away, as long as the idles the doorbells end.
     pub(crate) fn g15_ring_owed_nowait(&self) {
+        if self.g15_fw_stopped() {
+            return;
+        }
         let mut owed = self.g15.bells_owed.swap(0, Ordering::Relaxed);
         let mut left = 0u64;
         while owed != 0 {
