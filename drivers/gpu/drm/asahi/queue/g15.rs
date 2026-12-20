@@ -1103,8 +1103,9 @@ impl Queue::ver {
         // Another queue's job (G15_XQ): the scheduler waits for its scheduled
         // fence only, `g15_xq_prepare` then for its commands' stamps.
         let xq_on = G15_XQ.load(Ordering::Relaxed) != 0;
+        let merge = G15_XQ_MERGE.load(Ordering::Relaxed) != 0;
         let mut deps = KVec::new();
-        let mut xqs = KVec::new();
+        let mut xqs: KVec<Fence> = KVec::new();
         let mut own = false;
         for leaf in leaves_all {
             let is_own = leaf.context().wrapping_sub(own_ctx) < 2;
@@ -1113,7 +1114,19 @@ impl Queue::ver {
                 if let Some(s) = sched::finished_scheduled(&leaf) {
                     G15_XQ_SEEN.fetch_add(1, Ordering::Relaxed);
                     deps.push(s, GFP_KERNEL)?;
-                    xqs.push(leaf, GFP_KERNEL)?;
+                    // One per queue (`G15_XQ_MERGE`): its latest job.
+                    let same = merge
+                        .then(|| xqs.iter_mut().find(|x| x.context() == leaf.context()))
+                        .flatten();
+                    match same {
+                        Some(x) => {
+                            G15_XQ_MERGED.fetch_add(1, Ordering::Relaxed);
+                            if leaf.is_later(x) {
+                                *x = leaf;
+                            }
+                        }
+                        None => xqs.push(leaf, GFP_KERNEL)?,
+                    }
                     continue;
                 }
             }

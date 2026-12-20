@@ -98,6 +98,11 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// whole (0), set at runtime; read, it gives the switch and the in-syncs
     /// it unwrapped so far.
     _in_unwrap: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_xq_merge`: of a submission's in-syncs that are
+    /// other queues' jobs, each queue's latest only (1, the default,
+    /// `queue::G15_XQ_MERGE`) or every one (0), set at runtime; read, the
+    /// switch and the in-syncs merged so far.
+    _xq_merge: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_in_own`: a submission waiting for its queue's own
     /// jobs has its first command of each kind wait for the other kind (1,
     /// the default, `queue::G15_IN_OWN`) or only as its barriers say (0), set
@@ -616,6 +621,38 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let xq_merge = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_xq_merge",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    use core::sync::atomic::Ordering;
+                    let v = crate::queue::G15_XQ_MERGE.load(Ordering::Relaxed);
+                    let n = crate::queue::G15_XQ_MERGED.load(Ordering::Relaxed);
+                    writeln!(f, "{v} {n}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    crate::queue::G15_XQ_MERGE.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let in_unwrap = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_in_unwrap",
@@ -838,6 +875,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _bell_waiters: bell_waiters,
             _pb_ahead: pb_ahead,
             _in_unwrap: in_unwrap,
+            _xq_merge: xq_merge,
             _fence_order: fence_order,
             _xq: xq,
             _in_own: in_own,
