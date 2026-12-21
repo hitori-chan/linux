@@ -431,6 +431,9 @@ impl G15Perf {
                     s.residency[(state as usize).min(15)] += ts.saturating_sub(since);
                     if state == 0 && rec[3] != 0 {
                         s.ups += 1;
+                        // No sample was posted while the GPU was off: the next one spans the
+                        // time since it came up, not the time it was off at its own share.
+                        s.sample = Some(ts);
                     }
                 }
                 s.state = Some((rec[3], ts));
