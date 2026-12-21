@@ -20,7 +20,7 @@ use kernel::sync::MutexGuard;
 /// probe; debugfs `asahi/g15_poll_slow_ms` at runtime). With one, the
 /// poller ticks every jiffy only while its work is urgent
 /// (`g15_poll_work`: a finished job waiting for its host word, an answer
-/// owed to the firmware, a held-back submission, a reap, a restart), and
+/// owed to the firmware, a held-back submission, a restart), and
 /// at this period otherwise (in place of `asahi.g15_poll_ms`), and a drain
 /// brings its pass forward only for a finished job or an answer: the
 /// 1 kHz tick through every GPU-busy period keeps a core out of deep idle,
@@ -800,7 +800,7 @@ impl GpuManager::ver {
         }
         self.g15_collect_garbage();
         self.g15_reclaim_dead();
-        let reaping = self.g15_uma_reap();
+        let reap = self.g15_uma_reap();
         // Before `stopped`: the check can stop the firmware.
         self.g15_check_progress();
         // A stopped firmware takes no doorbell, and a mailbox full of them
@@ -858,23 +858,12 @@ impl GpuManager::ver {
             || !self.g15.pb_grow_reqs.lock().is_empty()
             || !self.g15.chan_errs.lock().is_empty()
             || self.g15.restarting.load(Ordering::Relaxed);
-        let urgent = owed || reaping;
-        let busy = owed || pending;
-        if busy {
+        if owed || pending {
             // Work again: an idle release's spell starts over.
             self.g15.poll.lock().idle_since = None;
         }
         self.g15.poll_parked.store(false, Ordering::Relaxed);
-        if urgent {
-            // A gone queue's pool alone (`reaping`, G15_DEAD_MS after its
-            // queue went) is no work for the firmware: the post-process of
-            // the pool's last job retired the pool before the job's host
-            // word, so before the job left `pending`. The spell runs on
-            // through it; otherwise the release came only G15_DEAD_MS after
-            // a process's exit, and never between processes run closer.
-            if !busy {
-                let _ = self.g15_idle_release();
-            }
+        if owed {
             Some(1)
         } else if pending {
             let ms = match G15_POLL_SLOW_MS.load(Ordering::Relaxed) {
@@ -883,7 +872,15 @@ impl GpuManager::ver {
             };
             Some(kernel::time::msecs_to_jiffies(ms))
         } else {
-            let next = self.g15_idle_release();
+            // A gone queue's pool (`reap`) is no work for the firmware: the
+            // post-process of the pool's last job retired the pool before
+            // the job's host word, so before the job left `pending`. Its
+            // pass comes when its hold ends, with the idle release's spell
+            // running through it.
+            let next = match (self.g15_idle_release(), reap) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
             self.g15
                 .poll_parked
                 .store(next.is_some(), Ordering::Relaxed);
