@@ -25,6 +25,12 @@
 //! going offline and back keep it, and a policy is freed only with its CPU's device
 //! (`cpufreq_remove_dev`), which this hardware never removes (as `macsmc-profile`'s requests).
 //!
+//! The GPU kept busy by work the CPU does not feed (a loading screen, a game beside a build)
+//! would cap a CPU-bound thread for nothing, so the ceiling also needs room on the CPUs it caps:
+//! it is taken only while none of them was busy for `CPU_ENTER` of a window, and goes once one is
+//! busy for `CPU_LEAVE` under it, as schedutil would then ask for the top clock. Such a release
+//! counts as one in which the GPU waited.
+//!
 //! The ceiling is debugfs `asahi/g15_cpu_ceiling_khz` (`CEILING_KHZ`), 0 for none.
 
 use crate::gpu;
@@ -48,6 +54,10 @@ pub(crate) static JUDGED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FED: AtomicU64 = AtomicU64::new(0);
 /// Windows that ended with the ceiling in force.
 pub(crate) static HELD: AtomicU64 = AtomicU64::new(0);
+/// The last window's busiest capped CPU's busy share, in thousandths.
+pub(crate) static LAST_CPU_PERMILLE: AtomicU32 = AtomicU32::new(0);
+/// Windows the GPU never waited in that a busy CPU kept from the ceiling, or took it from.
+pub(crate) static CPU_BUSY: AtomicU64 = AtomicU64::new(0);
 
 /// A window, in ms.
 const PERIOD_MS: u32 = 250;
@@ -63,6 +73,11 @@ const ENTER_MAX: u32 = 128;
 const SETTLED: u32 = 120;
 /// The share of a window the samples cover, in percent, below which the GPU counts as stopped.
 const COVER_PCT: u64 = 80;
+/// The busiest capped CPU's share of a window, in thousandths, under which the ceiling is taken:
+/// room for its work at the ceiling's lower clock.
+const CPU_ENTER: u64 = 700;
+/// The busiest capped CPU's share, in thousandths, at which the ceiling goes.
+const CPU_LEAVE: u64 = 900;
 
 /// A policy's maximum request, which the policy's constraint list links while it is active.
 struct QosReq(bindings::freq_qos_request);
@@ -84,6 +99,8 @@ struct State {
     held: u32,
     /// The ceiling in force (kHz), 0 for none.
     khz: u32,
+    /// Each CPU's idle and wall time (us) at the last window's end.
+    idle: KVec<(u64, u64)>,
     /// One request a policy at the top clock while the ceiling is in force, at its owner CPU's
     /// index; boxed, as the policy's constraint list links it.
     reqs: KVec<Option<KBox<QosReq>>>,
@@ -123,6 +140,39 @@ fn top_khz() -> u32 {
 }
 
 impl State {
+    /// The busy share, in thousandths, of the busiest CPU of the policies at the top clock (those
+    /// the ceiling takes) since the last window.
+    fn cpu_busy_max(&mut self) -> u64 {
+        let top = top_khz();
+        let mut max = 0;
+        for (cpu, last) in self.idle.iter_mut().enumerate() {
+            // SAFETY: an index below `nr_cpu_ids` (the vector's length); put back below.
+            let p = unsafe { bindings::cpufreq_cpu_get(cpu as u32) };
+            if p.is_null() {
+                continue;
+            }
+            // SAFETY: `p` is a policy we hold.
+            let capped = unsafe { (*p).cpuinfo.max_freq } == top;
+            // SAFETY: the reference taken above.
+            unsafe { bindings::cpufreq_cpu_put(p) };
+            if !capped {
+                continue;
+            }
+            let mut wall = 0;
+            // SAFETY: an online CPU's index (it has a policy) and a place for its wall time; I/O
+            // waits count as idle.
+            let idle = unsafe { bindings::get_cpu_idle_time(cpu as u32, &mut wall, 0) };
+            let (li, lw) = core::mem::replace(last, (idle, wall));
+            let dw = wall.wrapping_sub(lw);
+            if lw == 0 || dw == 0 || dw > 1 << 40 {
+                continue;
+            }
+            let di = idle.wrapping_sub(li).min(dw);
+            max = max.max(1000 - di * 1000 / dw);
+        }
+        max
+    }
+
     /// Puts the ceiling at `khz` (0: none) on each policy at the top clock.
     fn set(&mut self, khz: u32) {
         if khz == self.khz {
@@ -189,8 +239,10 @@ impl CpuCeiling {
         // SAFETY: as in `top_khz`.
         let n = unsafe { bindings::nr_cpu_ids } as usize;
         let mut reqs = KVec::with_capacity(n, GFP_KERNEL)?;
+        let mut idle = KVec::with_capacity(n, GFP_KERNEL)?;
         for _ in 0..n {
             reqs.push(None, GFP_KERNEL)?;
+            idle.push((0, 0), GFP_KERNEL)?;
         }
         let last = gpu.g15_busy_any();
         Arc::pin_init(
@@ -203,6 +255,7 @@ impl CpuCeiling {
                     need: ENTER,
                     held: 0,
                     khz: 0,
+                    idle,
                     reqs,
                 }),
                 work <- kernel::new_delayed_work!("CpuCeiling::work"),
@@ -246,19 +299,27 @@ impl workqueue::WorkItem for CpuCeiling {
                 FED.fetch_add(1, Ordering::Relaxed);
             }
         }
-        st.run = if fed { st.run.saturating_add(1) } else { 0 };
+        let cpu = st.cpu_busy_max();
+        LAST_CPU_PERMILLE.store(cpu as u32, Ordering::Relaxed);
+        let room = cpu < if st.khz != 0 { CPU_LEAVE } else { CPU_ENTER };
+        if fed && !room {
+            CPU_BUSY.fetch_add(1, Ordering::Relaxed);
+        }
+        let ok = fed && room;
+        st.run = if ok { st.run.saturating_add(1) } else { 0 };
         if st.khz != 0 {
-            if fed {
+            if ok {
                 st.held = st.held.saturating_add(1);
                 if st.held >= SETTLED {
                     st.need = ENTER;
                 }
             } else if on && covered {
-                // The GPU waited under the ceiling: the CPU may be the limit now.
+                // The GPU waited, or a CPU filled the window, under the ceiling: the CPU may be
+                // the limit now.
                 st.need = (st.need * 2).min(ENTER_MAX);
             }
         }
-        let want = if ceiling == 0 || !fed {
+        let want = if ceiling == 0 || !ok {
             0
         } else if st.khz != 0 || st.run >= st.need {
             ceiling
