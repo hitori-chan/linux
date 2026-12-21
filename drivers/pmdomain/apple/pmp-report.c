@@ -181,6 +181,8 @@ struct apple_pmp_floor {
 };
 
 static struct apple_pmp_floor *apple_pmp_floor;
+/* the pointer's publication and removal against a parameter's kick */
+static DEFINE_MUTEX(apple_pmp_floor_param_lock);
 static DEFINE_PER_CPU(struct timer_list, apple_pmp_floor_watch);
 
 static void apple_pmp_floor_write(struct apple_pmp_floor *fl, int s, u64 val)
@@ -325,7 +327,9 @@ static void apple_pmp_floor_want(struct apple_pmp_floor *fl, unsigned int *want)
 					sd->m[c] = max(sd->m[c], mul_u64_u64_div_u64(
 						mul_u64_u64_div_u64(n[c], 1ULL << 24, cycles), dw - di, dw));
 			}
-		} else if (prev->all != U64_MAX && (s64)da > 0 && (s64)dq >= 0 && (s64)dd >= 0) {
+		} else if (prev->all != U64_MAX && (s64)da > 0 && (s64)dq >= 0 && (s64)dd >= 0 &&
+			   cycles) {
+			/* no cycles (no cpufreq policy for the CPU yet): every share would read as over */
 			if (dd * 100 >= cycles * READ_ONCE(floor_dram) ||
 			    dq * 100 >= cycles * READ_ONCE(floor_queue))
 				want[s] = fl->nlevel;
@@ -444,6 +448,15 @@ static int apple_pmp_floor_cpu_down(unsigned int cpu)
 	return 0;
 }
 
+/* a parameter's change, taken by a run at once: not after the floor's removal cancelled its runs */
+static void apple_pmp_floor_param_kick(void)
+{
+	mutex_lock(&apple_pmp_floor_param_lock);
+	if (apple_pmp_floor)
+		apple_pmp_floor_kick(apple_pmp_floor);
+	mutex_unlock(&apple_pmp_floor_param_lock);
+}
+
 static int apple_pmp_floor_param_set(const char *val, const struct kernel_param *kp)
 {
 	int i = sysfs_match_string(apple_pmp_floor_names, val);
@@ -451,8 +464,7 @@ static int apple_pmp_floor_param_set(const char *val, const struct kernel_param 
 	if (i < 0)
 		return i;
 	floor_policy = i;
-	if (apple_pmp_floor)
-		apple_pmp_floor_kick(apple_pmp_floor);
+	apple_pmp_floor_param_kick();
 	return 0;
 }
 
@@ -478,8 +490,7 @@ static int apple_pmp_floor_e_set(const char *val, const struct kernel_param *kp)
 	if (n > PMP_FLOOR_MAX_LEVELS)
 		return -EINVAL;
 	floor_e = n;
-	if (apple_pmp_floor)
-		apple_pmp_floor_kick(apple_pmp_floor);
+	apple_pmp_floor_param_kick();
 	return 0;
 }
 
@@ -489,20 +500,32 @@ static const struct kernel_param_ops apple_pmp_floor_e_ops = {
 };
 module_param_cb(floor_e, &apple_pmp_floor_e_ops, &floor_e, 0644);
 MODULE_PARM_DESC(floor_e, "the E cluster's highest floor level, 0 for none");
-module_param(floor_e_busy, uint, 0644);
+/* a share in percent: past 100 means nothing, and a product with a busy core's cycles could wrap */
+static int apple_pmp_floor_pct_set(const char *val, const struct kernel_param *kp)
+{
+	return param_set_uint_minmax(val, kp, 0, 100);
+}
+
+static const struct kernel_param_ops apple_pmp_floor_pct_ops = {
+	.set = apple_pmp_floor_pct_set,
+	.get = param_get_uint,
+};
+module_param_cb(floor_e_busy, &apple_pmp_floor_pct_ops, &floor_e_busy, 0644);
 MODULE_PARM_DESC(floor_e_busy, "the share of a period, in percent, an E core is busy before its stalls count");
-module_param(floor_stall, uint, 0644);
+module_param_cb(floor_stall, &apple_pmp_floor_pct_ops, &floor_stall, 0644);
 MODULE_PARM_DESC(floor_stall, "the stall policy's first level: the share of a busy core's cycles, in percent, its first three stall counters reach");
-module_param(floor_dram, uint, 0644);
+module_param_cb(floor_dram, &apple_pmp_floor_pct_ops, &floor_dram, 0644);
 MODULE_PARM_DESC(floor_dram, "the stall policy's top level: the share, in percent, its third counter (DRAM's latency) reaches");
-module_param(floor_queue, uint, 0644);
+module_param_cb(floor_queue, &apple_pmp_floor_pct_ops, &floor_queue, 0644);
 MODULE_PARM_DESC(floor_queue, "the stall policy's top level: the share, in percent, its first counter (the bandwidth) reaches");
 
 static void apple_pmp_floor_remove(void *data)
 {
 	struct apple_pmp_floor *fl = data;
 
-	apple_pmp_floor = NULL;
+	mutex_lock(&apple_pmp_floor_param_lock);
+	WRITE_ONCE(apple_pmp_floor, NULL);
+	mutex_unlock(&apple_pmp_floor_param_lock);
 	/* the watches first: one may queue a run */
 	if (fl->cpuhp > 0)
 		cpuhp_remove_state(fl->cpuhp);
@@ -584,7 +607,10 @@ static int apple_pmp_floor_init(struct apple_pmp_report *rep)
 	ret = devm_add_action_or_reset(dev, apple_pmp_floor_remove, fl);
 	if (ret)
 		return ret;
-	apple_pmp_floor = fl;
+	/* the floor whole before a watch, which reads it unlocked, sees it */
+	mutex_lock(&apple_pmp_floor_param_lock);
+	smp_store_release(&apple_pmp_floor, fl);
+	mutex_unlock(&apple_pmp_floor_param_lock);
 	schedule_delayed_work(&fl->poll, 0);
 	return 0;
 }
