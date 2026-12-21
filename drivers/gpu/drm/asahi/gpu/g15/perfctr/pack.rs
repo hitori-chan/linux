@@ -500,9 +500,10 @@ fn slot_regs(p: &Part, i: u16) -> (u32, u32) {
 /// `sub_FFFFFC000003549C`). Every core takes entry 0: no per-core override.
 #[derive(Clone, Copy)]
 pub(crate) struct Aps {
-    /// The select mask, one bit a counter (+0xEC). Bits 0-3, 29-33 and
-    /// 60-63 are refused: the first three groups share 0xA020 with its
-    /// control fields, and bit 63 goes to 0xA4A0 instead.
+    /// The select mask, one bit a counter (+0xEC): only the bits Metal's
+    /// APS counters select (`AGXMetalPerfCountersExternal.plist`, partition
+    /// 40: bits 32-47 and 63; the firmware moves bit 63 to 0xA4A0 bit 1).
+    /// The rest of 0xA020 holds the trigger, tracing and period fields.
     pub(crate) mask: u64,
     /// The mode (+0xE4): `APS_TRIGGER_A` or `APS_TRIGGER_B`, 0xA020's bit 0
     /// or 1.
@@ -514,7 +515,10 @@ pub(crate) struct Aps {
     pub(crate) count: u8,
     /// Entry 0's bits (+0xF8): 0 ESL instruction tracing, 1 tile tracing.
     pub(crate) bits: u8,
-    /// Sync-drain mode (+0xF5 bit 1): 0xA030's bit 63 clear.
+    /// Sync-drain mode (+0xF5 bit 1): 0xA030's bit 63 clear. The unit then
+    /// waits for room in a full ring, so the shader cores stall once a ring
+    /// fills with nothing draining it (a GPU hang 0.5 s into a session with
+    /// 1 MiB rings); without it a full ring sets the header's overflow byte.
     pub(crate) sync: bool,
 }
 
@@ -534,9 +538,9 @@ const APS_DEFAULT: Aps = Aps {
 /// The APS modes: trigger A and B (`APS_TRIGGER_A` is GRC's 0x20).
 pub(crate) const APS_TRIGGER_A: u32 = 0x20;
 pub(crate) const APS_TRIGGER_B: u32 = 0x40;
-/// The select mask's bits that overlap 0xA020's control fields (trigger,
-/// tile, ESL, the pulse and count periods) or go to 0xA4A0.
-pub(crate) const APS_MASK_RESERVED: u64 = 0xF | 0x1F << 29 | 0xF << 60;
+/// The select bits Metal's APS counters use (see `Aps::mask`): any other bit
+/// of the mask would land on an untraced bit of 0xA020.
+pub(crate) const APS_MASK_ALLOWED: u64 = 0xFFFF << 32 | 1 << 63;
 
 /// A session being built: the counters in the order they were added, and
 /// what the kext keeps beside them.
@@ -680,8 +684,8 @@ impl<'a> Session<'a> {
                 keep_tok = Some(tok);
             } else if let Some(v) = tok.strip_prefix("aps=") {
                 let m = num(v).ok_or((tok, "the APS mask is not a number"))?;
-                if m & APS_MASK_RESERVED != 0 {
-                    return Err((tok, "the APS mask sets a bit of 0-3, 29-33 or 60-63"));
+                if m & !APS_MASK_ALLOWED != 0 {
+                    return Err((tok, "the APS mask sets a bit outside 32-47 and 63"));
                 }
                 let a = self.aps.get_or_insert(APS_DEFAULT);
                 a.mask = m;
