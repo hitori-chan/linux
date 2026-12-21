@@ -824,7 +824,9 @@ impl GpuManager::ver {
 
     /// Sets `ch` up again if a host stop came since it last was.
     pub(super) fn g15_chan_fresh(&self, ch: &mut G15ClChannel) {
-        if ch.epoch != self.g15.reset_gen.load(Ordering::Relaxed) {
+        // Acquired, as in `g15_track`: a new generation brings its restart's
+        // flag, which the staging checks next.
+        if ch.epoch != self.g15.reset_gen.load(Ordering::Acquire) {
             self.g15_chan_reset(ch);
         }
     }
@@ -1057,6 +1059,13 @@ impl GpuManager::ver {
                         && self.g15.perf.kills_done.load(Ordering::Relaxed)
                             < self.g15.perf.kills_sent.load(Ordering::Relaxed)
                     {
+                        i += 1;
+                        continue;
+                    }
+                    // A stopped or restarting firmware drops new entries
+                    // (`g15_fw_flush`): the release waits until it runs
+                    // again, or until the host stop that makes it needless.
+                    if self.g15_fw_stopped() {
                         i += 1;
                         continue;
                     }

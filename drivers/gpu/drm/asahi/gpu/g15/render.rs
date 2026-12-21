@@ -1000,8 +1000,9 @@ impl GpuManager::ver {
         // returns `EAGAIN` before anything is staged.
         let (pending, epoch, old_ntf, transit, row) = loop {
             // The firmware's rebuild at a host stop forgot the parameter
-            // buffer: it starts again from a PMRebuild record.
-            let epoch = self.g15.reset_gen.load(Ordering::Relaxed);
+            // buffer: it starts again from a PMRebuild record. Acquired, as
+            // in `g15_track`: the restart's flag comes with the generation.
+            let epoch = self.g15.reset_gen.load(Ordering::Acquire);
             if q.epoch != epoch {
                 q.passes = 0;
                 q.epoch = epoch;
