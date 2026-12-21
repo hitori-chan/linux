@@ -524,7 +524,9 @@ impl GpuManager::ver {
         {
             let _rings = self.g15.rings.lock();
             self.g15.restarting.store(true, Ordering::Release);
-            self.g15.reset_gen.fetch_add(1, Ordering::Relaxed);
+            // Released after the restart's flag: a `g15_track` that finds the
+            // new generation finds the restart too (`g15_orphan`).
+            self.g15.reset_gen.fetch_add(1, Ordering::Release);
         }
         let (mut orphans, mut left) = self.g15_pending().take();
         for p in Iterator::chain(orphans.iter_mut(), left.iter_mut()) {
@@ -651,7 +653,7 @@ impl GpuManager::ver {
         *self.g15.restart_since.lock() = None;
         // The restart ends under the orphans' lock: a job `g15_track` fails
         // before goes with them, one after at once (`g15_orphan`).
-        let _orphans = {
+        let orphans = {
             let mut orphans = self.g15.orphans.lock();
             self.g15.restarting.store(false, Ordering::Release);
             core::mem::take(&mut *orphans)
@@ -663,6 +665,14 @@ impl GpuManager::ver {
             for class in 0..3 {
                 let _ = self.g15_send(EP_DOORBELL, MSG_TX_DOORBELL | fw::g15::bell(row, class));
             }
+        }
+        // A restart not done may still end and run the hung job on: its
+        // buffers are leaked rather than freed under it, with all each job
+        // holds (its stamp indices, its VM's generation, so that VM's deferred
+        // unmaps wait), until a reboot. A firmware past its restart's time is
+        // taken as dead.
+        if state != 0 {
+            core::mem::forget(orphans);
         }
     }
 
