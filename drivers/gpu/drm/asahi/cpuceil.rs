@@ -26,10 +26,11 @@
 //! (`cpufreq_remove_dev`), which this hardware never removes (as `macsmc-profile`'s requests).
 //!
 //! The GPU kept busy by work the CPU does not feed (a loading screen, a game beside a build)
-//! would cap a CPU-bound thread for nothing, so the ceiling also needs room on the CPUs it caps:
-//! it is taken only while none of them was busy for `CPU_ENTER` of a window, and goes once one is
-//! busy for `CPU_LEAVE` under it, as schedutil would then ask for the top clock. Such a release
-//! counts as one in which the GPU waited.
+//! would cap a CPU-bound thread for nothing, so the ceiling is taken only while none of the CPUs
+//! it caps was busy for `CPU_ENTER` of a window: a CPU-bound thread fills its CPU at any clock,
+//! while schedutil keeps a thread with room near 80 % busy at the clock it picks. Under the
+//! ceiling only a waiting GPU releases it, as a thread the ceiling slows fills its CPU whether or
+//! not the GPU needs it sooner.
 //!
 //! The ceiling is debugfs `asahi/g15_cpu_ceiling_khz` (`CEILING_KHZ`), 0 for none.
 
@@ -56,8 +57,12 @@ pub(crate) static FED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static HELD: AtomicU64 = AtomicU64::new(0);
 /// The last window's busiest capped CPU's busy share, in thousandths.
 pub(crate) static LAST_CPU_PERMILLE: AtomicU32 = AtomicU32::new(0);
-/// Windows the GPU never waited in that a busy CPU kept from the ceiling, or took it from.
+/// Windows the GPU never waited in that a busy CPU kept from the ceiling.
 pub(crate) static CPU_BUSY: AtomicU64 = AtomicU64::new(0);
+/// The windows the GPU never waited in by their busiest capped CPU's busy share, in tenths (the
+/// last, a full window), without the ceiling and under it.
+pub(crate) static CPU_SHARES: [[AtomicU64; 11]; 2] =
+    [const { [const { AtomicU64::new(0) }; 11] }; 2];
 
 /// A window, in ms.
 const PERIOD_MS: u32 = 250;
@@ -74,10 +79,8 @@ const SETTLED: u32 = 120;
 /// The share of a window the samples cover, in percent, below which the GPU counts as stopped.
 const COVER_PCT: u64 = 80;
 /// The busiest capped CPU's share of a window, in thousandths, under which the ceiling is taken:
-/// room for its work at the ceiling's lower clock.
-const CPU_ENTER: u64 = 700;
-/// The busiest capped CPU's share, in thousandths, at which the ceiling goes.
-const CPU_LEAVE: u64 = 900;
+/// no CPU-bound thread.
+const CPU_ENTER: u64 = 950;
 
 /// A policy's maximum request, which the policy's constraint list links while it is active.
 struct QosReq(bindings::freq_qos_request);
@@ -304,9 +307,13 @@ impl workqueue::WorkItem for CpuCeiling {
         }
         let cpu = st.cpu_busy_max();
         LAST_CPU_PERMILLE.store(cpu as u32, Ordering::Relaxed);
-        let room = cpu < if st.khz != 0 { CPU_LEAVE } else { CPU_ENTER };
-        if fed && !room {
-            CPU_BUSY.fetch_add(1, Ordering::Relaxed);
+        let room = st.khz != 0 || cpu < CPU_ENTER;
+        if fed {
+            CPU_SHARES[usize::from(st.khz != 0)][(cpu / 100).min(10) as usize]
+                .fetch_add(1, Ordering::Relaxed);
+            if !room {
+                CPU_BUSY.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let ok = fed && room;
         st.run = if ok { st.run.saturating_add(1) } else { 0 };
@@ -317,8 +324,7 @@ impl workqueue::WorkItem for CpuCeiling {
                     st.need = ENTER;
                 }
             } else if on && covered {
-                // The GPU waited, or a CPU filled the window, under the ceiling: the CPU may be
-                // the limit now.
+                // The GPU waited under the ceiling: the CPU may be the limit now.
                 st.need = (st.need * 2).min(ENTER_MAX);
             }
         }

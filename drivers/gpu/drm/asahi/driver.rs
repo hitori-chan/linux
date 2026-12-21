@@ -118,7 +118,9 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// runtime; read, the ceiling, the last window's GPU and busiest capped
     /// CPU busy shares in thousandths, the windows the GPU never waited in,
     /// those it ran through, those a busy CPU kept from the ceiling and those
-    /// the ceiling held, then the times it was taken.
+    /// the ceiling held, the windows the GPU never waited in by their busiest
+    /// capped CPU's share in tenths without the ceiling and under it, then the
+    /// times it was taken.
     _cpu_ceiling: Pin<KBox<debugfs::File<()>>>,
     _debugfs: debugfs::Dir,
     /// The GPU as a thermal cooling device, when it could register.
@@ -793,8 +795,8 @@ impl platform::Driver for AsahiPlatformDriver {
                 &|(): &(), f| {
                     use core::sync::atomic::Ordering;
                     use crate::cpuceil::{
-                        CEILING_KHZ, CPU_BUSY, ENGAGED, FED, HELD, JUDGED, LAST_CPU_PERMILLE,
-                        LAST_PERMILLE,
+                        CEILING_KHZ, CPU_BUSY, CPU_SHARES, ENGAGED, FED, HELD, JUDGED,
+                        LAST_CPU_PERMILLE, LAST_PERMILLE,
                     };
                     let khz = CEILING_KHZ.load(Ordering::Relaxed);
                     let last = LAST_PERMILLE.load(Ordering::Relaxed);
@@ -804,7 +806,15 @@ impl platform::Driver for AsahiPlatformDriver {
                     let cpu = LAST_CPU_PERMILLE.load(Ordering::Relaxed);
                     let busy = CPU_BUSY.load(Ordering::Relaxed);
                     let n = ENGAGED.load(Ordering::Relaxed);
-                    writeln!(f, "{khz} {last} {cpu} {fed} {judged} {busy} {held} {n}")
+                    write!(f, "{khz} {last} {cpu} {fed} {judged} {busy} {held}")?;
+                    for (tag, row) in ["off", "on"].iter().zip(CPU_SHARES.iter()) {
+                        write!(f, " {tag}")?;
+                        for (i, c) in row.iter().enumerate() {
+                            let sep = if i == 0 { ':' } else { ',' };
+                            write!(f, "{sep}{}", c.load(Ordering::Relaxed))?;
+                        }
+                    }
+                    writeln!(f, " {n}")
                 },
                 &|(): &(), r| {
                     let mut buf = [0u8; 12];
