@@ -494,6 +494,50 @@ fn slot_regs(p: &Part, i: u16) -> (u32, u32) {
     (p.enable + 8 + 8 * i, p.enable + 0x50 + 0x10 * i)
 }
 
+/// The shader cores' trace unit's words for a session (the APS source state's
+/// fields past its config, Gen15's `commitSourceCounterList`, `AGXG15C_272`
+/// 0xfffffe0008bd53b8; the firmware composes 0xA020 from them,
+/// `sub_FFFFFC000003549C`). Every core takes entry 0: no per-core override.
+#[derive(Clone, Copy)]
+pub(crate) struct Aps {
+    /// The select mask, one bit a counter (+0xEC). Bits 0-3, 29-33 and
+    /// 60-63 are refused: the first three groups share 0xA020 with its
+    /// control fields, and bit 63 goes to 0xA4A0 instead.
+    pub(crate) mask: u64,
+    /// The mode (+0xE4): `APS_TRIGGER_A` or `APS_TRIGGER_B`, 0xA020's bit 0
+    /// or 1.
+    pub(crate) mode: u32,
+    /// log2 of the system-time stamp's period (+0xF4, 6-13), of the pulse
+    /// period (+0xF6, 4-11) and of the count period (+0xF7, 7-15).
+    pub(crate) stp: u8,
+    pub(crate) pulse: u8,
+    pub(crate) count: u8,
+    /// Entry 0's bits (+0xF8): 0 ESL instruction tracing, 1 tile tracing.
+    pub(crate) bits: u8,
+    /// Sync-drain mode (+0xF5 bit 1): 0xA030's bit 63 clear.
+    pub(crate) sync: bool,
+}
+
+/// A session's APS words before its `aps=` and `aps*=` words: trigger A,
+/// Xcode's system-time, pulse and count periods (2^6, 2^11, 2^15, its
+/// profile's), no tracing bits, no sync-drain.
+const APS_DEFAULT: Aps = Aps {
+    mask: 0,
+    mode: APS_TRIGGER_A,
+    stp: 6,
+    pulse: 11,
+    count: 15,
+    bits: 0,
+    sync: false,
+};
+
+/// The APS modes: trigger A and B (`APS_TRIGGER_A` is GRC's 0x20).
+pub(crate) const APS_TRIGGER_A: u32 = 0x20;
+pub(crate) const APS_TRIGGER_B: u32 = 0x40;
+/// The select mask's bits that overlap 0xA020's control fields (trigger,
+/// tile, ESL, the pulse and count periods) or go to 0xA4A0.
+pub(crate) const APS_MASK_RESERVED: u64 = 0xF | 0x1F << 29 | 0xF << 60;
+
 /// A session being built: the counters in the order they were added, and
 /// what the kext keeps beside them.
 pub(crate) struct Session<'a> {
@@ -529,6 +573,9 @@ pub(crate) struct Session<'a> {
     /// than `RANGE_ALL`).
     pub(crate) keep: (u32, u32),
     pub(crate) keep_batch: bool,
+    /// The shader cores' trace unit (`aps=MASK` and the words after it),
+    /// beside the RDE counters, or none.
+    pub(crate) aps: Option<Aps>,
 }
 
 impl<'a> Session<'a> {
@@ -547,6 +594,7 @@ impl<'a> Session<'a> {
             mode: MODE_TIMER,
             keep: RANGE_ALL,
             keep_batch: false,
+            aps: None,
         }
     }
 
@@ -556,14 +604,21 @@ impl<'a> Session<'a> {
     /// win), `pick=M:K`, the pass selector (`pickatt=N`, `picksize=WxH`,
     /// `pickzls=MASK:VAL`; not with `pick`), a kept pass's words (`keep=LO:HI`,
     /// `keepbatch=0|1`; with a pick or a selector), the GPU RDEs' mode
-    /// (`mode=kick|timer`) and counters. With no counter, the default one
-    /// (`DEFAULT_SPEC`). Fails with the token and the reason.
+    /// (`mode=kick|timer`), the shader cores' trace unit (`aps=MASK`, then
+    /// `apsmode=a|b`, `apsstp=N`, `apspulse=N`, `apscount=N`, `apstile=0|1`,
+    /// `apsesl=0|1`, `apssync=0|1`; GRC's trigger A, Xcode's periods 2^6,
+    /// 2^11 and 2^15 and no tracing bits by default) and counters. With no
+    /// counter, the default one (`DEFAULT_SPEC`). Fails with the token and
+    /// the reason.
     pub(crate) fn parse<'l>(&mut self, args: &'l str) -> Result<(), (&'l str, Refusal)> {
         let mut dflt = None;
         let mut any = false;
         let mut pick_tok = None;
         let mut sel_tok = None;
         let mut keep_tok = None;
+        let mut aps_tok = None;
+        // The APS words other than the mask, applied over it at the end.
+        let mut aps_words: Option<Aps> = None;
         for tok in args.split_ascii_whitespace() {
             let stage = match tok.split_once('=') {
                 Some(("range", v)) => Some((0..STAGES.len(), v)),
@@ -623,6 +678,54 @@ impl<'a> Session<'a> {
                     _ => return Err((tok, "keepbatch is 0 or 1")),
                 };
                 keep_tok = Some(tok);
+            } else if let Some(v) = tok.strip_prefix("aps=") {
+                let m = num(v).ok_or((tok, "the APS mask is not a number"))?;
+                if m & APS_MASK_RESERVED != 0 {
+                    return Err((tok, "the APS mask sets a bit of 0-3, 29-33 or 60-63"));
+                }
+                let a = self.aps.get_or_insert(APS_DEFAULT);
+                a.mask = m;
+                aps_tok = Some(tok);
+            } else if let Some((k, v)) = tok
+                .split_once('=')
+                .filter(|(k, _)| k.starts_with("aps"))
+            {
+                let a = aps_words.get_or_insert(APS_DEFAULT);
+                let n = num(v);
+                let cur = a.bits;
+                let bit = |b: u8| match n {
+                    Some(0) => Ok(cur & !b),
+                    Some(1) => Ok(cur | b),
+                    _ => Err((tok, "an APS bit is 0 or 1")),
+                };
+                match k {
+                    "apsmode" => {
+                        a.mode = match v {
+                            "a" => APS_TRIGGER_A,
+                            "b" => APS_TRIGGER_B,
+                            _ => return Err((tok, "apsmode is a or b")),
+                        }
+                    }
+                    "apsstp" => match n {
+                        Some(x @ 6..=13) => a.stp = x as u8,
+                        _ => return Err((tok, "apsstp is 6..=13")),
+                    },
+                    "apspulse" => match n {
+                        Some(x @ 4..=11) => a.pulse = x as u8,
+                        _ => return Err((tok, "apspulse is 4..=11")),
+                    },
+                    "apscount" => match n {
+                        Some(x @ 7..=15) => a.count = x as u8,
+                        _ => return Err((tok, "apscount is 7..=15")),
+                    },
+                    "apsesl" => a.bits = bit(1)?,
+                    "apstile" => a.bits = bit(2)?,
+                    "apssync" => match n {
+                        Some(x @ 0..=1) => a.sync = x == 1,
+                        _ => return Err((tok, "apssync is 0 or 1")),
+                    },
+                    _ => return Err((tok, "no such APS word")),
+                }
             } else if let Some(v) = tok.strip_prefix("src=") {
                 dflt = Some(source(v).ok_or((tok, "no such source"))?);
             } else if let Some(v) = tok.strip_prefix("period=") {
@@ -639,6 +742,13 @@ impl<'a> Session<'a> {
         if !any {
             self.spec(DEFAULT_SPEC, None)
                 .map_err(|e| (DEFAULT_SPEC, e))?;
+        }
+        match (aps_tok, aps_words, self.aps.as_mut()) {
+            (None, Some(_), _) => return Err(("start", "an APS word with no aps=MASK")),
+            (Some(_), Some(w), Some(a)) => {
+                *a = Aps { mask: a.mask, ..w };
+            }
+            _ => {}
         }
         if let Some(tok) = pick_tok {
             if sel_tok.is_some() {

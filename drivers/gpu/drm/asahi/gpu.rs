@@ -157,6 +157,9 @@ const IOVA_KERN_RTKIT_RANGE: Range<u64> = 0xffff_fc2e_0000_0000..0xffff_fc2e_100
 /// and drops the others.
 pub(crate) const IOVA_KERN_TIMESTAMP_RANGE: Range<u64> =
     0xffff_fc20_1180_0000..0xffff_fc20_1580_0000;
+/// The counters' APS header pages, as the firmware reads them
+/// (`gpu::g15::perfctr`).
+pub(crate) const IOVA_KERN_PERF_RANGE: Range<u64> = 0xffff_fc2e_1000_0000..0xffff_fc2e_1400_0000;
 /// The firmware-uncached stamp words (`KernelAllocators::stamp`).
 const IOVA_KERN_STAMP_RANGE: Range<u64> = 0xffff_fc2e_1400_0000..0xffff_fc2e_1800_0000;
 /// The firmware's non-cacheable buffers (`KernelAllocators::fw_nc`).

@@ -76,8 +76,8 @@ use core::mem::ManuallyDrop;
 use kernel::{fmt, fs::file::Offset, uaccess::UserSliceWriter};
 use pack::{
     is_all, pass_kept, pass_words, pick_pack, range_pack, range_unpack, read_word, record,
-    sel_pack, sel_unpack, PassKey, Session, CL, D3, MAX_ATTS, MAX_CMDS, MODE_KICK, MODE_TIMER,
-    NSRC, PARTS, PROLOGUE, SRC_FLAGS, SRC_NAMES, STAGES, TA,
+    sel_pack, sel_unpack, Aps, PassKey, Session, CL, D3, MAX_ATTS, MAX_CMDS, MODE_KICK,
+    MODE_TIMER, NSRC, PARTS, PROLOGUE, SRC_FLAGS, SRC_NAMES, STAGES, TA,
 };
 pub(super) use pack::{kick_id, ppp_ctrl, JobWords, JOB_DEFAULT, RANGE_ALL};
 
@@ -177,6 +177,13 @@ struct PerfLay {
     /// read only on the APS source's paths.
     aps: usize,
     aps_src: usize,
+    /// The APS parking buffer: its header page's firmware VA and hardware
+    /// VA, its ring's hardware VA, the context ID they are in (u32), and the
+    /// byte the firmware sets while it holds the unit there (left to it).
+    aps_park_fw: usize,
+    aps_park_hdr: usize,
+    aps_park_ring: usize,
+    aps_park_ctx: usize,
     /// A source state's size and its fields past the config (`CFG_WORDS`,
     /// copied to its start): the active word (device control 4's), command
     /// 5's mode, flags and period, the byte that the RDE's `RDE_A68` write
@@ -230,6 +237,10 @@ const LAY: PerfLay = {
         fmt: [A + offset_of!(P, tpu), A + offset_of!(P, pbe)],
         aps: A + offset_of!(P, aps_sel),
         aps_src: A + offset_of!(P, aps_src),
+        aps_park_fw: A + offset_of!(P, aps_fw),
+        aps_park_hdr: A + offset_of!(P, aps_va2),
+        aps_park_ring: A + offset_of!(P, aps_va),
+        aps_park_ctx: A + offset_of!(P, aps_state),
         state: 0x938,
         st_active: 0xE0,
         st_mode: 0xE4,
@@ -307,6 +318,41 @@ const RING: usize = 0x40000;
 /// its kernel range (Mesa's layout), whose buffers the GPU's units write.
 /// The driver's own VM holds nothing else.
 const RING_VA: u64 = 0x80_0000_0000;
+
+/// The APS area (source 5's, after the RDEs'): a ring a core slot, then a
+/// small ring for the slots with no core, the header page, and the parking
+/// buffer the firmware holds the unit on between sessions (a ring and its
+/// header page: `fwSourceDataAlloc`'s 0x8000 bytes). The kext gives the
+/// cores consecutive rings of one size and the empty slots the small ring
+/// (`allocateSubBufferStateList`, `AGXG15C_272` 0xfffffe0008bd50c0); here
+/// each slot keeps its own place.
+const APS_RING: usize = 0x100000;
+const APS_SPARE: usize = 0x4000;
+const APS_SLOTS: usize = SOURCES[APS_SRC].rings as usize;
+/// The client's buffer (command 3's): the rings, the spare ring, the
+/// header page.
+const APS_CLIENT: usize = APS_SLOTS * APS_RING + APS_SPARE + HDR_PAGE;
+const APS_PARK: usize = 2 * 0x4000;
+const APS_SPARE_OFF: usize = area_off(APS_SRC) + APS_SLOTS * APS_RING;
+const APS_HDR_OFF: usize = APS_SPARE_OFF + APS_SPARE;
+const APS_PARK_OFF: usize = APS_HDR_OFF + HDR_PAGE;
+/// A core's header: 16 bytes at `0x10 * (core + 0x10 * cluster)` of the
+/// header page ({u64 the ring's VA | its size in 16 KiB, u16 the read
+/// pointer (its 4 KiB pages less 1), u16 0, u16 the write pointer in 4 KiB
+/// pages, the flush byte, the overflow byte}).
+const APS_HDR: usize = 0x10;
+/// The APS source state's fields past the config (Gen15's
+/// `commitSourceCounterList` 0xfffffe0008bd53b8; the firmware's
+/// `sub_FFFFFC000003549C` and `sub_FFFFFC0000034A74` read them): the
+/// select mask (u64), the system-time period, the control byte (bit 0 the
+/// per-core override, bit 1 sync-drain), entry 0's pulse and count periods
+/// and its bits.
+const APS_ST_MASK: usize = 0xEC;
+const APS_ST_STP: usize = 0xF4;
+const APS_ST_CTL: usize = 0xF5;
+const APS_ST_PULSE: usize = 0xF6;
+const APS_ST_COUNT: usize = 0xF7;
+const APS_ST_BITS: usize = 0xF8;
 
 /// Command 4's flags: GRC's 0x40, which it always sets.
 const FLAGS4: u32 = 0x40;
@@ -503,6 +549,8 @@ const fn first(s: usize) -> usize {
 const fn area_bytes(s: usize) -> usize {
     if SOURCES[s].rde.is_some() {
         SOURCES[s].rings as usize * RING + HDR_PAGE
+    } else if s == APS_SRC {
+        APS_CLIENT + APS_PARK
     } else {
         0
     }
@@ -518,7 +566,8 @@ const fn area_off(s: usize) -> usize {
 }
 
 /// The ring object: RDE_0's area at 0, RDE_1's at 0x104000, BMPR_RDE_0's
-/// at 0x208000, BMPR_RDE_1's at 0x24C000; 0x290000 bytes.
+/// at 0x208000, BMPR_RDE_1's at 0x24C000, APS's at 0x290000; 0x2AA0000
+/// bytes.
 const RING_BYTES: usize = area_off(NSRC);
 
 /// The config the kext copies to a source state's start (0xE0 bytes,
@@ -760,7 +809,11 @@ struct G15PerfMem {
     samplers: fw::types::GpuArray<u8>,
     /// The rings and their header page, mapped at `RING_VA` in `_vm`, held
     /// bound to a UAT slot (the context ID) for the device's lifetime.
+    /// APS's header page and its parking buffer's are also in the
+    /// firmware's VM, which reads and writes them.
     _ring_map: mmu::KernelMapping,
+    _aps_hdr_fw: mmu::KernelMapping,
+    _aps_park_fw: mmu::KernelMapping,
     _bind: mmu::VmBind,
     _ring: gem::ObjectRef,
     _vm: mmu::Vm,
@@ -777,6 +830,14 @@ pub(crate) struct G15PerfCtr {
     ended: AtomicBool,
     /// The ring VM's context ID: its UAT slot.
     ctx: u32,
+    /// The firmware's VAs of APS's header page and of its parking buffer's
+    /// header page.
+    aps_hdr_fw: u64,
+    aps_park_fw: u64,
+    /// The cores a cluster and each cluster's core mask: which APS slots
+    /// have a core.
+    cores: u32,
+    masks: [u32; 4],
     /// The rings' kernel mapping.
     ring: usize,
     /// The range words of the jobs built from now on, a stage (`STAGES`,
@@ -938,7 +999,10 @@ impl G15PerfCtr {
         W::of(&mem.states).zero(0, mem.states.len());
         W::of(&mem.samplers).zero(0, mem.samplers.len());
         W::of(&mem.cache).zero(0, mem.cache.len());
-        ring.zero(0, RING_BYTES);
+        // All but APS's parking buffer, which the firmware may still hold
+        // the unit on from the last session until the GPU's next idle
+        // (`sub_FFFFFC00000364B8`), and whose headers it keeps itself.
+        ring.zero(0, APS_PARK_OFF);
         for (i, init) in STATE_INIT.iter().enumerate() {
             let s = W::of(&mem.states).at(lay.state * i);
             for (j, w) in init.cfg.iter().enumerate() {
@@ -999,10 +1063,71 @@ impl G15PerfCtr {
                 h.u64(0x30, base);
             }
         }
+        if let Some(a) = ses.aps {
+            self.fill_aps(&a, ring);
+        }
         crate::mem::dc_civac(st.cast_const(), mem.states.len());
         crate::mem::dc_civac(sm.cast_const(), mem.samplers.len());
         crate::mem::dc_civac(mem.cache.raw_ptr().cast_const(), mem.cache.len());
-        crate::mem::dc_civac(rp.cast_const(), RING_BYTES);
+        crate::mem::dc_civac(rp.cast_const(), APS_PARK_OFF);
+    }
+
+    /// Whether APS slot `k` (`core + cores * cluster`) has a core.
+    fn aps_on(&self, k: usize) -> bool {
+        let c = self.cores as usize;
+        c != 0 && self.masks.get(k / c).is_some_and(|m| m >> (k % c) & 1 != 0)
+    }
+
+    /// APS slot `k`'s ring: its VA and size (the spare ring for a slot
+    /// with no core, as the kext's).
+    fn aps_ring(&self, k: usize) -> (u64, usize) {
+        if self.aps_on(k) {
+            (RING_VA + (area_off(APS_SRC) + k * APS_RING) as u64, APS_RING)
+        } else {
+            (RING_VA + APS_SPARE_OFF as u64, APS_SPARE)
+        }
+    }
+
+    /// APS slot `k`'s header's offset in the ring object.
+    fn aps_hdr_off(&self, k: usize) -> usize {
+        let c = (self.cores as usize).max(1);
+        APS_HDR_OFF + APS_HDR * (k % c + 0x10 * (k / c))
+    }
+
+    /// The APS source state (its fields past the config: `Aps`; command 3's
+    /// buffer: the client's part of the area), its sampler states and its
+    /// headers, as `allocateSubBufferStateList` and Gen15's
+    /// `commitSourceCounterList` write them. Every slot takes entry 0
+    /// (sampler +0x18 = 0); entry 0's thresholds stay 0 (0xA4B0 = 0x20100).
+    fn fill_aps(&self, a: &Aps, ring: W<'_>) {
+        let mem = &*self.mem;
+        let lay = &LAY;
+        let s = W::of(&mem.states).at(lay.state * APS_SRC);
+        s.u32(lay.st_mode, a.mode);
+        s.u64(APS_ST_MASK, a.mask);
+        s.u8(APS_ST_STP, a.stp);
+        s.u8(APS_ST_CTL, u8::from(a.sync) << 1);
+        s.u8(APS_ST_PULSE, a.pulse);
+        // GRC's `fillKernelConfigData` clears the count period of a session
+        // with no select bit.
+        s.u8(APS_ST_COUNT, if a.mask == 0 { 0 } else { a.count });
+        s.u8(APS_ST_BITS, a.bits);
+        let base = RING_VA + area_off(APS_SRC) as u64;
+        s.u64(lay.st_ring, APS_CLIENT as u64);
+        s.u64(lay.st_ring + 8, base);
+        s.u64(lay.st_ring + 0x10, RING_VA + APS_HDR_OFF as u64);
+        s.u64(lay.st_ring + 0x18, self.aps_hdr_fw);
+        for k in 0..APS_SLOTS {
+            let (va, size) = self.aps_ring(k);
+            let m = W::of(&mem.samplers).at(SAMPLER * (first(APS_SRC) + k));
+            m.u32(0, APS_SRC as u32);
+            m.u16(4, self.ctx as u16);
+            m.u32(8, size as u32);
+            m.u64(0x10, va);
+            let h = ring.at(self.aps_hdr_off(k));
+            h.u64(0, va & 0xFFFF_FFFF_C000 | (size >> 14) as u64);
+            h.u16(8, (size / 0x1000 - 1) as u16);
+        }
     }
 
     /// Source `s`'s state, cleaned and invalidated first.
@@ -1114,8 +1239,28 @@ impl GpuManager::ver {
         let mut ring = gem::new_kernel_object(&self.dev, RING_BYTES)?;
         let rp = ring.vmap()?.addr as usize;
         let ring_map = ring.map_at(&vm, RING_VA, mmu::PROT_GPU_SHARED_RW, false)?;
+        // APS's header page and its parking buffer's, which the firmware
+        // initialises, drains and clears (`sub_FFFFFC0000034A74`,
+        // `sub_FFFFFC0000034BEC`), non-cacheable for it as the event page.
+        let fw_page = |ring: &mut gem::ObjectRef, off: usize| {
+            ring.map_range_into_range(
+                self.uat.kernel_vm(),
+                off..off + HDR_PAGE,
+                crate::gpu::IOVA_KERN_PERF_RANGE,
+                mmu::UAT_PGSZ as u64,
+                mmu::PROT_FW_NC_RW,
+                false,
+            )
+        };
+        let aps_hdr_fw = fw_page(&mut ring, APS_HDR_OFF)?;
+        let aps_park_fw = fw_page(&mut ring, APS_PARK_OFF + APS_PARK - HDR_PAGE)?;
+        let (aps_hdr_va, aps_park_va) = (aps_hdr_fw.iova(), aps_park_fw.iova());
         let bind = self.uat.bind(&vm)?;
         let ctx = bind.slot();
+        let mut masks = [0u32; 4];
+        for (m, c) in masks.iter_mut().zip(id.core_masks.iter()) {
+            *m = *c;
+        }
         let pc = KBox::new(
             G15PerfCtr {
                 mem: ManuallyDrop::new(G15PerfMem {
@@ -1123,6 +1268,8 @@ impl GpuManager::ver {
                     states,
                     samplers,
                     _ring_map: ring_map,
+                    _aps_hdr_fw: aps_hdr_fw,
+                    _aps_park_fw: aps_park_fw,
                     _bind: bind,
                     _ring: ring,
                     _vm: vm,
@@ -1130,6 +1277,10 @@ impl GpuManager::ver {
                 state: AtomicU32::new(IDLE),
                 ended: AtomicBool::new(false),
                 ctx,
+                aps_hdr_fw: aps_hdr_va,
+                aps_park_fw: aps_park_va,
+                cores: id.num_cores,
+                masks,
                 ring: rp,
                 range: [const { AtomicU64::new(range_pack(RANGE_ALL)) }; 3],
                 pick: AtomicU64::new(0),
@@ -1243,6 +1394,13 @@ impl GpuManager::ver {
             }
             core::ptr::write_bytes(ev.add(lay.aps), 0, APS_TRIPLES * FMT_TRIPLE);
             ev_put(ev, lay.aps_src, APS_SRC as u64, 1);
+            // The parking buffer, the same every session (the byte after
+            // its context ID is the firmware's).
+            let park = RING_VA + APS_PARK_OFF as u64;
+            ev_put(ev, lay.aps_park_fw, pc.aps_park_fw, 2);
+            ev_put(ev, lay.aps_park_hdr, park + (APS_PARK - HDR_PAGE) as u64, 2);
+            ev_put(ev, lay.aps_park_ring, park, 2);
+            ev_put(ev, lay.aps_park_ctx, pc.ctx.into(), 1);
         }
         crate::mem::dc_civac(area.cast_const(), area_len);
     }
@@ -1293,7 +1451,35 @@ impl GpuManager::ver {
                     return Err("a pixel-format triple is not the session's");
                 }
             }
+            if let Some(a) = ses.aps {
+                let st = pc.state_ptr(APS_SRC);
+                if r32(st, lay.st_mode) != a.mode
+                    || r64(st, APS_ST_MASK) != a.mask
+                    || r64(st, lay.st_ring + 0x18) != pc.aps_hdr_fw
+                {
+                    return Err("the APS state is not the session's");
+                }
+                if r64(e(lay.aps_park_fw), 0) != pc.aps_park_fw
+                    || r32(e(lay.aps_park_ctx), 0) != pc.ctx
+                {
+                    return Err("the APS parking buffer is not set");
+                }
+                for k in 0..APS_SLOTS {
+                    let s = sm.add(SAMPLER * (first(APS_SRC) + k));
+                    let (va, size) = pc.aps_ring(k);
+                    let h = rp.add(pc.aps_hdr_off(k));
+                    if r64(s, 0x10) != va
+                        || r32(s, 8) as usize != size
+                        || r64(h, 0) != va & 0xFFFF_FFFF_C000 | (size >> 14) as u64
+                    {
+                        return Err("an APS sampler state or header is not its ring's");
+                    }
+                }
+            }
             for (i, src) in SOURCES.iter().enumerate() {
+                if i == APS_SRC && ses.aps.is_some() {
+                    continue;
+                }
                 let st = pc.state_ptr(i);
                 let used = ses.count(i) != 0;
                 if used
@@ -1413,10 +1599,36 @@ impl GpuManager::ver {
             ses.count(3),
             ses.count(4)
         );
+        // SAFETY: an in-bounds read of the APS state: device control 4's
+        // verdict on it (+0xE0, `sub_FFFFFC000002835C`).
+        let aps_on = unsafe { r32(pc.state_ptr(APS_SRC), LAY.st_active) };
+        if let Some(a) = ses.aps {
+            dev_info!(
+                dev,
+                "G15 perfctr: APS active {aps_on}, mode {:#x}, mask {:#x}, periods 2^{} 2^{} 2^{}, bits {:#x}, sync-drain {}, rings {RING_VA:#x}+{:#x} ({APS_RING:#x} a core), headers FW {:#x}, parking FW {:#x}\n",
+                a.mode,
+                a.mask,
+                a.stp,
+                a.pulse,
+                a.count,
+                a.bits,
+                a.sync,
+                area_off(APS_SRC),
+                pc.aps_hdr_fw,
+                pc.aps_park_fw
+            );
+        }
         if running != 1 {
             dev_err!(
                 dev,
                 "G15 perfctr: no source passed device control 4's checks\n"
+            );
+            return Err(EIO);
+        }
+        if ses.aps.is_some() && aps_on != 1 {
+            dev_err!(
+                dev,
+                "G15 perfctr: the APS source did not pass device control 4's checks\n"
             );
             return Err(EIO);
         }
@@ -1615,6 +1827,23 @@ impl GpuManager::ver {
     /// Logs the rings' header and sampler pointers of each source a
     /// session runs on.
     fn g15_perf_log_rings(&self, pc: &G15PerfCtr) {
+        // SAFETY: an in-bounds read of the APS state.
+        let aps = unsafe { r32(pc.state_ptr(APS_SRC), LAY.st_mode) };
+        if matches!(aps, pack::APS_TRIGGER_A | pack::APS_TRIGGER_B) {
+            let page = pc.ring_ptr().cast_const().wrapping_add(APS_HDR_OFF);
+            crate::mem::dc_civac(page, HDR_PAGE);
+            for k in (0..APS_SLOTS).filter(|&k| pc.aps_on(k)) {
+                let h = pc.ring_ptr().cast_const().wrapping_add(pc.aps_hdr_off(k));
+                // SAFETY: in-bounds reads of the header page.
+                let (w0, rd, wr, fl, ov) = unsafe {
+                    (r64(h, 0), *h.add(8).cast::<u16>(), *h.add(0xC).cast::<u16>(), *h.add(0xE), *h.add(0xF))
+                };
+                dev_info!(
+                    self.dev.as_ref(),
+                    "G15 perfctr: APS slot {k}: header {w0:#x}, read {rd}, write {wr} pages, flush {fl}, overflow {ov}\n"
+                );
+            }
+        }
         for (i, src) in SOURCES.iter().enumerate() {
             if !pc.used(i) {
                 continue;
