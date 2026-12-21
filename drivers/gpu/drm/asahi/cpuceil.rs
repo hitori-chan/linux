@@ -149,6 +149,9 @@ impl State {
             // SAFETY: an index below `nr_cpu_ids` (the vector's length); put back below.
             let p = unsafe { bindings::cpufreq_cpu_get(cpu as u32) };
             if p.is_null() {
+                // Offline (a system sleep parks the secondaries): its idle time stood still while
+                // its wall time ran, so its first window back is not measured.
+                *last = (0, 0);
                 continue;
             }
             // SAFETY: `p` is a policy we hold.
