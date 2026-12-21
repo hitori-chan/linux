@@ -269,7 +269,8 @@ impl GpuManager::ver {
         // (`g15_host_reinit`): the job is either cancelled here or taken
         // there.
         let mut list = self.g15.incoming.lock();
-        let e = if self.g15.reset_gen.load(Ordering::Relaxed) != epoch {
+        // Acquired: a new generation brings its restart's flag with it.
+        let e = if self.g15.reset_gen.load(Ordering::Acquire) != epoch {
             ECANCELED
         } else if list.reserve(1, GFP_KERNEL).is_ok() {
             // Room reserved under the lock: the push cannot fail.
@@ -308,7 +309,9 @@ impl GpuManager::ver {
 
     /// Keeps a job a host stop failed until the firmware's restart is done,
     /// as that stop's own jobs (`G15State::orphans`): the hung job may write
-    /// to its buffers until then. Once the restart is done, it goes at once.
+    /// to its buffers until then. Once the restart is done, it goes at once;
+    /// so does one still in transit when a restart ran past its time
+    /// (`g15_check_restart`), as a firmware that never restarted runs nothing.
     fn g15_orphan(&self, p: G15ClPending) {
         let mut orphans = self.g15.orphans.lock();
         // `g15_check_restart` ends the restart under this lock.
