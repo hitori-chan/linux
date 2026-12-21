@@ -406,6 +406,14 @@ impl G15Perf {
         ap_ticks().wrapping_sub(if s == i64::MAX { 0 } else { s as u64 })
     }
 
+    /// The utilization samples' busy ticks of any data master and the
+    /// ticks they cover, since probe, and whether the GPU runs (its last
+    /// performance state not off): `cpuceil`'s window.
+    pub(crate) fn busy_any(&self) -> (u64, u64, bool) {
+        let s = self.fw.lock();
+        (s.busy[3], s.sampled, s.state.is_some_and(|(st, _)| st != 0))
+    }
+
     /// Takes a statistics ring record's first eight words.
     pub(super) fn stats_record(&self, rec: &[u32; 8]) {
         let ts = u64::from(rec[1]) | (u64::from(rec[2]) << 32);
