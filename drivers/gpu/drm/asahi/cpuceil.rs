@@ -42,6 +42,8 @@ pub(crate) static LAST_PERMILLE: AtomicU32 = AtomicU32::new(0);
 /// Windows the GPU ran through, and of them those it never waited in.
 pub(crate) static JUDGED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static FED: AtomicU64 = AtomicU64::new(0);
+/// Windows that ended with the ceiling in force.
+pub(crate) static HELD: AtomicU64 = AtomicU64::new(0);
 
 /// A window, in ms.
 const PERIOD_MS: u32 = 250;
@@ -266,6 +268,9 @@ impl workqueue::WorkItem for CpuCeiling {
             ENGAGED.fetch_add(1, Ordering::Relaxed);
         }
         st.set(want);
+        if st.khz != 0 {
+            HELD.fetch_add(1, Ordering::Relaxed);
+        }
         // Windows go on while the GPU runs or the ceiling holds; the next kick starts them again.
         let again = ceiling != 0 && (on || st.khz != 0);
         drop(st);

@@ -116,8 +116,8 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// debugfs `asahi/g15_cpu_ceiling_khz`: the CPU's ceiling while the GPU
     /// never waits for work (`cpuceil::CEILING_KHZ`, 0 for none), set at
     /// runtime; read, the ceiling, the last window's busy share in
-    /// thousandths, the windows the GPU never waited in and those it ran
-    /// through, then the times the ceiling was taken.
+    /// thousandths, the windows the GPU never waited in, those it ran
+    /// through and those the ceiling held, then the times it was taken.
     _cpu_ceiling: Pin<KBox<debugfs::File<()>>>,
     _debugfs: debugfs::Dir,
     /// The GPU as a thermal cooling device, when it could register.
@@ -791,13 +791,14 @@ impl platform::Driver for AsahiPlatformDriver {
                 Ok::<_, Error>(()),
                 &|(): &(), f| {
                     use core::sync::atomic::Ordering;
-                    use crate::cpuceil::{CEILING_KHZ, ENGAGED, FED, JUDGED, LAST_PERMILLE};
+                    use crate::cpuceil::{CEILING_KHZ, ENGAGED, FED, HELD, JUDGED, LAST_PERMILLE};
                     let khz = CEILING_KHZ.load(Ordering::Relaxed);
                     let last = LAST_PERMILLE.load(Ordering::Relaxed);
                     let fed = FED.load(Ordering::Relaxed);
                     let judged = JUDGED.load(Ordering::Relaxed);
+                    let held = HELD.load(Ordering::Relaxed);
                     let n = ENGAGED.load(Ordering::Relaxed);
-                    writeln!(f, "{khz} {last} {fed} {judged} {n}")
+                    writeln!(f, "{khz} {last} {fed} {judged} {held} {n}")
                 },
                 &|(): &(), r| {
                     let mut buf = [0u8; 12];
