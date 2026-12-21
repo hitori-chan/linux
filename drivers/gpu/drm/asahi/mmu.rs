@@ -1733,14 +1733,9 @@ impl Vm {
         ret
     }
 
-    /// Drop mappings for a given bo.
-    pub(crate) fn drop_mappings(&self, gem: &gem::Object) -> Result {
-        self.drop_mappings_since(gem, None)
-    }
-
     /// Drop a bo's mappings, unless it was mapped again after `closed`, the Vm's
     /// `bind_seq` at its handle's close.
-    fn drop_mappings_since(&self, gem: &gem::Object, closed: Option<u64>) -> Result {
+    fn drop_mappings_since(&self, gem: &gem::Object, closed: u64) -> Result {
         // Removing whole mappings only does unmaps, so no preallocated VAs
         let mut resources = VmOpResources {
             preallocated_gpuvas: [None, None, None],
@@ -1752,7 +1747,7 @@ impl Vm {
         let mut vm_exec = unsafe { self.gpuvm.exec_lock(None, false)? };
 
         if let Some(bo) = vm_exec.unique_gpuvm.find_bo(gem) {
-            if closed.is_some_and(|c| bo.data().last_bind.load(Ordering::Relaxed) > c) {
+            if bo.data().last_bind.load(Ordering::Relaxed) > closed {
                 mod_dev_dbg!(self.dev, "MMU: a closed bo mapped again, kept\n");
                 core::mem::drop(vm_exec);
                 core::mem::drop(bo);
@@ -1779,13 +1774,16 @@ impl Vm {
         // each held back filled one generation's list until its krealloc
         // failed (GravityMark, #713, 2026-11-24: 1.3M closes, no job bound
         // in between)
+        // The close's count first: a map between it and the unmap (the
+        // object imported again) is newer, so kept, now or when deferred
+        let closed = self.binding.lock().bind_seq;
         if !self.maps(gem)? {
             return Ok(());
         }
-        if self.defer(|seq| DeferredUnmap::Bo(ARef::from(gem), seq))? {
+        if self.defer(|| DeferredUnmap::Bo(ARef::from(gem), closed))? {
             return Ok(());
         }
-        self.drop_mappings(gem)
+        self.drop_mappings_since(gem, closed)
     }
 
     /// Whether `gem` has a mapping in this Vm, under the exec lock an unmap
@@ -1803,7 +1801,7 @@ impl Vm {
     /// Unmap an address range of a destroyed user Vm: now if no job runs in
     /// it, else when the last one's binding drops.
     pub(crate) fn unmap_range_when_idle(&self, iova: u64, size: u64) -> Result {
-        if self.defer(|_| DeferredUnmap::Range(iova, size))? {
+        if self.defer(|| DeferredUnmap::Range(iova, size))? {
             return Ok(());
         }
         self.unmap_range(None, iova, size)
@@ -1811,12 +1809,11 @@ impl Vm {
 
     /// Queue an unmap if a job runs in this Vm; true if queued. It waits for the
     /// jobs bound so far (the newest generation and older), not for later ones.
-    fn defer(&self, op: impl FnOnce(u64) -> DeferredUnmap) -> Result<bool> {
+    fn defer(&self, op: impl FnOnce() -> DeferredUnmap) -> Result<bool> {
         let mut binding = self.binding.lock();
         if binding.active_users == 0 {
             return Ok(false);
         }
-        let seq = binding.bind_seq;
         let epoch = binding.epoch;
         // One list a generation: a ready generation leaves the front whole, so
         // draining costs nothing per unmap however many a burst of closes
@@ -1824,10 +1821,10 @@ impl Vm {
         // at each unmap: GravityMark's closes outran it until its 64 MiB
         // krealloc failed, #711, 2026-11-24)
         match binding.deferred.last_mut() {
-            Some((g, ops)) if *g == epoch => ops.push(op(seq), GFP_KERNEL)?,
+            Some((g, ops)) if *g == epoch => ops.push(op(), GFP_KERNEL)?,
             _ => {
                 let mut ops = KVec::new();
-                ops.push(op(seq), GFP_KERNEL)?;
+                ops.push(op(), GFP_KERNEL)?;
                 binding.deferred.push((epoch, ops), GFP_KERNEL)?;
             }
         }
@@ -1856,7 +1853,7 @@ impl Vm {
             };
             for op in ops.iter() {
                 let ret = match op {
-                    DeferredUnmap::Bo(gem, closed) => self.drop_mappings_since(gem, Some(*closed)),
+                    DeferredUnmap::Bo(gem, closed) => self.drop_mappings_since(gem, *closed),
                     DeferredUnmap::Range(iova, size) => self.unmap_range(None, *iova, *size),
                 };
                 if ret.is_err() {

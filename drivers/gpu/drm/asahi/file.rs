@@ -849,7 +849,7 @@ impl File {
             match item {
                 Some((idx, file_vm)) => {
                     // Clone since we can't hold the xarray spinlock while
-                    // calling drop_mappings()
+                    // calling drop_mappings_when_idle()
                     let vm = file_vm.borrow().vm.clone();
                     core::mem::drop(file_vm);
                     vm.drop_mappings_when_idle(bo)?;
