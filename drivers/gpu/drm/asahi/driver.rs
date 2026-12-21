@@ -832,7 +832,10 @@ impl platform::Driver for AsahiPlatformDriver {
                     if khz > 10_000_000 {
                         return Err(EINVAL);
                     }
-                    crate::cpuceil::CEILING_KHZ.store(khz, core::sync::atomic::Ordering::Relaxed);
+                    use core::sync::atomic::Ordering;
+                    crate::cpuceil::CEILING_KHZ.store(khz, Ordering::Relaxed);
+                    // A new switch starts the ceiling's back-off again.
+                    crate::cpuceil::SWITCHES.fetch_add(1, Ordering::Release);
                     Ok(())
                 },
             ),

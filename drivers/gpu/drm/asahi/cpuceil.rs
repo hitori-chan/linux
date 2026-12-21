@@ -19,7 +19,8 @@
 //! the GPU waiting, so it never meets the ceiling, and one that becomes CPU-bound under it gets
 //! its clocks back within a window. A release in which the GPU waited (not one in which it
 //! stopped) doubles the run the next ceiling needs, up to `ENTER_MAX`, so a game at the edge does
-//! not flap; `SETTLED` windows under the ceiling with the GPU fed bring it back to `ENTER`.
+//! not flap; `SETTLED` windows the GPU runs through with no such release, or a new ceiling, bring
+//! it back to `ENTER`, so one game's or phase's releases do not keep the ceiling from the next.
 //!
 //! A request is linked into its policy's constraints, which live as long as the policy: CPUs
 //! going offline and back keep it, and a policy is freed only with its CPU's device
@@ -46,6 +47,8 @@ use kernel::{
 
 /// The ceiling in kHz while the GPU never waits for work; 0: none.
 pub(crate) static CEILING_KHZ: AtomicU32 = AtomicU32::new(0);
+/// Writes to `CEILING_KHZ`, each published after its value.
+pub(crate) static SWITCHES: AtomicU32 = AtomicU32::new(0);
 /// The times the ceiling was taken, the switch's proof.
 pub(crate) static ENGAGED: AtomicU64 = AtomicU64::new(0);
 /// The last judged window's busy share, in thousandths.
@@ -74,7 +77,8 @@ const BUSY_PERMILLE: u64 = 995;
 const ENTER: u32 = 4;
 /// The most windows in a row the ceiling can need (32 s).
 const ENTER_MAX: u32 = 128;
-/// Windows the ceiling holds with the GPU fed before the run it needs is `ENTER` again (30 s).
+/// Windows the GPU runs through with no release before the run the ceiling needs is `ENTER`
+/// again (30 s).
 const SETTLED: u32 = 120;
 /// The share of a window the samples cover, in percent, below which the GPU counts as stopped.
 const COVER_PCT: u64 = 80;
@@ -98,8 +102,10 @@ struct State {
     run: u32,
     /// The run the ceiling needs (`ENTER` to `ENTER_MAX`).
     need: u32,
-    /// Windows the ceiling has held.
-    held: u32,
+    /// Windows the GPU ran through since the ceiling last went with the GPU waiting.
+    quiet: u32,
+    /// The write to the switch (`SWITCHES`) the run it needs was learnt under.
+    armed: u32,
     /// The ceiling in force (kHz), 0 for none.
     khz: u32,
     /// Each CPU's idle and wall time (us) at the last window's end.
@@ -259,7 +265,8 @@ impl CpuCeiling {
                     at: Instant::<Monotonic>::now(),
                     run: 0,
                     need: ENTER,
-                    held: 0,
+                    quiet: 0,
+                    armed: 0,
                     khz: 0,
                     idle,
                     reqs,
@@ -289,6 +296,8 @@ impl workqueue::WorkItem for CpuCeiling {
     type Pointer = Arc<CpuCeiling>;
 
     fn run(this: Arc<CpuCeiling>) {
+        // A write seen here comes with its value.
+        let switches = SWITCHES.load(Ordering::Acquire);
         let ceiling = CEILING_KHZ.load(Ordering::Relaxed);
         let (busy, sampled, on) = this.gpu.g15_busy_any();
         let mut st = this.state.lock();
@@ -317,15 +326,21 @@ impl workqueue::WorkItem for CpuCeiling {
         }
         let ok = fed && room;
         st.run = if ok { st.run.saturating_add(1) } else { 0 };
-        if st.khz != 0 {
-            if ok {
-                st.held = st.held.saturating_add(1);
-                if st.held >= SETTLED {
-                    st.need = ENTER;
-                }
-            } else if on && covered {
+        if switches != st.armed {
+            st.armed = switches;
+            st.need = ENTER;
+            st.quiet = 0;
+        }
+        if on && covered {
+            if st.khz != 0 && !ok {
                 // The GPU waited under the ceiling: the CPU may be the limit now.
                 st.need = (st.need * 2).min(ENTER_MAX);
+                st.quiet = 0;
+            } else {
+                st.quiet = st.quiet.saturating_add(1);
+                if st.quiet >= SETTLED {
+                    st.need = ENTER;
+                }
             }
         }
         let want = if ceiling == 0 || !ok {
@@ -335,9 +350,6 @@ impl workqueue::WorkItem for CpuCeiling {
         } else {
             0
         };
-        if want == 0 {
-            st.held = 0;
-        }
         if want != 0 && st.khz == 0 {
             ENGAGED.fetch_add(1, Ordering::Relaxed);
         }
