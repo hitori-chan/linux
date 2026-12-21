@@ -1105,12 +1105,16 @@ impl G15PerfCtr {
         let s = W::of(&mem.states).at(lay.state * APS_SRC);
         s.u32(lay.st_mode, a.mode);
         s.u64(APS_ST_MASK, a.mask);
-        s.u8(APS_ST_STP, a.stp);
+        // The state holds each log2 less its minimum, as Gen15's
+        // `processControlCommand` (0xfffffe0008bd6c28) stores GRC's: the
+        // firmware puts the bytes in raw (0x1448 bits 8-10, 0xA020 bits 29-31
+        // and 60-63), and the cores take 2^(6 + stp) ticks a slot, 2^(4 +
+        // pulse) cycles a pulse and 2^(7 + count) cycles a snapshot. The kext
+        // stores count 0 for a session with no select bit.
+        s.u8(APS_ST_STP, a.stp - 6);
         s.u8(APS_ST_CTL, u8::from(a.sync) << 1);
-        s.u8(APS_ST_PULSE, a.pulse);
-        // GRC's `fillKernelConfigData` clears the count period of a session
-        // with no select bit.
-        s.u8(APS_ST_COUNT, if a.mask == 0 { 0 } else { a.count });
+        s.u8(APS_ST_PULSE, a.pulse - 4);
+        s.u8(APS_ST_COUNT, if a.mask == 0 { 0 } else { a.count - 7 });
         s.u8(APS_ST_BITS, a.bits);
         let base = RING_VA + area_off(APS_SRC) as u64;
         s.u64(lay.st_ring, APS_CLIENT as u64);
@@ -1840,7 +1844,7 @@ impl GpuManager::ver {
                 };
                 dev_info!(
                     self.dev.as_ref(),
-                    "G15 perfctr: APS slot {k}: header {w0:#x}, read {rd}, write {wr} pages, flush {fl}, overflow {ov}\n"
+                    "G15 perfctr: APS slot {k}: header {w0:#x}, last page {rd}, write {wr} pages, flush {fl}, overflow {ov}\n"
                 );
             }
         }
