@@ -75,6 +75,7 @@ impl Drop for Vm {
         // When the user Vm is dropped, unmap everything in the user range
         let left_range = VM_USER_RANGE.start..self.kernel_range.start;
         let right_range = self.kernel_range.end..VM_USER_RANGE.end;
+        self.vm.close();
 
         // Jobs may still run in it (a queue torn down after its timeout): the
         // unmaps then wait for them (`mmu::Vm::unmap_range_when_idle`).

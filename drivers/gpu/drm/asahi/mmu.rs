@@ -246,6 +246,9 @@ struct VmBinding {
     work_queued: bool,
     /// Counts the maps of objects in this Vm (`VmBoData::last_bind`).
     bind_seq: u64,
+    /// Its client's address space has gone (`Vm::close`): an object's bind
+    /// fails, so none outlives the close's unmaps.
+    closed: bool,
 }
 
 impl VmBinding {
@@ -1374,6 +1377,7 @@ impl Vm {
                     gen_closed: false,
                     work_queued: false,
                     bind_seq: 0,
+                    closed: false,
                 },
                 "VmBinding",
             ),
@@ -1593,6 +1597,12 @@ impl Vm {
         let mut vm_exec = unsafe {
             self.gpuvm.exec_lock(/*Some(&gem)*/ None, false)?
         };
+        // Under the exec lock: a close before it fails the bind, one after
+        // it unmaps the range only once the bind has mapped (the immediate
+        // unmap takes this lock; a held-back one runs later).
+        if self.binding.lock().closed {
+            return Err(ENOENT);
+        }
         let inner = vm_exec.unique_gpuvm.data();
 
         let mut vm_bo_guard = vm_bo.data().segments.lock();
@@ -1796,6 +1806,13 @@ impl Vm {
         // The exec lock first: the GpuVmBo's drop takes it itself
         core::mem::drop(vm_exec);
         Ok(bo.is_some())
+    }
+
+    /// Closes the Vm to binds, before its client's unmaps: a bind that cloned
+    /// it from the file's list before its removal would otherwise map after
+    /// them, a mapping no one unmaps, holding its object.
+    pub(crate) fn close(&self) {
+        self.binding.lock().closed = true;
     }
 
     /// Unmap an address range of a destroyed user Vm: now if no job runs in
