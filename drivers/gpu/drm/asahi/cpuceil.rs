@@ -17,9 +17,13 @@
 //! a row, each cpufreq policy at the system's top clock gets a maximum request at the ceiling.
 //! The first window the GPU waits in, or stops, the requests go: a game the CPU holds back leaves
 //! the GPU waiting, so it never meets the ceiling, and one that becomes CPU-bound under it gets
-//! its clocks back within a window. Each such release doubles the run the next ceiling needs, up
-//! to `ENTER_MAX`, so a game at the edge does not flap; `SETTLED` windows under the ceiling with
-//! the GPU fed bring it back to `ENTER`.
+//! its clocks back within a window. A release in which the GPU waited (not one in which it
+//! stopped) doubles the run the next ceiling needs, up to `ENTER_MAX`, so a game at the edge does
+//! not flap; `SETTLED` windows under the ceiling with the GPU fed bring it back to `ENTER`.
+//!
+//! A request is linked into its policy's constraints, which live as long as the policy: CPUs
+//! going offline and back keep it, and a policy is freed only with its CPU's device
+//! (`cpufreq_remove_dev`), which this hardware never removes (as `macsmc-profile`'s requests).
 //!
 //! The ceiling is debugfs `asahi/g15_cpu_ceiling_khz` (`CEILING_KHZ`), 0 for none.
 
@@ -63,8 +67,8 @@ const COVER_PCT: u64 = 80;
 /// A policy's maximum request, which the policy's constraint list links while it is active.
 struct QosReq(bindings::freq_qos_request);
 
-// SAFETY: the request is a plain C struct the cpufreq core's notifier list links; it is reached
-// only under `State`'s lock and its own list's lock, from any thread.
+// SAFETY: the request is a plain C struct its policy's constraint list links; it is reached only
+// under `State`'s lock and that list's lock, from any thread.
 unsafe impl Send for QosReq {}
 
 struct State {
