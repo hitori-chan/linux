@@ -508,8 +508,11 @@ pub(crate) struct Aps {
     /// The mode (+0xE4): `APS_TRIGGER_A` or `APS_TRIGGER_B`, 0xA020's bit 0
     /// or 1.
     pub(crate) mode: u32,
-    /// log2 of the system-time stamp's period (+0xF4, 6-13), of the pulse
-    /// period (+0xF6, 4-11) and of the count period (+0xF7, 7-15).
+    /// log2 of the system-time stamp's period in 24 MHz ticks (6-13), of the
+    /// pulse period in cycles (4-11) and of the count period in cycles
+    /// (7-15): the kext's ranges. The state's +0xF4, +0xF6 and +0xF7 hold
+    /// them less 6, 4 and 7. macOS's counters pass: 64 ticks, 2048 and 32768
+    /// cycles.
     pub(crate) stp: u8,
     pub(crate) pulse: u8,
     pub(crate) count: u8,
