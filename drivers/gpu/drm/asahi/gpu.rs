@@ -421,6 +421,10 @@ pub(crate) trait GpuManager: Send + Sync {
     fn ppm_target(&self, mw: u32);
     /// The GPU's energy since its firmware started, by the firmware's measure, in nJ.
     fn energy_nj(&self) -> u64;
+    /// G15: the firmware's utilization samples' busy ticks of any data
+    /// master and the ticks they cover, since probe, and whether the GPU
+    /// runs (`cpuceil`).
+    fn g15_busy_any(&self) -> (u64, u64, bool);
     /// Prints the performance counters (debugfs `asahi/perf`).
     fn perf_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
     /// Prints the last retired jobs' times (debugfs `asahi/jobs`).
@@ -2077,6 +2081,10 @@ impl GpuManager for GpuManager::ver {
 
     fn energy_nj(&self) -> u64 {
         self.g15_energy_nj()
+    }
+
+    fn g15_busy_any(&self) -> (u64, u64, bool) {
+        self.g15.perf.busy_any()
     }
 
     fn perf_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {

@@ -7,6 +7,7 @@ mod alloc;
 mod buffer;
 mod channel;
 mod cooling;
+mod cpuceil;
 mod debug;
 mod driver;
 mod event;
