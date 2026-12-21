@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+//! A ceiling on the fastest CPU clusters' clocks while the GPU never waits for work.
+//!
+//! A game the GPU holds back still runs its CPU work in bursts at the clocks schedutil gives a busy
+//! core. Cyberpunk 2077 fans each frame's jobs out to nine threads on the ten P cores at once: the
+//! P clusters spend the burst near their top (4,056 MHz) and the rest of the frame near their
+//! bottom, and the frame then waits for the GPU anyway. A P core's energy a cycle at 4,056 MHz is
+//! about twice its energy at 2,616 (the energy model's 31,203 against 16,004); capped there for a
+//! whole run, the benchmark kept its frames (28.52 against 28.53 fps) for 2.75 W less, the GPU
+//! never waiting for a submission in either arm.
+//!
+//! The firmware's utilization samples (every 8 ms) count the GPU busy while a data master has
+//! work, a job waiting on another's results included: Cyberpunk's benchmark reads 100 % against
+//! its jobs' own union's 98.1 %. The share falls only when nothing is submitted, when the CPU, or
+//! the game, is the limit. Once the share has stayed at 99.5 % or more through `ENTER` windows in
+//! a row, each cpufreq policy at the system's top clock gets a maximum request at the ceiling.
+//! The first window the GPU waits in, or stops, the requests go: a game the CPU holds back leaves
+//! the GPU waiting, so it never meets the ceiling, and one that becomes CPU-bound under it gets
+//! its clocks back within a window. Each such release doubles the run the next ceiling needs, up
+//! to `ENTER_MAX`, so a game at the edge does not flap; `SETTLED` windows under the ceiling with
+//! the GPU fed bring it back to `ENTER`.
+//!
+//! The ceiling is debugfs `asahi/g15_cpu_ceiling_khz` (`CEILING_KHZ`), 0 for none.
+
+use crate::gpu;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use kernel::{
+    bindings,
+    prelude::*,
+    sync::{Arc, Mutex},
+    time::{msecs_to_jiffies, Instant, Monotonic},
+    workqueue::{self, DelayedWork},
+};
+
+/// The ceiling in kHz while the GPU never waits for work; 0: none.
+pub(crate) static CEILING_KHZ: AtomicU32 = AtomicU32::new(0);
+/// The times the ceiling was taken, the switch's proof.
+pub(crate) static ENGAGED: AtomicU64 = AtomicU64::new(0);
+/// The last judged window's busy share, in thousandths.
+pub(crate) static LAST_PERMILLE: AtomicU32 = AtomicU32::new(0);
+/// Windows the GPU ran through, and of them those it never waited in.
+pub(crate) static JUDGED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static FED: AtomicU64 = AtomicU64::new(0);
+
+/// A window, in ms.
+const PERIOD_MS: u32 = 250;
+/// The firmware's ticks a ms.
+const TICKS_MS: u64 = 24_000;
+/// Busy share, in thousandths, a window needs: the GPU did not wait.
+const BUSY_PERMILLE: u64 = 995;
+/// Windows in a row the GPU did not wait before the ceiling is taken.
+const ENTER: u32 = 4;
+/// The most windows in a row the ceiling can need (32 s).
+const ENTER_MAX: u32 = 128;
+/// Windows the ceiling holds with the GPU fed before the run it needs is `ENTER` again (30 s).
+const SETTLED: u32 = 120;
+/// The share of a window the samples cover, in percent, below which the GPU counts as stopped.
+const COVER_PCT: u64 = 80;
+
+/// A policy's maximum request, which the policy's constraint list links while it is active.
+struct QosReq(bindings::freq_qos_request);
+
+// SAFETY: the request is a plain C struct the cpufreq core's notifier list links; it is reached
+// only under `State`'s lock and its own list's lock, from any thread.
+unsafe impl Send for QosReq {}
+
+struct State {
+    /// The busy and sampled ticks at the last window's end.
+    last: (u64, u64),
+    /// The last window's end.
+    at: Instant<Monotonic>,
+    /// Windows in a row the GPU did not wait.
+    run: u32,
+    /// The run the ceiling needs (`ENTER` to `ENTER_MAX`).
+    need: u32,
+    /// Windows the ceiling has held.
+    held: u32,
+    /// The ceiling in force (kHz), 0 for none.
+    khz: u32,
+    /// One request a policy at the top clock while the ceiling is in force, at its owner CPU's
+    /// index; boxed, as the policy's constraint list links it.
+    reqs: KVec<Option<KBox<QosReq>>>,
+}
+
+/// The ceiling's window, a delayed work the GPU's kick queues.
+#[pin_data]
+pub(crate) struct CpuCeiling {
+    gpu: Arc<dyn gpu::GpuManager>,
+    #[pin]
+    state: Mutex<State>,
+    #[pin]
+    work: DelayedWork<CpuCeiling>,
+}
+
+kernel::impl_has_delayed_work! {
+    impl HasDelayedWork<Self> for CpuCeiling { self.work }
+}
+
+/// The highest top clock of any policy, in kHz.
+fn top_khz() -> u32 {
+    // SAFETY: `nr_cpu_ids` is set at boot and read only after.
+    let n = unsafe { bindings::nr_cpu_ids };
+    let mut top = 0;
+    for cpu in 0..n {
+        // SAFETY: a CPU index below `nr_cpu_ids`; the reference is put back below.
+        let p = unsafe { bindings::cpufreq_cpu_get(cpu) };
+        if p.is_null() {
+            continue;
+        }
+        // SAFETY: `p` is a policy `cpufreq_cpu_get` holds for us.
+        top = top.max(unsafe { (*p).cpuinfo.max_freq });
+        // SAFETY: the reference taken above.
+        unsafe { bindings::cpufreq_cpu_put(p) };
+    }
+    top
+}
+
+impl State {
+    /// Puts the ceiling at `khz` (0: none) on each policy at the top clock.
+    fn set(&mut self, khz: u32) {
+        if khz == self.khz {
+            return;
+        }
+        if khz == 0 {
+            for r in self.reqs.iter_mut() {
+                if let Some(mut q) = r.take() {
+                    // SAFETY: an active request `freq_qos_add_request` added; removed once.
+                    unsafe { bindings::freq_qos_remove_request(&mut q.0) };
+                }
+            }
+            self.khz = 0;
+            return;
+        }
+        if self.khz != 0 {
+            for q in self.reqs.iter_mut().flatten() {
+                // SAFETY: an active request.
+                unsafe { bindings::freq_qos_update_request(&mut q.0, khz as i32) };
+            }
+            self.khz = khz;
+            return;
+        }
+        let top = top_khz();
+        for (cpu, r) in self.reqs.iter_mut().enumerate() {
+            // SAFETY: an index below `nr_cpu_ids` (the vector's length); put back below.
+            let p = unsafe { bindings::cpufreq_cpu_get(cpu as u32) };
+            if p.is_null() {
+                continue;
+            }
+            // SAFETY: `p` is a policy we hold. Its owner CPU's request alone, for the policies at
+            // the top clock: the slower clusters keep theirs.
+            let (owner, max) = unsafe { ((*p).cpu as usize == cpu, (*p).cpuinfo.max_freq) };
+            if owner && max == top && max > khz {
+                if let Ok(mut q) = KBox::new(
+                    // SAFETY: all zero is an inactive request.
+                    QosReq(unsafe { core::mem::zeroed() }),
+                    GFP_KERNEL,
+                ) {
+                    // SAFETY: `p`'s constraints, and a request that stays boxed, so at one
+                    // address, until `freq_qos_remove_request`.
+                    let ret = unsafe {
+                        bindings::freq_qos_add_request(
+                            &mut (*p).constraints,
+                            &mut q.0,
+                            bindings::freq_qos_req_type_FREQ_QOS_MAX,
+                            khz as i32,
+                        )
+                    };
+                    if ret >= 0 {
+                        *r = Some(q);
+                    }
+                }
+            }
+            // SAFETY: the reference taken above.
+            unsafe { bindings::cpufreq_cpu_put(p) };
+        }
+        self.khz = khz;
+    }
+}
+
+impl CpuCeiling {
+    pub(crate) fn new(gpu: Arc<dyn gpu::GpuManager>) -> Result<Arc<Self>> {
+        // SAFETY: as in `top_khz`.
+        let n = unsafe { bindings::nr_cpu_ids } as usize;
+        let mut reqs = KVec::with_capacity(n, GFP_KERNEL)?;
+        for _ in 0..n {
+            reqs.push(None, GFP_KERNEL)?;
+        }
+        let last = gpu.g15_busy_any();
+        Arc::pin_init(
+            pin_init!(CpuCeiling {
+                gpu,
+                state <- kernel::new_mutex!(State {
+                    last: (last.0, last.1),
+                    at: Instant::<Monotonic>::now(),
+                    run: 0,
+                    need: ENTER,
+                    held: 0,
+                    khz: 0,
+                    reqs,
+                }),
+                work <- kernel::new_delayed_work!("CpuCeiling::work"),
+            }),
+            GFP_KERNEL,
+        )
+    }
+
+    /// Queues the next window unless one is queued: the GPU's kick, at a submission or a
+    /// completion. Nothing while the ceiling is off.
+    pub(crate) fn kick(this: &Arc<Self>) {
+        if CEILING_KHZ.load(Ordering::Relaxed) != 0 {
+            let _ = workqueue::system_dfl()
+                .enqueue_delayed(this.clone(), msecs_to_jiffies(PERIOD_MS));
+        }
+    }
+
+    /// Drops the ceiling: at the driver's unbind, once no window runs.
+    fn release(&self) {
+        self.state.lock().set(0);
+    }
+}
+
+impl workqueue::WorkItem for CpuCeiling {
+    type Pointer = Arc<CpuCeiling>;
+
+    fn run(this: Arc<CpuCeiling>) {
+        let ceiling = CEILING_KHZ.load(Ordering::Relaxed);
+        let (busy, sampled, on) = this.gpu.g15_busy_any();
+        let mut st = this.state.lock();
+        let (db, ds) = (busy.wrapping_sub(st.last.0), sampled.wrapping_sub(st.last.1));
+        let ms = st.at.elapsed().as_millis().max(1) as u64;
+        st.last = (busy, sampled);
+        st.at = Instant::<Monotonic>::now();
+        let covered = ds * 100 >= ms * TICKS_MS * COVER_PCT;
+        let fed = on && covered && db * 1000 >= ds * BUSY_PERMILLE;
+        if on && covered {
+            LAST_PERMILLE.store((db * 1000 / ds) as u32, Ordering::Relaxed);
+            JUDGED.fetch_add(1, Ordering::Relaxed);
+            if fed {
+                FED.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        st.run = if fed { st.run.saturating_add(1) } else { 0 };
+        if st.khz != 0 {
+            if fed {
+                st.held = st.held.saturating_add(1);
+                if st.held >= SETTLED {
+                    st.need = ENTER;
+                }
+            } else if on && covered {
+                // The GPU waited under the ceiling: the CPU may be the limit now.
+                st.need = (st.need * 2).min(ENTER_MAX);
+            }
+        }
+        let want = if ceiling == 0 || !fed {
+            0
+        } else if st.khz != 0 || st.run >= st.need {
+            ceiling
+        } else {
+            0
+        };
+        if want == 0 {
+            st.held = 0;
+        }
+        if want != 0 && st.khz == 0 {
+            ENGAGED.fetch_add(1, Ordering::Relaxed);
+        }
+        st.set(want);
+        // Windows go on while the GPU runs or the ceiling holds; the next kick starts them again.
+        let again = ceiling != 0 && (on || st.khz != 0);
+        drop(st);
+        if again {
+            let _ = workqueue::system_dfl().enqueue_delayed(this, msecs_to_jiffies(PERIOD_MS));
+        }
+    }
+}
+
+/// Stops the ceiling's windows and drops its requests when dropped, after the GPU's kick is gone.
+pub(crate) struct CpuCeilingStop(pub(crate) Arc<CpuCeiling>);
+
+impl Drop for CpuCeilingStop {
+    fn drop(&mut self) {
+        use kernel::workqueue::{HasWork, Work};
+        let ptr = Arc::as_ptr(&self.0);
+        // SAFETY: as `G15PollerStop`'s: `ptr` is alive through `self.0`, its `work` the delayed
+        // work the windows queue; a window that queues the next during the cancel is refused.
+        let pending = unsafe {
+            let work = Work::raw_get(<CpuCeiling as HasWork<CpuCeiling>>::raw_get_work(
+                ptr.cast_mut(),
+            ));
+            bindings::cancel_delayed_work_sync(kernel::container_of!(
+                work,
+                bindings::delayed_work,
+                work
+            ))
+        };
+        if pending {
+            // SAFETY: a queued window holds the `Arc` its enqueue gave the queue, taken off unrun.
+            drop(unsafe { Arc::from_raw(ptr) });
+        }
+        self.0.release();
+    }
+}

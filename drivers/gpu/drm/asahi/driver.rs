@@ -113,6 +113,12 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
     _idle_release: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
+    /// debugfs `asahi/g15_cpu_ceiling_khz`: the CPU's ceiling while the GPU
+    /// never waits for work (`cpuceil::CEILING_KHZ`, 0 for none), set at
+    /// runtime; read, the ceiling, the last window's busy share in
+    /// thousandths, the windows the GPU never waited in and those it ran
+    /// through, then the times the ceiling was taken.
+    _cpu_ceiling: Pin<KBox<debugfs::File<()>>>,
     _debugfs: debugfs::Dir,
     /// The GPU as a thermal cooling device, when it could register.
     _cooling: Option<crate::cooling::Cooling>,
@@ -123,6 +129,9 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// Stops the G15 completion poller, after the DRM device goes and
     /// before the interrupts.
     _poller: G15PollerStop,
+    /// Stops the CPU ceiling's windows and drops its requests, after the
+    /// poller's stop takes the kick that queues them.
+    _ceiling: crate::cpuceil::CpuCeilingStop,
     /// G15's interrupts 0 and 4, freed after the DRM device goes.
     _irqs: Pin<KBox<G15Irqs<'bound>>>,
 }
@@ -427,6 +436,10 @@ impl platform::Driver for AsahiPlatformDriver {
             }),
             GFP_KERNEL,
         )?;
+        // The CPU's ceiling, which the kick also queues: its stop is made
+        // before the poller's, so a return drops the kick first.
+        let ceiling = crate::cpuceil::CpuCeiling::new(gpu.clone())?;
+        let ceiling_stop = crate::cpuceil::CpuCeilingStop(ceiling.clone());
         // Before the kick: from here on any return stops the poller.
         let stop = G15PollerStop {
             gpu: gpu.clone(),
@@ -439,6 +452,7 @@ impl platform::Driver for AsahiPlatformDriver {
                 } else {
                     let _ = kernel::workqueue::system_dfl().enqueue_delayed(poller.clone(), 1);
                 }
+                crate::cpuceil::CpuCeiling::kick(&ceiling);
             },
             GFP_KERNEL,
         )?);
@@ -771,6 +785,43 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let cpu_ceiling = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_cpu_ceiling_khz",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    use core::sync::atomic::Ordering;
+                    use crate::cpuceil::{CEILING_KHZ, ENGAGED, FED, JUDGED, LAST_PERMILLE};
+                    let khz = CEILING_KHZ.load(Ordering::Relaxed);
+                    let last = LAST_PERMILLE.load(Ordering::Relaxed);
+                    let fed = FED.load(Ordering::Relaxed);
+                    let judged = JUDGED.load(Ordering::Relaxed);
+                    let n = ENGAGED.load(Ordering::Relaxed);
+                    writeln!(f, "{khz} {last} {fed} {judged} {n}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let khz = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    // A kHz clock no CPU here goes past; 0 for none.
+                    if khz > 10_000_000 {
+                        return Err(EINVAL);
+                    }
+                    crate::cpuceil::CEILING_KHZ.store(khz, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let cooling = match crate::cooling::Cooling::new(pdev.as_ref().as_raw(), gpu.clone()) {
             Ok(c) => Some(c),
             Err(e) => {
@@ -805,12 +856,14 @@ impl platform::Driver for AsahiPlatformDriver {
             _xq: xq,
             _in_own: in_own,
             _idle_release: idle_release,
+            _cpu_ceiling: cpu_ceiling,
             _cooling: cooling,
             _hwmon: hwmon,
             _debugfs: debugfs,
             _device: reg.device().into(),
             _reg: reg,
             _poller: stop,
+            _ceiling: ceiling_stop,
             _irqs: irqs,
         };
 
