@@ -963,6 +963,12 @@ impl Queue::ver {
                     return Err(EINVAL);
                 }
             }
+            // Refused below at the first command past the cap, before the
+            // rest of the buffer takes an allocation and its timestamp
+            // objects' references for each.
+            if cmds.len() > MAX_COMMANDS_PER_SUBMISSION as usize {
+                break;
+            }
         }
         if cmds.is_empty() || cmds.len() > MAX_COMMANDS_PER_SUBMISSION as usize {
             cls_pr_debug!(
