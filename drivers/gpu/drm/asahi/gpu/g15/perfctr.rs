@@ -349,9 +349,6 @@ const APS_HDR: usize = 0x10;
 /// and its bits.
 const APS_ST_MASK: usize = 0xEC;
 const APS_ST_STP: usize = 0xF4;
-const APS_ST_CTL: usize = 0xF5;
-const APS_ST_PULSE: usize = 0xF6;
-const APS_ST_COUNT: usize = 0xF7;
 const APS_ST_BITS: usize = 0xF8;
 
 /// Command 4's flags: GRC's 0x40, which it always sets.
@@ -911,6 +908,22 @@ unsafe fn r64(p: *const u8, off: usize) -> u64 {
     unsafe { p.add(off).cast::<u64>().read_unaligned() }
 }
 
+
+/// The APS state's +0xF4..+0xF7: the system-time, pulse and count periods'
+/// log2 less their minimums (6, 4, 7) at +0xF4, +0xF6 and +0xF7, and +0xF5's
+/// sync-drain bit 1. Gen15's `processControlCommand` (0xfffffe0008bd6c28)
+/// stores GRC's log2 so and refuses what falls outside 0-7, 0-7 and 0-8; the
+/// firmware puts the bytes in raw (0x1448 from bit 8, 0xA020 bits 29-31 and
+/// 60-63), and the cores take 2^(6 + n) ticks a slot, 2^(4 + n) cycles a
+/// pulse and 2^(7 + n) cycles a snapshot. Count is 0 with no select bit, as
+/// the kext stores it. `Session::parse` keeps each log2 in its range.
+fn aps_word(a: &Aps) -> u32 {
+    let count = if a.mask == 0 { 0 } else { a.count - 7 };
+    u32::from(a.stp - 6)
+        | u32::from(u8::from(a.sync) << 1) << 8
+        | u32::from(a.pulse - 4) << 16
+        | u32::from(count) << 24
+}
 impl G15PerfCtr {
     /// Source `s`'s ring `k`: its VA (sampler state `first(s) + k`), and
     /// its header record's offset in the ring object and VA.
@@ -1105,16 +1118,7 @@ impl G15PerfCtr {
         let s = W::of(&mem.states).at(lay.state * APS_SRC);
         s.u32(lay.st_mode, a.mode);
         s.u64(APS_ST_MASK, a.mask);
-        // The state holds each log2 less its minimum, as Gen15's
-        // `processControlCommand` (0xfffffe0008bd6c28) stores GRC's: the
-        // firmware puts the bytes in raw (0x1448 bits 8-10, 0xA020 bits 29-31
-        // and 60-63), and the cores take 2^(6 + stp) ticks a slot, 2^(4 +
-        // pulse) cycles a pulse and 2^(7 + count) cycles a snapshot. The kext
-        // stores count 0 for a session with no select bit.
-        s.u8(APS_ST_STP, a.stp - 6);
-        s.u8(APS_ST_CTL, u8::from(a.sync) << 1);
-        s.u8(APS_ST_PULSE, a.pulse - 4);
-        s.u8(APS_ST_COUNT, if a.mask == 0 { 0 } else { a.count - 7 });
+        s.u32(APS_ST_STP, aps_word(a));
         s.u8(APS_ST_BITS, a.bits);
         let base = RING_VA + area_off(APS_SRC) as u64;
         s.u64(lay.st_ring, APS_CLIENT as u64);
@@ -1459,6 +1463,8 @@ impl GpuManager::ver {
                 let st = pc.state_ptr(APS_SRC);
                 if r32(st, lay.st_mode) != a.mode
                     || r64(st, APS_ST_MASK) != a.mask
+                    || r32(st, APS_ST_STP) != aps_word(&a)
+                    || r32(st, APS_ST_BITS) & 0xFF != u32::from(a.bits)
                     || r64(st, lay.st_ring + 0x18) != pc.aps_hdr_fw
                 {
                     return Err("the APS state is not the session's");
@@ -1844,7 +1850,7 @@ impl GpuManager::ver {
                 };
                 dev_info!(
                     self.dev.as_ref(),
-                    "G15 perfctr: APS slot {k}: header {w0:#x}, last page {rd}, write {wr} pages, flush {fl}, overflow {ov}\n"
+                    "G15 perfctr: APS slot {k}: header {w0:#x}, read {rd}, write {wr} pages, flush {fl}, overflow {ov}\n"
                 );
             }
         }
