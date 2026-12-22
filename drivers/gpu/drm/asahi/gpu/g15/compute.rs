@@ -381,10 +381,9 @@ impl GpuManager::ver {
         j.u8(c.uma_flag, 1);
         j.u64(c.metrics, metrics_va);
 
-        // The stream, 0x2B8 bytes: the context record (0x1BC), a
-        // timestamp (0x3C), a wait for idle (4), a timestamp (0x3C), the
-        // start record (0x7C) and the terminator (4); 27.2's timestamps
-        // are 0x4C.
+        // The stream, 0x2D8 bytes: the context record (0x1BC), a
+        // timestamp (0x4C), a wait for idle (4), a timestamp (0x4C), the
+        // start record (0x7C) and the terminator (4).
         // With the perf markers, the first before the context record
         // and the second after the WFI (their job IDs: `g15_cl_submit`).
         if m != 0 {
@@ -404,18 +403,18 @@ impl GpuManager::ver {
         s.u32(0x40, u32::from(rq.is_some())); // +0x3C desc+0x460 != 0: an SCS
         s.u64(0x44, js + 0x76C); // +0x40 jobState+0x76C
 
-        // +0x158 the UMA group: the pool state, no grow (+0x160,
-        // +0x168), the metrics slot (never 0), +0x178 0.
+        // +0x15C the UMA group: the pool state, no grow (+0x164,
+        // +0x16C), the metrics slot (never 0; +0x174).
         s.u64(st.ctx_uma, uma_state_va);
         s.u64(st.ctx_metrics, metrics_va);
-        // +0x180…+0x198 the CDM context store A, B, C, D
+        // +0x184…+0x19C the CDM context store A, B, C, D
         // (`encodeCLCommandSKUStream`): A, A + S, A + 2S, A + 2S + T.
         let cs = (ctx_store_va + 0x3FF) & !0x3FF;
-        s.u64(st.ctx_store, cs); // +0x180
-        s.u64(st.ctx_store + 8, cs + cs_s); // +0x188
-        s.u64(st.ctx_store + 0x10, cs + 2 * cs_s); // +0x190
-        s.u64(st.ctx_store + 0x18, cs + 2 * cs_s + cs_t); // +0x198
-        s.u64(st.ctx_stale, js + o.stale as u64); // +0x1A0 the stale flag
+        s.u64(st.ctx_store, cs); // +0x184
+        s.u64(st.ctx_store + 8, cs + cs_s); // +0x18C
+        s.u64(st.ctx_store + 0x10, cs + 2 * cs_s); // +0x194
+        s.u64(st.ctx_store + 0x18, cs + 2 * cs_s + cs_t); // +0x19C
+        s.u64(st.ctx_stale, js + o.stale as u64); // +0x1A4 the stale flag
         if let Some(a) = st.ctx_stamp_index {
             s.u32(a, ch.stamp_index); // 27.2's job state stamp index
         }

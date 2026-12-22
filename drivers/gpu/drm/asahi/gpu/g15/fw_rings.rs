@@ -185,10 +185,10 @@ impl GpuManager::ver {
                                 answer = true;
                             }
                             (FwRing::Event, EV_UMA::ver | EV_UMA_DONE::ver) => {
-                                // 0xA: a UMA pool ran short (slot, page list,
-                                // context); 0xE: an asynchronous grow completed,
-                                // or a recovery interrupted a pool's reset
-                                // (27.2: 9 and 0xD). Neither is answered.
+                                // 9: a UMA pool ran short (slot, page list,
+                                // context); 0xD: an asynchronous grow completed,
+                                // or a recovery interrupted a pool's reset.
+                                // Neither is answered.
                                 dev_warn!(
                                     dev,
                                     "G15: UMA pool event {:#x}: {:#x} {:#x} {:#x} {:#x}\n",

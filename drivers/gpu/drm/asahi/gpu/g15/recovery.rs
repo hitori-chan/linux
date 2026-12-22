@@ -106,8 +106,8 @@ impl GpuManager::ver {
         // The job table's non-empty entries (slot, flags and stamp), the
         // first few.
         let (mut n, mut first) = (0, [(0u32, 0u32, 0u32); 6]);
-        // SAFETY: in-bounds u32 and u64 reads of the event page (0xC3D0
-        // bytes, 27.2: 0xEDE0).
+        // SAFETY: in-bounds u32 and u64 reads of the event page (0xEDE0
+        // bytes).
         unsafe {
             let r32 = |off: usize| (e.add(off) as *const u32).read_volatile();
             dev_err!(
@@ -513,7 +513,7 @@ impl GpuManager::ver {
     /// Their channels start over now; every other channel and render queue
     /// at its next submission (`G15State::reset_gen`). Every parameter
     /// buffer's counts and the UMA pools start over, and the event page's
-    /// `+0x45C4` asks the resume for the rebuild. Not done: the VM slots stay
+    /// `+0x51B4` asks the resume for the rebuild. Not done: the VM slots stay
     /// bound (the kext unbinds them), and HwDataA and the power block keep
     /// their values (the kext writes its boot values again).
     fn g15_host_reinit(&self) -> KVec<G15ClPending> {
@@ -570,12 +570,12 @@ impl GpuManager::ver {
             pbs += 1;
         }
         self.g15_uma_each(|uma| uma.reset());
-        // The recovery block (channel table +0x24C) but its state word
+        // The recovery block (channel table +0x26C) but its state word
         // (+0x00), which the restart clears when done (`g15_check_restart`):
         // the firmware never clears the host-requested word (+0x04), and with
         // it set every later stuck-job event stops the firmware again as a
         // host stop, with no record. Then the per-slot records (channel table
-        // +0x234, +0x23C, +0x244) as at boot: the firmware's post-recovery
+        // +0x254, +0x25C, +0x264) as at boot: the firmware's post-recovery
         // walk, which clears them after its own stops, skips a host stop.
         let rb = ini.buf_0x238.raw_ptr();
         // SAFETY: in-bounds stores into the four buffers, which the stopped
@@ -594,7 +594,7 @@ impl GpuManager::ver {
         crate::mem::dc_civac(ini.buf_0x218.raw_ptr().cast_const(), TA_RECORDS::ver);
         crate::mem::dc_civac(ini.buf_0x220.raw_ptr().cast::<u8>().cast_const(), 0x1248);
         crate::mem::dc_civac(ini.buf_0x228.raw_ptr().cast_const(), 0xE10);
-        // The resume rebuilds the job state (+0x45C4), and the two words the
+        // The resume rebuilds the job state (+0x51B4), and the two words the
         // firmware's next configuration snapshot reads start as at boot.
         let e = ini.event_page.raw_ptr().cast::<u8>();
         let ev = &EVP::ver;
