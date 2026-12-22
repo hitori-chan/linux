@@ -749,6 +749,9 @@ static u32 apple_s2ram_pmp_seen[4];	/* the PMP's word before, after; PMS_SRAM's 
 /* the PMP's domain was lowered: the deadline is never cleared, the resume would read an unpowered block */
 static bool apple_s2ram_pmp_lowered;
 
+/* a real sleep: the boot core came back through its reset vector. The blocks it took stay lost until a reboot. */
+static bool apple_s2ram_slept;
+
 /* b46 2: the KeepAlive entries, PMGR window 0 + 0x1DC000 and SOC East + 0x50000 */
 static const u64 apple_s2ram_ka_pa[] = { 0x2929dc000ULL, 0x2922d0000ULL };
 #define APPLE_S2RAM_KA_N	35
@@ -3548,6 +3551,14 @@ static int apple_s2ram_enter(suspend_state_t state)
 	apple_s2ram_late_ret = 1;
 	apple_s2ram_late_info = 0;
 	ret = cpu_suspend(0, apple_s2ram_down);
+	if (!ret) {
+		apple_s2ram_slept = true;
+		/* the last step left WD1 off and the deadline cleared: both again before anything that can hang */
+		if (!(apple_s2ram_dbg & 1))
+			apple_s2ram_wdt_rearm();
+		if (!(apple_s2ram_dbg & 2))
+			apple_s2ram_deadline_arm();
+	}
 	apple_s2ram_socd_mark(0x183, (u32)ret, apple_s2ram_wfis);
 
 	if (apple_s2ram_apwd_set)
@@ -3684,10 +3695,13 @@ static int apple_s2ram_enter(suspend_state_t state)
 	return ret;
 }
 
-/* the deadline is never cleared: the PMP's domain or a PCIe port (b53) went down, and nothing brings it back */
+/*
+ * the deadline is never cleared: the PMP's domain or a PCIe port (b53) went down, or the SoC slept, and nothing
+ * brings them back
+ */
 static bool apple_s2ram_way_kept(void)
 {
-	return apple_s2ram_pmp_lowered || ((apple_s2ram_pcie_seen[0] | apple_s2ram_pcie_seen[1]) >> 63);
+	return apple_s2ram_slept || apple_s2ram_pmp_lowered || ((apple_s2ram_pcie_seen[0] | apple_s2ram_pcie_seen[1]) >> 63);
 }
 
 /*
