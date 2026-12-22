@@ -72,7 +72,7 @@ enum {
 
 /*
  * oslog: the coalescer's index, then the message's type (RTBuddyOSLogEndpoint::_messageHandler,
- * RTBuddy_272 0xfffffe000b7716e4)
+ * RTBuddy_273 0xfffffe000b7b5cd4)
  */
 #define APPLE_RTKIT_OSLOG_INDEX GENMASK_ULL(63, 60)
 #define APPLE_RTKIT_OSLOG_TYPE GENMASK_ULL(59, 56)
@@ -227,7 +227,7 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 			 * (RTBuddyKdebugEndpoint::enable, from the first roll
 			 * call only): each one makes the firmware ask for its
 			 * trace buffers and register them again, the old ones
-			 * never freed (rda t603xdcp_272 sub_243E4). Its table
+			 * never freed (rda t603xdcp_273 sub_244C4). Its table
 			 * of 192 fills up, and it panics ("!kb reg:80000005").
 			 */
 			if (ep == APPLE_RTKIT_EP_DEBUG &&
@@ -698,8 +698,8 @@ static void apple_rtkit_oslog_rx(struct apple_rtkit *rtk, u64 msg)
 		 * to be taken and waits for the answer: 27.2's MTP answered
 		 * nothing after one, AP power states included. macOS sends
 		 * the request back with the offset it took
-		 * (RTBuddyOSLogEndpoint::_handleFlushRequest, RTBuddy_272
-		 * 0xfffffe000b772580); the entries are not read here, so all
+		 * (RTBuddyOSLogEndpoint::_handleFlushRequest, RTBuddy_273
+		 * 0xfffffe000b7b6b70); the entries are not read here, so all
 		 * of them are given back.
 		 */
 		if (apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_OSLOG,
@@ -1188,8 +1188,8 @@ static int apple_rtkit_set_ap_power_state_echo(struct apple_rtkit *rtk,
 /*
  * A sleep that failed: the AP's state back to 0x20. The request is always
  * sent, the echo of 0x201 seen or not: the firmware holds the state asked last
- * and panics when it is asked for again ("Invalid AP power", the DCP's 27.2
- * firmware, rda t603xdcp_272 sub_22C2C). The state is then 0x20 here whatever
+ * and panics when it is asked for again ("Invalid AP power", the DCP's 27.3
+ * firmware, rda t603xdcp_273 sub_22D0C). The state is then 0x20 here whatever
  * the echo, as it was before, and the endpoints stay usable.
  */
 static int apple_rtkit_undo_ap_sleep(struct apple_rtkit *rtk)
@@ -1213,18 +1213,18 @@ static bool apple_rtkit_iop_asleep(struct apple_rtkit *rtk)
 
 /*
  * Put a co-processor to sleep before the AP powers its domain off, as macOS's
- * RTBuddy does for a user-power-managed nub at its state 0 (RTBuddy_272):
+ * RTBuddy does for a user-power-managed nub at its state 0 (RTBuddy_273):
  * the AP's state 0x201 and its echo, sent only when it changes
- * (RTBuddyManagementEndpoint::_onPowerStateGated 0xfffffe000b79f970,
- * _signalApPowerGated 0xfffffe000b79fb08), then the IOP's 0x201 and its ack
- * (_performPowerStateChangeGated 0xfffffe000b78cab4). The firmware saves its
+ * (RTBuddyManagementEndpoint::_onPowerStateGated 0xfffffe000b7e3f60,
+ * _signalApPowerGated 0xfffffe000b7e40f8), then the IOP's 0x201 and its ack
+ * (_performPowerStateChangeGated 0xfffffe000b7d10a4). The firmware saves its
  * context and parks; the mailbox stops, its interrupt off, and the received
  * messages are handled, so the caller may stop the CPU and let the domain go.
  * The buffers stay: apple_rtkit_prepare_resume() and apple_rtkit_resume()
  * wake it on them.
  *
  * The firmware echoes the AP's state only once each of its AP-power handlers
- * has returned (rda t603xdcp_272 sub_20788), so the caller first does what
+ * has returned (rda t603xdcp_273 sub_20868), so the caller first does what
  * they wait for. A failure takes the AP's state back to 0x20: -EBUSY then, and
  * -EIO when that was not echoed either.
  */
@@ -1271,7 +1271,7 @@ EXPORT_SYMBOL_GPL(apple_rtkit_sleep);
  * The first half of the wake from apple_rtkit_sleep(), its domain powered on
  * again and before the caller runs the CPU: the IOP's ack armed and the
  * mailbox up, as macOS's AppleA7IOP::startCPUWithOptions has them before RUN
- * (AppleA7IOP_272 0xfffffe0008c11aec: the power, the mapper, the mailboxes,
+ * (AppleA7IOP_272 0xfffffe0008c25dac: the power, the mapper, the mailboxes,
  * then RUN).
  */
 int apple_rtkit_prepare_resume(struct apple_rtkit *rtk)
@@ -1294,9 +1294,9 @@ EXPORT_SYMBOL_GPL(apple_rtkit_prepare_resume);
 /*
  * The second half, once the CPU runs: the firmware resumes on the context it
  * saved at 0x201 and acks the IOP's 0x20 unasked; macOS sends no 0x220 from
- * a sleep (RTBuddyManagementEndpoint::wakeQuiesced 0xfffffe000b7a0ac8 runs
+ * a sleep (RTBuddyManagementEndpoint::wakeQuiesced 0xfffffe000b7e50b8 runs
  * only from the boot's quiesced state) and waits for that ack (RTBuddy
- * _iopValidate 0xfffffe000b78d984), answering a hello and an endpoint map if
+ * _iopValidate 0xfffffe000b7d1f74), answering a hello and an endpoint map if
  * they come first, as the G15 GPU's 27.2 firmware sends them. Then the AP's
  * 0x20, only if it changes. 1 when the firmware said hello, 0 when it did not,
  * or an error.
@@ -1318,9 +1318,9 @@ int apple_rtkit_resume(struct apple_rtkit *rtk)
 
 	/*
 	 * A restart through a hello has every endpoint closed: the firmware
-	 * clears them at the IOP's 0x201 (rda t603xdcp_272 sub_22A4C,
-	 * sub_1EC50), and its sends on one wait until the AP starts it again
-	 * (sub_1E854). Their state is kept, so nothing else is set up. Before
+	 * clears them at the IOP's 0x201 (rda t603xdcp_273 sub_22B2C,
+	 * sub_1ED30), and its sends on one wait until the AP starts it again
+	 * (sub_1E934). Their state is kept, so nothing else is set up. Before
 	 * the AP's 0x20, whose handlers may send.
 	 */
 	if (rtk->warm_hello) {

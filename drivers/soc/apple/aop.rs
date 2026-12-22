@@ -583,7 +583,7 @@ impl AFKEndpoint {
                 let retcode = u32::from_ne_bytes(data[..4].try_into().unwrap());
                 let tag = ehdr.tag;
                 // The call of this tag, as AppleSPUInterface::_handleResponsePacket looks its
-                // command up (27.2, 0xfffffe0009e62b30); an answer that matches none (a call
+                // command up (27.3, 0xfffffe0009e8ec34); an answer that matches none (a call
                 // given up on) is dropped, as there, where an error would stop the ring's reading
                 let Some(call) = self
                     .calls
@@ -743,8 +743,8 @@ impl AFKEndpoint {
             );
             return Err(EIO);
         };
-        // Each call a new tag, as AppleSPUInterface numbers its commands from a counter (27.2,
-        // _spuPerformCommandInternalGated 0xfffffe0009e4822c), never 0 nor one still pending: a
+        // Each call a new tag, as AppleSPUInterface numbers its commands from a counter (27.3,
+        // _spuPerformCommandInternalGated 0xfffffe0009e741b8), never 0 nor one still pending: a
         // late answer to a call given up on then matches no call
         let tag = loop {
             self.last_tag = self.last_tag.wrapping_add(1);
@@ -1134,8 +1134,8 @@ impl AopData {
     }
 }
 
-/// Every command's deadline in AppleSPUInterface::_sendCommandGated: 10 s from its send (27.2,
-/// clock_interval_to_deadline(10, NSEC_PER_SEC) at 0xfffffe0009e4860c)
+/// Every command's deadline in AppleSPUInterface::_sendCommandGated: 10 s from its send (27.3,
+/// clock_interval_to_deadline(10, NSEC_PER_SEC) at 0xfffffe0009e745a8)
 const EPIC_CALL_DEADLINE: Delta = Delta::from_secs(10);
 
 impl AopData {
@@ -1169,7 +1169,7 @@ impl AOP for AopData {
             return res.retcode;
         }
         // Given up on, as AppleSPUInterface::_sendCommandGated takes its command off the pending
-        // set once its deadline passed (27.2, 0xfffffe0009e4840c), so calls that go unanswered no
+        // set once its deadline passed (27.3, 0xfffffe0009e743a8), so calls that go unanswered no
         // longer use the slots up
         self.give_up_call(svc, &call)
             .map_or(Err(ETIMEDOUT), |res| res.retcode)
