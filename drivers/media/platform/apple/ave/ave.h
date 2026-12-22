@@ -50,10 +50,10 @@
  * transcode beside the next one's pipe (isOverlapPipeXcode). 27.2's kext
  * keeps that many at once when settings+0x0 bit 12 is set, VideoToolbox's
  * 0x1000: the CHM's limit at +0xe8, which AVE_HwC::ProcessIntr_Cmd
- * (0xfffffe0008e652d8) sets at Start's reply from
- * AVE_MD_SVE::GetOutputBufNum (0xfffffe0008ee8b1c), against the Process
+ * (0xfffffe0008e7805c) sets at Start's reply from
+ * AVE_MD_SVE::GetOutputBufNum (0xfffffe0008efb960), against the Process
  * commands sent and not answered (AVE_HwC::ProcessInputCmd_Process
- * 0xfffffe0008e59cb4).
+ * 0xfffffe0008e6ca38).
  */
 #define AVE9_INFLIGHT		2
 #define AVE_INFLIGHT_MAX	4
@@ -81,7 +81,7 @@
 
 /*
  * The header's +0x30: VideoToolbox's timeout (118 s Start, 58 s Process),
- * which SendFwCmd_Start (0xfffffe0008e54280) and _Process (0xfffffe0008e57750)
+ * which SendFwCmd_Start (0xfffffe0008e67004) and _Process (0xfffffe0008e6a4d4)
  * scale by 8/10; a small command takes Start's (I)
  */
 #define AVE9_START_TIMEOUT	94400000

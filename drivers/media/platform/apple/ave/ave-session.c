@@ -3,7 +3,7 @@
  * Apple video encoder (AVE): what H.264 and HEVC sessions share
  *
  * The session's commands, its buffers, sized as the kext does
- * (AVE_CalcBufSizeOf*, rda AppleAVE2_272 0xfffffe0008da3944 on: the formulas
+ * (AVE_CalcBufSizeOf*, rda AppleAVE2_273 0xfffffe0008db5ffc on: the formulas
  * read in 14.8.3's kext, 27.2's checked for the LRB, LFS and entropy header
  * sizes at device type 0x15), and the frame's way to the capture buffer.
  */
@@ -32,10 +32,10 @@
 #define AVE_TWO_SIZE		0x70000000ULL
 #define AVE_TWO_PROT		(IOMMU_READ | IOMMU_WRITE)
 /*
- * macOS's mode from here up; the firmware takes no more on one core. 27.2's
- * kext the same: AVE_Work_Enc_CalcEUNumInParallel (0xfffffe0008f08f68) gives
+ * macOS's mode from here up; the firmware takes no more on one core. 27.3's
+ * kext the same: AVE_Work_Enc_CalcEUNumInParallel (0xfffffe0008f1beb4) gives
  * one core from 0x7e90 macroblocks, and AVE_Work_Enc_DecideSchedMode
- * (0xfffffe0008f094a0) then both on each frame (CalcEUNumInSequential,
+ * (0xfffffe0008f1c3ec) then both on each frame (CalcEUNumInSequential,
  * AVE_Enc_CalcSVEMax's 2 from 352x208).
  */
 #define AVE_TWO_MIN_MBS		(240 * 135)
@@ -505,8 +505,8 @@ void ave_cmd_header(struct apple_ave_ctx *ctx, struct apple_ave *ave, u8 *b, u16
 {
 	ave->seq += 100;
 	/*
-	 * AppleAVE2 27.2 MakeFwCmd_* (Start_AVC 0xfffffe0008dab0b4) and
-	 * SendFwCmd (0xfffffe0008e51ca8): the client id is 64-bit. FW27's
+	 * AppleAVE2 27.3 MakeFwCmd_* (Start_AVC 0xfffffe0008dbd8c4) and
+	 * SendFwCmd (0xfffffe0008e64a2c): the client id is 64-bit. FW27's
 	 * CmdProcessor (0xb5ab0) asserts the codec 1 or 2 and the engine 1,
 	 * 2, 3, 4 or 6.
 	 */
@@ -521,7 +521,7 @@ void ave_cmd_header(struct apple_ave_ctx *ctx, struct apple_ave *ave, u8 *b, u16
 	/*
 	 * The power domains that were off since the last command, which
 	 * the firmware restores: SendFwCmd writes AVE_DPM::RetrieveHw's
-	 * (0xfffffe0008ecca30) here, the session's power-down set (the
+	 * (0xfffffe0008edf874) here, the session's power-down set (the
 	 * DPM map of gsc_sAVE_DevCap_SEntry_{AVC,HEVC}_6034: 0xb0, and
 	 * HEVC's 0x1d0 at its search range; bits as
 	 * gsc_piaAVE_PMGR_PDName, 4 DMA/FE, 5 Pipe4/HME, 6 Pipe5/MDINTRA,
@@ -752,14 +752,14 @@ static void ave_core_stop(struct apple_ave_ctx *ctx, struct apple_ave *ave)
 /*
  * The cores' votes for the SoC's levels, through their sys domain's
  * performance state (the PMP report entry's: 1 SOC 1, 2 SOC 2, 3 SOC 2 and
- * the fabric's 2), as 27.2's kext chooses them a frame (AVE_DPM::Tune
- * 0xfffffe0008ecddf4): the IOP's level, VMin to VMax (DecideIOPPower
- * 0xfffffe0008ecb5b4), and the fabric's (DecideFABPower 0xfffffe0008ecbf38).
+ * the fabric's 2), as 27.3's kext chooses them a frame (AVE_DPM::Tune
+ * 0xfffffe0008ee0c38): the IOP's level, VMin to VMax (DecideIOPPower
+ * 0xfffffe0008ede3f8), and the fabric's (DecideFABPower 0xfffffe0008eded7c).
  * With work pending, the top of both, as macOS runs a session with work
  * pending (4K at 62 frames/s against 32.7 with none); else one level down a
  * decision, to a floor of VMid, SOC 1 here, above 3840x2160 at 55 frames/s
  * a core (0x1b30f000 pixels a second; VMin, none, below). The load is
- * AVE_Work_Enc_CalcPerfNumPerEU's (0xfffffe0008f09e08): 256 times the
+ * AVE_Work_Enc_CalcPerfNumPerEU's (0xfffffe0008f1cd54): 256 times the
  * frame's macroblocks times the frame rate, each of n cores 1.1 / n of it.
  * macOS takes the rate from the frames' arrivals (AVE_FPS::GetAvg), this from
  * S_PARM's.

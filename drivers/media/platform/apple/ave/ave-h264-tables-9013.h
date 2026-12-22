@@ -14,11 +14,11 @@
  * +0x5d28, the rest AVE_CHM_SetDataInfo_RC's and _Frame's copies of FrameInfo words.
  *
  * The kext's constant changes, applied:
- *   +0x35e8: settings+0x3f8 |= 0x10000: AVE_Work_Enc_TuneParam 0xfffffe0008f07480
+ *   +0x35e8: settings+0x3f8 |= 0x10000: AVE_Work_Enc_TuneParam 0xfffffe0008f1a3b0
  *   +0x382d: cfg+0x7d (client+0x2ea9) = 1: AVE_PSGen::Init; FW27 then builds its own SPS and PPS
  *   P+0x1824: client+0x2ec0 = 1: AVE_PSGen::Init, after Verify zeroed P+0x1810's source
  *   P+0x182c: client+0x2ec8 = 1: AVE_PSGen::Init
- *   P+0x1c1c: AVE_CHM_SetDataInfo_RC 0xfffffe0008dad738
+ *   P+0x1c1c: AVE_CHM_SetDataInfo_RC 0xfffffe0008dc0024
  *
  * Left zero for the driver (ave-9013.c) to write:
  *   +0x322c: settings+0x3c: width
@@ -32,7 +32,7 @@
  *   +0x37d2: cfg+0x22, +0x24: width and height in macroblocks (u16)
  *   +0x3800: cfg+0x50: frame_cropping_flag
  *   +0x3802: cfg+0x52..+0x58: crop left, right, top, bottom (u16)
- *   0x4888: P+0x4888: width, height (FrameInfo+0x14f0, SetDataInfo_FwBuf 0xfffffe0008db7d9c)
+ *   0x4888: P+0x4888: width, height (FrameInfo+0x14f0, SetDataInfo_FwBuf 0xfffffe0008dca688)
  *   0x4890: P+0x4890: frame number (u64)
  *   0x49a0: P+0x49a0: time (u64), +0x49a8 timescale
  *   0x49f8: P+0x49f8: frame number (u64)

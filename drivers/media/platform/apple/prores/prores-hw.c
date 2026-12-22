@@ -6,8 +6,8 @@
  *
  * No firmware: a descriptor ring in DART memory, one interrupt a job. The
  * bring-up and the ring are macOS's AppleProResHW (rda
- * com_apple_driver_AppleProResHW): activateDevice 0xfffffe0009c66c00,
- * UpdateDRHead 0xfffffe0009c69eb4, interruptHandler 0xfffffe0009c687e8. Its
+ * com_apple_driver_AppleProResHW_273): activateDevice 0xfffffe0009cb5364,
+ * UpdateDRHead 0xfffffe0009cbb5d8, interruptHandler 0xfffffe0009cb7f20. Its
  * plugins fill the descriptors' fields, in macOS's trace of them.
  */
 

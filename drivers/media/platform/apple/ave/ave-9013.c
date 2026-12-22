@@ -3,9 +3,9 @@
  * Apple video encoder (AVE): Start and Process for firmware 9013.55.1
  *
  * macOS 27.2's iBoot preloads AppleAVE2FW 9013.55.1, whose Start and Process
- * are rebuilt around new structures (AppleAVE2 27.2, its MakeFwCmd_Start_AVC
- * 0xfffffe0008dab0b4, Start_HEVC 0xfffffe0008dab82c, Process_AVC
- * 0xfffffe0008dae530, Process_HEVC 0xfffffe0008daece4):
+ * are rebuilt around new structures (AppleAVE2 27.3, its MakeFwCmd_Start_AVC
+ * 0xfffffe0008dbd8c4, Start_HEVC 0xfffffe0008dbe03c, Process_AVC
+ * 0xfffffe0008dc0e1c, Process_HEVC 0xfffffe0008dc15d0):
  *
  *   Start    header, client and misc buffers, the buffer set (+0x68,
  *            AVE_CHM_SetFwBuf), then the session's settings as VideoToolbox
@@ -21,7 +21,7 @@
  * kext's constant changes applied; this file writes the words that follow
  * the session and the frame.
  * Buffers are {u64 address; u32 size; u32 0} records
- * (AVE_Surface::GetDARTBuf 0xfffffe0008ec896c) after a count.
+ * (AVE_Surface::GetDARTBuf 0xfffffe0008edb7b0) after a count.
  *
  * One core encodes every frame, sequentially: the kext's mode with one
  * execution unit (AVE_Work_Enc_TuneParam's mode 0), so there is no SVERC
@@ -91,7 +91,7 @@
 #include "ave-h264-tables-9013.h"
 #include "ave-hevc-tables-9013.h"
 
-/* Start: AVE_CHM_SetFwBuf (0xfffffe0008db4444), cmd offsets (the set is at +0x68) */
+/* Start: AVE_CHM_SetFwBuf (0xfffffe0008dc6d30), cmd offsets (the set is at +0x68) */
 #define AVE9_CLIENT		0x48
 #define AVE9_MISC		0x58
 #define AVE9_DPB_SETS		0x90
@@ -109,7 +109,7 @@
 /*
  * The low-res buffers, one a DPB entry, [2][17] at 0x440 and 0x40:
  * {data, size, header, size}, the chroma half unused (SetFwBuf's stores,
- * AVE_CalcBufSizeOfLRB 0xfffffe0008da53d4: no header, luma only). FW27
+ * AVE_CalcBufSizeOfLRB 0xfffffe0008db7b08: no header, luma only). FW27
  * reads the data address (ProvideReferenceFrames 0xa4ba8).
  */
 #define AVE9_LRB_SETS		0xfe0
@@ -169,7 +169,7 @@
 /*
  * The kext's _S_AVC_SPS (0x60) at +0x3a98 and _S_AVC_PPS (0x1f) at
  * +0x3af8: PSGen::Init's AVE_AVC_SPS/PPS::Init run AVE_AVC_SetSPS and
- * AVE_AVC_SetPPS on cfg (K27 0xfffffe0008e490b8, 0xfffffe0008f05754, the
+ * AVE_AVC_SetPPS on cfg (K27 0xfffffe0008e5be3c, 0xfffffe0008f18684, the
  * same code as FW27's 0x84104 and 0x832cc). FW27's InitEncodingParameters
  * copies both from the settings (+0x8a8, +0x908) and latches SPS fields at
  * once (0x1b520..0x1b5b0): the macroblock width and height (+0x28, +0x2a,
@@ -223,7 +223,7 @@
 #define AVE9_P_TYPE		0x48a0	/* the frame's type: setLRME's table 0x114b0c, 0 and 3 I, 1 P, 2 and 6 B */
 /*
  * The frame's POC, FrameInfo+0x9a0: K27 AVE_DDPB::ManageDPBBuffer
- * (0xfffffe0008d82fc4) writes it as the frame number less the key frame's
+ * (0xfffffe0008d95570) writes it as the frame number less the key frame's
  * (DPB+0xb78), VideoToolbox gives 0. FW27's CHEVCController::PipePrepareParam
  * (0x40430) and setLRME (0x72748) copy it to the frame's info (+0x24), which
  * AVE_HEVC_Update_POClsb_SliceType (0xdc970), SetRpsVars (0x3f024: the
@@ -236,7 +236,7 @@
 #define AVE9_P_FRAME		0x4890	/* u64; FW27 logs it as the frame's number */
 /*
  * The frame rate, a double: FrameInfo+0x20, which K27's
- * AVE_Client_PreUpdate (0xfffffe0008dec5c8) sets from AVE_FPS::GetComp (the
+ * AVE_Client_PreUpdate (0xfffffe0008dff39c) sets from AVE_FPS::GetComp (the
  * session's rate until the PTS give their own) after avetap's dump. FW27's
  * PipePrepareParam (AVC 0x7990, HEVC 0x40718) and UpdateFPSAndDuration
  * (0xad670) make it CRateControl::ProcessRateControl's fAveFps, the
@@ -278,7 +278,7 @@
 
 /*
  * The Process header's slot (+0x20): the kext's buffer index + 0x13
- * (AVE_HwC::SendFwCmd_Process 0xfffffe0008e57750, an index below 30), which
+ * (AVE_HwC::SendFwCmd_Process 0xfffffe0008e6a4d4, an index below 30), which
  * FW27 gives back at the reply's +0x20 (ProcessDoneWithFrame 0xc23b4,
  * NotificationToHost 0xc00b0). The driver's index is 2 plus the frame's
  * output set.
@@ -308,7 +308,7 @@
  * The coded header, CODED_DATA_HDR: FW27 maps 0xc7d0 bytes of it, the kext
  * allocates 0xd000 (AVE_CalcBufSizeOfCodedHeader)
  */
-#define AVE9_HDR_FRAME		0xa8	/* FrameNumberFromDriverReturned (K27 0xfffffe0008f0a010) */
+#define AVE9_HDR_FRAME		0xa8	/* FrameNumberFromDriverReturned (K27 0xfffffe0008f1cf5c) */
 #define AVE9_HDR_TYPE		0xac	/* the frame's type as coded (I) */
 #define AVE9_HDR_SLICES		0x118	/* FW27 CollectDataFromTranscode 0x1a19c: the count, */
 #define AVE9_HDR_SLICE(i)	(0x11c + 0x10 * (i))	/* then {offset, size, 2 words} each */
@@ -380,9 +380,9 @@ static u32 ave9_cores(const struct apple_ave_ctx *ctx)
 /*
  * _S_AVE_EUInfo {core index; count; pairs[4] {sve_id, work_mode}}: FW27
  * ProcessCmd_Start (0xc0d40) sets the work mode from pairs[core], the next
- * core from pairs[core + 1]. K27 AVE_DLB::AssignUnit's (0xfffffe0008df7ba4)
+ * core from pairs[core + 1]. K27 AVE_DLB::AssignUnit's (0xfffffe0008e0a990)
  * sequential map, a count of the cores and {k, k != 0} a pair (one core: a
- * zero pair, I), and RetrieveEUInfo's (0xfffffe0008e363ec) index, the
+ * zero pair, I), and RetrieveEUInfo's (0xfffffe0008e492cc) index, the
  * core's.
  */
 static void ave9_put_eu(struct apple_ave_ctx *ctx, struct apple_ave *ave, u8 *b, u32 off)
@@ -483,7 +483,7 @@ static const u8 ave9_hevc_levels[] = {
  * One pipe's entropy record in set k. One core (ctx->entropy_sets), the
  * kext's layout: AVE_CalcBufSetNumOfEntropyCoding's two sets with the
  * overlap, in turn, each entry one buffer, its header after its data
- * (K27 AVE_CHM_SetFwBuf 0xfffffe0008db4444). A frame's transcode reads
+ * (K27 AVE_CHM_SetFwBuf 0xfffffe0008dc6d30). A frame's transcode reads
  * one set while the next frame's pipe writes the other (FW27 setPipe
  * 0x635a0 at set this+0x30f8). Every set is filled, so any rotation of
  * the four finds two frames apart: build 705 gave the same bytes with it
@@ -578,7 +578,7 @@ static void ave9_fill_start_buffers(struct apple_ave_ctx *ctx, struct apple_ave 
 	}
 
 	/*
-	 * The LFS ring (AVE_CalcBufSizeOfLFSOutput 0xfffffe0008da5b58 at
+	 * The LFS ring (AVE_CalcBufSizeOfLFSOutput 0xfffffe0008db82b0 at
 	 * device type 0x15: the low-res result's size, unaligned). A P
 	 * frame's sLFSOutput; an IDR takes none (ManageDPBBuffer's IDR path
 	 * leaves it zero).
@@ -721,7 +721,7 @@ static void ave9_hevc_fill_start(struct apple_ave_ctx *ctx, struct apple_ave *av
 	 * Max num ref frames (+0x37c4): FW27's HEVC InitEncodingParameters
 	 * (0x4b4fc) passes it to ProvideReferenceFrames, VideoToolbox's 0 one
 	 * DPB entry. K27 AVE_PSGen::Init writes AVE_Work_Enc_CalcRefNum's count
-	 * over it (client+0x2110): CalcRefNum_Ext (0xfffffe0008f07d10) gives 1
+	 * over it (client+0x2110): CalcRefNum_Ext (0xfffffe0008f1ac40) gives 1
 	 * at these settings (no B frames, settings+0x418 bit 6 clear, a key
 	 * frame interval above 1; I: its client+0x227c and PSGen::Init's a6
 	 * taken as 0), two DPB entries.
@@ -879,7 +879,7 @@ static void ave9_hevc_fill_process(struct apple_ave_ctx *ctx, struct apple_ave *
 	/*
 	 * VideoToolbox's slice (+0x99c), P+0x568, and the kext's constant
 	 * P+0x1c1c, +0x1c2c, +0x49e0. K27 HEVC_Slice::Generate
-	 * (0xfffffe0008f358d8) rewrites the slice each frame, and FW27 does the
+	 * (0xfffffe0008f489e8) rewrites the slice each frame, and FW27 does the
 	 * same over it: with the firmware's rate control (settings+0x3fa bit
 	 * 0, the kext's TuneParam) its PipePrepareParam (0x40430) or,
 	 * asynchronous, setLRME (0x72748) runs

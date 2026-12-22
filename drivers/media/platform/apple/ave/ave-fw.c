@@ -10,7 +10,7 @@
  * (AVE_HwC::StartUpIOP), through a mailbox block (AVE_SVECtrl): eight scratch
  * words, a doorbell to the IOP and pending bits from it. Every register write
  * and its value is the kext's; the addresses in the comments are kernelcache
- * addresses in its rda database (AppleAVE2_272), FW27's the firmware's
+ * addresses in its rda database (AppleAVE2_273), FW27's the firmware's
  * (AppleAVE2FW_H15M_272: CPlatformEnvironment, RealChannelCreateTarget).
  */
 
@@ -32,8 +32,8 @@
 
 /*
  * The mailbox (reg "mbox"), AVE_SVECtrl's table for t6031's chip type 0xb
- * (AVE_SVECtrl_GetReg 0xfffffe0008eedf8c: gsc_sAVE_SVECtrl_Reg_Panda
- * 0xfffffe00072c6a08): the doorbell to the IOP, the pending bit from it, eight
+ * (AVE_SVECtrl_GetReg 0xfffffe0008f00dd0: gsc_sAVE_SVECtrl_Reg_Panda
+ * 0xfffffe00072c6908): the doorbell to the IOP, the pending bit from it, eight
  * scratch words.
  */
 #define AVE_MBOX_DOORBELL	0x0c
@@ -45,7 +45,7 @@
 #define AVE_MBOX_IDLE		0x38
 #define AVE_MBOX_MSG_WORDS	4
 
-/* AVE_SVECtrl::SetIOPFlag (0xfffffe0008eee364) and CheckIOPFlag (0xfffffe0008eee4a0) */
+/* AVE_SVECtrl::SetIOPFlag (0xfffffe0008f011a8) and CheckIOPFlag (0xfffffe0008f012e4) */
 #define AVE_IOP_FLAG		0x8042006
 
 /* The IOP (reg "iop"), AVE_IOP_{Config,Start,CheckIdle}_Janus */
@@ -63,7 +63,7 @@
 #define AVE_IOP_TIMER_HZ	0x160020
 
 /*
- * t6031's AVE_DevCap entry (gsc_saAVE_DevCap 0xfffffe0008039cb0 + 0x15 * 0x50,
+ * t6031's AVE_DevCap entry (gsc_saAVE_DevCap 0xfffffe0008045150 + 0x15 * 0x50,
  * soc-id "t6031"): the id, the device type 0x15, the chip type 0xb
  */
 #define AVE_DEV_ID		0x15
@@ -85,9 +85,9 @@
 #define AVE_BOOT_DEV_TYPE	0x28
 
 /*
- * AVE_HwC::MakeFwCmd_Config (0xfffffe0008e5131c) with AVE_Cfg_Default's
+ * AVE_HwC::MakeFwCmd_Config (0xfffffe0008e640a0) with AVE_Cfg_Default's
  * values: a command in a 0xf0-byte IPC block (I), 0x78 bytes of it sent
- * (SendFwCmd_Config 0xfffffe0008e525ec).
+ * (SendFwCmd_Config 0xfffffe0008e65370).
  */
 #define AVE_CMD_BLOCK_SIZE	0xf0
 #define AVE_CMD_CONFIG_SIZE	0x78
@@ -101,7 +101,7 @@
 #define AVE_CMD_TIMEOUT_US	5000000
 
 /*
- * Timeouts: RecvIOPMsg (0xfffffe0008eee778) polls 2000 x 1 ms, StartUpIOP's
+ * Timeouts: RecvIOPMsg (0xfffffe0008f015bc) polls 2000 x 1 ms, StartUpIOP's
  * flag-3 wait 20000 x 100 us.
  */
 #define AVE_RECV_POLL_US	1000
@@ -116,18 +116,18 @@
 
 /*
  * 9013.55.1, the firmware macOS 27.2's stub preloads: StartUpIOP
- * (0xfffffe0008e6a8ec) puts a 0x38-byte block in the IPC area (MakeFwCfg
- * 0xfffffe0008e6a180) and its address in scratch 1 and 2: the instance,
+ * (0xfffffe0008e7d634) puts a 0x38-byte block in the IPC area (MakeFwCfg
+ * 0xfffffe0008e7cec8) and its address in scratch 1 and 2: the instance,
  * t6031's device id, the number of cores, those in a group and their mask
  * (AVE_RetrieveDevInfo's default, (1 << n) - 1, I), the revision (0 but for
  * ids 0x19, 0x1c, 0x22) and the log surface (AVE_FwLog). The boot block
  * holds a 0x10000-byte share buffer.
  */
 #define AVE9_DEV_TYPE		0x15	/* t6031's AVE_DevCap entry */
-#define AVE9_IPC_SIZE		0x1400000	/* AVE_IPC::Init 0xfffffe0008e91d58 */
+#define AVE9_IPC_SIZE		0x1400000	/* AVE_IPC::Init 0xfffffe0008ea4aa0 */
 #define AVE9_MAX_CHANNELS	3
 #define AVE9_MAX_CLIENT_SIZE	0x13c000
-#define AVE9_BOOT_SHARE_ADDR	0x10	/* the share buffer's firmware address (0xfffffe0008e6c708) */
+#define AVE9_BOOT_SHARE_ADDR	0x10	/* the share buffer's firmware address (0xfffffe0008e7f450) */
 #define AVE9_BOOT_SHARE_SIZE	0x18
 #define AVE9_SHARE_SIZE		0x10000
 #define AVE9_FWCFG_SIZE		0x38
@@ -143,7 +143,7 @@
 #define AVE9_DEV_PER_GROUP	2
 #define AVE9_DEV_MASK		0x3
 /*
- * The log surface (AVE_FwLog::Init 0xfffffe0008d7ab58, Reset 0xfffffe0008d7a72c;
+ * The log surface (AVE_FwLog::Init 0xfffffe0008d8d0f0, Reset 0xfffffe0008d8ccc4;
  * FW27 AVE_Log_Init 0x96128, AVE_Log_Output 0x95edc): a 0x200-byte header,
  * {+0 the surface's size, +4 the ring's offset, +8 its size, +0xc a level a
  * module (_S_AVE_Log, 0x100 bytes, then two words), +0x198 the bytes the
@@ -160,15 +160,15 @@
 #define AVE9_LOG_X110		0x110	/* and 0x4e20 */
 #define AVE9_LOG_POS		0x198
 #define AVE9_LOG_LINE		0x100	/* AVE_Log_Output's buffer */
-/* Config's and Halt's timeout: SendFwCmd_Config and SendFwCmd_Halt (0xfffffe0008e52b7c) pass it */
+/* Config's and Halt's timeout: SendFwCmd_Config and SendFwCmd_Halt (0xfffffe0008e65900) pass it */
 #define AVE9_CFG_TIMEOUT_US	3000000
 
 /*
- * After the power-up, AVE_HwC::PowerOn (0xfffffe0008e6dd78) resets the power
+ * After the power-up, AVE_HwC::PowerOn (0xfffffe0008e80ac0) resets the power
  * estimator (AVE_DPE, skipped here) and applies the AXI2AF bridge's tunables,
- * for t6031 gsc_saAVE_AXI2AF_RegCfg_Default_Janus_6031 (0xfffffe0007282538;
- * Janus_6034's, 0xfffffe0007282a38, holds the same words): each a
- * read-modify-write, AVE_AXI2AF::ApplyTunables (0xfffffe0008da0f70).
+ * for t6031 gsc_saAVE_AXI2AF_RegCfg_Default_Janus_6031 (0xfffffe0007282438;
+ * Janus_6034's, 0xfffffe0007282938, holds the same words): each a
+ * read-modify-write, AVE_AXI2AF::ApplyTunables (0xfffffe0008db3628).
  */
 struct ave_tunable {
 	u32 offset;
@@ -244,7 +244,7 @@ static void ave_dump_state(struct apple_ave *ave, const char *when)
 		readl_relaxed(ave->iop + AVE_IOP_CPU_STATUS));
 }
 
-/* AVE_SVECtrl::SendIOPMsg (0xfffffe0008eee590): scratch 0-3, then SetIntr(1) */
+/* AVE_SVECtrl::SendIOPMsg (0xfffffe0008f013d4): scratch 0-3, then SetIntr(1) */
 static void ave_send(struct apple_ave *ave, const u32 *msg)
 {
 	int i;
@@ -258,7 +258,7 @@ static void ave_send(struct apple_ave *ave, const u32 *msg)
 }
 
 /*
- * AVE_SVECtrl::RecvIOPMsg (0xfffffe0008eee778): wait for the pending bit,
+ * AVE_SVECtrl::RecvIOPMsg (0xfffffe0008f015bc): wait for the pending bit,
  * clear it (ClearIntr(1)), then read scratch 0-3.
  */
 static int ave_recv(struct apple_ave *ave, u32 *msg, const char *what)
@@ -442,9 +442,9 @@ static void ave_fabric(struct apple_ave *ave)
 }
 
 /*
- * AVE_FwImg::UpdateImage (0xfffffe0008e39c90) for a pre-loaded image:
- * RestoreCTRRData (0xfffffe0008e389ac), __DATA from the copy. The IPC area:
- * AVE_IPC::Init (0xfffffe0008e91d58).
+ * AVE_FwImg::UpdateImage (0xfffffe0008e4cb70) for a pre-loaded image:
+ * RestoreCTRRData (0xfffffe0008e4b88c), __DATA from the copy. The IPC area:
+ * AVE_IPC::Init (0xfffffe0008ea4aa0).
  */
 static int ave_restore_data(struct apple_ave *ave)
 {
@@ -492,7 +492,7 @@ static int ave9_fwlog_init(struct apple_ave *ave)
 	return 0;
 }
 
-/* 9013: MakeFwCfg's block, its DART address in scratch 1 and 2 (0xfffffe0008e6b234) */
+/* 9013: MakeFwCfg's block, its DART address in scratch 1 and 2 (0xfffffe0008e7df7c) */
 static int ave9_send_fwcfg(struct apple_ave *ave)
 {
 	dma_addr_t dva;
@@ -526,7 +526,7 @@ static int ave9_send_fwcfg(struct apple_ave *ave)
 	return 0;
 }
 
-/* The host's clock in microseconds: AVE_GetCurrTime (0xfffffe0008f0c484), mach_absolute_time's */
+/* The host's clock in microseconds: AVE_GetCurrTime (0xfffffe0008f1f3d0), mach_absolute_time's */
 static u64 ave9_host_us(void)
 {
 	return div_u64(ktime_get_ns(), NSEC_PER_USEC);
@@ -534,7 +534,7 @@ static u64 ave9_host_us(void)
 
 /*
  * 9013: after the first reply, scratch 4 and 5 take m_iFwTimeShift (HwC+0x128,
- * 0xfffffe0008e6bb08): the host's microseconds less the IOP's, so that the
+ * 0xfffffe0008e7e850): the host's microseconds less the IOP's, so that the
  * commands' times (+0x38) are the host's (T for the formula; I for the
  * IOP's unit, microseconds as AVE_IOP::GetCurrTime's name has it).
  */
@@ -554,10 +554,10 @@ u64 ave9_cmd_time(struct apple_ave *ave)
 }
 
 /*
- * StartUpIOP (0xfffffe0008e6a8ec): SetIOPFlag(0), the config block's address
- * in scratch 1 and 2; AVE_IOP::Config (0xfffffe0008e8fc04) writes the firmware
+ * StartUpIOP (0xfffffe0008e7d634): SetIOPFlag(0), the config block's address
+ * in scratch 1 and 2; AVE_IOP::Config (0xfffffe0008ea294c) writes the firmware
  * base only for an image that is not pre-loaded (I). Then AVE_IOP_Start_Janus
- * (0xfffffe0008e80d30) and the first reply: the number of IPC channels (1-3;
+ * (0xfffffe0008e93a78) and the first reply: the number of IPC channels (1-3;
  * FW27 makes 2), the channel memory's size, the channel descriptor's size
  * (0x100) and the firmware heap's size.
  */
@@ -707,10 +707,10 @@ static u8 *ave_ring(struct apple_ave *ave, const u8 *d)
 }
 
 /*
- * AVE_IPC::CreateChannel (0xfffffe0008e937a4), before SetIOPFlag(3): the ring
+ * AVE_IPC::CreateChannel (0xfffffe0008ea64ec), before SetIOPFlag(3): the ring
  * the host produces into (descriptor +0x40 0: IO) gets each slot's first word
  * set to the channel's type, 1, and the next two cleared
- * (_IOProcessorChannelCreate64 0xfffffe0008f1f3e0); a send flips the type bit
+ * (_IOProcessorChannelCreate64 0xfffffe0008f324f0); a send flips the type bit
  * to hand a slot over. The firmware fills IO_T2H's.
  */
 static int ave_init_rings(struct apple_ave *ave)
@@ -767,7 +767,7 @@ static int ave_run(struct apple_ave *ave)
 
 /*
  * The firmware's own commands on IO_T2H: ProcessIntr_IPCCh
- * (0xfffffe0008e66c8c) sends each one straight back in its slot (AVE_IPC::Send
+ * (0xfffffe0008e799d4) sends each one straight back in its slot (AVE_IPC::Send
  * on channel 2), which hands the
  * slot over, then handles it (ProcessIntr_Cmd): the replies to the host's
  * commands, each with the command's id.
@@ -882,12 +882,12 @@ static void ave_serve(struct apple_ave *ave)
 }
 
 /*
- * AVE_IPC::Send (0xfffffe0008e940e4) on channel 1, IO
- * (_IOProcessorChannelSend64 0xfffffe0008f1f674): a command block's firmware
+ * AVE_IPC::Send (0xfffffe0008ea6e2c) on channel 1, IO
+ * (_IOProcessorChannelSend64 0xfffffe0008f32784): a command block's firmware
  * address in the next IO slot with the host's type bit flipped, its size
  * beside it, then the channel's doorbell bit, descriptor +0x44
- * (AVE_IPC::SetChIntr 0xfffffe0008e932c0). The firmware hands the slot back
- * when it has taken the block (ProcessIntr_CmdAck 0xfffffe0008e62f68).
+ * (AVE_IPC::SetChIntr 0xfffffe0008ea6008). The firmware hands the slot back
+ * when it has taken the block (ProcessIntr_CmdAck 0xfffffe0008e75cec).
  */
 int ave_fw_send(struct apple_ave *ave, size_t off, u32 size)
 {
@@ -1010,8 +1010,8 @@ static u8 *ave_cmd_block(struct apple_ave *ave, u32 cmd, size_t *off)
 		return NULL;
 	put_unaligned_le32(cmd, b);
 	/*
-	 * MakeFwCmd_Config (0xfffffe0008e5131c) and MakeFwCmd_Halt
-	 * (0xfffffe0008e516b8): +0x18 zero, the 0xffffffff at +0x20, the
+	 * MakeFwCmd_Config (0xfffffe0008e640a0) and MakeFwCmd_Halt
+	 * (0xfffffe0008e6443c): +0x18 zero, the 0xffffffff at +0x20, the
 	 * caller's 16 bytes at +0x30 (I: the timeout and the time, as
 	 * Start's and Process's).
 	 */
@@ -1022,8 +1022,8 @@ static u8 *ave_cmd_block(struct apple_ave *ave, u32 cmd, size_t *off)
 }
 
 /*
- * SendFwCmd_Config (0xfffffe0008e525ec), StartUp's first command
- * (MakeFwCmd_Config 0xfffffe0008e5131c)
+ * SendFwCmd_Config (0xfffffe0008e65370), StartUp's first command
+ * (MakeFwCmd_Config 0xfffffe0008e640a0)
  */
 static int ave_send_config(struct apple_ave *ave, dma_addr_t iopipc)
 {
@@ -1079,7 +1079,7 @@ static void ave_dapf(struct apple_ave *ave, struct apple_ave *peer)
 
 /*
  * The power domains on and the firmware up, to its Config: AVE_HwC::PowerOn
- * (0xfffffe0008e6dd78), which also resets the power estimator (AVE_DPE, not
+ * (0xfffffe0008e80ac0), which also resets the power estimator (AVE_DPE, not
  * done here), then StartUpIOP.
  */
 int ave_fw_boot(struct apple_ave *ave, struct apple_ave *peer, dma_addr_t iopipc)
@@ -1123,10 +1123,10 @@ int ave_fw_boot(struct apple_ave *ave, struct apple_ave *peer, dma_addr_t iopipc
 }
 
 /*
- * ShutDownIOP (0xfffffe0008e6d374): SendFwCmd_Halt (0xfffffe0008e52b7c)
+ * ShutDownIOP (0xfffffe0008e800bc): SendFwCmd_Halt (0xfffffe0008e65900)
  * clears scratch 0 and sends the header alone (MakeFwCmd_Halt
- * 0xfffffe0008e516b8, 0x48 bytes) with no ack awaited; AVE_IOP::Stop
- * (0xfffffe0008e90270) polls CheckIdle until it reads idle three times
+ * 0xfffffe0008e6443c, 0x48 bytes) with no ack awaited; AVE_IOP::Stop
+ * (0xfffffe0008ea2fb8) polls CheckIdle until it reads idle three times
  * running. Then scratch 0 until the firmware has put the IOP flag back, which
  * 27.2's kext does not wait for and 9013 does (r235's runs, 2026-11-25: no
  * halt error).
@@ -1171,7 +1171,7 @@ static int ave_halt(struct apple_ave *ave)
 
 /*
  * The firmware halted if it can be, SetClockGating(1), then AVE_HwC::PowerOff
- * (0xfffffe0008e6e48c): GetIntr and ClearIntr, the domains off.
+ * (0xfffffe0008e811d4): GetIntr and ClearIntr, the domains off.
  */
 void ave_fw_shutdown(struct apple_ave *ave, bool halt)
 {

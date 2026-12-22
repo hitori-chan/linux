@@ -19,10 +19,10 @@
  * The slice at +0x99c: ss+0xbf30, which HEVC_Slice copies (I: the kext changes it per frame).
  *
  * The kext's constant changes, applied:
- *   +0x35e8: settings+0x3f8 |= 0x10000: AVE_Work_Enc_TuneParam 0xfffffe0008f07480
+ *   +0x35e8: settings+0x3f8 |= 0x10000: AVE_Work_Enc_TuneParam 0xfffffe0008f1a3b0
  *   +0x815d: SPS+0x1c6d (client+0x7e95) = 1: AVE_PSGen::Init, as cfg+0x7d
  *   +0xbf50: PPS+0x2178 (client+0xbc88) = 1: AVE_PSGen::Init, the same flag
- *   P+0x1c1c: AVE_CHM_SetDataInfo_RC 0xfffffe0008dad738
+ *   P+0x1c1c: AVE_CHM_SetDataInfo_RC 0xfffffe0008dc0024
  *
  * Left zero for the driver (ave-9013.c) to write:
  *   +0x322c: settings+0x3c: width
@@ -48,7 +48,7 @@
  *   +0x66b8: SPS+0x1c8..+0x1e8: width, height, CTBs across, down, crop flag, offsets
  *   +0x66dc: SPS+0x1ec, +0x1f0: bit depth - 8
  *   0x1c28: P+0x1c28: FrameInfo+0x180d, set when the height is padded
- *   0x4888: P+0x4888: width, height (FrameInfo+0x14f0, SetDataInfo_FwBuf 0xfffffe0008db7d9c)
+ *   0x4888: P+0x4888: width, height (FrameInfo+0x14f0, SetDataInfo_FwBuf 0xfffffe0008dca688)
  *   0x4890: P+0x4890: frame number (u64)
  *   0x49a0: P+0x49a0: time (u64), +0x49a8 timescale
  *   0x49f8: P+0x49f8: frame number (u64)
