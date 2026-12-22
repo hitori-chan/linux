@@ -572,9 +572,10 @@ impl GpuManager::ver {
         self.g15_uma_each(|uma| uma.reset());
         // The recovery block (channel table +0x26C) but its state word
         // (+0x00), which the restart clears when done (`g15_check_restart`):
-        // the firmware never clears the host-requested word (+0x04), and with
-        // it set every later stuck-job event stops the firmware again as a
-        // host stop, with no record. Then the per-slot records (channel table
+        // with the host-requested word (+0x04) left set, every later
+        // stuck-job event stops the firmware again as a host stop, with no
+        // record. 27.3's handler clears it, +0x0C and +0x20..+0x47 itself,
+        // but only after the resume. Then the per-slot records (channel table
         // +0x254, +0x25C, +0x264) as at boot: the firmware's post-recovery
         // walk, which clears them after its own stops, skips a host stop.
         let rb = ini.buf_0x238.raw_ptr();
