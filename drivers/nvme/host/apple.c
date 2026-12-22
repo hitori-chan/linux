@@ -396,8 +396,9 @@ static void apple_nvme_submit_cmd_t8103(struct apple_nvme_queue *q,
 static inline size_t apple_nvme_iod_alloc_size(void)
 {
 	const unsigned int nprps = DIV_ROUND_UP(
-		NVME_MAX_KB_SZ + NVME_CTRL_PAGE_SIZE, NVME_CTRL_PAGE_SIZE);
-	const int npages = DIV_ROUND_UP(8 * nprps, PAGE_SIZE - 8);
+		NVME_MAX_KB_SZ * SZ_1K + NVME_CTRL_PAGE_SIZE, NVME_CTRL_PAGE_SIZE);
+	/* A list is a controller page, its last entry the next one's address */
+	const int npages = DIV_ROUND_UP(8 * nprps, NVME_CTRL_PAGE_SIZE - 8);
 	const size_t alloc_size = sizeof(__le64 *) * npages +
 				  sizeof(struct scatterlist) * NVME_MAX_SEGS;
 
@@ -553,6 +554,10 @@ bad_sgl:
 	WARN(DO_ONCE(apple_nvme_print_sgl, iod->sg, iod->nents),
 	     "Invalid SGL for payload:%d nents:%d\n", blk_rq_payload_bytes(req),
 	     iod->nents);
+	if (iod->npages == 0)
+		dma_pool_free(anv->prp_small_pool, list[0], iod->first_dma);
+	else
+		apple_nvme_free_prps(anv, req);
 	return BLK_STS_IOERR;
 }
 
