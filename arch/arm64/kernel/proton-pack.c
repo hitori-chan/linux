@@ -21,10 +21,12 @@
 #include <linux/bpf.h>
 #include <linux/cpu.h>
 #include <linux/device.h>
+#include <linux/moduleparam.h>
 #include <linux/nospec.h>
 #include <linux/prctl.h>
 #include <linux/sched/task_stack.h>
 #include <linux/sysfs.h>
+#include <linux/workqueue.h>
 
 #include <asm/debug-monitors.h>
 #include <asm/insn.h>
@@ -434,6 +436,16 @@ static bool spectre_v4_mitigations_on(void)
 	       __spectre_v4_policy == SPECTRE_V4_POLICY_MITIGATION_ENABLED;
 }
 
+/*
+ * Whether the kernel's own loads may speculate past older stores (PSTATE.SSBS
+ * set at every exception entry). XNU runs so on Apple's cores. User tasks keep
+ * the state their prctl() gave them.
+ */
+static bool spectre_v4_kernel_bypass;
+
+/* Set by the first change at run time: PSTATE.SSBS then follows each switch. */
+DEFINE_STATIC_KEY_FALSE(spectre_v4_kernel_switched);
+
 ssize_t cpu_show_spec_store_bypass(struct device *dev,
 				   struct device_attribute *attr, char *buf)
 {
@@ -441,6 +453,8 @@ ssize_t cpu_show_spec_store_bypass(struct device *dev,
 	case SPECTRE_UNAFFECTED:
 		return sysfs_emit(buf, "Not affected\n");
 	case SPECTRE_MITIGATED:
+		if (READ_ONCE(spectre_v4_kernel_bypass))
+			return sysfs_emit(buf, "Vulnerable: kernel; user tasks: disabled via prctl\n");
 		return sysfs_emit(buf, "Mitigation: Speculative Store Bypass disabled via prctl\n");
 	case SPECTRE_VULNERABLE:
 		fallthrough;
@@ -529,6 +543,31 @@ bool try_emulate_el1_ssbs(struct pt_regs *regs, u32 instr)
 	return true;
 }
 
+/* The kernel's PSTATE.SSBS, now and at this CPU's next exception entries. */
+static void spectre_v4_set_kernel_state(void)
+{
+	if (READ_ONCE(spectre_v4_kernel_bypass)) {
+		sysreg_clear_set(sctlr_el1, 0, SCTLR_ELx_DSSBS);
+		set_pstate_ssbs(1);
+	} else {
+		sysreg_clear_set(sctlr_el1, SCTLR_ELx_DSSBS, 0);
+		set_pstate_ssbs(0);
+	}
+}
+
+/*
+ * PSTATE.SSBS is not switched between kernel contexts: a kernel thread runs
+ * with what the last one left. Called from __switch_to() once the state has
+ * changed at run time, so that no context keeps the old one.
+ */
+void spectre_v4_kernel_thread_switch(void)
+{
+	if (READ_ONCE(spectre_v4_kernel_bypass))
+		set_pstate_ssbs(1);
+	else
+		set_pstate_ssbs(0);
+}
+
 static enum mitigation_state spectre_v4_enable_hw_mitigation(void)
 {
 	enum mitigation_state state;
@@ -547,8 +586,7 @@ static enum mitigation_state spectre_v4_enable_hw_mitigation(void)
 		return SPECTRE_VULNERABLE;
 	}
 
-	/* SCTLR_EL1.DSSBS was initialised to 0 during boot */
-	set_pstate_ssbs(0);
+	spectre_v4_set_kernel_state();
 
 	/*
 	 * SSBS is self-synchronizing and is intended to affect subsequent
@@ -643,6 +681,52 @@ void spectre_v4_enable_mitigation(const struct arm64_cpu_capabilities *__unused)
 
 	update_mitigation_state(&spectre_v4_state, state);
 }
+
+static void spectre_v4_kernel_work(struct work_struct *unused)
+{
+	guard(preempt)();
+	spectre_v4_set_kernel_state();
+}
+
+static int spectre_v4_kernel_set(const char *val, const struct kernel_param *kp)
+{
+	bool on, old = spectre_v4_kernel_bypass;
+	int ret;
+
+	ret = kstrtobool(val, &on);
+	if (ret)
+		return ret;
+
+	/* On the command line: each CPU takes it as it enables the mitigation. */
+	if (system_state < SYSTEM_RUNNING) {
+		spectre_v4_kernel_bypass = on;
+		return 0;
+	}
+
+	if (!cpus_have_final_cap(ARM64_SSBS) || spectre_v4_mitigations_off())
+		return -EOPNOTSUPP;
+
+	/* A CPU that comes online later takes the new value by itself. */
+	static_branch_enable(&spectre_v4_kernel_switched);
+	WRITE_ONCE(spectre_v4_kernel_bypass, on);
+	ret = schedule_on_each_cpu(spectre_v4_kernel_work);
+	if (ret) {
+		WRITE_ONCE(spectre_v4_kernel_bypass, old);
+		return ret;
+	}
+
+	pr_info("kernel store bypass %s\n", on ? "allowed" : "disabled");
+	return 0;
+}
+
+static const struct kernel_param_ops spectre_v4_kernel_ops = {
+	.set = spectre_v4_kernel_set,
+	.get = param_get_bool,
+};
+module_param_cb(kernel_store_bypass, &spectre_v4_kernel_ops,
+		&spectre_v4_kernel_bypass, 0644);
+MODULE_PARM_DESC(kernel_store_bypass,
+		 "Let the kernel's loads speculate past older stores (default: N)");
 
 static void __update_pstate_ssbs(struct pt_regs *regs, bool state)
 {
