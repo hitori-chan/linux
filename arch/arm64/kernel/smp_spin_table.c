@@ -293,12 +293,13 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 #define S2RAM_B46_STAGES	BIT(19)	/* [tr] build 68: the boot core's last step in the PMU's boot stage, 0x43-0x46 */
 #define S2RAM_B46_PWRGATE	BIT(20)	/* build 69: the SoC's power-gate enables, which macOS has set and iBoot leaves clear */
 #define S2RAM_B46_HALTPS	BIT(21)	/* build 71: the AOP's and MTP's words off, as iBoot's halt takes them (macOS keeps them) */
+#define S2RAM_B46_SEP_LEFT	BIT(22)	/* after a real sleep the SEP is not resumed: lost until a reboot */
 #define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE | \
 				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC | S2RAM_B46_ATC | S2RAM_B46_GATED | \
 				 S2RAM_B46_AESPHY | S2RAM_B46_OCLA | S2RAM_B46_PCIE | S2RAM_B46_PCIE_RC | \
 				 S2RAM_B46_QUIET | S2RAM_B46_DVFM | S2RAM_B46_WITNESS | S2RAM_B46_EL1 | \
 				 S2RAM_B46_PTD0 | S2RAM_B46_AURW | S2RAM_B46_SPMIACK | S2RAM_B46_STAGES | \
-				 S2RAM_B46_PWRGATE | S2RAM_B46_HALTPS)
+				 S2RAM_B46_PWRGATE | S2RAM_B46_HALTPS | S2RAM_B46_SEP_LEFT)
 static unsigned int apple_s2ram_b46;
 core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -3297,6 +3298,12 @@ bool apple_s2ram_pcie_lost(void)
 	return apple_s2ram_slept || ((apple_s2ram_pcie_seen[0] | apple_s2ram_pcie_seen[1]) >> 63);
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pcie_lost);
+
+bool apple_s2ram_sep_left(void)
+{
+	return apple_s2ram_slept && (apple_s2ram_b46 & S2RAM_B46_SEP_LEFT);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_sep_left);
 
 /*
  * [tr] A mark in the PMU's boot stage, which LLB copies into 0xf803 at the next boot when this one does

@@ -687,6 +687,12 @@ impl SepData {
                 return;
             }
         }
+        // SAFETY: a plain read of the kernel's state.
+        if unsafe { bindings::apple_s2ram_sep_left() } {
+            this.sep_power.store(PWR_LOST, CR);
+            dev_warn!(this.dev, "[sep2] s2r: a real sleep: the SEP not resumed (apple_s2ram_b46 4194304), its block and its DART left alone; Touch ID is unavailable until a reboot\n");
+            return;
+        }
         this.sep_power.store(PWR_RESUMING, CR);
         // SAFETY: [tr] a breadcrumb.
         unsafe { bindings::apple_s2ram_mark(0x5b) };

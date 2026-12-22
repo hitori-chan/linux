@@ -176,6 +176,8 @@ void apple_s2ram_mark(u8 stage);
 bool apple_s2ram_pmp_lost(void);
 /* the PCIe ports went down for a suspend to RAM: no access to the host's blocks until a reboot */
 bool apple_s2ram_pcie_lost(void);
+/* apple_s2ram_b46 4194304: after a real sleep the SEP is left as the wake has it, its block untouched */
+bool apple_s2ram_sep_left(void);
 /* [tr] a mark in the SMC's push buffer only (SOCD, outlives the SMC's reset): step, two values */
 void apple_s2ram_socd(u64 step, u64 a2, u64 a3);
 /* build 46: pmVC's value as macOS's syncVddCioState: 0x101 while any ATC's usb_aon is on, else 0x100 */
