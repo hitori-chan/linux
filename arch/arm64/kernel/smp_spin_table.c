@@ -21,6 +21,7 @@
 #include <linux/string_choices.h>
 #include <linux/suspend.h>
 #include <linux/types.h>
+#include <linux/vmalloc.h>
 #include <linux/mm.h>
 #include <linux/moduleparam.h>
 #include <linux/unaligned.h>
@@ -3301,9 +3302,22 @@ static void apple_s2ram_pwrgate_enable(void)
 	}
 }
 
+/* [tr] build 70: apple_s2ram_sample_run() */
+static unsigned int apple_s2ram_sample;
+core_param(apple_s2ram_sample, apple_s2ram_sample, uint, 0644);
+#define APPLE_S2RAM_SAMPLE_BUF	SZ_128M
+#define APPLE_S2RAM_SAMPLE_VALS	12
+static u8 *apple_s2ram_sample_buf;
+
 static int apple_s2ram_begin(suspend_state_t state)
 {
 	apple_s2ram_entering = state == PM_SUSPEND_MEM;
+	/* build 70: written, so that its reads go to the memory and not to the zero page's one line */
+	if (apple_s2ram_entering && apple_s2ram_sample && !apple_s2ram_sample_buf) {
+		apple_s2ram_sample_buf = vmalloc(APPLE_S2RAM_SAMPLE_BUF);
+		if (apple_s2ram_sample_buf)
+			memset(apple_s2ram_sample_buf, 0x5a, APPLE_S2RAM_SAMPLE_BUF);
+	}
 	/* [tr] b46 32768: the cores at EL1 counted from here, as the secondaries go down before the entry */
 	cpumask_clear(&apple_cpus_el1);
 	/* b63: the keyboard light's PWM as lit now, before the LED core turns it off */
@@ -3403,10 +3417,77 @@ static int apple_s2ram_prepare(void)
 	return 0;
 }
 
+/*
+ * [tr] build 70: apple_s2ram_sample=MS: the entry stops short of its commit, samples the SoC power-state block's +0x8
+ * and +0xc and the AON engine's +0x44 for MS a phase from a loop that stays in the caches, and returns, so the suspend
+ * ends as a normal resume. +0x8 at rest is 0x03f3f007: bits 2:0 the clusters, 17:12 and 25:20 six each, as many as
+ * t6034's AMCCs (inferred). Quiet, then the control, a read of a buffer larger than the memory cache, then quiet
+ * again: do 17:12 follow the memory's traffic, and who makes any with every other core parked?
+ */
+static void apple_s2ram_sample_phase(const char *what, const u8 *buf)
+{
+	struct { u32 v, n; } val[APPLE_S2RAM_SAMPLE_VALS] = {};
+	u32 bit[32] = {}, n = 0, other = 0, orc = 0, andc = ~0U, or44 = 0, and44 = ~0U, sum = 0;
+	u64 end = read_sysreg(cntvct_el0) + (u64)min(apple_s2ram_sample, 5000U) * read_sysreg(cntfrq_el0) / 1000;
+	size_t at = 0;
+	unsigned int i;
+
+	do {
+		u32 v = readl_relaxed(apple_s2ram_sps + 0x8), c;
+
+		for (i = 0; i < 32; i++)
+			bit[i] += (v >> i) & 1;
+		for (i = 0; i < APPLE_S2RAM_SAMPLE_VALS; i++) {
+			if (val[i].n && val[i].v != v)
+				continue;
+			val[i].v = v;
+			val[i].n++;
+			break;
+		}
+		other += i == APPLE_S2RAM_SAMPLE_VALS;
+		if (!(n++ & 15)) {
+			c = readl_relaxed(apple_s2ram_sps + 0xc);
+			orc |= c;
+			andc &= c;
+			c = readl_relaxed(apple_s2ram_aon + 0x44);
+			or44 |= c;
+			and44 &= c;
+		}
+		for (i = 0; buf && i < 256; i++, at = (at + 128) % APPLE_S2RAM_SAMPLE_BUF)
+			sum += READ_ONCE(buf[at]);
+	} while (read_sysreg(cntvct_el0) < end);
+
+	pr_info("apple_s2ram: [tr] sample %s: %u reads of +0x8; +0xc or %#x and %#x; AON +0x44 or %#x and %#x (%u)\n",
+		what, n, orc, andc, or44, and44, sum & 1);
+	for (i = 0; i < APPLE_S2RAM_SAMPLE_VALS && val[i].n; i++)
+		pr_info("apple_s2ram: [tr] sample %s: %#010x %u\n", what, val[i].v, val[i].n);
+	pr_info("apple_s2ram: [tr] sample %s: %u of other values; per mille set, bits 0-2 %u %u %u, 12-17 %u %u %u %u %u %u, 20-25 %u %u %u %u %u %u\n",
+		what, other, (u32)(1000ULL * bit[0] / n), (u32)(1000ULL * bit[1] / n), (u32)(1000ULL * bit[2] / n),
+		(u32)(1000ULL * bit[12] / n), (u32)(1000ULL * bit[13] / n), (u32)(1000ULL * bit[14] / n),
+		(u32)(1000ULL * bit[15] / n), (u32)(1000ULL * bit[16] / n), (u32)(1000ULL * bit[17] / n),
+		(u32)(1000ULL * bit[20] / n), (u32)(1000ULL * bit[21] / n), (u32)(1000ULL * bit[22] / n),
+		(u32)(1000ULL * bit[23] / n), (u32)(1000ULL * bit[24] / n), (u32)(1000ULL * bit[25] / n));
+}
+
+static int apple_s2ram_sample_run(void)
+{
+	if (!apple_s2ram_sps || !apple_s2ram_aon || !apple_s2ram_sample_buf) {
+		pr_err("apple_s2ram: [tr] no sample: the blocks are not mapped, or no buffer\n");
+		return -ENODEV;
+	}
+	apple_s2ram_sample_phase("quiet 1", NULL);
+	apple_s2ram_sample_phase("traffic", apple_s2ram_sample_buf);
+	apple_s2ram_sample_phase("quiet 2", NULL);
+	return 0;
+}
+
 static int apple_s2ram_enter(suspend_state_t state)
 {
 	unsigned int i;
 	int ret;
+
+	if (apple_s2ram_sample)
+		return apple_s2ram_sample_run();
 
 	apple_s2ram_socd_vals(0x182);
 	apple_s2ram_late_ret = 1;
