@@ -3387,6 +3387,11 @@ static void apple_s2ram_pins_save(void);
 
 static int apple_s2ram_begin(suspend_state_t state)
 {
+	/* the display, the PMP, the GPU and PCIe are gone until a reboot: their state is not there to be saved again */
+	if (state == PM_SUSPEND_MEM && apple_s2ram_slept) {
+		pr_err("apple_s2ram: one real sleep a boot: refused\n");
+		return -EBUSY;
+	}
 	apple_s2ram_entering = state == PM_SUSPEND_MEM;
 	/* build 70: written, so that its reads go to the memory and not to the zero page's one line */
 	if (apple_s2ram_entering && apple_s2ram_sample && !apple_s2ram_sample_buf) {
