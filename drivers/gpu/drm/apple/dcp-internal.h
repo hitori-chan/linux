@@ -271,19 +271,6 @@ struct apple_dcp {
 		struct dcp_set_block_dcp_req *req;
 	} icc;
 
-	/* DCP idle caching (replay) of the internal panel */
-	struct {
-		struct drm_gem_dma_object *bo;
-		struct delayed_work work;
-		/* the last D117 state; 0: no cache buffer */
-		u32 fw_state;
-		/* the swap ID of the last type-8 swap */
-		u32 swap_id;
-		/* the DCP may write bo: do not hand it again */
-		bool held;
-		/* the next empty flush sends the type-8 swap */
-		bool request;
-	} idle_cache;
 	/* Workqueue for updating the initial brightness */
 	struct work_struct bl_register_wq;
 	struct mutex bl_register_mutex;
@@ -365,7 +352,6 @@ int dcp_keep_awake(struct apple_dcp *dcp, bool hold);
 
 extern bool panel_srgb;
 extern bool yuv_bt1886;
-extern unsigned int idle_cache_ms;
 extern unsigned int present_grid;
 extern int present_lead_us;
 extern unsigned int present_margin_us;
@@ -373,7 +359,6 @@ extern unsigned int present_hold_margin_us;
 extern unsigned int hdr_sdr_white;
 /* The panel's peak in nits: the ADT's LmaxProduct, DCP's max_system_brightness */
 #define DCP_EDR_PEAK 1600
-void dcp_idle_cache_arm(struct apple_dcp *dcp);
 
 struct dcp_set_block_dcp_req;
 bool dcp_prc_pending(struct apple_dcp *dcp);

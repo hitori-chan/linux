@@ -105,23 +105,6 @@ struct dcp_iouserclient {
 #define IOMFB_SET_BACKGROUND	BIT(31)
 
 /*
- * Swap types (struct dcp_swap.swap_type, A457 +0x17c on 27.2): 0 is a normal
- * swap, 8 hands the DCP its idle-cache (replay) buffer.
- */
-#define IOMFB_SWAP_TYPE_IDLE_CACHE	8
-
-/* Surface ID of the idle-cache buffer, outside the DRM plane IDs */
-#define IOMFB_IDLE_CACHE_SURF_ID	0xfffe
-
-/* D117 UnifiedPipeline2::set_idle_caching_state_ap(IdleCachingState, u32, bool) */
-struct dcp_set_idle_caching_state_req {
-	u32 state;
-	u32 size;
-	u8 flag;
-	u8 padding[3];
-} __packed;
-
-/*
  * D113 on 27.2, D114 on 14.7: UnifiedPipeline2::CoreAnalyticsSendEvent(const
  * char *event, OSDictionary *payload). Both dictionaries are in the link's
  * own serialization ('d', a u32 count, then each key as 's' and its value),

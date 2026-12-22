@@ -108,8 +108,6 @@ static_assert(offsetof(struct dcp_swap_submit_req_v27_3_0, unkoutbool_null) == 0
 
 /* The callbacks' sizes, as the firmware sends them (rda t603xdcp_272 sub_189398's callers) */
 static_assert(sizeof(struct DCP_FW_NAME(dc_swap_complete_resp)) == 0x730);
-/* SwapCompleteData +0x21, the idle cache's flag */
-static_assert(offsetof(struct DCP_FW_NAME(dc_swap_complete_resp), swap_info) + 0x19 == 0x26);
 static_assert(sizeof(struct DCP_FW_NAME(dcp_swap_info_req)) == 0xe4);
 static_assert(sizeof(struct DCP_FW_NAME(dcp_swap_info)) == 0xe0);
 static_assert(sizeof(struct DCP_FW_NAME(dcp_rt_bandwidth)) == 0x2c);
@@ -161,7 +159,7 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[113] = dcpep_cb_core_analytics_send_event,
 	[114] = trampoline_get_tiling_state,
 	[115] = trampoline_false, /* set_tiling_state */
-	[116] = trampoline_set_idle_caching_state,
+	[116] = trampoline_nop, /* set_idle_caching_state_ap: no cache buffer handed */
 	[120] = dcpep_cb_boot_1, /* start_hardware_boot */
 	[121] = trampoline_false, /* is_dark_boot */
 	[122] = trampoline_false, /* is_waking_from_hibernate */
@@ -205,7 +203,7 @@ static const iomfb_cb_handler cb_handlers[IOMFB_MAX_CB] = {
 	[576] = trampoline_nop, /* powerstate_notify */
 	[579] = trampoline_true, /* idle_fence_create(IdleCachingState): must be true */
 	[580] = trampoline_nop, /* idle_fence_complete */
-	[581] = trampoline_idle_surface_release,
+	[581] = trampoline_nop, /* idle_surface_release */
 	[582] = trampoline_nop, /* swap_complete_head_of_line */
 	[586] = trampoline_true, /* create_default_fb_surface */
 	[588] = trampoline_nop, /* swap_notify_gated */
