@@ -1176,6 +1176,109 @@ bool apple_aic_s2r_mask(bool mask)
 }
 EXPORT_SYMBOL_GPL(apple_aic_s2r_mask);
 
+/*
+ * A real sleep takes the AIC's power, and nothing in iBoot's wake programs writes it (iBoot_273's reconfig stages 1
+ * and 2: no address in it). macOS puts its state back itself (AppleInterruptControllerV3_273
+ * _aicPlatformActiveActions 0xfffffe00098e3998): the global configuration, the IRQs' target words, then
+ * MASK_SET with the masks and MASK_CLR with their complement. Aurora's T6031 driver also the timeout, the
+ * cluster priorities, every software-set line cleared and every IRQ_CFG that reads otherwise (aic_syscore_resume()),
+ * and the boot CPU's own part, which no hotplug callback runs for it (aic_resume_boot_cpu()).
+ * Saved by the boot CPU just before its last step, put back by it with interrupts off.
+ */
+static struct {
+	u32 config, timeout, prio;
+	u32 *irq_cfg, *mask;
+	bool saved;
+} aic_s2r;
+
+/* From ->begin, which may sleep: the buffers, once */
+int apple_aic_s2r_alloc(void)
+{
+	struct aic_irq_chip *ic = aic_irqc;
+
+	if (!ic || ic->info.version == 1)
+		return -ENODEV;
+	if (!aic_s2r.irq_cfg)
+		aic_s2r.irq_cfg = kcalloc(ic->nr_irq * ic->nr_die, sizeof(u32), GFP_KERNEL);
+	if (!aic_s2r.mask)
+		aic_s2r.mask = kcalloc(BITS_TO_U32(ic->nr_irq) * ic->nr_die, sizeof(u32), GFP_KERNEL);
+	return aic_s2r.irq_cfg && aic_s2r.mask ? 0 : -ENOMEM;
+}
+EXPORT_SYMBOL_GPL(apple_aic_s2r_alloc);
+
+void apple_aic_s2r_save(void)
+{
+	struct aic_irq_chip *ic = aic_irqc;
+	unsigned int die, i;
+
+	aic_s2r.saved = false;
+	if (!ic || !aic_s2r.irq_cfg || !aic_s2r.mask)
+		return;
+	aic_s2r.config = aic_ic_read(ic, AIC2_CONFIG);
+	aic_s2r.timeout = aic_ic_read(ic, AIC2_TIMEOUT);
+	aic_s2r.prio = aic_ic_read(ic, AIC2_CLUSTER_PRIO);
+	for (die = 0; die < ic->nr_die; die++) {
+		u32 off = die * ic->info.die_stride;
+
+		for (i = 0; i < ic->nr_irq; i++)
+			aic_s2r.irq_cfg[die * ic->nr_irq + i] = aic_ic_read(ic, ic->info.irq_cfg + off + 4 * i);
+		for (i = 0; i < BITS_TO_U32(ic->nr_irq); i++)
+			aic_s2r.mask[die * BITS_TO_U32(ic->nr_irq) + i] =
+				aic_ic_read(ic, ic->info.mask_set + off + 4 * i);
+	}
+	aic_s2r.saved = true;
+}
+EXPORT_SYMBOL_GPL(apple_aic_s2r_save);
+
+/* After a sleep that took the AIC's power, its domain on again; the IRQ_CFG words that had changed, or an error */
+int apple_aic_s2r_restore(void)
+{
+	struct aic_irq_chip *ic = aic_irqc;
+	unsigned int die, i, changed = 0;
+	u32 fiq;
+
+	if (!aic_s2r.saved)
+		return -ENODATA;
+	aic_s2r.saved = false;
+
+	aic_ic_write(ic, AIC2_TIMEOUT, aic_s2r.timeout);
+	aic_ic_write(ic, AIC2_CLUSTER_PRIO, aic_s2r.prio);
+	aic_ic_write(ic, AIC2_CONFIG, aic_s2r.config);
+
+	/* no FIQ user is new here: the mask state is kept, with the guest timers' enables it stands for */
+	fiq = __this_cpu_read(aic_fiq_unmasked);
+	aic_init_cpu(smp_processor_id());
+	__this_cpu_write(aic_fiq_unmasked, fiq);
+	if (is_kernel_in_hyp_mode()) {
+		sysreg_clear_set_s(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, 0,
+				   (fiq & BIT(AIC_TMR_EL02_PHYS) ? VM_TMR_FIQ_ENABLE_P : 0) |
+				   (fiq & BIT(AIC_TMR_EL02_VIRT) ? VM_TMR_FIQ_ENABLE_V : 0));
+		isb();
+	}
+
+	for (die = 0; die < ic->nr_die; die++) {
+		u32 off = die * ic->info.die_stride;
+
+		for (i = 0; i < BITS_TO_U32(ic->nr_irq); i++) {
+			aic_ic_write(ic, ic->info.mask_set + off + 4 * i, U32_MAX);
+			aic_ic_write(ic, ic->info.sw_clr + off + 4 * i, U32_MAX);
+		}
+		for (i = 0; i < ic->nr_irq; i++) {
+			u32 was = aic_s2r.irq_cfg[die * ic->nr_irq + i];
+
+			if (aic_ic_read(ic, ic->info.irq_cfg + off + 4 * i) == was)
+				continue;
+			aic_ic_write(ic, ic->info.irq_cfg + off + 4 * i, was);
+			changed++;
+		}
+		for (i = 0; i < BITS_TO_U32(ic->nr_irq); i++)
+			aic_ic_write(ic, ic->info.mask_clr + off + 4 * i,
+				     ~aic_s2r.mask[die * BITS_TO_U32(ic->nr_irq) + i]);
+	}
+	return changed;
+}
+EXPORT_SYMBOL_GPL(apple_aic_s2r_restore);
+
 IRQCHIP_DECLARE(apple_aic, "apple,aic", aic_of_ic_init);
 IRQCHIP_DECLARE(apple_aic2, "apple,aic2", aic_of_ic_init);
 IRQCHIP_DECLARE(apple_aic3, "apple,t8122-aic3", aic_of_ic_init);

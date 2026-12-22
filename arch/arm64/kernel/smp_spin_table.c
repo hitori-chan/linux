@@ -875,6 +875,10 @@ static void __iomem *apple_s2ram_wake;
 static u32 apple_s2ram_wake_saved[9];
 static bool apple_s2ram_wake_set, apple_s2ram_aic_set;
 bool apple_aic_s2r_mask(bool mask);
+/* irq-apple-aic: its whole state around a real sleep, whichever flags mask it before */
+int apple_aic_s2r_alloc(void);
+void apple_aic_s2r_save(void);
+int apple_aic_s2r_restore(void);
 
 static void apple_s2ram_wake_mask_set(bool on)
 {
@@ -3431,8 +3435,15 @@ static int apple_s2ram_begin(suspend_state_t state)
 		}
 		apple_s2ram_pwrgate_enable();
 	}
-	if (apple_s2ram_entering)
+	if (apple_s2ram_entering) {
+		int ret = apple_aic_s2r_alloc();
+
+		if (ret) {
+			pr_err("apple_s2ram: no room for the AIC's state (%d): no entry\n", ret);
+			return ret;
+		}
 		apple_s2ram_pins_save();
+	}
 	apple_s2ram_socd_begin();
 	apple_s2ram_socd_vals(0x180);
 	apple_s2ram_rest_read();
@@ -3807,6 +3818,7 @@ static int apple_s2ram_enter(suspend_state_t state)
 	apple_s2ram_late_ret = 1;
 	apple_s2ram_late_info = 0;
 	apple_s2ram_ps_save();
+	apple_aic_s2r_save();
 	ret = cpu_suspend(0, apple_s2ram_down);
 	if (!ret) {
 		apple_s2ram_slept = true;
@@ -3817,6 +3829,8 @@ static int apple_s2ram_enter(suspend_state_t state)
 			apple_s2ram_deadline_arm();
 		apple_s2ram_ps_back();
 		apple_s2ram_pins_back();
+		pr_info("apple_s2ram: the AIC's state put back, %d IRQ words changed by the sleep\n",
+			apple_aic_s2r_restore());
 	}
 	apple_s2ram_socd_mark(0x183, (u32)ret, apple_s2ram_wfis);
 
