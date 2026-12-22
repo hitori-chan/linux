@@ -60,6 +60,12 @@ const DEBUG_CLASS: DebugFlags = DebugFlags::File;
 
 pub(crate) const MAX_COMMANDS_PER_SUBMISSION: u32 = 64;
 
+/// The most sync objects and command-buffer bytes a submission takes, far past
+/// any real one's. Each count sizes a `kmalloc`, which warns past
+/// `KMALLOC_MAX_SIZE` instead of only failing.
+const MAX_SYNCS_PER_SUBMISSION: u32 = 4096;
+const MAX_CMDBUF_SIZE: u32 = 1 << 20;
+
 /// A client instance of an `mmu::Vm` address space.
 struct Vm {
     ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
@@ -172,7 +178,12 @@ impl SyncItem {
         in_count: u32,
         out_count: u32,
     ) -> Result<KVec<SyncItem>> {
-        let count = in_count + out_count;
+        // Both counts come from the submit ioctl: a sum past u32 would panic
+        // (CONFIG_RUST_OVERFLOW_CHECKS) instead of failing.
+        let count = in_count
+            .checked_add(out_count)
+            .filter(|c| *c <= MAX_SYNCS_PER_SUBMISSION)
+            .ok_or(EINVAL)?;
         let mut vec = KVec::with_capacity(count as usize, GFP_KERNEL)?;
 
         const STRIDE: usize = core::mem::size_of::<uapi::drm_asahi_sync>();
@@ -367,6 +378,11 @@ impl File {
         data: &mut uapi::drm_asahi_vm_create,
         file: &DrmFile,
     ) -> Result<u32> {
+        if data.pad != 0 {
+            cls_pr_debug!(Errors, "vm_create: Unexpected pad\n");
+            return Err(EINVAL);
+        }
+
         let kernel_range = data.kernel_start..data.kernel_end;
 
         // Validate requested kernel range
@@ -471,6 +487,11 @@ impl File {
         data: &mut uapi::drm_asahi_vm_destroy,
         file: &DrmFile,
     ) -> Result<u32> {
+        if data.pad != 0 {
+            cls_pr_debug!(Errors, "vm_destroy: Unexpected pad\n");
+            return Err(EINVAL);
+        }
+
         let vm = file.inner().vms().remove(data.vm_id as usize);
         if let Some(vm) = vm {
             vm.vm.bo_deferred_cleanup();
@@ -494,10 +515,11 @@ impl File {
             data.size
         );
 
-        if (data.flags
-            & !(uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_WRITEBACK
-                | uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE))
-            != 0
+        if data.pad != 0
+            || (data.flags
+                & !(uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_WRITEBACK
+                    | uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE))
+                != 0
             || (data.flags & uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE == 0
                 && data.vm_id != 0)
         {
@@ -581,14 +603,22 @@ impl File {
 
         let vm_id = data.vm_id.try_into()?;
 
-        let mut vec = KVec::new();
-        let size = (data.stride * data.num_binds) as usize;
-        let reader = UserSlice::new(UserPtr::from_addr(data.userptr as usize), size).reader();
-        reader.read_all(&mut vec, GFP_KERNEL)?;
-        let mut reader = Reader::new(&vec);
-
-        for _i in 0..data.num_binds {
-            let bind: uapi::drm_asahi_gem_bind_op = reader.read_up_to(data.stride as usize)?;
+        // Each op is copied when its turn comes, from its own multiple of the
+        // stride: a longer op of a newer userspace has its tail ignored, a
+        // shorter one's is 0.
+        const OP: usize = core::mem::size_of::<uapi::drm_asahi_gem_bind_op>();
+        let stride = data.stride as usize;
+        for i in 0..data.num_binds as usize {
+            let addr = i
+                .checked_mul(stride)
+                .and_then(|off| off.checked_add(data.userptr as usize))
+                .ok_or(EINVAL)?;
+            let mut op = [0u8; OP];
+            let n = OP.min(stride);
+            UserSlice::new(UserPtr::from_addr(addr), n)
+                .reader()
+                .read_slice(&mut op[..n])?;
+            let bind: uapi::drm_asahi_gem_bind_op = Reader::new(&op).read()?;
             Self::do_gem_bind_unbind(device, vm_id, &bind, file)?;
         }
 
@@ -622,6 +652,11 @@ impl File {
                 data.range
             );
             return Err(EINVAL); // Must be page aligned
+        }
+
+        if data.range == 0 {
+            cls_pr_debug!(Errors, "gem_bind: Empty range\n");
+            return Err(EINVAL);
         }
 
         if (data.flags
@@ -736,6 +771,11 @@ impl File {
                 data.range
             );
             return Err(EINVAL); // Must be page aligned
+        }
+
+        if data.range == 0 {
+            cls_pr_debug!(Errors, "gem_unbind: Empty range\n");
+            return Err(EINVAL);
         }
 
         let start = data.addr;
@@ -861,6 +901,11 @@ impl File {
                 data.offset
             );
             return Err(EINVAL); // Must be page aligned
+        }
+
+        if data.range == 0 {
+            cls_pr_debug!(Errors, "gem_bind_object: Empty range\n");
+            return Err(EINVAL);
         }
 
         if data.flags != uapi::drm_asahi_bind_object_flags_DRM_ASAHI_BIND_OBJECT_USAGE_TIMESTAMPS {
@@ -996,6 +1041,11 @@ impl File {
         data: &mut uapi::drm_asahi_queue_destroy,
         file: &DrmFile,
     ) -> Result<u32> {
+        if data.pad != 0 {
+            cls_pr_debug!(Errors, "queue_destroy: Unexpected pad\n");
+            return Err(EINVAL);
+        }
+
         // grab the queue so the xarray spinlock is dropped first
         let queue = file.inner().queues().remove(data.queue_id as usize);
         if queue.is_none() {
@@ -1014,7 +1064,7 @@ impl File {
     ) -> Result<u32> {
         debug::update_debug_flags();
 
-        if data.flags != 0 || data.pad != 0 {
+        if data.flags != 0 || data.pad != 0 || data.cmdbuf_size > MAX_CMDBUF_SIZE {
             cls_pr_debug!(Errors, "submit: Invalid arguments\n");
             return Err(EINVAL);
         }

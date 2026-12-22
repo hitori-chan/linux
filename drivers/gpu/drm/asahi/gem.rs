@@ -220,9 +220,15 @@ pub(crate) fn new_object(
         return Err(EINVAL);
     }
 
+    // The size is the client's: its page rounding must not overflow (a
+    // panic under CONFIG_RUST_OVERFLOW_CHECKS).
+    let size = size
+        .checked_add(mmu::UAT_PGSZ - 1)
+        .ok_or(EINVAL)?
+        & !(mmu::UAT_PGSZ - 1);
     let gem = shmem::Object::<AsahiObject>::new(
         dev,
-        align(size, mmu::UAT_PGSZ),
+        size,
         shmem::ObjectConfig::<AsahiObject> {
             map_wc: flags & uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_WRITEBACK == 0,
             parent_resv_obj: parent_object,
