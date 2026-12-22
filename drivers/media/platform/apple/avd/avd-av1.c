@@ -1708,6 +1708,10 @@ static int avd_av1_validate_sequence(struct avd_ctx *ctx,
 	if (seq->flags & V4L2_AV1_SEQUENCE_FLAG_MONO_CHROME)
 		return -EINVAL; /* 4:0:0 (not supported?) */
 
+	/* OrderHintBits: 1 to 8, 0 without order hints */
+	if (seq->order_hint_bits > 8)
+		return -EINVAL;
+
 	return 0;
 }
 
