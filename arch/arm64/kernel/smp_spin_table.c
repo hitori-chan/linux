@@ -3285,6 +3285,12 @@ unsigned int apple_s2ram_mem_flags(void)
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_mem_flags);
 
+bool apple_s2ram_pmp_lost(void)
+{
+	return apple_s2ram_slept || apple_s2ram_pmp_lowered;
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pmp_lost);
+
 /*
  * [tr] A mark in the PMU's boot stage, which LLB copies into 0xf803 at the next boot when this one does
  * not end cleanly (iboot-wake.md): the last step a silent reset reached. macsmc-reboot sets the writer.
@@ -3879,8 +3885,8 @@ static int apple_s2ram_enter(suspend_state_t state)
 	if (apple_s2ram_psreq_set) {
 		pr_info("apple_s2ram: the PMP's device requests %#llx, then %#llx (PMP-STATUS %#llx)%s\n",
 			apple_s2ram_psreq[0], apple_s2ram_psreq[1], apple_s2ram_psreq[2],
-			apple_s2ram_pmp_lowered ? "; not put back, the PMP's domain is off" : "; put back");
-		if (!apple_s2ram_pmp_lowered)
+			apple_s2ram_pmp_lost() ? "; not put back, the PMP's domain is off" : "; put back");
+		if (!apple_s2ram_pmp_lost())
 			apple_s2ram_psreq_sleep(true, false);
 	}
 	if (apple_s2ram_ka_set) {
@@ -3900,13 +3906,13 @@ static int apple_s2ram_enter(suspend_state_t state)
 	if (apple_s2ram & S2RAM_PMU_HALT)
 		pr_info("apple_s2ram: [tr] PMU 0x2810 = 1, the reply %#x\n", apple_s2ram_pmu_ret);
 	if (apple_s2ram_dvfs_set) {
-		if (!apple_s2ram_pmp_lowered)
+		if (!apple_s2ram_pmp_lost())
 			apple_s2ram_dvfs_nodemand(true);
 		else
 			apple_s2ram_dvfs_set = false;
 		pr_info("apple_s2ram: b48: the DVFS slots were %#llx %#llx %#llx; %s\n", apple_s2ram_dvfs_old[0],
 			apple_s2ram_dvfs_old[1], apple_s2ram_dvfs_old[2],
-			apple_s2ram_pmp_lowered ? "not put back, the PMP's domain is off" : "put back");
+			apple_s2ram_pmp_lost() ? "not put back, the PMP's domain is off" : "put back");
 	}
 	if (apple_s2ram_mcc_ctr_set) {
 		apple_s2ram_mcc_counters(true);

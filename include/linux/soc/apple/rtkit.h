@@ -172,6 +172,8 @@ unsigned int apple_s2ram_mem_flags(void);
 void apple_s2ram_gpu_stopped(bool stopped);
 extern void (*apple_s2ram_mark_fn)(u8 stage);
 void apple_s2ram_mark(u8 stage);
+/* the PMP's power domain went down for a suspend to RAM: its blocks (PTD, DART, ASC) are not to be touched until a reboot */
+bool apple_s2ram_pmp_lost(void);
 /* [tr] a mark in the SMC's push buffer only (SOCD, outlives the SMC's reset): step, two values */
 void apple_s2ram_socd(u64 step, u64 a2, u64 a3);
 /* build 46: pmVC's value as macOS's syncVddCioState: 0x101 while any ATC's usb_aon is on, else 0x100 */

@@ -1772,6 +1772,19 @@ static bool apple_dart_tr_sep_gated(struct apple_dart *dart, const char *when)
 	return !((v >> 4) & 0xf);
 }
 
+/* the PMP's DART, whose power domain a suspend to RAM may have taken for good (no power-domain in the DT) */
+#define APPLE_DART_PMP_DART	0x290300000ULL
+
+static bool apple_dart_lost(struct apple_dart *dart)
+{
+	struct resource *res;
+
+	if (!apple_s2ram_pmp_lost())
+		return false;
+	res = platform_get_resource(to_platform_device(dart->dev), IORESOURCE_MEM, 0);
+	return res && res->start == APPLE_DART_PMP_DART;
+}
+
 /*
  * A locked DART's translation registers are the bootloader's and are saved
  * too: its domain's power-off may lose them with the lock. macOS's SPTM keeps
@@ -1784,6 +1797,8 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 	struct apple_dart *dart = dev_get_drvdata(dev);
 	unsigned int sid, idx;
 
+	if (apple_dart_lost(dart))
+		return 0;
 	if (apple_dart_tr_is_sep(dart)) {
 		apple_dart_tr_sep_gated(dart, "suspend");
 		apple_dart_tr_mark(dart, 0x52);
@@ -1829,6 +1844,10 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	unsigned int sid, idx;
 	int ret;
 
+	if (apple_dart_lost(dart)) {
+		dev_warn(dev, "resume: its power domain is off, left alone\n");
+		return 0;
+	}
 	if (dart->locked) {
 		if (apple_dart_is_locked(dart)) {
 			dev_dbg(dev, "resume: the lock came through\n");

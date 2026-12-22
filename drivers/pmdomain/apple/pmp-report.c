@@ -17,6 +17,7 @@
 #include <linux/pm_domain.h>
 #include <linux/sched/topology.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/rtkit.h>
 #include <asm/sysreg.h>
 
 #define PMP_REPORT_READY 0x1
@@ -719,7 +720,8 @@ static int apple_pmp_report_resume(struct device *dev)
 {
 	struct apple_pmp_floor *fl = ((struct apple_pmp_report *)dev_get_drvdata(dev))->floor;
 
-	if (fl) {
+	/* the PTD is in the PMP's power domain: with that off the floor stays down */
+	if (fl && !apple_s2ram_pmp_lost()) {
 		mutex_lock(&fl->lock);
 		fl->suspended = false;
 		fl->due = jiffies;
@@ -774,6 +776,10 @@ static int apple_pmp_report_set_state(struct generic_pm_domain *genpd, bool enab
 	unsigned long flags;
 	int ret;
 
+	/* the PMP went down with a suspend to RAM: no access, and no wait for it to come online */
+	if (apple_s2ram_pmp_lost())
+		return enable && !ent->always_on ? -ENODEV : 0;
+
 	spin_lock_irqsave(&rep->lock, flags);
 	val = readq(rep->base + rep->offsets->tgt_read);
 	val &= ~bit_val;
@@ -806,6 +812,8 @@ static void apple_pmp_report_entry_vote(struct apple_pmp_report_entry *ent, u64 
 {
 	struct apple_pmp_report *rep = dev_get_drvdata(ent->dev->parent);
 
+	if (apple_s2ram_pmp_lost())
+		return;
 	writeq(word, rep->base + rep->offsets->dvfs_write + 8 * ent->dvfs_idx);
 }
 

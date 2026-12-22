@@ -544,6 +544,15 @@ impl platform::Driver for PmpDriver {
         if unsafe { bindings::apple_s2ram_mem_flags() } & 512 == 0 {
             return Ok(());
         }
+        // Its power domain went down and nothing raises it: an access to its ASC block hangs.
+        // SAFETY: a plain read of the kernel's state.
+        if unsafe { bindings::apple_s2ram_pmp_lost() } {
+            dev_warn!(
+                pdev.as_ref(),
+                "s2r: the PMP lost its power in the sleep: left down until a reboot\n"
+            );
+            return Ok(());
+        }
         // SAFETY: a plain read of the kernel's flags.
         let edge = unsafe { bindings::apple_s2ram_mem_flags() } & 16384 != 0;
         let (r, ctl) = {
