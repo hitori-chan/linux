@@ -619,13 +619,19 @@ impl Drop for HeapAllocation {
 
         alloc.with(|a| {
             if let Some(garbage) = a.garbage.as_mut() {
-                if garbage.push(node, GFP_KERNEL).is_err() {
+                // Dropping the node here would take the mm lock again, and unmapping it is not
+                // safe before the firmware is done with it: with no memory for its slot, leak it.
+                if garbage.reserve(1, GFP_KERNEL).is_err() {
                     dev_err!(
                         &a.dev.as_ref(),
-                        "HeapAllocation[{}]::drop: Failed to keep garbage\n",
+                        "HeapAllocation[{}]::drop: no memory to keep garbage, {} bytes leaked\n",
                         &*a.name,
+                        size,
                     );
+                    core::mem::forget(node);
+                    return None;
                 }
+                let _ = garbage.push(node, GFP_KERNEL);
                 a.total_garbage += size as usize;
                 None
             } else {
