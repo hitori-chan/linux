@@ -572,6 +572,9 @@ static void tls_thread_switch(struct task_struct *next)
  */
 static void ssbs_thread_switch(struct task_struct *next)
 {
+	if (static_branch_unlikely(&spectre_v4_kernel_switched))
+		spectre_v4_kernel_thread_switch();
+
 	/*
 	 * Nothing to do for kernel threads, but 'regs' may be junk
 	 * (e.g. idle task) so check the flags and bail early.
