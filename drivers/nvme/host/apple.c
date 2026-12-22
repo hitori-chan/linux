@@ -149,6 +149,9 @@ struct apple_nvme_queue {
 	u16 cq_head;
 	u8 cq_phase;
 
+	/* When an entry was last taken, for apple_nvme_timeout() */
+	unsigned long last_cqe;
+
 	bool is_adminq;
 	bool enabled;
 };
@@ -712,8 +715,10 @@ static bool apple_nvme_poll_cq(struct apple_nvme_queue *q,
 		apple_nvme_update_cq_head(q);
 	}
 
-	if (found)
+	if (found) {
 		writel(q->cq_head, q->cq_db);
+		WRITE_ONCE(q->last_cqe, jiffies);
+	}
 
 	return found;
 }
@@ -1052,14 +1057,24 @@ static enum blk_eh_timer_return apple_nvme_timeout(struct request *req)
 
 	/* check if we just missed an interrupt if we're still alive */
 	if (!apple_rtkit_is_crashed(anv->rtk) && !(csts & NVME_CSTS_CFS)) {
+		unsigned long last = READ_ONCE(q->last_cqe);
+		unsigned long sent = READ_ONCE(req->deadline) - req->timeout;
+
 		spin_lock_irqsave(&anv->lock, flags);
 		apple_nvme_handle_cq(q, false);
 		spin_unlock_irqrestore(&anv->lock, flags);
 		/* a completed request may already be freed, its state idle */
 		if (blk_mq_rq_state(req) != MQ_RQ_IN_FLIGHT) {
+			/*
+			 * Seen once: an entry with no interrupt. If the last
+			 * one was taken after this request was sent, the entry
+			 * came between that look and its doorbell.
+			 */
 			dev_warn(anv->dev,
-				 "I/O %d(aq:%d) timeout: completion polled\n",
-				 req->tag, q->is_adminq);
+				 "I/O %d(aq:%d) timeout: completion polled, sent %u ms ago, the last entry taken %u ms ago\n",
+				 req->tag, q->is_adminq,
+				 jiffies_to_msecs(jiffies - sent),
+				 jiffies_to_msecs(jiffies - last));
 			return BLK_EH_DONE;
 		}
 	}
@@ -1120,6 +1135,7 @@ static void apple_nvme_init_queue(struct apple_nvme_queue *q)
 	q->sq_tail = 0;
 	q->cq_head = 0;
 	q->cq_phase = 1;
+	q->last_cqe = jiffies;
 	if (anv->hw->has_lsq_nvmmu)
 		memset(q->tcbs, 0, anv->hw->max_queue_depth
 			* sizeof(struct apple_nvmmu_tcb));
