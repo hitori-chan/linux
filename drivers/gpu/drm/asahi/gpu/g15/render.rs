@@ -1094,7 +1094,7 @@ impl GpuManager::ver {
                 // fragments sampled old lines about once a pass of dEQP-VK)
                 // asks for the host word, which the firmware polls, and waits
                 // for the 3D job's post-process. Every TA on it costs a
-                // GPU-bound client 14 % (barrier-race.md); debug flag 54 puts
+                // GPU-bound client 14 % (completion.md); debug flag 54 puts
                 // them all on it.
                 wait_word: prev_3d,
                 wait_host_word: va(&d3.shared.words),

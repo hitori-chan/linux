@@ -47,10 +47,10 @@ const G15_ID_COUNTS_1: usize = G15_FENDER + 0x4010;
 /// The per-core enable mask, 10 bits a cluster, two words.
 const G15_CORE_MASK: usize = G15_FENDER + 0x101500;
 /// The perf-state maps `parsePerfStateMapRegs` reads: eight words for table
-/// A, eight for table B, two entries a word (chip-config.md).
+/// A, eight for table B, two entries a word (perf-states.md).
 const G15_PSTATE_MAP_A: usize = G15_FENDER + 0x101400;
 const G15_PSTATE_MAP_B: usize = G15_FENDER + 0x101480;
-/// Die 0's CS mask: its popcount scales the CS power (chip-config.md).
+/// Die 0's CS mask: its popcount scales the CS power (perf-states.md).
 const G15_CS_MASK: usize = G15_FENDER + 0x141600;
 
 const FAULT_INFO_G14X: usize = 0xd8c0;

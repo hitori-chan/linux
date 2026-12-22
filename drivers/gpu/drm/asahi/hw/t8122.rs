@@ -10,7 +10,7 @@
 //! rings are in RAM, its DPE configs are filled and its job lists carry no
 //! multi-cluster registers. The windows are built from t8122's addresses.
 //!
-//! Spec: g15g.md, g15s.md, mmio.md.
+//! Spec: variants.md, mmio.md.
 use super::*;
 
 pub(crate) const HWCONFIG: super::HwConfig = HwConfig {

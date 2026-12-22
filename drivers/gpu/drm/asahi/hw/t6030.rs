@@ -10,7 +10,7 @@
 //! tables, and `configureDevice` builds the register windows from t6030's
 //! addresses. The rest is t6034's.
 //!
-//! Spec: chip-config.md, hwdata-a.md, kext.md, mmio.md.
+//! Spec: variants.md, hwdata-a.md, kext.md, mmio.md.
 use super::*;
 
 pub(crate) const HWCONFIG: super::HwConfig = HwConfig {

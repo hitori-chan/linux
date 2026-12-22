@@ -4,7 +4,7 @@
  * and gpu-* values are t6030's ADT's (j514s, the 14.8.3 template). m1n1
  * fills the UAT regions, the perf-state tables and the AON PTD rows from
  * the live ADT; the driver reads the GPU's ID and perf-state maps from the
- * GPU (spec/agx-g15c/g15s.md).
+ * GPU (spec/agx-g15c/variants.md).
  */
 
 / {

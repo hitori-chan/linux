@@ -2,7 +2,7 @@
 
 //! G15 diagnostics: state dumps for stalls and recoveries.
 //!
-//! Spec: channel-table.md, ring-races.md, submit-races.md.
+//! Spec: channel-table.md, channel.md, completion.md.
 
 use super::*;
 

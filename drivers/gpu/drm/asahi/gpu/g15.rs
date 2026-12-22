@@ -191,7 +191,7 @@ pub(crate) struct G15State {
     /// (`nextCommandBufferState`). A notifier list is sorted by key and its
     /// walk writes each flushed job's stamp to the host word in list order,
     /// so a later job with a smaller key, flushed in the same walk, put the
-    /// host word back one job (submit-races.md).
+    /// host word back one job (completion.md).
     ntf_keys: AtomicU32,
     /// TA and 3D channel pairs of destroyed queues, for reuse.
     #[pin]
@@ -435,9 +435,9 @@ const G15_RING_WAIT_MS: i64 = 2000;
 /// and the firmware's registration resets the entry of the job 128 behind
 /// without asking whether that one ran or was post-processed: a job
 /// registered over a waiting one reaches the executor with a NULL stream
-/// and the firmware crashes (submit-races.md, "a stamp table wrapped by
+/// and the firmware crashes (completion.md, "a stamp table wrapped by
 /// unretired jobs"); one registered over a retired job not yet
-/// post-processed never runs (barrier-race.md). A submission that would pass
+/// post-processed never runs (completion.md). A submission that would pass
 /// this fails.
 const G15_STAMP_JOBS_MAX: u32 = 127;
 
@@ -453,7 +453,7 @@ pub(super) const G15_FW_WORD_STRIDE: usize = 64;
 /// to post-process some, before it takes any lock: a stalled queue's retire
 /// needs the locks a waiting submission would hold. macOS's work queue holds
 /// 80 commands not complete on the host word (`IOGPUWorkQueue`'s ring,
-/// sized by `AGXAcceleratorG15X::configureDevice`; submit-races.md, "a
+/// sized by `AGXAcceleratorG15X::configureDevice`; completion.md, "a
 /// stamp table wrapped by unretired jobs").
 const G15_STAMP_JOBS_WAIT: u32 = 80;
 
@@ -777,7 +777,7 @@ impl<'a> W<'a> {
     }
 }
 
-/// The list headers G15G's register lists leave out (`AGXG15G`, g15g.md):
+/// The list headers G15G's register lists leave out (`AGXG15G`, variants.md):
 /// every list's UMA stack reserve, the TA list's multi-cluster tiling and
 /// VDM segment registers, and two of the 3D list's.
 const G15G_DROPPED: [u32; 20] = [
@@ -842,7 +842,7 @@ impl GpuManager::ver {
 
     // 27.2: maps the chip's 60 register windows into the MMIO range and
     // fills HwDataB's records, as the Arm `allocFirmwareData` and the base
-    // and Arm `initFirmwareData` do (spec/agx-g15c/mmio.md#the-window-table-on-272-60-entries). A window with a
+    // and Arm `initFirmwareData` do (spec/agx-g15c/mmio.md#the-window-table-t6034). A window with a
     // base and a size is mapped unless its flag's bit 0 keeps it the
     // kext's, and record 41's never: a kind-1 window page-aligned, its
     // address adding the sub-page offset; a kind-n one (MCache) as one
@@ -1216,7 +1216,7 @@ impl GpuManager::ver {
     /// word (`updateSubmitInProgress`), which the firmware's idle loop reads
     /// uncached: the line goes back to memory at once. Under 27.2 a start
     /// also counts in the monotonic submit counter after it (+0x84,
-    /// spec/agx-g15c/submission.md#kick-type-7-0x87-272), in the same line. Returns the old count.
+    /// spec/agx-g15c/submission.md#kick-type-7-0x87), in the same line. Returns the old count.
     pub(crate) fn g15_submit_in_progress(&self, start: bool) -> u32 {
         self.initdata.pb_table.with(|raw, _| {
             let w = &raw.submit_in_progress;

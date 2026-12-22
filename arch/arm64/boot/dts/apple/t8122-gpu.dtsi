@@ -5,7 +5,7 @@
  * have the same, the iMacs' differences are in their board files). m1n1
  * fills the UAT regions, the perf-state table and the SRAM floor from the
  * live ADT; the driver reads the GPU's ID and perf-state maps from the GPU
- * (spec/agx-g15c/g15g.md).
+ * (spec/agx-g15c/variants.md).
  */
 
 / {

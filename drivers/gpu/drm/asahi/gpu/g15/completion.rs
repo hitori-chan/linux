@@ -9,7 +9,7 @@
 //! interrupt that announces a completion can come before the stamps, or not
 //! at all.
 //!
-//! Spec: channel-table.md, cl-container.md, ring-races.md, submit-races.md.
+//! Spec: channel-table.md, channel.md, completion.md.
 
 use super::*;
 use core::sync::atomic::fence;
@@ -637,7 +637,7 @@ impl GpuManager::ver {
             // stage's transform feedback writes arrived up to 2 ms after it
             // under load). The walk writes the host word in key order, so the
             // notifier keys grow (`ntf_keys`); a host word still behind
-            // G15_HOST_STAMP_LATE_MS later is counted (submit-races.md).
+            // G15_HOST_STAMP_LATE_MS later is counted (completion.md).
             let fresh = gone && p.fw_at.is_none();
             if fresh {
                 p.fw_at = Some(Instant::<Monotonic>::now());
@@ -811,7 +811,7 @@ impl GpuManager::ver {
         // RING_STALL_US is a stall, counted when it ends by how long the index
         // stood still. The firmware clears its event word before each
         // consumer pass (agx_background), so a doorbell during a pass brings
-        // another: no ring needs a second doorbell (ring-races.md).
+        // another: no ring needs a second doorbell (channel.md).
         const RING_STALL_US: i64 = 1000;
         {
             let mut stall = self.g15.ring_stall.lock();

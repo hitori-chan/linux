@@ -8,7 +8,7 @@
 //! queues a TA and a 3D channel. Jobs reach the firmware through entries in
 //! the command rings, which all queues share.
 //!
-//! Spec: channel.md, cl-container.md, submission.md, ring-races.md, submit-races.md.
+//! Spec: channel.md, cl-job.md, submission.md, device-control.md, completion.md.
 
 use super::*;
 
@@ -152,7 +152,7 @@ impl G15Prio {
 ///
 /// Two compute kicks of one process at once, one of them a ray query, stop
 /// the GPU: the firmware kills the ray query's slot when its context store
-/// does not land, and the GCPMS poll follows (stalls.md). With ray queries
+/// does not land, and the GCPMS poll follows (cl-kill.md). With ray queries
 /// on the graphics queue's compute channel and a compute queue beside it,
 /// every RT run without an order stopped and every run with 1 ran clean.
 /// But 1 also waits each of the graphics queue's compute jobs for the
@@ -258,7 +258,7 @@ impl G15ClChannel {
     /// in-order retire (the firmware word) frees no entry, and post-processing
     /// can trail it by more than the table: a job registered over a retired
     /// entry that still waits for its post-process never runs
-    /// (barrier-race.md).
+    /// (completion.md).
     pub(super) fn in_table(&self) -> u32 {
         self.after(self.words().0)
     }

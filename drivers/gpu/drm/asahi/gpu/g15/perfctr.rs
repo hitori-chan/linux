@@ -478,7 +478,7 @@ const SOURCES: [Source; NSRC] = [
 
 /// The mode source `s` runs in when it has counters: the session's `mode`
 /// on a GPU RDE (RDE_0, RDE_1), the timer on a BMPR RDE, whose kick records
-/// read the memory side's latched window rather than the kick (gpuprof.md
+/// read the memory side's latched window rather than the kick (perf-records.md
 /// §2).
 fn src_mode(s: usize, mode: u32) -> u32 {
     match &SOURCES[s].rde {

@@ -412,7 +412,7 @@ impl platform::Driver for AsahiPlatformDriver {
             // table's five words at +0x66 and HwDataB's forced-idle timeout
             // at +0x2720 (`fw/g15_272.rs`); G15C only, as the G15S and G15G
             // magics and layouts are not known
-            // (spec/agx-g15c/boot.md#the-boot-handshake-on-272). m1n1
+            // (spec/agx-g15c/boot.md#the-boot-handshake). m1n1
             // reports the stub's version.
             (hw::GpuGen::G15, hw::GpuVariant::C, &[27, 3, 0]) => {
                 gpu::GpuManagerG15V27_3::new(&drm, &resources, cfg)? as Arc<dyn gpu::GpuManager>

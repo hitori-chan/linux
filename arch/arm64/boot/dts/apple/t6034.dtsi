@@ -11,7 +11,7 @@
 / {
 	compatible = "apple,t6034", "apple,arm-platform";
 
-	/* j514map's GPU perf-state tables (spec/agx-g15c/chip-config.md, the
+	/* j514map's GPU perf-state tables (spec/agx-g15c/perf-states.md, the
 	 * GPU perf-state tables): the driver keeps them, and checks the tables
 	 * it builds from m1n1's apple,perf-states against them. The live ADT perf-states are 4 tables (one per
 	 * cluster) x 14 rows of {Hz, mV}, sharing the frequencies; the

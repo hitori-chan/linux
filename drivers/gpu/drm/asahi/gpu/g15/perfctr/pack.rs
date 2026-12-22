@@ -521,7 +521,7 @@ pub(crate) struct Session<'a> {
     pub(crate) sel: Sel,
     /// The GPU RDEs' mode (`mode=kick` or `mode=timer`): `MODE_TIMER` or
     /// `MODE_KICK`. The BMPR RDEs stay on their timer: their kick records
-    /// read the memory side's latched window, not the kick (gpuprof.md §2).
+    /// read the memory side's latched window, not the kick (perf-records.md).
     pub(crate) mode: u32,
     /// The words a kept pass carries on TA and 3D (`keep=LO:HI`,
     /// `RANGE_ALL` unless given), and whether its TA job gets `PPP_BATCH`

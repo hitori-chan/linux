@@ -5,7 +5,7 @@
 //!
 //! The same kext path as t6034's: `configureDevice` tests the chip ID once,
 //! and for any G15C chip but 0x6034 takes eight MCache windows (mask 0xff)
-//! where t6034 has six (spec: chip-config.md, mmio.md). The rest is
+//! where t6034 has six (spec: variants.md, mmio.md). The rest is
 //! t6034's. The AON PTD rows come from the live ADT through m1n1
 //! (`apple,ptd-data-table`), and the MTR sensor mask too
 //! (`apple,mtr-sensor-mask`; without it t6034's, not verified).

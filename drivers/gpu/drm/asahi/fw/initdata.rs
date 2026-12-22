@@ -1341,7 +1341,7 @@ trivial_gpustruct!(Globals::ver);
 ///
 /// M1/M2: the monolithic init block (unk buffer, runtime pointers, globals,
 /// firmware status). G15: the separate buffer set of `fw/g15.rs`, whose
-/// offsets are channel-table.md's and initdata.md's.
+/// offsets are channel-table.md's and boot.md's.
 #[versions(AGX)]
 #[derive(Debug)]
 pub(crate) struct InitData {

@@ -9,7 +9,7 @@
 //! die). The 40-core M3 Max is t6031 (`t6031.rs`: this file's values
 //! but for its chip ID, MCache windows and AON PTD).
 //!
-//! Spec: adt.md, chip-config.md, gpu-id.md, mmio.md.
+//! Spec: adt.md, perf-states.md, gpu-id.md, mmio.md.
 use crate::f32;
 
 use super::*;
@@ -246,7 +246,7 @@ pub(super) const WINDOWS: [G15Window; 31] = [
 /// DT's sgx reg[0], the GPU's register base; the twelve windows
 /// `getPIORelativeOffsetTable` places in it carry their offset. The names
 /// are the kext's, the firmware's region type in brackets where it differs
-/// (spec: spec/agx-g15c/mmio.md#the-window-table-on-272-60-entries).
+/// (spec: spec/agx-g15c/mmio.md#the-window-table-t6034).
 pub(super) const WINDOWS_272: [G15Window272; 60] = {
     const MAIN: u64 = 0x408000000;
     // A reserved entry: named, flag 2, no window.

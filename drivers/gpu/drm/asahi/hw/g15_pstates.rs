@@ -8,8 +8,8 @@
 //! macOS's `createMGPUPerfStateTables` does, the GPU's perf-state maps
 //! pick the rows of tables A and B, and as G15X's
 //! `populateMaximumPerformancePower` does, each state of table A gets its
-//! maximum power (chip-config.md: the GPU perf-state tables, maximum
-//! power; G15S's and G15G's add the chip's leakage, g15s.md, g15g.md).
+//! maximum power (perf-states.md: the GPU perf-state tables, maximum
+//! power; G15S's and G15G's add the chip's leakage, variants.md).
 //! macOS computes the
 //! power in float32, this in fixed point: the two can differ by 1 mW where
 //! macOS's value lies within about 0.01 of an integer.

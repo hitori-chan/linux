@@ -16,11 +16,11 @@
 //! macOS's chip object at that offset. A field left zero is one macOS also
 //! leaves zero, or one not decoded yet.
 //!
-//! Spec: chip-config.md, chip-config-pnp.md, channel-table.md, hwdata-a.md,
-//! hwdata-b.md, initdata.md, pb-table.md.
+//! Spec: boot.md, channel-table.md, hwdata-a.md, hwdata-a-arm.md,
+//! hwdata-b.md, perf-states.md, power-block.md.
 //!
 //! macOS 27.2's firmware (`V27_2`) takes the same buffer set in new layouts
-//! (`fw/g15_272.rs`; spec/agx-g15c/boot.md#272s-init-data-against-1483s, spec/agx-g15c/README.md#272s-interface). Its builders are
+//! (`fw/g15_272.rs`; spec/agx-g15c/boot.md#the-init-data, spec/agx-g15c/README.md). Its builders are
 //! the `g15_272_*` functions below; HwDataA is filled in 14.8.3's layout
 //! (`fw/g15.rs`) and moved to 27.2's. 27.3's firmware (`V27_3`), the one built, takes 27.2's
 //! set with a new FMC magic, five new PB-table words and HwDataB's
@@ -494,9 +494,9 @@ impl<'a> InitDataBuilder::ver<'a> {
     fn g15_event_page(&mut self) -> Result<GpuArray<u32>> {
         // The page's size, its word set to 1, its memory-descriptor head and
         // ring fields, and where the driver places the zeroed head and ring.
-        // 27.2 (spec/agx-g15c/faults.md#the-event-page-on-272-0xede0-b). The place is the spec's example (I).
+        // 27.2 (spec/agx-g15c/event-page.md#the-event-page-0xede0-b). The place is the spec's example (I).
         // The ring's storage would reach the firmware's power-assertion
-        // count at +0xedc8 (spec/agx-g15c/submission.md#the-power-assertion-counter), but with the head equal
+        // count at +0xedc8 (spec/agx-g15c/device-control.md#the-power-assertion-counter), but with the head equal
         // to the tail the firmware reads no entry.
         let (size, one, head_at, ring_at, place) = (
             g15_272::EVENT_PAGE_SIZE,
@@ -556,7 +556,7 @@ impl<'a> InitDataBuilder::ver<'a> {
         let pw = &self.dyncfg.pwr;
         let cfg = self.cfg;
         // The size, then each block's shift and the SE engagement word. 27.2
-        // (spec/agx-g15c/power-block.md#the-power-control-block-on-272-0x6a0-b) moves the fast-die controller by +0x20, the
+        // (spec/agx-g15c/power-block.md#the-power-control-block-0x6a0-b) moves the fast-die controller by +0x20, the
         // PPM controller by +0x5c (its doorbell's +0x128 I) and the DPE
         // leakage-update config by +0x394. Its SE engagement word is
         // `chip+0x114ac`, here 1 (not verified).
@@ -645,7 +645,7 @@ impl<'a> InitDataBuilder::ver<'a> {
         header
     }
 
-    // HwDataA in 27.2's layout (spec/agx-g15c/hwdata-a.md#hwdataa-on-272-0x9c68-b). The 14.8.3 builders
+    // HwDataA in 27.2's layout (spec/agx-g15c/hwdata-a.md#hwdataa-0x9c68-b). The 14.8.3 builders
     // fill a 14.8.3 HwDataA, whose blocks 27.2 keeps move to their 27.2
     // offsets (`g15_272::HWDATA_A_MOVES`); the fields 27.2 changes are
     // written after. `buf_0x368` is the new 8-byte buffer's address and
@@ -855,7 +855,7 @@ impl<'a> InitDataBuilder::ver<'a> {
         }
     }
 
-    // HwDataB in 27.2's layout (spec/agx-g15c/hwdata-b.md#hwdatab-on-272-0x2790-b): 14.8.3's values at
+    // HwDataB in 27.2's layout (spec/agx-g15c/hwdata-b.md#hwdatab-0x2798-b): 14.8.3's values at
     // their 27.2 offsets, the new fields and the power-up gate. The window
     // records are `g15_map_windows`'s.
     fn g15_272_hwdata_b(&mut self) -> Result<GpuObject<g15_272::HwDataB::ver>> {
@@ -942,7 +942,7 @@ impl<'a> InitDataBuilder::ver<'a> {
         Ok(hwdata_b)
     }
 
-    // The PB table in 27.2's layout (spec/agx-g15c/power-block.md#the-power-block-on-272-0x1258-b): 14.8.3's values at
+    // The PB table in 27.2's layout (spec/agx-g15c/power-block.md#the-power-block-0x1268-b): 14.8.3's values at
     // their 27.2 offsets and 27.2's new defaults.
     fn g15_272_pb_table(
         &mut self,
@@ -1005,7 +1005,7 @@ impl<'a> InitDataBuilder::ver<'a> {
         Ok(pb_table)
     }
 
-    // The channel table in 27.2's layout (spec/agx-g15c/channel-table.md#the-channel-table-on-272-0x4b8-b): 14.8.3's
+    // The channel table in 27.2's layout (spec/agx-g15c/channel-table.md#the-channel-table-0x4b8-b): 14.8.3's
     // addresses at their 27.2 offsets, and the power-assertion counter's
     // address `pwr_assert_ctr`.
     fn g15_272_channel_table(
@@ -1197,7 +1197,7 @@ impl<'a> InitDataBuilder::ver<'a> {
         // The three FMC ring buffers, zeroed: the FMC ring, whose start
         // holds the channel header (a u64 array, for its alignment), ring 2
         // and the third. 27.2 maps the FMC ring as block 2 (its range 8,
-        // the uncached class; spec/agx-g15c/alloc.md#sizes-on-272, its memory types; I).
+        // the uncached class; spec/agx-g15c/alloc.md#the-four-descriptor-blocks, its memory types; I).
         let mut fmc = self.alloc.fw_nc.array_empty_tagged(0x800, b"FRMC")?;
         let ring2 = self.alloc.shared.array_empty_tagged(0x1000, b"AGFA")?;
         let buf_0x4000 = self.alloc.shared.array_empty_tagged(0x4000, b"BUF4")?;

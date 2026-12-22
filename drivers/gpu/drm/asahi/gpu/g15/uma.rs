@@ -520,7 +520,7 @@ impl GpuManager::ver {
     /// compute pool until the kicks it stored are picked again, and a
     /// REALTIME job, which stores every other running slot at its
     /// registration and marks them, would wait on a pool whose stored kick
-    /// is never picked while it waits (stalls.md). With 0, or no memory or
+    /// is never picked while it waits (hangs.md). With 0, or no memory or
     /// slot left, None: its jobs take the device's pools.
     ///
     /// No other client's jobs may share the pool: the device's 3D pool lists

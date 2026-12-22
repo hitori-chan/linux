@@ -2,7 +2,7 @@
 
 //! G15 compute (CL) jobs.
 //!
-//! Spec: cl-container.md, cl-job.md, metal-compute.md, register-lists.md,
+//! Spec: cl-job.md, isa/metal-compute.md, register-lists.md,
 //! stream.md.
 
 use super::*;
@@ -26,7 +26,7 @@ const G15_RQ_SIMDGROUPS_A_CORE: usize = 96;
 /// `0xfffffe0008bb6938`), `AGXTAChannelG15::generateRegisterList`
 /// (`0xfffffe0008bb9cec`, from the TA descriptor's `+0x13B8`...`+0x140C`) and
 /// `AGX3DChannelG15::generateRegisterListFor3D` (`0xfffffe0008bb105c`, from
-/// the 3D descriptor's `+0xA20`...`+0xA74`) (ray-tracing.md, The job).
+/// the 3D descriptor's `+0xA20`...`+0xA74`) (isa/ray-tracing-job.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum G15RqStage {
     /// A compute job.
@@ -66,7 +66,7 @@ impl G15RqStage {
 /// `AGXCommandQueue::processComputeSetup` (`0xfffffe0008b69734`) and
 /// `processRenderSetup` (`0xfffffe0008b6d44c`, with
 /// `AGXHardwareKernelCommandUtil::copy3DCommonPassthroughData`
-/// `0xfffffe0008bc17d8`) fill from the command (ray-tracing.md, The job;
+/// `0xfffffe0008bc17d8`) fill from the command (isa/ray-tracing-job.md;
 /// register-lists.md).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct G15ClRq {
@@ -166,7 +166,7 @@ impl G15ClRq {
 
 /// Whether the GPU takes `DRM_ASAHI_COMPUTE_RAY_QUERY`: G15 under macOS
 /// 27's firmware, which sets the ray unit's leaf stride (`0x1A040`) to 0
-/// at its init, eight table entries a variant (ray-tracing.md). 14.8.3's
+/// at its init, eight table entries a variant (isa/ray-tracing.md). 14.8.3's
 /// sets 4, a table layout the uAPI does not describe.
 pub(crate) fn g15_ray_query(cfg: &hw::DynConfig) -> bool {
     cfg.id.gpu_gen == hw::GpuGen::G15 && cfg.firmware_version.first().is_some_and(|v| *v >= 27)
