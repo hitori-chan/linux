@@ -24,8 +24,8 @@ struct pasemi_platform_i2c_data {
 /*
  * macOS powers an idle controller off: AppleS5L8940XI2CController::setIICControllerActive(false) arms a timer of the
  * ADT's idle-off-delay-us (absent on t6034, so 1,000,000 us) whose callback turns the device's PMGR clock off, and the
- * next transfer turns it on and sets the registers up again (rda AppleS5L8940XI2C_272 0xfffffe0009d05348,
- * _powerOffTimerCallback 0xfffffe0009d04e00, start 0xfffffe0009d07098). Here runtime PM with that delay.
+ * next transfer turns it on and sets the registers up again (rda AppleS5L8940XI2C_273 0xfffffe0009d31128,
+ * _powerOffTimerCallback 0xfffffe0009d30be0, start 0xfffffe0009d32e78). Here runtime PM with that delay.
  */
 
 #define PASEMI_IDLE_OFF_MS	1000
