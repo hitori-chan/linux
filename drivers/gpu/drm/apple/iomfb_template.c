@@ -588,17 +588,22 @@ static bool is_disp_register(struct apple_dcp *dcp, u64 start, u64 end)
 static struct dcp_map_physical_resp
 dcpep_cb_map_physical(struct apple_dcp *dcp, struct dcp_map_physical_req *req)
 {
-	int size = ALIGN(req->size, 4096);
+	u64 size = ALIGN(req->size, 4096), end = req->paddr + size - 1;
 	dma_addr_t dva;
 	u32 id;
 
-	if (!is_disp_register(dcp, req->paddr, req->paddr + size - 1)) {
+	if (!size || end < req->paddr || !is_disp_register(dcp, req->paddr, end)) {
 		dev_err(dcp->dev, "refusing to map phys address %llx size %llx\n",
 			req->paddr, req->size);
 		return (struct dcp_map_physical_resp){};
 	}
 
 	id = find_first_zero_bit(dcp->memdesc_map, DCP_MAX_MAPPINGS);
+	if (id >= DCP_MAX_MAPPINGS) {
+		dev_err(dcp->dev, "no free map for phys address %llx\n",
+			req->paddr);
+		return (struct dcp_map_physical_resp){};
+	}
 	set_bit(id, dcp->memdesc_map);
 	dcp->memdesc[id].size = size;
 	dcp->memdesc[id].reg = req->paddr;
@@ -746,17 +751,28 @@ static bool dcpep_process_chunks(struct apple_dcp *dcp,
 	}
 
 	if (!strcmp(req->key, "TimingElements")) {
-		dcp->modes = enumerate_modes(&ctx, &dcp->nr_modes,
-					     dcp->width_mm, dcp->height_mm,
-					     dcp->notch_height);
+		struct dcp_display_mode *modes;
+		unsigned int nr_modes = 0;
 
-		if (IS_ERR(dcp->modes)) {
+		modes = enumerate_modes(&ctx, &nr_modes, dcp->width_mm,
+					dcp->height_mm, dcp->notch_height);
+		ret = PTR_ERR_OR_ZERO(modes);
+		if (ret) {
+			modes = NULL;
+			nr_modes = 0;
+		}
+
+		scoped_guard(mutex, &dcp->modes_lock) {
+			swap(dcp->modes, modes);
+			WRITE_ONCE(dcp->nr_modes, nr_modes);
+		}
+		kfree(modes);
+
+		if (ret) {
 			dev_warn(dcp->dev, "failed to parse modes\n");
-			dcp->modes = NULL;
-			dcp->nr_modes = 0;
 			return false;
 		}
-		if (dcp->nr_modes == 0)
+		if (nr_modes == 0)
 			dev_warn(dcp->dev, "TimingElements without valid modes!\n");
 	} else if (!strcmp(req->key, "DisplayAttributes")) {
 		ret = parse_display_attributes(&ctx, &dcp->width_mm,
@@ -1564,13 +1580,12 @@ static void dcp_set_adaptive_sync(struct apple_dcp *dcp, u32 rate, void *cookie)
 int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			       struct drm_crtc_state *crtc_state)
 {
-	struct dcp_display_mode *mode;
+	struct dcp_display_mode found, *mode = &found;
 	struct dcp_wait_cookie *cookie;
 	struct dcp_color_mode *cmode = NULL;
 	int ret;
 
-	mode = lookup_mode(dcp, &crtc_state->mode);
-	if (!mode) {
+	if (!lookup_mode(dcp, &crtc_state->mode, &found)) {
 		dev_err(dcp->dev, "no match for " DRM_MODE_FMT "\n",
 			DRM_MODE_ARG(&crtc_state->mode));
 		return -EIO;
@@ -2531,7 +2546,7 @@ static void res_is_main_display(struct apple_dcp *dcp, void *out, void *cookie)
 
 	connector = dcp->connector;
 	if (connector) {
-		connector->connected = dcp->nr_modes > 0;
+		connector->connected = READ_ONCE(dcp->nr_modes) > 0;
 		schedule_work(&connector->hotplug_wq);
 	}
 
