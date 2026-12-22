@@ -37,8 +37,8 @@ struct DCP_FW_NAME(dcp_swap) {
 	/*
 	 * 27.3 grows the record by 0x150 bytes, in three pads here, all in bytes
 	 * the driver leaves zero: 0x40 in 27.2's (0x50, 0x98), 0x20 in
-	 * (0x2a8, 0x2cc) and 0xf0 past 0x544 (rda t603xdcp_273rc sub_1C891C
-	 * against t603xdcp_272 sub_1C7670; where in each range not traced)
+	 * (0x2a8, 0x2cc) and 0xf0 past 0x544 (rda t603xdcp_273 sub_1C891C
+	 * against 27.2's; where in each range not traced)
 	 */
 	u8 unk_v27_3[0x40];
 #endif
@@ -98,11 +98,10 @@ struct DCP_FW_NAME(dcp_swap) {
 	/*
 	 * 27.2 inserts the indicator's nits cap's flag here, so every flag
 	 * after A457 +0x357 moves by one: +0x359 is now BLNitsCap's, the EDR
-	 * factor's +0x35A (rda t603xdcp_272 sub_1C7670 0x1C7BA4: the TBL
-	 * copies A457 +0x354..+0x35B to the swap's +0x849..+0x850, then
-	 * sub_225884: +0x84E sets runtime property 0x75 BLNitsCap from
-	 * +0x870, +0x84F the EDR factor from +0x878; IOMobileFramebuffer
-	 * 27.2's kern_SwapSetBrightnessLimit and kern_SwapSetDisplayEdr write
+	 * factor's +0x35A, in 27.3 0x60 on (rda t603xdcp_273 sub_1C891C
+	 * 0x1C8E64: the TBL copies the flags to the swap's, then sub_227A28
+	 * 0x228034 sets runtime property 0x75 BLNitsCap from the swap's
+	 * +0x910, and the EDR factor; IOMobileFramebuffer 27.2's kern_SwapSetBrightnessLimit and kern_SwapSetDisplayEdr write
 	 * these same bytes). 14.x's offsets put F into BLNitsCap: a nits cap
 	 * of 1, held until the DCP restarts.
 	 */

@@ -20,7 +20,7 @@ use super::*;
 
 /// The restart record's kill (event page +0x50AC) by the name macOS gives
 /// it: `drainFirmwareEventRing` maps kill 2…6 to sub-reasons 4…8 and
-/// `restartWorkQueue` names those (`AGXG15C_273rc` 0xfffffe0008b8f17c,
+/// `restartWorkQueue` names those (`AGXG15C_273` 0xfffffe0008b8f17c,
 /// 0xfffffe0008b52da8, T). 6 is 27.3's: the GPU did not reach forced idle
 /// within HwDataB +0x2720's ms of a sleep request. The kext takes any
 /// other value for a firmware-detected lockup but 1, which keeps the

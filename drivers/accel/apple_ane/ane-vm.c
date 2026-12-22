@@ -44,8 +44,8 @@ MODULE_PARM_DESC(engine_fw_window, "Mirror the firmware's window read-only to th
 
 /*
  * The firmware's surfaces (SHAREDMALLOC) the engine reads, read-only in every file's tables as its heap is:
- * 27.2's firmware keeps the 64 network descriptors of its execution loop, 0x280 bytes each from the 64-byte
- * aligned start of a MISC surface (rda ane_fw_t603x_272 sub_60790 0x60790, sub_6D780 0x6d780), and the task
+ * 27.3's firmware keeps the 64 network descriptors of its execution loop, 0x280 bytes each from the 64-byte
+ * aligned start of a MISC surface (rda ane_fw_t603x_273 sub_61298 0x61298, sub_6E7F8 0x6e7f8), and the task
  * manager fetches a call's descriptor through BRD (build 699 on 27.2: a fault at MISC + 0x540, descriptor 2).
  * 14.8.3's firmware fetches nothing there but has MISC surfaces too (its traces, sub_AEEC's descriptors): the
  * one rule for both, its firmware's own structures as the heap mirror gives. 2 and 3 are tests.

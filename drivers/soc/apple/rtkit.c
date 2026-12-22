@@ -1271,7 +1271,7 @@ EXPORT_SYMBOL_GPL(apple_rtkit_sleep);
  * The first half of the wake from apple_rtkit_sleep(), its domain powered on
  * again and before the caller runs the CPU: the IOP's ack armed and the
  * mailbox up, as macOS's AppleA7IOP::startCPUWithOptions has them before RUN
- * (AppleA7IOP_272 0xfffffe0008c25dac: the power, the mapper, the mailboxes,
+ * (KC_AppleA7IOP_273 0xfffffe0008c25dac: the power, the mapper, the mailboxes,
  * then RUN).
  */
 int apple_rtkit_prepare_resume(struct apple_rtkit *rtk)

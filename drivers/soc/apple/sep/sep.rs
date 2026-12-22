@@ -225,8 +225,8 @@ const PDA_PROP: &CStr = c"apple,protected-data-access";
 /// Stage 6: sep-on.ko's copy of the ADT's /defaults/cpx-encryption-mode (0 when the ADT lacks it, as set_env reads
 /// it), which set_env sends.
 const CPX_PROP: &CStr = c"apple,cpx-encryption-mode";
-/// Without the property (a sep-on.ko older than stage 6): this Mac's 27.0.1 ADT's value
-/// (kexts/ipsw2701/adt_j514map_2701.bin; work/scratch/agents/sks.md, the 0x2a row).
+/// Without the property (a sep-on.ko older than stage 6): the value in 27.3's ADT for this Mac
+/// (its IPSW's DeviceTree.j514map).
 const CPX_DEFAULT: u32 = 2;
 /// Stage 6: how long after the xART service opens the discovery may take to name `sks ` (step 5 saw it within its
 /// 15 s watch, after the xART reads).

@@ -11,7 +11,7 @@
  * words, a doorbell to the IOP and pending bits from it. Every register write
  * and its value is the kext's; the addresses in the comments are kernelcache
  * addresses in its rda database (AppleAVE2_273), FW27's the firmware's
- * (AppleAVE2FW_H15M_272: CPlatformEnvironment, RealChannelCreateTarget).
+ * (AppleAVE2FW_H15M_273: CPlatformEnvironment, RealChannelCreateTarget).
  */
 
 #include <linux/bits.h>

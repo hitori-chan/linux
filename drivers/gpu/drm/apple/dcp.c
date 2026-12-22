@@ -1408,7 +1408,7 @@ static const struct component_ops dcp_comp_ops = {
  * 0xfffffe0009371098; this Mac's ADT has no require-* property, so no
  * axi2af reset or clock write of the expert's own): RTBuddy takes the RTKit to
  * 0x201, AppleA7IOP stops the CPU once idle, lets the DART go and turns
- * DISP-CPU-V off (AppleA7IOP_272 stopCPU 0xfffffe0008c26110); genpd here
+ * DISP-CPU-V off (KC_AppleA7IOP_273 stopCPU 0xfffffe0008c26110); genpd here
  * takes DISP_FE, DISP_CPU and DISP_SYS off. Its use wakes it: the domains on,
  * the DARTs restored, the mailbox up, the CPU run, and the firmware, resuming
  * on the context it saved at 0x201, acks 0x20 (startCPUWithOptions

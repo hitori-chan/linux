@@ -594,8 +594,8 @@ pub(crate) const SBIO_MATCH_END: u8 = 0x0b;
 pub(crate) const SBIO_MATCH_POLICY: u8 = 0x1f;
 /// A user's identities (case 0x42, its payload passed through: {u32 uid}): 20-byte records {u32 uid, the UUID},
 /// what biometrickitd's syncTemplateListForUser: reads after each user's catacomb load and checks against the
-/// identities it keeps beside the catacomb (rda `biometrickitd_272` `performGetIdentitiesListCommand:outBuffer:`
-/// `0x10002282c`).
+/// identities it keeps beside the catacomb (rda `biometrickitd_273` `performGetIdentitiesListCommand:outBuffer:`
+/// `0x100022a38`).
 pub(crate) const SBIO_IDENTITIES_LIST: u8 = 0x6e;
 pub(crate) const IDENTITY_LIST_REC: usize = 20;
 /// The background operation's result (checkBgOpsResult 0xfffffe0009af3758), no data: `bgops_result_v3_t`, at least
@@ -619,7 +619,7 @@ pub(crate) const LOAD_RECHECK: [u32; 1] = [0x101];
 
 /// 0x6d's refusals: biometrickitd's performLoadCatacombCommand:inData: turns a status whose bits 1-15 are 0x4001
 /// (0x8002, 0x8003) or 0x192 into its error 0x10D, which loadCatacombForComponent: reports as a corrupted catacomb
-/// (rda `biometrickitd_272` `0x1000253c8`, `0x10002246c`, `catacombCorrupted:`) before it drops the file. The
+/// (rda `biometrickitd_273` `0x1000255d4`, `0x100022678`, `catacombCorrupted:`) before it drops the file. The
 /// component then shows active (0x3) and empty: 10e's builds 30-38 got 0x8002 for 501's and 1000's catacombs after
 /// a reboot, the master's taking (0), and the SEP listed no identity after (0x7a, 0x6e).
 pub(crate) fn load_refused(status: u32) -> bool {

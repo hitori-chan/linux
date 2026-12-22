@@ -38,8 +38,8 @@ use crate::float::F32;
 use core::sync::atomic::AtomicU32;
 
 /// The FMC channel header's magic for 27.3's G15C firmware, which the
-/// firmware compares exactly at its boot (`armfw_g15c_273rc`
-/// `AGFA_InitDataGrab` `MOV` at 0xfffffc0000032d28; kext `AGXG15C_273rc`
+/// firmware compares exactly at its boot (`armfw_g15c_273`
+/// `AGFA_InitDataGrab` `MOV` at 0xfffffc0000032d28; kext `AGXG15C_273`
 /// `AGXArmFirmware::initFirmwareData` 0xfffffe0008bbbc70, T). Its low 16
 /// bits are the channel table's size, as in 27.2's `0x0c8a_836f_0496_04b8`.
 /// The G15S and G15G magics are unknown.
@@ -355,9 +355,9 @@ pub(crate) struct PBTable {
     /// 14.8.3's tick runs ungated (`AGFA_BackgroundTick`)
     pub(crate) qos_billing: [u8; 4],
     // 27.3 +0x66…+0x79, new: five 2-aligned words, 1, 0x78, 1, 0, 0,
-    // written at init only, constants (`AGXG15C_273rc`
+    // written at init only, constants (`AGXG15C_273`
     // `AGXFirmware::initFirmwareData` 0xfffffe0008b95944…978, T). The
-    // firmware copies them with +0x62 to its globals (`armfw_g15c_273rc`
+    // firmware copies them with +0x62 to its globals (`armfw_g15c_273`
     // sub_3010+0x108…0x130, T); their reader is not traced (I:
     // QoS-billing parameters).
     pub(crate) qos_0x66: [[u8; 4]; 5],
@@ -509,7 +509,7 @@ pub(crate) const WINDOWS: usize = 60;
 /// over (I).
 ///
 /// 27.3: 0x2798, a u32 inserted at +0x2720 (`forced_idle_timeout_ms`),
-/// every field from 27.2's +0x2720 at +4 (`AGXG15C_273rc`
+/// every field from 27.2's +0x2720 at +4 (`AGXG15C_273`
 /// `AGXArmFirmware::initFirmwareData` 0xfffffe0008bbb528…, T); the grab
 /// reads the rest as 27.2's.
 #[versions(AGX)]
@@ -753,10 +753,10 @@ pub(crate) struct HwDataB {
     pad_0x2708: Pad<0x18>,
     // 27.3 +0x2720, new: the forced-idle timeout in ms, `chip+0x284` (the
     // accelerator's `waitForGPUTimeoutSeconds`, 5) × 1000 saturating to
-    // u32::MAX (`AGXG15C_273rc` `AGXArmFirmware::initFirmwareData`
+    // u32::MAX (`AGXG15C_273` `AGXArmFirmware::initFirmwareData`
     // 0xfffffe0008bbb528…544, T). The firmware's background task stops the
     // GPU for recovery with kill 6 when the GPU has not reached forced idle
-    // this long after a sleep request (`armfw_g15c_273rc` sub_38AB0
+    // this long after a sleep request (`armfw_g15c_273` sub_38AB0
     // 0xfffffc0000039144…391ac, T); 0 disables the check.
     pub(crate) forced_idle_timeout_ms: u32,
     /// +0x2720 a u64 0 (27.3: +0x2724; T)
@@ -1427,7 +1427,7 @@ hwb_at!(const_0x2728, 0x2728);
 hwb_at!(one_0x275c, 0x275c);
 hwb_at!(cdm_progress_0x2786, 0x2786);
 hwb_at!(one_0x278a, 0x278a);
-// 27.3's offsets as its kext writes them (`AGXG15C_273rc`, T).
+// 27.3's offsets as its kext writes them (`AGXG15C_273`, T).
 at!(PBTableG15V27_3, chip_0x19920_eq0, 0x7a);
 at!(PBTableG15V27_3, cmd_submission_enabled, 0x90);
 at!(PBTableG15V27_3, quick_exit_ms, 0x1229);

@@ -16,8 +16,8 @@ const G15_UMA_CL_MIN_PAGES: usize = 14952;
 pub(crate) const G15_RQ_MAX_THREAD_STACK: u32 = ((1 << 12) - 1 - 4) * 4;
 
 /// The simdgroups a core Metal sizes a pass's pool for (`0x60`,
-/// `SpillInfoGen3::checkSpillParamsForCompute`, `AGXMetalG15X_M1_272`
-/// `0x24c077094`: 96 over a threadgroup's simdgroups, its threadgroups).
+/// `SpillInfoGen3::checkSpillParamsForCompute`, `AGXMetalG15X_M1_273`
+/// `0x24de13238`: 96 over a threadgroup's simdgroups, its threadgroups).
 const G15_RQ_SIMDGROUPS_A_CORE: usize = 96;
 
 /// The data master a ray-unit state is for. Each has its own copy of the
@@ -91,9 +91,9 @@ pub(crate) struct G15ClRq {
 
 /// The pool's blocks for `pages` pages of ray-unit state and `stacks` pages
 /// of the programs' own stacks: Metal's least compute pool plus both
-/// (`SpillInfoGen3::allocateUSCSpillBuffer`, `AGXMetalG15X_M1_272`
-/// `0x24c077a10`, which adds a stage's `(P + K + E)` times its cores to the
-/// pass's request, whose ideal `checkSpillParamsForCompute` `0x24c077094`
+/// (`SpillInfoGen3::allocateUSCSpillBuffer`, `AGXMetalG15X_M1_273`
+/// `0x24de13bb4`, which adds a stage's `(P + K + E)` times its cores to the
+/// pass's request, whose ideal `checkSpillParamsForCompute` `0x24de13238`
 /// sized for the stacks). None when the state alone is past
 /// `G15_UMA_RQ_MAX_PAGES`; the stacks are clamped to it.
 pub(crate) fn g15_rq_pool_blocks(pages: usize, stacks: usize) -> Option<usize> {

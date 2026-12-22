@@ -4,11 +4,11 @@
  * macOS keeps as /System/Library/Display/<model>/<index>-{lcdca,dbm,od}.bin,
  * parsed into the DCP's blocks as IOMobileFramebuffer.framework's
  * DisplayDataBlockParser does for IOMFB_FDR_Loader (rda
- * IOMobileFramebuffer_272): a CA record per "  CA" block (process_ca
- * 0x1B5A7E0FC), the DBMA header with its map out of band (process_dbma
- * 0x1B5A7F598), and the overdrive's PDC table config and LUT sets from the
- * PDCc and PDCp blocks (process_pdc_cal_v5 0x1B5A85AA8, process_pdc_param_v5
- * 0x1B5AB26D0, validate_pdc 0x1B5A92E10, set_pdc_luts 0x1B5A91634).
+ * IOMobileFramebuffer_273): a CA record per "  CA" block (process_ca
+ * 0x1B61900FC), the DBMA header with its map out of band (process_dbma
+ * 0x1B6191598), and the overdrive's PDC table config and LUT sets from the
+ * PDCc and PDCp blocks (process_pdc_cal_v5 0x1B6197AA8, process_pdc_param_v5
+ * 0x1B61C46FC, validate_pdc 0x1B61A4E10, set_pdc_luts 0x1B61A3634).
  *
  * 27.2's DCP runs the same parser on DCPExpert's display-data-adcl, but runs
  * CA, DBMA and PDC there only with ADCLLoadAll set, which its pipe's start

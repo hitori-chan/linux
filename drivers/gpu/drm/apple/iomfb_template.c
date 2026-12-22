@@ -1787,10 +1787,10 @@ static u32 dcp_q32_to_float(u64 s)
 }
 
 /*
- * CoreBrightness 27.2's gamma contrast preservation strength
+ * CoreBrightness 27.3's gamma contrast preservation strength
  * (-[CBGammaContrastPreservationPolicy strengthForNits:andLux:], rda
- * CoreBrightness_272 0x1BE2D4324) with its built-in parameters
- * (-[CBGammaContrastPreservationParams initWithProvider:], 0x1BE289228: Kb
+ * CoreBrightness_273 0x1BEAA8D2C) with its built-in parameters
+ * (-[CBGammaContrastPreservationParams initWithProvider:], 0x1BEA6D424: Kb
  * 1.1504, ASb 1.25, Kl 0.98, reference white 203 nits, nits within [0.1,
  * 10000], ambient within [0.5, 150000] lux, gamma within [0.25, 1.75],
  * factors 1 and 0.6) and no light, as macOS 27.2.1's log had it (lux 0):

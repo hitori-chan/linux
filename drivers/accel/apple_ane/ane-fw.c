@@ -500,8 +500,8 @@ static int ane_handshake(struct apple_ane *ane)
 		ane_write(ane, ANE_SCRATCH(i), 0);
 	/*
 	 * The image reads SCRATCH6 at its reset: 0 starts the RTKit mailbox boot (RTBuddy's), which
-	 * waits for the AP's endpoints before the SCRATCH handshake (rda ane_fw_t603x_272 0x42bc,
-	 * 0x9a3dc); 27.2's kext sets it to 1 on its own boot (ANE_Init).
+	 * waits for the AP's endpoints before the SCRATCH handshake (rda ane_fw_t603x_273 0x42bc,
+	 * 0x9cbdc); 27.3's kext sets it to 1 on its own boot (ANE_Init 0xfffffe0009616710).
 	 */
 	ane_write(ane, ANE_SCRATCH(6), 1);
 

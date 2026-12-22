@@ -936,7 +936,7 @@ impl<'a> InitDataBuilder::ver<'a> {
             raw.cdm_progress_0x2786 = 1u32.to_le_bytes();
             raw.one_0x278a = 1u32.to_le_bytes();
             // 27.3's forced-idle timeout: `waitForGPUTimeoutSeconds` × 1000,
-            // as macOS (`AGXG15C_273rc` 0xfffffe0008bbb528…544).
+            // as macOS (`AGXG15C_273` 0xfffffe0008bbb528…544).
             raw.forced_idle_timeout_ms = gpu::G15_PROGRESS_MS as u32;
         });
         Ok(hwdata_b)
@@ -998,7 +998,7 @@ impl<'a> InitDataBuilder::ver<'a> {
             raw.quick_exit_ms = 250u32.to_le_bytes();
             raw.power_sample_period = power_sample_period.min(255) as u8;
             raw.fw_util_perf_tunables[..0x19].copy_from_slice(&G15X_FW_UTIL_TUNABLES);
-            // 27.3's five new words, constants (`AGXG15C_273rc`
+            // 27.3's five new words, constants (`AGXG15C_273`
             // `AGXFirmware::initFirmwareData` 0xfffffe0008b95944…978).
             raw.qos_0x66 = [1u32, 0x78, 1, 0, 0].map(u32::to_le_bytes);
         });

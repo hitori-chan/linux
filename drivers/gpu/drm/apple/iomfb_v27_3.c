@@ -5,9 +5,9 @@
  * 27.2's with one method inserted, A521 pbl_fence_notify, so 27.2's
  * A521-A542 are A522-A543 (A000-A520 and A550/A551 keep their tags), and a
  * swap record 0x150 bytes longer, so A457 grows to 0x1e80 bytes (rda
- * IOMFB-DCP_273rc, every rpc call's tag and sizes against IOMFB-DCP_272).
+ * IOMFB-DCP_273, every rpc call's tag and sizes against 27.2's).
  * The callbacks keep 27.2's tags and sizes (below), the
- * set_block types and lengths too (t603xdcp_273rc sub_1BAB54's callers).
+ * set_block types and lengths too (t603xdcp_273 sub_1BAB54's callers).
  */
 
 /* Include all per-version headers before defining DCP_FW ourself. */
@@ -52,8 +52,8 @@ static const struct dcp_method_entry dcp_methods[dcpep_num_methods] = {
 #include "iomfb_template.c"
 
 /*
- * The firmware's A457 handler copies 0x1e80 bytes (rda t603xdcp_273rc
- * sub_1D663C); the other methods' sizes are 27.2's (IOMFB-DCP_273rc)
+ * The firmware's A457 handler copies 0x1e80 bytes (rda t603xdcp_273
+ * sub_1D663C); the other methods' sizes are 27.2's (IOMFB-DCP_273)
  */
 static_assert(sizeof(struct dcp_swap_v27_3_0) == 0x830);
 static_assert(sizeof(struct dcp_swap_submit_req_v27_3_0) == 0x1e80);
@@ -68,8 +68,8 @@ static_assert(sizeof(struct dcp_link_shutdown_signal_req) == 4);
 
 /*
  * The swap record's fields the driver sets: 27.2's [0x98, 0x2a8) at +0x40,
- * [0x2cc, 0x544) at +0x60 (rda t603xdcp_273rc sub_1C891C against
- * t603xdcp_272 sub_1C7670, and IOMobileFramebuffer's swap_submit_with_tags)
+ * [0x2cc, 0x544) at +0x60 (rda t603xdcp_273 sub_1C891C against
+ * 27.2's, and IOMobileFramebuffer's swap_submit_with_tags)
  */
 static_assert(offsetof(struct dcp_swap_v27_3_0, flags2) == 0x48);
 static_assert(offsetof(struct dcp_swap_v27_3_0, swap_id) == 0xd8);
@@ -89,7 +89,7 @@ static_assert(offsetof(struct dcp_swap_v27_3_0, ce_strength) == 0x47e);
 static_assert(offsetof(struct dcp_swap_v27_3_0, gcp_update) == 0x482);
 static_assert(offsetof(struct dcp_swap_v27_3_0, gcp_strength) == 0x48a);
 
-/* A457 after the record moves by 0x150 (rda t603xdcp_273rc sub_1D663C) */
+/* A457 after the record moves by 0x150 (rda t603xdcp_273 sub_1D663C) */
 static_assert(offsetof(struct dcp_swap_submit_req_v27_3_0, surf) == 0x830);
 static_assert(offsetof(struct dcp_swap_submit_req_v27_3_0, surf_iova) == 0x10e0);
 static_assert(offsetof(struct dcp_swap_submit_req_v27_3_0, surf2) == 0x1120);
@@ -102,7 +102,7 @@ static_assert(offsetof(struct dcp_swap_submit_req_v27_3_0, surf2_null) == 0x1e77
 static_assert(offsetof(struct dcp_swap_submit_req_v27_3_0, unkoutbool_null) == 0x1e7d);
 
 /*
- * The callbacks, with 27.2's tags and sizes (rda t603xdcp_272, t603xdcp_273rc:
+ * The callbacks, with 27.2's tags and sizes (rda t603xdcp_273:
  * the 85 IOMobileFramebuffer and 56 UnifiedPipeline callbacks), and their start.
  */
 
