@@ -91,7 +91,8 @@ u8 *ave_put_nal(u8 *o, struct ave_bits *w)
 
 u32 ave_fps(const struct apple_ave_ctx *ctx)
 {
-	return max_t(u32, 1, DIV_ROUND_CLOSEST(ctx->tpf.denominator, ctx->tpf.numerator));
+	return clamp(DIV_ROUND_CLOSEST_ULL((u64)ctx->tpf.denominator, ctx->tpf.numerator), 1,
+		     AVE_MAX_FPS);
 }
 
 static struct iommu_domain *ave_domain(struct apple_ave *ave)

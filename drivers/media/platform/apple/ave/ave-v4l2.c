@@ -587,6 +587,8 @@ static int ave_s_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
 	a->parm.output.capability = V4L2_CAP_TIMEPERFRAME;
 	if (!tpf->numerator || !tpf->denominator)
 		*tpf = AVE_DEF_TPF;
+	if (tpf->denominator / tpf->numerator >= AVE_MAX_FPS)
+		*tpf = (struct v4l2_fract){ 1, AVE_MAX_FPS };
 	ctx->tpf = *tpf;
 	return 0;
 }

@@ -783,9 +783,9 @@ static void ave_serve_t2h(struct apple_ave *ave, const u8 *d, u8 *ring)
 
 		if (q0 & 1)
 			return;
-		if (off < ave->ipc.size - 2) {
+		/* the reply's id, and its status at 0x40 */
+		if (off <= ave->ipc.size - 0x44) {
 			u16 id = get_unaligned_le16(ave->ipc.cpu + off);
-
 			u32 status = get_unaligned_le32(ave->ipc.cpu + off + 0x40);
 
 			dev_dbg(ave->dev, "IO_T2H slot %u: id %u, status %#x\n", ave->t2h_next, id,

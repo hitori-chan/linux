@@ -56,6 +56,8 @@
  * 0xfffffe0008e6ca38).
  */
 #define AVE9_INFLIGHT		2
+/* bounds what the rate is multiplied by and the firmware is told: a time a frame is any fraction */
+#define AVE_MAX_FPS		1000
 #define AVE_INFLIGHT_MAX	4
 /* each frame its own output: those in flight and the one the host reads */
 #define AVE_OUT_SETS		(AVE_INFLIGHT_MAX + 1)
