@@ -12,9 +12,9 @@
  *
  * 27.2's DCP runs the same parser on DCPExpert's display-data-adcl, but runs
  * CA, DBMA and PDC there only with ADCLLoadAll set, which its pipe's start
- * clears (rda t603xdcp_272 0x2BED3C): those three are the AP's to parse.
- * The block setters take them whatever ADCLLoadAll is (CA 0x18B948, DBMA
- * 0x1EED24, PDC config 0x29A8E8, PDC LUT 0x29B364).
+ * clears (rda t603xdcp_273 0x2C0FC0): those three are the AP's to parse.
+ * The block setters take them whatever ADCLLoadAll is (CA 0x18C884, DBMA
+ * 0x1F045C, PDC config 0x29CAB0, PDC LUT 0x29D52C).
  *
  * Only what this panel's files hold is parsed: PDC version 5 without bin
  * interpolation or the refresh-rate ("rr") tables. A container with more is

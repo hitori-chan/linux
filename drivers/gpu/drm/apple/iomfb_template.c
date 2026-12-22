@@ -133,7 +133,7 @@ static u32 dcpep_cb_zero(struct apple_dcp *dcp)
 /*
  * UPPipe2::get_ideal_screen_space: macOS answers from /product's
  * artwork-display-gamut, "P3" 2, "AdobeRGB" 3, else 1 (IOMobileGraphicsFamily
- * IOMFB::get_ideal_screen_space, 27.2 kernelcache 0xfffffe000ae7d8f8). A zero
+ * IOMFB::get_ideal_screen_space, 27.3 kernelcache 0xfffffe000aebfa68). A zero
  * answer has the DCP log "Could not determine ideal screen space; assuming
  * sRGB". This Mac's ADT says "P3", the DT apple,color-gamut "display-p3".
  */
@@ -169,13 +169,13 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
  * one event a non-empty bin of
  * program_swap's PIODMA register counts
  * ("com.apple.iomfb.pa.piodma_only_regs_count": "regs", "regs_count"; rda
- * t603xdcp_272 sub_227810, sub_2B69CC). It takes the reply's dictionary back
+ * t603xdcp_273 sub_2299B4, sub_2B8BE8). It takes the reply's dictionary back
  * and panics the DCP ("OSDictionary deserialization failed") unless it
  * starts with 'd' and parses: a zeroed ack crashes it every hour.
  *
  * macOS copies the payload to the reply, sends the event, sets the status
  * and serializes the dictionary back (K27 AppleMobileDispT603C-DCP
- * UnifiedPipeline_RemoteCalls::D113_callback__ 0xfffffe0009b03ec0); the
+ * UnifiedPipeline_RemoteCalls::D113_callback__ 0xfffffe0009b35a0c); the
  * firmware merges what comes back into its own. Linux has no CoreAnalytics:
  * the payload goes back as it came, with success. A null payload, which the
  * firmware never sends, gets an empty dictionary.
@@ -914,7 +914,7 @@ static struct dcp_allocate_bandwidth_resp dcpep_cb_allocate_bandwidth(struct app
  * 27.2 takes the scratch's offset in its register as well as its address. The
  * mailbox's length picks the mechanism, as on 14.8.3: 4 is the legacy one, the
  * scratch at register index 5 and a doorbell at index 6; any other the scratch
- * alone at index 4 (rda t603xdcp_272 sub_2A9240), where the DCP's node has it.
+ * alone at index 4 (rda t603xdcp_273 sub_2AB424), where the DCP's node has it.
  * macOS sends the mailbox's length, 8 without a doorbell (K27
  * UPPipeAP_H13P::rt_bandwidth_setup_ap).
  */
@@ -1314,11 +1314,11 @@ void DCP_FW_NAME(iomfb_sleep)(struct apple_dcp *dcp)
 #if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
 /*
  * Close the IOMFB link before the DCP sleeps, as macOS's
- * IOMFB::DCPPowerManager::set_power_state does at 0 (rda IOMFB-DCP_272
- * 0xfffffe000ae73ab4: link_shutdown_signal, A550). The firmware's handler
- * (t603xdcp_272 sub_1926F0) waits for its callbacks to be answered, closes its
+ * IOMFB::DCPPowerManager::set_power_state does at 0 (rda IOMFB-DCP_273
+ * 0xfffffe000aeb5be0: link_shutdown_signal, A550). The firmware's handler
+ * (t603xdcp_273 sub_193638) waits for its callbacks to be answered, closes its
  * side and clears the link's driver power; its AP-power handler
- * (sub_18824C, sub_1883CC) waits for that without a limit at the AP's 0x201,
+ * (sub_189188, sub_189308) waits for that without a limit at the AP's 0x201,
  * so without this the AP's state is never echoed. Only the AP's 0x201 and then
  * its 0x20 open the link again: nothing may be sent here in between.
  */
@@ -1927,7 +1927,7 @@ static void dcp_icc_curve_req(struct dcp_set_block_dcp_req *req, u32 loc,
  * 27.2.1's location-0 matrices as the DCP holds them (read back with
  * get_block_dcp: an sRGB, a Display P3 and a PQ BT.2020 layer), QuartzCore's
  * programs to kCGColorSpaceGenericXYZ. They are within 269 ulps of the DCP's
- * own (rda t603xdcp_272 0x1F26A0, 0x1F2400).
+ * own (rda t603xdcp_273 0x1F3DD8, 0x1F3B38).
  */
 static const u32 dcp_icc_to_xyz[3][9] = {
 	/* BT.709 */
@@ -1992,18 +1992,18 @@ static void dcp_icc_matrix_req(struct dcp_set_block_dcp_req *req, u32 loc,
  * stays the DCP's: macOS sends its all-zero one only with CAEnableHarmonyXYZ
  * (off), else IOMobileFramebufferSetMatrix(9), the driver's CTM. Any of them
  * sets the ICC manager's +0x17D, which turns on the DCP's host-managed
- * display path and the PCC2D's EDR headroom (rda t603xdcp_272 sub_1B4A40,
- * sub_2985F0). The blend and display spaces are P3, the panel's.
+ * display path and the PCC2D's EDR headroom (rda t603xdcp_273 sub_1B5978,
+ * sub_29A7B8). The blend and display spaces are P3, the panel's.
  *
  * Curve 0xF feeds the "Apple look", on unless macOS's preset turns it off
  * (block 0x3E, which Linux never sends): ColorManager_v4 encodes with 0xF
  * below SDR white, scaled by the swap's EDR factor, and with x^(1/2.2) above
- * (0x118000, sub_1B74CC stage 5, sub_1B8E4C), then decodes with x^2.2
- * (0x11AA18, stage 6, sub_1B9558). The panel's profile curve is sRGB's: its
+ * (0x118700, sub_1B85A4 stage 5, sub_1B9F24), then decodes with x^2.2
+ * (0x11B118, stage 6, sub_1BA630). The panel's profile curve is sRGB's: its
  * encode gives sRGB-encoded values shown with a 2.2 power, as the DCP's own
- * table does without host blocks (sub_1E9970). A curve does not mark the
+ * table does without host blocks (sub_1EB0A8). A curve does not mark the
  * ColorManager dirty, a matrix does (its listener's slot 0x28 is empty,
- * sub_1B4C4C; sub_1E80FC), so 0xF goes before matrix 5.
+ * sub_1B5B84; sub_1E9834), so 0xF goes before matrix 5.
  *
  * Then each layer's tone-mapping stages reset, curves 3, 7, 6 and 0xB to
  * BYPASS and matrices 2 and 3 to the identity, as QuartzCore does for a
@@ -2053,14 +2053,14 @@ static void dcp_icc_fixed_req(struct dcp_set_block_dcp_req *req, u32 d)
  * space, P3.
  *
  * The decode is ST 2084's for a PQ surface, which the DCP samples into the
- * layer's degamma table times 100 (1.0 is 100 nits, rda t603xdcp_272
- * sub_1F7134), none for a half-float surface not tagged sRGB, which is linear
+ * layer's degamma table times 100 (1.0 is 100 nits, rda t603xdcp_273
+ * sub_1F886C), none for a half-float surface not tagged sRGB, which is linear
  * (rda t603xdcp_1483 0x1901C0), BT.1886's 2.4 power for an SDR YUV surface
  * with yuv_bt1886 (video: as Hyprland decodes a bt1886-tagged surface it
  * composites, so the plane and the composite show it alike), and sRGB's for
  * every other. A layer with a
- * block takes its matrices from the ICC manager alone (rda t603xdcp_272
- * 0x1F26A0 → 0x1B56AC). A block cannot be taken back: its handler frees a
+ * block takes its matrices from the ICC manager alone (rda t603xdcp_273
+ * 0x1F3DD8 → 0x1B65E4). A block cannot be taken back: its handler frees a
  * curve only for the next (rda t603xdcp_1483 0x12D494), so the DCP's own
  * rules for a layer (its untouched P3 layer among them) no longer run.
  */
@@ -2199,7 +2199,7 @@ static void dcp_curves_then_swap(struct apple_dcp *dcp, void *out, void *cookie)
 			/*
 			 * A refused matrix stops the matrices only, the curves
 			 * go on: the DCP checks a matrix's index and version
-			 * alone (rda t603xdcp_272 0x1B54C4).
+			 * alone (rda t603xdcp_273 0x1B63FC).
 			 */
 			if (loc >= DCP_ICC_MATRIX) {
 				dcp->icc.mat_failed = true;
@@ -2370,9 +2370,9 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		/*
 		 * A PQ layer's EDR pair r = num / den, hdr_sdr_white / 100.
 		 * The DCP takes PQ in units of 100 nits (x100 after the EOTF
-		 * for transfer 0x10, rda t603xdcp_272 sub_1F7134) and scales
+		 * for transfer 0x10, rda t603xdcp_273 sub_1F886C) and scales
 		 * the layer by the swap's F = 1 / H over r in its matrix
-		 * (sub_1CB954, sub_1F26A0): PQ P nits shows at P B / (100 r),
+		 * (sub_1CCD74, sub_1F3DD8): PQ P nits shows at P B / (100 r),
 		 * up to B H. So the compositor's SDR white lands at the
 		 * brightness B and its highlights up to H times it. Other
 		 * layers keep 0 / 0, r 1, so SDR white is at B. QuartzCore
@@ -2442,7 +2442,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	/*
 	 * The headroom in use, H with HDR content and 1.0 without, as 27.2's
 	 * QuartzCore sends it (swap_display_headroom_used); the DCP turns its
-	 * PCC2D's 0x14C008 on when it is not 1.0 (rda t603xdcp_272 sub_2985F0).
+	 * PCC2D's 0x14C708 on when it is not 1.0 (rda t603xdcp_273 sub_29A7B8).
 	 */
 	if (dcp_has_panel(dcp)) {
 		u32 used = h ? h : 0x10000;

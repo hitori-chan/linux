@@ -20,10 +20,10 @@
  * firmware but runs only once its tables arrive. 27.2's firmware takes no
  * whole container: its block 0x61 is a 4-byte get-only one and the
  * container's moved to 0x62, whose setter only logs "Set User Cal Data is not
- * longer available" (rda t603xdcp_272 0x2A632C).
+ * longer available" (rda t603xdcp_273 0x2A850C).
  * Its parser still runs on DCPExpert's property "display-data-adcl", but
  * parses CA, DBMA and PDC only with ADCLLoadAll set, which its pipe's start
- * clears (0x2BED3C): macOS parses those three in IOMobileFramebuffer.framework
+ * clears (0x2C0FC0): macOS parses those three in IOMobileFramebuffer.framework
  * and sends their blocks. Linux parses them the same way (paneldata.c) and
  * sends the blocks after the PRC blocks, their tables out of band.
  */
@@ -58,7 +58,7 @@ MODULE_FIRMWARE(ADCL_FIRMWARE);
 
 /*
  * The set_block types sent here, by firmware (the descriptors registered
- * through rda t603xdcp_272 sub_1B9A7C): the PRC table (0x134 bytes) and a PRC
+ * through rda t603xdcp_273 sub_1BAB54): the PRC table (0x134 bytes) and a PRC
  * LUT set (0x60c, 5 indices). The panel data's are CA 8 (0xc24), DBMA 0x45
  * (0x60), PDC config 0x1c (0xa14) and PDC LUTs 0x1b (0xda0). The ICC blocks'
  * types are iomfb_template.c's, built per firmware. An older firmware gets
@@ -381,7 +381,7 @@ bool dcp_prc_pending(struct apple_dcp *dcp)
 /*
  * The next panel data block, its table's address in the request and at its
  * place in the block, as macOS's IOMobileFramebufferAP::set_block
- * maps it (map_block_buf, rda IOMFB-DCP_272 0xfffffe000ae53260)
+ * maps it (map_block_buf, rda IOMFB-DCP_273 0xfffffe000ae93db4)
  */
 static struct dcp_set_block_dcp_req *panel_block_next(struct apple_dcp *dcp,
 						      struct dcp_prc *prc)

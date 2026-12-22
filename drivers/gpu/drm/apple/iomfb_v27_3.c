@@ -106,7 +106,7 @@ static_assert(offsetof(struct dcp_swap_submit_req_v27_3_0, unkoutbool_null) == 0
  * the 85 IOMobileFramebuffer and 56 UnifiedPipeline callbacks), and their start.
  */
 
-/* The callbacks' sizes, as the firmware sends them (rda t603xdcp_272 sub_189398's callers) */
+/* The callbacks' sizes, as the firmware sends them (rda t603xdcp_273 sub_18A2D4's callers) */
 static_assert(sizeof(struct DCP_FW_NAME(dc_swap_complete_resp)) == 0x730);
 static_assert(sizeof(struct DCP_FW_NAME(dcp_swap_info_req)) == 0xe4);
 static_assert(sizeof(struct DCP_FW_NAME(dcp_swap_info)) == 0xe0);
@@ -123,7 +123,7 @@ static_assert(sizeof(struct dcp_allocate_buffer_req) == 0x14);
 static_assert(sizeof(struct DCP_FW_NAME(dcp_allocate_buffer_resp)) == 0x14);
 static_assert(sizeof(struct DCP_FW_NAME(dcp_map_reg_req)) == 0x10);
 static_assert(sizeof(struct DCP_FW_NAME(dcp_map_reg_resp)) == 0x1c);
-/* D113, as publish_bins sends it (rda t603xdcp_272 sub_227810) */
+/* D113, as publish_bins sends it (rda t603xdcp_273 sub_2299B4) */
 static_assert(sizeof(struct dcp_core_analytics_req) == 0x1044);
 static_assert(offsetof(struct dcp_core_analytics_req, dict) == 0x40);
 static_assert(offsetof(struct dcp_core_analytics_req, dict_null) == 0x1040);

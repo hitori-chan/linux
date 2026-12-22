@@ -50,13 +50,13 @@
 #define APPLE_DCP_COPROC_CPU_STATUS	 0x48
 /*
  * macOS's stop clears this bit after RUN and never sets it
- * (AppleASCWrapV6::_runCPU, AppleA7IOP-ASCWrap-v6 272 0xfffffe0008c0e364); its
+ * (AppleASCWrapV6::_runCPU, AppleA7IOP-ASCWrap-v6 273 0xfffffe0008c22624); its
  * meaning is not known
  */
 #define APPLE_DCP_COPROC_CPU_CONTROL_BIT5 BIT(5)
 /*
  * The wrapper's idle status, in the mailbox's window: macOS stops the CPU once
- * one of its two low bits is set (AppleASCWrapV6::_isIdle 0xfffffe0008c0e2c0)
+ * one of its two low bits is set (AppleASCWrapV6::_isIdle 0xfffffe0008c22580)
  */
 #define APPLE_DCP_ASC_IDLE_STATUS	 0x8000
 #define APPLE_DCP_ASC_IDLE_MASK		 GENMASK(1, 0)
@@ -1404,15 +1404,15 @@ static const struct component_ops dcp_comp_ops = {
 /*
  * The internal DCP sleeps while its panel is off, as macOS 27.2's
  * AppleDCPExpert goes to its state 0 once the display stack drops its last
- * power assertion (rda AppleDCP_272 _changeDCPPowerStateInternal
- * 0xfffffe000935db48; this Mac's ADT has no require-* property, so no
+ * power assertion (rda AppleDCP_273 _changeDCPPowerStateInternal
+ * 0xfffffe0009371098; this Mac's ADT has no require-* property, so no
  * axi2af reset or clock write of the expert's own): RTBuddy takes the RTKit to
  * 0x201, AppleA7IOP stops the CPU once idle, lets the DART go and turns
- * DISP-CPU-V off (AppleA7IOP_272 stopCPU 0xfffffe0008c11e50); genpd here
+ * DISP-CPU-V off (AppleA7IOP_272 stopCPU 0xfffffe0008c26110); genpd here
  * takes DISP_FE, DISP_CPU and DISP_SYS off. Its use wakes it: the domains on,
  * the DARTs restored, the mailbox up, the CPU run, and the firmware, resuming
  * on the context it saved at 0x201, acks 0x20 (startCPUWithOptions
- * 0xfffffe0008c11aec).
+ * 0xfffffe0008c25dac).
  */
 static int dcp_runtime_suspend(struct device *dev)
 {

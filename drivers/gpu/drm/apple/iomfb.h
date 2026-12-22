@@ -326,10 +326,10 @@ static_assert(sizeof(struct dcp_set_block_dcp_req) == 0x106c);
  * The block's type and length are the firmware's: 14.8.3 registers the
  * curve as 0x33 with 0x248 bytes and the matrix as 0x32 (t603xdcp_1483
  * 0x12D034); 27.2 has them one up, the curve 0x34 with 0x290 bytes and the
- * matrix 0x33 (t603xdcp_272 0x2BE82C, 0x2BE8F0; handlers 0x1B4468 and
- * 0x1B54C4), as 27.2's IOMobileFramebuffer sends them
+ * matrix 0x33 (t603xdcp_273 0x2C0AB0, 0x2C0B74; handlers 0x1B53A0 and
+ * 0x1B63FC), as 27.2's IOMobileFramebuffer sends them
  * (IOMobileFramebufferSwapSetICCCurve, SwapSetICCMatrix). The wrong type or
- * length answers 0x80000001, which the call returns as 4 (0x1BB72C).
+ * length answers 0x80000001, which the call returns as 4 (0x1BC804).
  */
 #define IOMFB_BLOCK_ICC_CURVE_27_2	0x34
 #define IOMFB_BLOCK_ICC_MATRIX_27_2	0x33
@@ -353,7 +353,7 @@ enum dcp_icc_curve_type {
 
 /*
  * A curve block's data; the parameters are IEEE 754 singles. 27.2 reads the
- * same first 0x3c bytes (0x1B5B2C) and adds fields to 0x290, which only its
+ * same first 0x3c bytes (0x1B6A64) and adds fields to 0x290, which only its
  * new curve types use (0xe to 0x11, IOMobileFramebufferSwapSetICCCurve).
  */
 struct dcp_icc_curve {
@@ -373,13 +373,13 @@ static_assert(sizeof(struct dcp_icc_curve) == IOMFB_ICC_CURVE_LEN_27_2);
 
 /*
  * The matrix block: a layer's matrix at a location, indexed { 0, location,
- * layer } (rda t603xdcp_272 0x1B54C4: location up to 7, layer up to 3,
+ * layer } (rda t603xdcp_273 0x1B63FC: location up to 7, layer up to 3,
  * version 1; it marks the pipes as a curve does). Location 0 takes the
  * layer's linear RGB to XYZ D50, the ICC PCS, and location 1 XYZ D50 to the
  * blend space: 27.2's QuartzCore converts each layer's colour space to
  * kCGColorSpaceGenericXYZ (swap_set_layer, CAGetColorSpace(0x25)) and sends
  * the matrix with every curve. The DCP applies pre, then m, then post
- * (0x2E1800).
+ * (0x2E3BAC).
  */
 struct dcp_icc_matrix {
 	__le32 version;		/* 1, or the block is refused */

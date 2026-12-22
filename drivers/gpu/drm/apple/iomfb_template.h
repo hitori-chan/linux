@@ -57,7 +57,7 @@ struct DCP_FW_NAME(dcp_swap) {
 	u8 unk_110[0x30];
 #else
 	u8 unk_110[0x24];
-	/* A457 +0x17c (14.7's A407 too): 0 normal, 8 idle-cache buffer */
+	/* A457 +0x1bc (14.7's A407 +0x17c): 0 normal, 8 idle-cache buffer */
 	u32 swap_type;
 	u8 unk_138[0x8];
 #endif
@@ -78,7 +78,7 @@ struct DCP_FW_NAME(dcp_swap) {
 #else
 	u8 unk_2cc[0x24];
 	/*
-	 * A457 +0x338 (14.7's A407 too): unk_pres_ts1 is a delay, which DCP
+	 * A457 +0x398 (14.7's A407 +0x338): unk_pres_ts1 is a delay, which DCP
 	 * adds to its own clock (rda t603xdcp_1483
 	 * IOMobileFramebuffer__swap_submit_dcp 0x1346A4)
 	 */
@@ -107,10 +107,10 @@ struct DCP_FW_NAME(dcp_swap) {
 	 * of 1, held until the DCP restarts.
 	 */
 	u8 unk_358;		/* the indicator's nits cap is valid */
-	u8 bl_limit_update;	/* A457 +0x359: bl_limit is valid */
-	u8 edr_update;		/* A457 +0x35A: edr_factor is valid */
+	u8 bl_limit_update;	/* A457 +0x3B9: bl_limit is valid */
+	u8 edr_update;		/* A457 +0x3BA: edr_factor is valid */
 	u8 unk_35b;
-	u8 edr_headroom_update;	/* A457 +0x35C: edr_headroom is valid */
+	u8 edr_headroom_update;	/* A457 +0x3BC: edr_headroom is valid */
 	u8 unk_35d;
 #endif
 #if DCP_FW_VER < DCP_FW_VERSION(27, 2, 0)
@@ -124,23 +124,23 @@ struct DCP_FW_NAME(dcp_swap) {
 	u8 unk_2f3[0x2d];
 #else
 	/*
-	 * A457 +0x35E (14.7's A407 +0x35C), a double: the brightness in nits,
+	 * A457 +0x3BE (14.7's A407 +0x35C), a double: the brightness in nits,
 	 * with an EDR factor the peak (the backlight table's entries are its
 	 * bits 24-55, 0x40 above).
 	 */
 	u64 brightness;
-	/* A457 +0x366: the indicator's nits, +0x36E its cap (new in 27.2) */
+	/* A457 +0x3C6: the indicator's nits, +0x3CE its cap (new in 27.2) */
 	u8 unk_366[0x10];
 	/*
-	 * A457 +0x376, a double: BLNitsCap, the backlight's cap in nits,
-	 * which the DCP keeps until another one comes (rda t603xdcp_272
-	 * sub_2C9710, sub_22182C, the cap at the controller's +0x28, read by
-	 * sub_18A918). The driver sends none: it starts at the panel's
-	 * maximum (0x2BDA48).
+	 * A457 +0x3D6, a double: BLNitsCap, the backlight's cap in nits,
+	 * which the DCP keeps until another one comes (rda t603xdcp_273
+	 * sub_2CB99C, sub_2239D0, the cap at the controller's +0x28, read by
+	 * sub_18B854). The driver sends none: it starts at the panel's
+	 * maximum (0x2BFCCC).
 	 */
 	u64 bl_limit;
 	/*
-	 * A457 +0x37E (14.7's A407 +0x374), a double: the EDR factor F = 1 / H
+	 * A457 +0x3DE (14.7's A407 +0x374), a double: the EDR factor F = 1 / H
 	 * for a headroom H over the SDR level, which DCP puts at the brightness
 	 * times F; it scales each layer by F / (unk_num / unk_denom), 0 / 0 as 1
 	 * (rda t603xdcp_1483 0x18A2D4). 0 gives no light.
@@ -148,20 +148,20 @@ struct DCP_FW_NAME(dcp_swap) {
 	u64 edr_factor;
 	u8 unk_386[0x60];
 	/*
-	 * A457 +0x3E6, a double: the headroom in use, H with EDR content
+	 * A457 +0x446, a double: the headroom in use, H with EDR content
 	 * and 1.0 without (QuartzCore's swap_display_headroom_used); the
-	 * DCP turns the PCC2D's 0x14C008 on when it is not 1.0 (sub_2985F0).
+	 * DCP turns the PCC2D's 0x14C708 on when it is not 1.0 (sub_29A7B8).
 	 */
 	u64 edr_headroom;
 	u8 unk_3ee[0x24];
 	/*
-	 * A457 +0x412/+0x416 the ambient lux (float), +0x41A/+0x41E the
-	 * contrast enhancer's strength (float), +0x422/+0x42A the gamma
+	 * A457 +0x472/+0x476 the ambient lux (float), +0x47A/+0x47E the
+	 * contrast enhancer's strength (float), +0x482/+0x48A the gamma
 	 * contrast preservation's (double): IOMobileFramebuffer 27.2's
 	 * kern_SwapSetAmbientLux, kern_SwapSetCEStrength and
 	 * kern_SwapSetGCPStrength at the user struct's A457 + 0x18; the DCP
 	 * hands GCP's to runtime property 0xB2, GCPStrength (a nonzero one
-	 * turns its GCPHandler on, rda t603xdcp_272 sub_1B272C)
+	 * turns its GCPHandler on, rda t603xdcp_273 sub_1B3664)
 	 */
 	u8 lux_update;
 	u8 unk_413[3];
@@ -277,7 +277,7 @@ struct DCP_FW_NAME(dc_swap_complete_resp) {
 #else
 	/*
 	 * 27.2's D594: SwapCompleteData's rest, then 8 records of 0xe0 bytes,
-	 * their count, a flag and the null flag (rda t603xdcp_272 sub_1CE154)
+	 * their count, a flag and the null flag (rda t603xdcp_273 sub_1CF56C)
 	 */
 	u8 swap_info[0x71a];
 #endif
@@ -294,7 +294,7 @@ struct DCP_FW_NAME(dc_swap_complete_resp) {
 #if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
 /*
  * 27.2's D589 swap_info_notify: a swap's record, which the DCP takes back
- * from the reply (rda t603xdcp_272 sub_1CE054)
+ * from the reply (rda t603xdcp_273 sub_1CF46C)
  */
 struct DCP_FW_NAME(dcp_swap_info) {
 	u8 data[0xe0];
@@ -342,7 +342,7 @@ struct DCP_FW_NAME(dcp_rt_bandwidth) {
 	u32 padding[7];
 #else
 	/*
-	 * 27.2's D003 (rda t603xdcp_272 sub_2A9240, K27
+	 * 27.2's D003 (rda t603xdcp_273 sub_2AB424, K27
 	 * UPPipeAP_H13P::rt_bandwidth_setup_ap)
 	 */
 	u64 reg_scratch;
@@ -362,7 +362,7 @@ struct DCP_FW_NAME(dcp_map_buf_resp) {
 #if DCP_FW_VER < DCP_FW_VERSION(27, 2, 0)
 	u64 vaddr;
 #else
-	/* 27.2: rda t603xdcp_272 sub_2379B0 */
+	/* 27.2: rda t603xdcp_273 sub_239B5C */
 	u32 vaddr;
 #endif
 	u64 dva;
@@ -374,7 +374,7 @@ struct DCP_FW_NAME(dcp_unmap_buf_resp) {
 #if DCP_FW_VER < DCP_FW_VERSION(27, 2, 0)
 	u64 vaddr;
 #else
-	/* 27.2: rda t603xdcp_272 sub_237AB0 */
+	/* 27.2: rda t603xdcp_273 sub_239C5C */
 	u32 vaddr;
 #endif
 	u64 dva;
@@ -389,7 +389,7 @@ struct DCP_FW_NAME(dcp_unmap_buf_resp) {
 } __packed;
 
 struct DCP_FW_NAME(dcp_allocate_buffer_resp) {
-	/* 27.2 has no physical address (rda t603xdcp_272 sub_21A098) */
+	/* 27.2 has no physical address (rda t603xdcp_273 sub_21C220) */
 #if DCP_FW_VER < DCP_FW_VERSION(27, 2, 0)
 	u64 paddr;
 #endif
@@ -407,7 +407,7 @@ struct DCP_FW_NAME(dcp_set_power_state_req) {
 #else
 	/*
 	 * 27.2's A534: three flags, the last new, then the output's null flag
-	 * (rda t603xdcp_272 sub_1CF264). macOS's power management sets the
+	 * (rda t603xdcp_273 sub_1D06AC). macOS's power management sets the
 	 * new one, its API and shutdown paths clear it (K27
 	 * IOMobileFramebufferAP::setPowerState's callers); 14.8.3's request
 	 * holds it as 0 (t603xdcp_1483 sub_13BF34), as does the driver.

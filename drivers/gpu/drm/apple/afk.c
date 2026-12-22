@@ -51,11 +51,11 @@ enum rbep_msg_type {
 #define SEND_WPTR GENMASK(31, 0)
 
 /*
- * 27.2's INIT takes the AP's protocol in its low 16 bits: 8 keeps the rings'
+ * 27.3's INIT takes the AP's protocol in its low 16 bits: 8 keeps the rings'
  * 0x40-byte strides and has the firmware translate EPIC v1's 0x28-byte
  * headers to and from its own (flag 4); any other, 0 included, gives
- * 0x80-byte strides and AFKEPInterfaceV2's headers (rda t603xdcp_272
- * sub_2BE84, sub_2A6CC, sub_2A108, sub_2B354). Sent on 27.2 only.
+ * 0x80-byte strides and AFKEPInterfaceV2's headers (rda t603xdcp_273
+ * sub_2BFE4, sub_2A7AC, sub_2A1E8, sub_2B4B4). Sent from 27.3 on.
  */
 #define INIT_PROTOCOL GENMASK(15, 0)
 #define INIT_PROTOCOL_EPIC_V1 8
@@ -957,9 +957,9 @@ int afk_send_command(struct apple_epic_service *service, u8 type,
 	DECLARE_COMPLETION_ONSTACK(completion);
 
 	/*
-	 * 27.2's AFK maps a command's rx buffer whenever rxlen is non-zero and
-	 * asserts (AFKEPCommandContext.cpp:204) when the reply has no data to
-	 * copy into it, as setProperty's has none (rda t603xdcp_272 0x2EB08).
+	 * 27.3's AFK maps a command's rx buffer whenever rxlen is non-zero and
+	 * asserts (AFKEPCommandContext.cpp:215) when the reply has no data to
+	 * copy into it, as setProperty's has none (rda t603xdcp_273 0x2EDF8).
 	 * A command whose caller wants no output goes without one there.
 	 */
 	if (!output && ep->dcp->fw_compat >= DCP_FIRMWARE_V_27_3)
