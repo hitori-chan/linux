@@ -97,12 +97,17 @@ pub(crate) static G15_FENCE_HELD: AtomicU32 = AtomicU32::new(0);
 /// command rung just in time waits its 0.2-1 ms of the firmware's ring and
 /// kick with the GPU idle (Cyberpunk 2077 RT with the compute queue: 2.5 % of
 /// the time, none without it). A job not all rung yet is waited for whole.
+/// Of several jobs of one queue the latest's stamps stand for the earlier ones
+/// (2, the default), or each job takes its own (1): two channels each, of a
+/// command's `gpu::G15_XQ_MAX`, so three jobs sent the command to wait for one
+/// whole (Cyberpunk 2077: 327 of the compute queue's 347 jobs in 4 s).
 /// Set at runtime (debugfs `asahi/g15_xq`); read, the switch and the counts.
-pub(crate) static G15_XQ: AtomicU32 = AtomicU32::new(1);
+pub(crate) static G15_XQ: AtomicU32 = AtomicU32::new(2);
 /// The in-syncs taken as other queues' jobs, those met with stamp barriers,
-/// and those waited for whole after all.
+/// those a later job's stamps stood for, and those waited for whole after all.
 pub(crate) static G15_XQ_SEEN: AtomicU32 = AtomicU32::new(0);
 pub(crate) static G15_XQ_FW: AtomicU32 = AtomicU32::new(0);
+pub(crate) static G15_XQ_COVERED: AtomicU32 = AtomicU32::new(0);
 pub(crate) static G15_XQ_WAITED: AtomicU32 = AtomicU32::new(0);
 
 /// G15: the stamps a job's commands left on its queue's channels once all

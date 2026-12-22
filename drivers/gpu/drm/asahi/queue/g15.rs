@@ -346,8 +346,24 @@ impl QueueJob::ver {
     /// its scheduled fence), gives the stamp barriers its fence holds; one
     /// still held back, of another VM or not this driver's, or past the
     /// command's records, is returned to be waited for whole.
+    ///
+    /// A queue's latest job goes first: its stamps are its channels' last ones
+    /// once it was rung, and a queue rings its jobs in order, so they stand
+    /// for its earlier jobs too. Only the stamps do: should the latest have to
+    /// be waited for whole, or have completed, the earlier ones are still
+    /// looked at, whatever order the queue's fences signal in.
     pub(super) fn g15_xq_prepare(job: &mut sched::Job<Self>) -> Option<Fence> {
-        while let Some(f) = job.g15_xq.pop() {
+        let latest = G15_XQ.load(Ordering::Relaxed) > 1;
+        loop {
+            let last = if latest {
+                let xq = &job.g15_xq;
+                (0..xq.len()).find(|&i| !xq.iter().any(|x| x.is_later(&xq[i])))
+            } else {
+                job.g15_xq.len().checked_sub(1)
+            };
+            let Some(f) = last.and_then(|i| job.g15_xq.remove(i).ok()) else {
+                break;
+            };
             if f.is_signaled() {
                 continue;
             }
@@ -365,6 +381,13 @@ impl QueueJob::ver {
                         }
                     }
                     G15_XQ_FW.fetch_add(1, Ordering::Relaxed);
+                    if latest {
+                        let n = job.g15_xq.len();
+                        job.g15_xq
+                            .retain(|x| !f.is_later(x) && x.raw() != f.raw());
+                        let covered = (n - job.g15_xq.len()) as u32;
+                        G15_XQ_COVERED.fetch_add(covered, Ordering::Relaxed);
+                    }
                 }
                 _ => {
                     G15_XQ_WAITED.fetch_add(1, Ordering::Relaxed);

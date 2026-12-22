@@ -45,6 +45,14 @@ pub trait RawDmaFence: private::Sealed {
         unsafe { (*self.raw()).context }
     }
 
+    /// Whether this fence comes after `other` in the seqno order of the context they share
+    /// (`dma_fence_is_later`). Fences of two contexts are never ordered.
+    fn is_later(&self, other: &Fence) -> bool {
+        // SAFETY: both are valid fences per the type invariant; the contexts match.
+        self.context() == other.context()
+            && unsafe { bindings::dma_fence_is_later(self.raw(), other.raw()) }
+    }
+
     /// Advances this fence to the chain node which will signal this sequence number.
     /// If no sequence number is provided, this returns `self` again.
     /// If the seqno has already been signaled, returns None.
