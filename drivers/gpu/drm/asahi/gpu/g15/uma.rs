@@ -582,9 +582,16 @@ impl GpuManager::ver {
         // (`sub_FFFFFC000003CD9C`) and must not find the slot another pool's.
         let n = 256 - G15_UMA_POOLS;
         let from = self.g15.uma_slot_next.load(Ordering::Relaxed);
-        let slot = (0..n)
+        let Some(slot) = (0..n)
             .map(|k| G15_UMA_POOLS + (from + k) % n)
-            .find(|s| !pools.iter().any(|e| e.uma.slot == *s))?;
+            .find(|s| !pools.iter().any(|e| e.uma.slot == *s))
+        else {
+            dev_warn!(
+                self.dev.as_ref(),
+                "G15: no UMA pool for a queue (all {n} table slots held): it uses the device's\n"
+            );
+            return None;
+        };
         self.g15
             .uma_slot_next
             .store((slot - G15_UMA_POOLS + 1) % n, Ordering::Relaxed);
