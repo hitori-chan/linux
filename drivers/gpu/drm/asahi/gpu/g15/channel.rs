@@ -1143,8 +1143,8 @@ impl GpuManager::ver {
         Ok(end)
     }
 
-    /// Releases the firmware's hold on `ch` (device control 0x11, 27.2:
-    /// 0x13; the kext's `submitReleaseResource`): it frees the job index and the job-table
+    /// Releases the firmware's hold on `ch` (device control 0x13, 14.8.3:
+    /// 0x11; the kext's `submitReleaseResource`): it frees the job index and the job-table
     /// slot its job-slot object names, as the firmware still maps them to
     /// it. Returns the control ring's write index past the command, or None
     /// for a channel set up before the last host stop, which needs none:
@@ -1170,8 +1170,8 @@ impl GpuManager::ver {
 
     /// Cleans and invalidates the firmware's whole data cache, and waits
     /// until the firmware has done it (`G15_RING_WAIT_MS` at most): device
-    /// control 0x11 (27.2: 0x13) naming no job-table slot nor job index (0xff) releases
-    /// nothing, and the firmware ends every 0x11 with
+    /// control 0x13 (14.8.3: 0x11) naming no job-table slot nor job index (0xff) releases
+    /// nothing, and the firmware ends every 0x13 with
     /// `arm_do_whole_dcache(1, 1)` (`AGFA_ChannelConsumer+0x1198`), as M1's
     /// `DestroyContext` with no context.
     pub(crate) fn g15_fw_flush(&self) -> Result {

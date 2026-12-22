@@ -88,7 +88,8 @@ pub(super) const CTL: Ctl = {
         release: 0x13,
         config_snapshot: 0x15,
     };
-    // The entries fill the storage's 256 slots (0x3800 bytes, 27.2: 0x4000).
+    // The entries fill the storage's 256 slots (0x4000 bytes; 14.8.3's 0x38-byte
+    // entries, 0x3800).
     assert!(t.entry == 4 * t.words);
     t
 };
@@ -793,7 +794,7 @@ pub(super) const EV_UMA_DONE: u32 = {
     t
 };
 
-/// The process-exit event, which ends a kill command (device control 0x21,
+/// The process-exit event, which ends a kill command (device control 0x29,
 /// `g15_kill_queue`): 14.8.3's 0xD, 27.2's 0xC (spec/agx-g15c/channel-table.md#the-firmware-to-host-rings-on-272-0x48-b-records).
 #[versions(AGX)]
 pub(super) const EV_PROC_EXIT: u32 = {

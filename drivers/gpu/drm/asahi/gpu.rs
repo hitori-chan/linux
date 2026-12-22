@@ -1817,9 +1817,9 @@ impl GpuManager for GpuManager::ver {
             return Err(ENODEV);
         }
 
-        // G15's device-control ring takes 0x38-byte entries, not M1/M2's
+        // G15's device-control ring takes 0x40-byte entries, not M1/M2's
         // DestroyContext, which it never consumes: its flush is device
-        // control 0x11 with no job slot (`g15_fw_flush`), sent with
+        // control 0x13 with no job slot (`g15_fw_flush`), sent with
         // `asahi.g15_fw_flush`; otherwise the garbage is collected without.
         #[ver(G == G15)]
         if true {

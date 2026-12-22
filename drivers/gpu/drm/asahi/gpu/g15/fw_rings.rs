@@ -200,8 +200,8 @@ impl GpuManager::ver {
                                 );
                             }
                             (FwRing::Event, EV_PROC_EXIT::ver) => {
-                                // A kill command done (device control 0x21,
-                                // `g15_kill_jobs`; event 0xD, 27.2: 0xC):
+                                // A kill command done (device control 0x29,
+                                // `g15_kill_queue`; event 0xC, 14.8.3: 0xD):
                                 // +0x04 its cookie.
                                 self.g15.perf.kills_done.fetch_add(1, Ordering::Relaxed);
                             }

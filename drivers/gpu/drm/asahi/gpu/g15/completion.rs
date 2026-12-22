@@ -71,7 +71,7 @@ impl G15Work {
     }
 }
 
-/// A channel error (event 8, faults.md): the firmware killed a job (kind 1,
+/// A channel error (event 7, faults.md): the firmware killed a job (kind 1,
 /// the CL kill of a channel above stage 0), a 3D job hit a memory failure
 /// (kind 0) or another error (2 to 4) stalled the channel.
 pub(crate) struct G15ChanErr {
@@ -703,9 +703,9 @@ impl GpuManager::ver {
         walked
     }
 
-    /// Answers the channel errors (event 8) as the kext's
+    /// Answers the channel errors (event 7) as the kext's
     /// `drainFirmwareEventRing` does: fails the job the error names and sends
-    /// device control 8 (`{8, data master, the channel state's firmware VA,
+    /// device control 9 (`{9, data master, the channel state's firmware VA,
     /// stamp}` at +0x00, +0x04, +0x08 and +0x10), which lowers the stall
     /// count the error raised and wakes the data master's scheduler. Runs in
     /// the poller.

@@ -176,10 +176,10 @@ pub(crate) struct G15State {
     pb_grow: Mutex<[Option<G15PbGrow>; 64]>,
     /// The blocks a parameter buffer grows to ([`pb_cap`]).
     pb_cap: usize,
-    /// The TAs' requests for pages (event 7) the poller has not answered.
+    /// The TAs' requests for pages (event 6) the poller has not answered.
     #[pin]
     pb_grow_reqs: Mutex<KVec<G15GrowReq>>,
-    /// The channel errors (event 8) the poller has not answered.
+    /// The channel errors (event 7) the poller has not answered.
     #[pin]
     chan_errs: Mutex<KVec<G15ChanErr>>,
     /// The control ring's next entry: entry 0 is the self-test's.
@@ -237,7 +237,7 @@ pub(crate) struct G15State {
     /// reused, since later jobs would queue behind it, until idle.
     #[pin]
     dead_chans: Mutex<KVec<DeadChan>>,
-    /// Channels to release to the firmware (device control 0x11): None until
+    /// Channels to release to the firmware (device control 0x13): None until
     /// their last job is post-processed, then the control ring's write index
     /// past their release (None when they needed none).
     #[pin]

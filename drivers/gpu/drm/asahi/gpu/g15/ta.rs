@@ -246,7 +246,7 @@ impl GpuManager::ver {
         j.u32(0x780, link.other_stamp); // and stamp
         j.u64(0x7A8, h(&rt.preempt1));
         // Out of pages, the TA waits for the host to grow the buffer
-        // (event 7, `g15_pb_grow_pending`) where it would otherwise
+        // (event 6, `g15_pb_grow_pending`) where it would otherwise
         // render in parts, as macOS's do in passes that must not
         // (`desc+0xE0C`). At the cap it renders in parts. A pass with
         // mesh payloads renders in parts as macOS's mesh passes do

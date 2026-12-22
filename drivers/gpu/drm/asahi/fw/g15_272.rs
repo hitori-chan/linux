@@ -19,14 +19,13 @@
 //! "not verified". The compile-time asserts at the bottom pin every offset
 //! and size.
 //!
-//! Static RE only: no 27.2 layout has run on the Mac.
+//! 27.2's layout ran on the Mac until 27.3's replaced it, the one it runs.
 //!
 //! 27.3 (26C60, RTKit 3514.60.8) keeps 27.2's ABI but for three items: the
 //! FMC magic, five words inserted in the PB table at +0x66 and a u32
 //! inserted in HwDataB at +0x2720 (the forced-idle timeout). The two tables
 //! are versioned structs (`PBTable::ver`, `HwDataB::ver`); a field's name
-//! keeps its 27.2 offset, and the asserts pin both versions' offsets. Static
-//! RE only: no 27.3 layout has run on the Mac.
+//! keeps its 27.2 offset, and the asserts pin both versions' offsets.
 //!
 //! Spec: spec/agx-g15c/boot.md#272s-init-data-against-1483s (the FMC header, the channel table, the PB table,
 //! the sizes), spec/agx-g15c/README.md#272s-interface (HwDataB, HwDataA, the power-control block,

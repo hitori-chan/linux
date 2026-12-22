@@ -93,8 +93,8 @@ pub(super) const PB_GROW_MAX: usize = 128;
 /// queue lives.
 pub(crate) type G15PbGrow = (Arc<G15Pb>, Arc<Mutex<alloc::DefaultAllocator>>);
 
-/// A TA's request for more pages (event 7), which the grow ack (device
-/// control 7) answers with the same fields.
+/// A TA's request for more pages (event 6), which the grow ack (device
+/// control 8) answers with the same fields.
 #[derive(Clone, Copy)]
 pub(crate) struct G15GrowReq {
     pub(crate) pbid: u32,
@@ -622,7 +622,7 @@ impl GpuManager::ver {
         f.u64(o(0x58), va(&pb.counter));
         // The max pages, which only set the descriptor's can-grow bit
         // (`+0x28 < +0x74`): at the first page count, the bit stays
-        // clear as the buffer grows. A TA asks for pages (event 7) by
+        // clear as the buffer grows. A TA asks for pages (event 6) by
         // its job's flag (`g15_ta_job_new`), not by this bit.
         f.u32(o(0x70), 4 * n);
         f.u32(o(0x74), 4 * n);
@@ -810,10 +810,10 @@ impl GpuManager::ver {
         drop(old);
     }
 
-    /// Answers the TAs waiting for pages (event 7), as the kext's
+    /// Answers the TAs waiting for pages (event 6), as the kext's
     /// `allocateMemoryEvent` does: grows each buffer by half, within
     /// [`PB_GROW_MIN`] and [`PB_GROW_MAX`] blocks, and sends the grow ack
-    /// (device control 7: `{7, result, PBID, context, counter, TA slot,
+    /// (device control 8: `{8, result, PBID, context, counter, TA slot,
     /// stop count}`). With a result of 1 the firmware appends the published
     /// blocks and resumes the TA; with 0 the TA renders in parts. Runs in
     /// the poller.
