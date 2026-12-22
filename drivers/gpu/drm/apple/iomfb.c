@@ -245,7 +245,7 @@ void dcp_hotplug(struct work_struct *work)
 
 	dcp = platform_get_drvdata(connector->dcp);
 	dev_info(dcp->dev, "%s() connected:%d valid_mode:%d nr_modes:%u\n", __func__,
-		 connector->connected, dcp->valid_mode, dcp->nr_modes);
+		 connector->connected, dcp->valid_mode, READ_ONCE(dcp->nr_modes));
 
 	if (!connector->connected) {
 		drm_edid_free(connector->drm_edid);
@@ -443,6 +443,8 @@ static const struct drm_edid *dcp_panel_edid(struct apple_dcp *dcp)
 	bool peak = dcp->fw_compat >= DCP_FIRMWARE_V_27_3 && hdr_sdr_white;
 	unsigned int i, j;
 
+	guard(mutex)(&dcp->modes_lock);
+
 	/* A DTD holds 655.35 MHz: the preferred mode if it fits, else the fastest */
 	for (i = 0; i < dcp->nr_modes; i++) {
 		const struct drm_display_mode *mode = &dcp->modes[i].mode;
@@ -547,20 +549,23 @@ int dcp_get_modes(struct drm_connector *connector)
 
 	struct drm_device *dev = connector->dev;
 	struct drm_display_mode *mode;
-	int i;
+	unsigned int i, nr_modes;
 
-	for (i = 0; i < dcp->nr_modes; ++i) {
-		mode = drm_mode_duplicate(dev, &dcp->modes[i].mode);
+	scoped_guard(mutex, &dcp->modes_lock) {
+		nr_modes = dcp->nr_modes;
+		for (i = 0; i < nr_modes; ++i) {
+			mode = drm_mode_duplicate(dev, &dcp->modes[i].mode);
 
-		if (!mode) {
-			dev_err(dev->dev, "Failed to duplicate display mode\n");
-			return 0;
+			if (!mode) {
+				dev_err(dev->dev, "Failed to duplicate display mode\n");
+				return 0;
+			}
+
+			drm_mode_probed_add(connector, mode);
 		}
-
-		drm_mode_probed_add(connector, mode);
 	}
 
-	if (dcp->nr_modes && dcp->dcpavserv.enabled &&
+	if (nr_modes && dcp->dcpavserv.enabled &&
 	    !apple_connector->drm_edid) {
 		const struct drm_edid *edid;
 		edid = dcpavserv_copy_edid(dcp->dcpavserv.service);
@@ -571,9 +576,9 @@ int dcp_get_modes(struct drm_connector *connector)
 			apple_connector->drm_edid = edid;
 		}
 	}
-	if (dcp->nr_modes && apple_connector->drm_edid) {
+	if (nr_modes && apple_connector->drm_edid) {
 		drm_edid_connector_update(connector, apple_connector->drm_edid);
-	} else if (dcp->nr_modes && dcp_has_panel(dcp)) {
+	} else if (nr_modes && dcp_has_panel(dcp)) {
 		const struct drm_edid *edid = dcp_panel_edid(dcp);
 		bool fw = dcp->width_mm && dcp->height_mm;
 
@@ -588,23 +593,26 @@ int dcp_get_modes(struct drm_connector *connector)
 		}
 	}
 
-	return dcp->nr_modes;
+	return nr_modes;
 }
 
 /* The user may own drm_display_mode, so we need to search for our copy */
-struct dcp_display_mode *lookup_mode(struct apple_dcp *dcp,
-					    const struct drm_display_mode *mode)
+bool lookup_mode(struct apple_dcp *dcp, const struct drm_display_mode *mode,
+		 struct dcp_display_mode *out)
 {
-	int i;
+	unsigned int i;
 
+	guard(mutex)(&dcp->modes_lock);
 	for (i = 0; i < dcp->nr_modes; ++i) {
 		if (drm_mode_match(mode, &dcp->modes[i].mode,
 				   DRM_MODE_MATCH_TIMINGS |
-					   DRM_MODE_MATCH_CLOCK))
-			return &dcp->modes[i];
+					   DRM_MODE_MATCH_CLOCK)) {
+			*out = dcp->modes[i];
+			return true;
+		}
 	}
 
-	return NULL;
+	return false;
 }
 
 enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
@@ -613,8 +621,9 @@ enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 	struct apple_connector *apple_connector = to_apple_connector(connector);
 	struct platform_device *pdev = apple_connector->dcp;
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+	struct dcp_display_mode found;
 
-	return lookup_mode(dcp, mode) ? MODE_OK : MODE_BAD;
+	return lookup_mode(dcp, mode, &found) ? MODE_OK : MODE_BAD;
 }
 
 int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
@@ -668,9 +677,10 @@ bool dcp_crtc_mode_fixup(struct drm_crtc *crtc,
 	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
 	struct platform_device *pdev = apple_crtc->dcp;
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+	struct dcp_display_mode found;
 
 	/* TODO: support synthesized modes through scaling */
-	return lookup_mode(dcp, mode) != NULL;
+	return lookup_mode(dcp, mode, &found);
 }
 
 
@@ -756,10 +766,21 @@ void iomfb_recv_msg(struct apple_dcp *dcp, u64 message)
 int iomfb_start_rtkit(struct apple_dcp *dcp)
 {
 	dma_addr_t shmem_iova;
-	apple_rtkit_start_ep(dcp->rtk, IOMFB_ENDPOINT);
+	int ret;
 
+	/* the started endpoint sends INITIALIZED by itself, answered through it */
 	dcp->shmem = dma_alloc_coherent(dcp->dev, DCP_SHMEM_SIZE, &shmem_iova,
 					GFP_KERNEL);
+	if (!dcp->shmem)
+		return -ENOMEM;
+
+	ret = apple_rtkit_start_ep(dcp->rtk, IOMFB_ENDPOINT);
+	if (ret) {
+		dma_free_coherent(dcp->dev, DCP_SHMEM_SIZE, dcp->shmem,
+				  shmem_iova);
+		dcp->shmem = NULL;
+		return ret;
+	}
 
 	dcp_send_message(dcp, IOMFB_ENDPOINT, dcpep_set_shmem(shmem_iova));
 

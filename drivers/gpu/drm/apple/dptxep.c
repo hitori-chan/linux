@@ -570,7 +570,9 @@ static int dptxport_call(struct apple_epic_service *service, u32 idx,
 static void dptxport_init(struct apple_epic_service *service, const char *name,
 			  const char *class, s64 unit)
 {
-
+	/* NULL when the announce carries no EPIC properties */
+	if (!name || !class)
+		return;
 	if (strcmp(name, "dcpdptx-port-epic"))
 		return;
 	if (strcmp(class, "AppleDCPDPTXRemotePort"))

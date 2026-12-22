@@ -165,6 +165,10 @@ const struct drm_edid *dcpavserv_copy_edid(struct apple_epic_service *service)
 	u32 data_size;
 	int ret;
 
+	/* The firmware tore it down since the caller looked */
+	if (!service)
+		return ERR_PTR(-ENODEV);
+
 	memset(&cmd, 0, sizeof(cmd));
 	cmd.max_size = cpu_to_le32(EDID_BUF_SIZE);
 	resp = kzalloc(sizeof(*resp) + EDID_BUF_SIZE, GFP_KERNEL);
