@@ -91,8 +91,8 @@ pub(crate) static G15_FENCE_HELD: AtomicU32 = AtomicU32::new(0);
 /// G15: an in-sync that is another queue's job of the same VM is waited for in
 /// the firmware (1, the default) instead of in the scheduler (0): the job waits
 /// only until that job's commands are rung, then its first command of each
-/// kind takes stamp barriers on the host words of that job's channels, as a
-/// Metal queue waits for another's event. Through the scheduler, a job that
+/// kind takes stamp barriers on the host words of that job's channels, where
+/// a Metal queue waits on another's event word. Through the scheduler, a job that
 /// waits for another queue is rung only once that one has completed, and a
 /// command rung just in time waits its 0.2-1 ms of the firmware's ring and
 /// kick with the GPU idle (Cyberpunk 2077 RT with the compute queue: 2.5 % of

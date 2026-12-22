@@ -507,9 +507,10 @@ impl GpuManager::ver {
         let n = ch.submitted.wrapping_add(1);
         let stamp = n << 8; // the previous job's value + 0x100, low byte 0
 
-        // A channel's next job starts at its last one's retire, and that
-        // job's end timestamps land later, in its post-process: a job that
-        // reads them waits for the host word.
+        // A channel's next job starts at its last one's retire. The firmware
+        // stores that job's end timestamps just before, with no barrier, and
+        // its other stores are not flushed yet: a job that reads any of them
+        // waits on the host word, whose barrier flushes first (`G15After`).
         let prev = if prev { self.g15_chan_after(ch) } else { None };
         let others = others.iter().copied().flatten().map(Some);
         // `Iterator::chain`: `pin_init::Init` has a `chain` for every type.
@@ -619,8 +620,8 @@ impl GpuManager::ver {
     /// Submits `job` on `chan` and tracks it: `done` runs once the job is
     /// complete. The job first waits for `after`, its queue's last render
     /// pass, for `xq`, other queues' jobs (`queue::G15_XQ`), when `prev` for
-    /// its channel's last job's post-process, and
-    /// under `G15_CL_ORDER` for the post-process of the last job (2: for a
+    /// its channel's last job's stores to be flushed, and
+    /// under `G15_CL_ORDER` for those of the last job (2: for a
     /// job without a ray query, the last job with one) of each of its VM's
     /// other compute channels, on stamp barriers. Its doorbell rings when
     /// `bell`; returns the doorbell's row.

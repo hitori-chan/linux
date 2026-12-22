@@ -49,9 +49,9 @@ pub(super) enum G15Step {
 /// A submission's commands not submitted yet.
 ///
 /// A command that waits for the other kind's work goes at once, behind a
-/// stamp barrier on that kind's last job (spec: render-firmware.md): at its
-/// post-process, or at its retire when the command's flags ask for it, which
-/// is macOS's way within a process. A render pass waits on the host for its
+/// stamp barrier on that kind's last job (spec: render-firmware.md): once its
+/// stores are flushed, or at its retire when the command's flags ask for it,
+/// which is macOS's way within a process. A render pass waits on the host for its
 /// queue's channels and parameter buffer, which can all be in use for a while.
 /// A held-back submission holds back the queue's later ones, since a channel
 /// runs its jobs in the order they are rung. The completion poller resumes
@@ -1161,8 +1161,8 @@ impl Queue::ver {
                     let cdm = Some((c.cdm_ctrl_stream_base, c.cdm_ctrl_stream_end));
                     // A compute job next to the last shares its notifier,
                     // unless it waits for the other kind's work or for the
-                    // last job's host word, which the firmware writes once
-                    // the notifier is done.
+                    // last job's stores, which the firmware flushes once the
+                    // notifier is done.
                     let wait_stores =
                         c.flags & uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_WAIT_STORES != 0;
                     let join = match steps.last() {

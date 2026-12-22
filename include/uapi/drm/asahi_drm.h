@@ -834,8 +834,8 @@ enum drm_asahi_render_flags {
 	/**
 	 * @DRM_ASAHI_RENDER_BARRIER_RETIRE: A barrier on the queue's compute
 	 * work is met once that work has retired, not once its stores are
-	 * visible. A wait across kinds otherwise lasts until the firmware's
-	 * post-process, about 150 us on G15. Kernels that do not know it ignore
+	 * visible. A wait across kinds otherwise lasts until the firmware has
+	 * flushed them, about 150 us on G15. Kernels that do not know it ignore
 	 * it on G15.
 	 */
 	DRM_ASAHI_RENDER_BARRIER_RETIRE = (1U << 4),
@@ -1240,7 +1240,7 @@ enum drm_asahi_compute_flags {
 	 * @DRM_ASAHI_COMPUTE_BARRIER_RETIRE: A barrier on the queue's render
 	 * work is met once that work has retired, not once its stores and end
 	 * timestamps are visible. A wait across kinds otherwise lasts until the
-	 * firmware's post-process, about 100 us on G15. Leave it clear for a
+	 * firmware has flushed them, about 100 us on G15. Leave it clear for a
 	 * command that reads a render's timestamps or its vertex stage's stores.
 	 * Kernels that do not know it ignore it on G15.
 	 */
@@ -1249,12 +1249,11 @@ enum drm_asahi_compute_flags {
 	/**
 	 * @DRM_ASAHI_COMPUTE_WAIT_STORES: The command reads what the queue's
 	 * previous compute command stored or its end timestamps: it starts
-	 * only once those are visible, at that command's post-process, not
-	 * once it has retired. On G15 a queue's next compute command starts at
-	 * the previous one's retire, and the firmware writes the end
-	 * timestamps after it. Set it only for such a command (a query copy):
-	 * it costs the post-process. Kernels that do not know it ignore it on
-	 * G15.
+	 * only once those are visible, not once it has retired. On G15 a
+	 * queue's next compute command starts at the previous one's retire,
+	 * before the firmware has flushed its stores. Set it only for such a
+	 * command (a query copy): it costs the flush. Kernels that do not know
+	 * it ignore it on G15.
 	 */
 	DRM_ASAHI_COMPUTE_WAIT_STORES = (1U << 1),
 

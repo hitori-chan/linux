@@ -1092,10 +1092,10 @@ impl GpuManager::ver {
                 // The firmware word, which comes before the 3D job's stores
                 // are visible: a pass that reads them (a resolve pass, whose
                 // fragments sampled old lines about once a pass of dEQP-VK)
-                // asks for the host word, which the firmware polls, and waits
-                // for the 3D job's post-process. Every TA on it costs a
-                // GPU-bound client 14 % (completion.md); debug flag 54 puts
-                // them all on it.
+                // asks for the host word, whose barrier the firmware meets
+                // only once it has flushed them (`G15After`). Every TA on it
+                // costs a GPU-bound client 14 % (completion.md); debug flag
+                // 54 puts them all on it.
                 wait_word: prev_3d,
                 wait_host_word: va(&d3.shared.words),
                 wait_index: d3.stamp_index,

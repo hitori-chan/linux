@@ -14,10 +14,12 @@ use super::*;
 
 /// A channel's last job, as a stamp barrier waits for it: its channel's
 /// firmware stamp word, stamp index and stamp. A barrier between compute and
-/// render work tests the channel's host stamp word instead (`host_word`),
-/// which the firmware writes once the job's stores have landed: the kext
-/// does the same for an index that last ran another context, as a compute
-/// job's is.
+/// render work tests the channel's host stamp word instead (`host_word`): the
+/// kext does the same for an index that last ran another context, as a compute
+/// job's is. The firmware polls such a barrier and takes it as met once the
+/// host word has the stamp, or once the firmware word has it and it has
+/// flushed the GPU context of that job (`sub_FFFFFC000001F010`, 27.3): the
+/// job's stores are visible either way, at the cost of a flush.
 #[derive(Clone, Copy)]
 pub(crate) struct G15After {
     pub(super) word: u64,
@@ -29,7 +31,7 @@ pub(crate) struct G15After {
 
 impl G15After {
     /// The barrier met at the job's retire, on its firmware stamp word, when
-    /// `retire`; else at its post-process, on its host stamp word.
+    /// `retire`; else once its stores are flushed, on its host stamp word.
     pub(crate) fn at_retire(self, retire: bool) -> Self {
         Self {
             host: !retire,
@@ -50,8 +52,8 @@ impl G15After {
 
     /// Back from `to_words`, on the host word: a barrier across queues, whose
     /// channels may sit on other ring rows, where the firmware-word variant
-    /// could link the waiter to a stale node; the host word also says the
-    /// stores have landed. None for an index of 0.
+    /// could link the waiter to a stale node; the host word's is also met only
+    /// once the stores are flushed. None for an index of 0.
     pub(crate) fn from_words(w: [u64; 3]) -> Option<Self> {
         let index = (w[2] >> 32) as u32;
         (index != 0).then_some(Self {
