@@ -542,7 +542,11 @@ static int apple_smc_probe(struct platform_device *pdev)
 #define SMC_S2R_SLPW_PMVC_US	286300
 #define SMC_S2R_PMVC_SLPA_MS	4446
 #define SMC_S2R_SLPA_IDLE_US	560
-unsigned int apple_smc_s2r_handshake = 0x1f;
+/*
+ * slpa late by default: sent from ->suspend_late (0x1f) it starts the SMC's own wait for the AP's power-down, and a
+ * suspend that comes back short of its last step (pm_test, an error) is reset by the SMC some 70 s later.
+ */
+unsigned int apple_smc_s2r_handshake = 0x9f;
 EXPORT_SYMBOL_GPL(apple_smc_s2r_handshake);
 module_param_named(s2r_handshake, apple_smc_s2r_handshake, uint, 0644);
 MODULE_PARM_DESC(s2r_handshake, "Tell the SMC of a suspend to RAM as macOS does: 1 slpw, 2 WKTP, 4 slpa, 8 AP power, 16 boot stage; 32 [tr] slps for slpa; 64 pmVC at macOS's spacings; 128 slpa and the AP power late, in the boot CPU's last step");
