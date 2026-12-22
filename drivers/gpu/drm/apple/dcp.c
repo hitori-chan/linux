@@ -348,6 +348,7 @@ void dcp_set_dimensions(struct apple_dcp *dcp)
 	 * TimingElements, dimensions are calculated when parsing
 	 * DisplayAttributes, and TimingElements may be sent first
 	 */
+	guard(mutex)(&dcp->modes_lock);
 	for (i = 0; i < dcp->nr_modes; ++i) {
 		dcp->modes[i].mode.width_mm = width_mm;
 		dcp->modes[i].mode.height_mm = height_mm;
@@ -529,6 +530,7 @@ int dcp_get_connector_type(struct platform_device *pdev)
 
 static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 {
+	unsigned long left;
 	int ret = 0;
 
 	if (!dcp->phy) {
@@ -554,14 +556,14 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 	dcp->dptxport[port].connected = true;
 
 	mutex_unlock(&dcp->hpd_mutex);
-	ret = wait_for_completion_timeout(&dcp->dptxport[port].linkcfg_completion,
-				    DPTX_CONNECT_TIMEOUT);
-	if (ret < 0)
-		dev_warn(dcp->dev, "dcp_dptx_connect: port %d link complete failed:%d\n",
-			 port, ret);
+	left = wait_for_completion_timeout(&dcp->dptxport[port].linkcfg_completion,
+					   DPTX_CONNECT_TIMEOUT);
+	if (!left)
+		dev_warn(dcp->dev, "dcp_dptx_connect: port %d: no link configuration in %u ms\n",
+			 port, jiffies_to_msecs(DPTX_CONNECT_TIMEOUT));
 	else
 		dev_dbg(dcp->dev, "dcp_dptx_connect: waited %d ms for link\n",
-			jiffies_to_msecs(DPTX_CONNECT_TIMEOUT - ret));
+			jiffies_to_msecs(DPTX_CONNECT_TIMEOUT - left));
 
 	usleep_range(5, 10);
 
@@ -737,7 +739,7 @@ int dcp_start(struct platform_device *pdev)
 		dev_err(dcp->dev, "Failed to start IOMFB endpoint: %d\n", ret);
 
 #if IS_ENABLED(CONFIG_DRM_APPLE_AUDIO)
-	if (hdmi_audio) {
+	if (hdmi_audio && !ret) {
 		ret = avep_init(dcp);
 		if (ret)
 			dev_warn(dcp->dev, "Failed to start AV endpoint: %d", ret);
@@ -1223,6 +1225,7 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 		dev_info(dev, "DCP index:%u dptx target phy: %u dptx die: %u\n",
 			 dcp->index, dcp->dptx_phy, dcp->dptx_die);
 	mutex_init(&dcp->hpd_mutex);
+	mutex_init(&dcp->modes_lock);
 
 	if (!show_notch)
 		ret = of_property_read_u32(dev->of_node, "apple,notch-height",

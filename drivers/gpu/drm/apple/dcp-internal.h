@@ -228,7 +228,11 @@ struct apple_dcp {
 	/* enable CRC calculation */
 	bool crc_enabled;
 
-	/* Modes valid for the connected display */
+	/*
+	 * Modes valid for the connected display, replaced under modes_lock at
+	 * each TimingElements. Never held across a call to the firmware.
+	 */
+	struct mutex modes_lock;
 	struct dcp_display_mode *modes;
 	unsigned int nr_modes;
 
