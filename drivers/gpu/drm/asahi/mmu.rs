@@ -241,9 +241,11 @@ struct VmBinding {
     /// that the next binding opens a new one.
     epoch: u64,
     gen_closed: bool,
-    /// A `DeferredUnmapWork` is queued and has not yet found the list empty or
-    /// waiting.
-    work_queued: bool,
+    /// The work that runs the held-back unmaps, allocated with the Vm: here
+    /// while it is not queued, so the binding's drop, which runs where fences
+    /// are signalled, queues it without allocating. The work puts itself back
+    /// when it finds the list empty or waiting.
+    unmap_work: Option<Pin<KBox<DeferredUnmapWork>>>,
     /// Counts the maps of objects in this Vm (`VmBoData::last_bind`).
     bind_seq: u64,
     /// Its client's address space has gone (`Vm::close`): an object's bind
@@ -808,35 +810,21 @@ impl Drop for VmBind {
             if binding.active_users == 0 {
                 binding.binding = None;
             }
-            let queue = binding.deferred_ready() && !binding.work_queued;
-            if queue {
-                binding.work_queued = true;
+            if binding.deferred_ready() {
+                binding.unmap_work.take()
+            } else {
+                None
             }
-            queue
         };
-        if !queue {
+        let Some(mut work) = queue else {
             return;
-        }
+        };
         // From a work item: the binding drops in the retire path, which
         // signals fences and must not take the reservation locks an unmap
         // takes (nor the binding lock, which an unmap takes for its TLB
         // flush).
-        let vm = self.0.clone();
-        let binding = self.0.binding.clone();
-        match KBox::pin_init(
-            pin_init!(DeferredUnmapWork {
-                work <- new_work!("Vm::deferred_unmap"),
-                vm,
-            }),
-            GFP_KERNEL,
-        ) {
-            Ok(w) => workqueue::system_dfl().enqueue(w),
-            Err(_) => {
-                // The unmaps stay held back: the next binding's drop tries again
-                binding.lock().work_queued = false;
-                pr_err!("Vm: cannot queue the deferred unmaps\n");
-            }
-        }
+        *work.as_mut().project().vm = Some(self.0.clone());
+        workqueue::system_dfl().enqueue(work);
     }
 }
 
@@ -845,7 +833,9 @@ impl Drop for VmBind {
 struct DeferredUnmapWork {
     #[pin]
     work: Work<Self>,
-    vm: Vm,
+    /// Set while queued; None while it waits in its `VmBinding`, which the Vm
+    /// owns.
+    vm: Option<Vm>,
 }
 
 impl_has_work! {
@@ -855,8 +845,10 @@ impl_has_work! {
 impl WorkItem for DeferredUnmapWork {
     type Pointer = Pin<KBox<DeferredUnmapWork>>;
 
-    fn run(this: Pin<KBox<DeferredUnmapWork>>) {
-        this.vm.run_deferred();
+    fn run(mut this: Pin<KBox<DeferredUnmapWork>>) {
+        if let Some(vm) = this.as_mut().project().vm.take() {
+            vm.run_deferred(this);
+        }
     }
 }
 
@@ -1364,6 +1356,14 @@ impl Vm {
 
         let mm = mm::Allocator::new(va_range.start, va_range.range(), ())?;
 
+        let unmap_work = KBox::pin_init(
+            pin_init!(DeferredUnmapWork {
+                work <- new_work!("Vm::deferred_unmap"),
+                vm: None,
+            }),
+            GFP_KERNEL,
+        )?;
+
         let binding = Arc::pin_init(
             new_mutex!(
                 VmBinding {
@@ -1375,7 +1375,7 @@ impl Vm {
                     gens: KVec::new(),
                     epoch: 0,
                     gen_closed: false,
-                    work_queued: false,
+                    unmap_work: Some(unmap_work),
                     bind_seq: 0,
                     closed: false,
                 },
@@ -1852,18 +1852,22 @@ impl Vm {
     /// Do the held-back unmaps whose jobs have retired, oldest generation
     /// first, each generation's taken from the list under the binding lock and
     /// run without it.
-    fn run_deferred(&self) {
+    fn run_deferred(&self, work: Pin<KBox<DeferredUnmapWork>>) {
+        let mut work = Some(work);
         loop {
             let ops = {
                 let mut binding = self.binding.lock();
-                if !binding.deferred_ready() {
-                    binding.work_queued = false;
-                    break;
-                }
-                match binding.deferred.remove(0) {
-                    Ok((_, ops)) => ops,
-                    Err(_) => {
-                        binding.work_queued = false;
+                let ops = if binding.deferred_ready() {
+                    binding.deferred.remove(0).ok().map(|(_, ops)| ops)
+                } else {
+                    None
+                };
+                match ops {
+                    Some(ops) => ops,
+                    None => {
+                        // Back in place under the lock that found nothing to
+                        // run, so a drop that finds an unmap ready takes it
+                        binding.unmap_work = work.take();
                         break;
                     }
                 }
