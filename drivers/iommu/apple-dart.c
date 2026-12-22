@@ -1772,17 +1772,24 @@ static bool apple_dart_tr_sep_gated(struct apple_dart *dart, const char *when)
 	return !((v >> 4) & 0xf);
 }
 
-/* the PMP's DART, whose power domain a suspend to RAM may have taken for good (no power-domain in the DT) */
+/*
+ * DARTs whose block a suspend to RAM may have taken for good: the PMP's, with
+ * no power domain in the DT, and the PCIe ports', behind the ports' own clocks
+ */
 #define APPLE_DART_PMP_DART	0x290300000ULL
+#define APPLE_DART_PCIE_FIRST	0x594000000ULL
+#define APPLE_DART_PCIE_LAST	0x597000000ULL
 
 static bool apple_dart_lost(struct apple_dart *dart)
 {
-	struct resource *res;
+	struct resource *res = platform_get_resource(to_platform_device(dart->dev), IORESOURCE_MEM, 0);
 
-	if (!apple_s2ram_pmp_lost())
+	if (!res)
 		return false;
-	res = platform_get_resource(to_platform_device(dart->dev), IORESOURCE_MEM, 0);
-	return res && res->start == APPLE_DART_PMP_DART;
+	if (res->start == APPLE_DART_PMP_DART)
+		return apple_s2ram_pmp_lost();
+	return res->start >= APPLE_DART_PCIE_FIRST && res->start <= APPLE_DART_PCIE_LAST &&
+	       apple_s2ram_pcie_lost();
 }
 
 /*
@@ -1845,7 +1852,7 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	int ret;
 
 	if (apple_dart_lost(dart)) {
-		dev_warn(dev, "resume: its power domain is off, left alone\n");
+		dev_warn(dev, "resume: its block lost its power, left alone\n");
 		return 0;
 	}
 	if (dart->locked) {

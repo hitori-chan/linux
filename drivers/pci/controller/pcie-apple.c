@@ -30,6 +30,8 @@
 #include <linux/msi.h>
 #include <linux/of_irq.h>
 #include <linux/pci-ecam.h>
+#include <linux/soc/apple/rtkit.h>
+#include <linux/suspend.h>
 
 #include "pci-host-common.h"
 
@@ -397,6 +399,10 @@ static void apple_port_irq_handler(struct irq_desc *desc)
 	struct irq_chip *chip = irq_desc_get_chip(desc);
 	unsigned long stat;
 	int i;
+
+	/* the port is dead: the AIC masked the line as it was read, and with no end of interrupt it stays masked */
+	if (apple_s2ram_pcie_lost())
+		return;
 
 	chained_irq_enter(chip, desc);
 
@@ -1020,12 +1026,18 @@ static int apple_pcie_init(struct pci_config_window *cfg)
 	return 0;
 }
 
+/* A suspend to RAM may have taken the ports and the host's power for good: no device there, rather than a hang */
+static void __iomem *apple_pcie_map_bus(struct pci_bus *bus, unsigned int devfn, int where)
+{
+	return apple_s2ram_pcie_lost() ? NULL : pci_ecam_map_bus(bus, devfn, where);
+}
+
 static const struct pci_ecam_ops apple_pcie_cfg_ecam_ops = {
 	.init		= apple_pcie_init,
 	.enable_device	= apple_pcie_enable_device,
 	.disable_device	= apple_pcie_disable_device,
 	.pci_ops	= {
-		.map_bus	= pci_ecam_map_bus,
+		.map_bus	= apple_pcie_map_bus,
 		.read		= pci_generic_config_read,
 		.write		= pci_generic_config_write,
 	}
@@ -1102,12 +1114,27 @@ static const struct of_device_id apple_pcie_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, apple_pcie_of_match);
 
+/*
+ * The host keeps its power domain through a suspend to RAM whether or not an endpoint is a wakeup source: the
+ * platform's last step takes the ports down itself and needs their registers. Until now only the radios' wakeup
+ * held it (genpd keeps an active-wakeup domain on for a device on the wakeup path).
+ */
+static int apple_pcie_suspend(struct device *dev)
+{
+	if (pm_suspend_target_state == PM_SUSPEND_MEM)
+		device_set_wakeup_path(dev);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_pcie_pm_ops, apple_pcie_suspend, NULL);
+
 static struct platform_driver apple_pcie_driver = {
 	.probe	= apple_pcie_probe,
 	.driver	= {
 		.name			= "pcie-apple",
 		.of_match_table		= apple_pcie_of_match,
 		.suppress_bind_attrs	= true,
+		.pm			= pm_sleep_ptr(&apple_pcie_pm_ops),
 	},
 };
 module_platform_driver(apple_pcie_driver);

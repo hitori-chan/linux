@@ -15,6 +15,7 @@
 #include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <linux/pci.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/sort.h>
@@ -3291,6 +3292,12 @@ bool apple_s2ram_pmp_lost(void)
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pmp_lost);
 
+bool apple_s2ram_pcie_lost(void)
+{
+	return apple_s2ram_slept || ((apple_s2ram_pcie_seen[0] | apple_s2ram_pcie_seen[1]) >> 63);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pcie_lost);
+
 /*
  * [tr] A mark in the PMU's boot stage, which LLB copies into 0xf803 at the next boot when this one does
  * not end cleanly (iboot-wake.md): the last step a silent reset reached. macsmc-reboot sets the writer.
@@ -3433,6 +3440,21 @@ static int apple_s2ram_begin(suspend_state_t state)
 			str_yes_no(apple_s2ram_b46 & S2RAM_B46_GATED), str_yes_no(apple_s2ram_b46 & S2RAM_B46_AESPHY),
 			str_yes_no(apple_s2ram_b46 & S2RAM_B46_OCLA), str_yes_no(apple_s2ram_b46 & S2RAM_B46_PCIE),
 			str_yes_no(apple_s2ram_b46 & S2RAM_B46_PCIE_RC));
+	}
+	/*
+	 * The ports go down and nothing brings them back: a PCI device's resume would read its configuration space
+	 * through a dead host, in the noirq resume, and hang the boot core. Not dry runs, which stop short of that.
+	 */
+	if (apple_s2ram_entering && !apple_s2ram_sample && !apple_s2ram_dry() &&
+	    (apple_s2ram_b46 & (S2RAM_B46_PCIE | S2RAM_B46_EL1))) {
+		struct pci_dev *pdev = pci_get_device(PCI_ANY_ID, PCI_ANY_ID, NULL);
+
+		if (pdev) {
+			pr_err("apple_s2ram: b46 %#x refused with %s on the PCI bus: no port comes back from a real sleep; remove the root ports first (echo 1 > /sys/bus/pci/devices/0000:00:0N.0/remove)\n",
+			       apple_s2ram_b46, pci_name(pdev));
+			pci_dev_put(pdev);
+			return -EBUSY;
+		}
 	}
 	if (apple_s2ram_entering && (apple_s2ram_b46 & S2RAM_B46_PWRGATE)) {
 		if (!apple_s2ram_pwrgate) {
