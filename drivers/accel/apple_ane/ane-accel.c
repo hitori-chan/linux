@@ -61,7 +61,7 @@ struct ane_file {
 /* A buffer object: the DMA helper's, its pages again in the address space of the file that created it */
 struct ane_bo {
 	struct drm_gem_dma_object base;
-	struct ane_vm *vm;	/* NULL for an import or a dumb buffer: no submission takes it */
+	struct ane_vm *vm;
 };
 
 struct ane_uprog {
@@ -188,8 +188,7 @@ static int ane_ioctl_program_create(struct drm_device *drm, void *data, struct d
 	obj = drm_gem_object_lookup(file, a->handle);
 	if (!obj)
 		return -ENOENT;
-	/* an import may have no kernel mapping */
-	if (a->size > obj->size || !to_drm_gem_dma_obj(obj)->vaddr) {
+	if (a->size > obj->size) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -781,7 +780,10 @@ const struct drm_driver ane_drm_driver = {
 	.desc = "Apple Neural Engine",
 	.major = 0,
 	.minor = 1,
-	DRM_GEM_DMA_DRIVER_OPS,
+	/*
+	 * No import and no dumb buffers: a submission takes only its file's own buffers, and an import has no kernel
+	 * address, which drm_gem_dma_mmap() would turn into a page of its own making.
+	 */
 };
 
 int ane_accel_init(struct apple_ane *ane)

@@ -572,7 +572,7 @@ static int ane_handshake(struct apple_ane *ane)
 		const u8 *rec = table + i * ANE_CH_RECORD;
 		u32 slots = get_unaligned_le32(rec + ANE_CH_SLOTS);
 		u8 *ring = ane_host_addr(ane, get_unaligned_le64(rec + ANE_CH_RING),
-					 slots * ANE_CH_SLOT);
+					 (size_t)slots * ANE_CH_SLOT);
 
 		if (!ring || get_unaligned_le32(rec + ANE_CH_BELL) >= 32) {
 			dev_err(ane->dev, "channel %d: ring %#llx of %u slots, bell %u\n", i,

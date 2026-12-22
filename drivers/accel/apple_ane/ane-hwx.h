@@ -16,6 +16,7 @@
 #endif
 
 #define HWX_MAX_SEGS	64
+#define HWX_MAX_SECTS	0x400	/* in all; the firmware takes 0x200 buffers */
 #define HWX_MAX_OPS	128
 #define HWX_MAX_PROCS	0x80
 #define HWX_MAX_BUFS	64

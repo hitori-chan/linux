@@ -191,7 +191,8 @@ int hwx_parse(struct hwx *h, const void *data, size_t len)
 			if (size < SEG_SECTS || h->nsegs == HWX_MAX_SEGS)
 				return -EINVAL;
 			n = rd32(b + o + SEG_NSECTS);
-			if (n > 0x100 || SEG_SECTS + (size_t)n * SECT_SIZE > size)
+			if (n > 0x100 || SEG_SECTS + (size_t)n * SECT_SIZE > size ||
+			    nsect + n > HWX_MAX_SECTS)
 				return -EINVAL;
 			h->seg[h->nsegs].cmd = b + o;
 			h->seg[h->nsegs].first = nsect;
@@ -314,7 +315,7 @@ static int build_generic(const struct hwx *h, u8 *out)
 			const u8 *sect = seg_sect(h, s, j);
 			int kind = sect_generic_kind(sect);
 			u8 *r = out + 0x208 + 0x30 * n;
-			u64 size = rd32(sect + SECT_LEN);
+			u64 size = rd64(sect + SECT_LEN);
 
 			if (kind < 0)
 				continue;
@@ -800,8 +801,11 @@ int hwx_check(const struct hwx *h, void *const out[HWX_NSECT], const char **why)
 			return hwx_refuse(why, "an empty segment");
 		hdr = rd32(text + off);
 		for (at = hdr & 4 ? 0x30 : 0x10; at < len; count++) {
-			u32 words = rd16(text + off + at + 2) & 0x7ff;
+			u32 words;
 
+			if (len - at < 4)
+				return hwx_refuse(why, "a TD's header past its segment");
+			words = rd16(text + off + at + 2) & 0x7ff;
 			if (!words)
 				return hwx_refuse(why, "a TD of no words");
 			last = at;
@@ -864,7 +868,30 @@ static int td_bound(const struct hwx *h, const u8 *st, u32 l, u32 *s, u32 *j)
 	return 0;
 }
 
-static int td_reloc(const struct hwx *h, const u8 *st, u32 w, const u8 *val, const char **why)
+/* What an operation binds at each logical BAR, looked up once: a segment can hold millions of relocations */
+struct td_bars {
+	struct {
+		bool looked_up, bound;
+		u8 s, j;
+	} l[0x3d];
+};
+
+static int td_bar(const struct hwx *h, const u8 *st, struct td_bars *b, u32 l, u32 *s, u32 *j)
+{
+	if (!b->l[l].looked_up) {
+		b->l[l].looked_up = true;
+		b->l[l].bound = !td_bound(h, st, l, s, j);
+		if (b->l[l].bound) {
+			b->l[l].s = *s;
+			b->l[l].j = *j;
+		}
+	}
+	*s = b->l[l].s;
+	*j = b->l[l].j;
+	return b->l[l].bound ? 0 : -ENOENT;
+}
+
+static int td_reloc(const struct hwx *h, const u8 *st, struct td_bars *b, u32 w, const u8 *val, const char **why)
 {
 	u32 reg = w & 0x7fff, bar = (w >> 22) & 0x7f, s, j;
 	const u8 *sect;
@@ -881,7 +908,7 @@ static int td_reloc(const struct hwx *h, const u8 *st, u32 w, const u8 *val, con
 	}
 	if ((bar & 1) || bar >> 1 > 0x3c)
 		return hwx_refuse(why, "a 64-bit relocation's BAR odd or past 0x79");
-	if (td_bound(h, st, bar >> 1, &s, &j))
+	if (td_bar(h, st, b, bar >> 1, &s, &j))
 		return hwx_refuse(why, "a relocation against a BAR its operation does not bind");
 	sect = seg_sect(h, s, j);
 	kind = sect_generic_kind(sect);
@@ -908,7 +935,7 @@ static int td_reloc(const struct hwx *h, const u8 *st, u32 w, const u8 *val, con
 	return 0;
 }
 
-static int td_cmds(const struct hwx *h, const u8 *st, const u8 *td, u32 tdlen, const char **why)
+static int td_cmds(const struct hwx *h, const u8 *st, struct td_bars *b, const u8 *td, u32 tdlen, const char **why)
 {
 	u32 o, w, reg, n, len, k;
 	int ret;
@@ -943,7 +970,7 @@ static int td_cmds(const struct hwx *h, const u8 *st, const u8 *td, u32 tdlen, c
 					return hwx_refuse(why, td_bad_write);
 			break;
 		case 1:
-			ret = td_reloc(h, st, w, td + o + 4, why);
+			ret = td_reloc(h, st, b, w, td + o + 4, why);
 			if (ret)
 				return ret;
 			break;
@@ -978,6 +1005,7 @@ int hwx_check_tds(const struct hwx *h, const char **why)
 		return hwx_refuse(why, "not one text section, in a read-only segment");
 	for (i = 0; i < h->nops; i++) {
 		const u8 *st = h->op[i].state;
+		struct td_bars bars = {};
 		u64 off, len, at;
 		u32 count = 0;
 
@@ -994,7 +1022,7 @@ int hwx_check_tds(const struct hwx *h, const char **why)
 				return hwx_refuse(why, "a TD's size");
 			if (rd32(td + 0xc) || rd32(td + 0x14) || (rd32(td + 0x1c) & 2))
 				return hwx_refuse(why, "a TD header's word 3 or 5 set, or word 7 bit 1");
-			ret = td_cmds(h, st, td, tdlen, why);
+			ret = td_cmds(h, st, &bars, td, tdlen, why);
 			if (ret)
 				return ret;
 			at += (tdlen + 0xf) & 0x3ff0;
