@@ -3366,6 +3366,8 @@ core_param(apple_s2ram_sample, apple_s2ram_sample, uint, 0644);
 #define APPLE_S2RAM_SAMPLE_VALS	12
 static u8 *apple_s2ram_sample_buf;
 
+static void apple_s2ram_pins_save(void);
+
 static int apple_s2ram_begin(suspend_state_t state)
 {
 	apple_s2ram_entering = state == PM_SUSPEND_MEM;
@@ -3429,6 +3431,8 @@ static int apple_s2ram_begin(suspend_state_t state)
 		}
 		apple_s2ram_pwrgate_enable();
 	}
+	if (apple_s2ram_entering)
+		apple_s2ram_pins_save();
 	apple_s2ram_socd_begin();
 	apple_s2ram_socd_vals(0x180);
 	apple_s2ram_rest_read();
@@ -3703,6 +3707,94 @@ static void apple_s2ram_ps_back(void)
 		apple_s2ram_back.left);
 }
 
+/*
+ * The AP's pins (pinctrl_ap): a real sleep resets them, the pin controller's driver has no sleep of its own, and the
+ * ANS's flash link does not come up without them: macOS puts every one back right before the ANS runs, and Aurora's
+ * T6031 wake with it (sleep.c apple_sleep_restore_pins()): 1 at +0xc48, each interrupt group's pending bits cleared,
+ * then each pin written as it reads, then as it was, its lock (bit 21) last. Read in ->begin, with the pins' domain on.
+ * The ADT's no-restore-gpio-pins (gpio0, 190-192 here) are neither read nor written.
+ */
+#define APPLE_S2RAM_PINS_PA	0x2b3000000ULL
+#define APPLE_S2RAM_PINS_N	200
+#define APPLE_S2RAM_PINS_SKIP0	190
+#define APPLE_S2RAM_PINS_SKIP1	192
+#define APPLE_S2RAM_PINS_PERST0	4	/* ports 0-3's PERST#, low-active: no port comes back */
+#define APPLE_S2RAM_PINS_PERST1	7
+#define APPLE_S2RAM_PINS_CTL	0xc48
+#define APPLE_S2RAM_PINS_IRQ(g, w)	(0x800 + 0x40 * (g) + 4 * (w))
+#define APPLE_S2RAM_PINS_GROUPS	7
+#define APPLE_S2RAM_PIN_DATA	BIT(0)
+#define APPLE_S2RAM_PIN_MODE	GENMASK(3, 1)
+#define APPLE_S2RAM_PIN_MODE_OUT	1
+#define APPLE_S2RAM_PIN_LOCK	BIT(21)
+static void __iomem *apple_s2ram_pins;
+static u32 apple_s2ram_pins_was[APPLE_S2RAM_PINS_N];
+static bool apple_s2ram_pins_ok;
+
+static bool apple_s2ram_pin_skipped(unsigned int pin)
+{
+	return pin >= APPLE_S2RAM_PINS_SKIP0 && pin <= APPLE_S2RAM_PINS_SKIP1;
+}
+
+/* on, or on once touched (auto-gated) */
+static bool apple_s2ram_pins_on(void)
+{
+	u32 v;
+
+	if (!apple_s2ram_pins || !apple_s2ram_ps_gpio)
+		return false;
+	v = readl(apple_s2ram_ps_gpio);
+	return ((v >> 4) & 0xf) == 0xf || ((v & 0xf) == 0xf && (v & BIT(28)) && !(v & (BIT(31) | BIT(10))));
+}
+
+static void apple_s2ram_pins_save(void)
+{
+	unsigned int pin;
+
+	apple_s2ram_pins_ok = false;
+	if (!apple_s2ram_pins_on())
+		return;
+	for (pin = 0; pin < APPLE_S2RAM_PINS_N; pin++)
+		if (!apple_s2ram_pin_skipped(pin))
+			apple_s2ram_pins_was[pin] = readl(apple_s2ram_pins + 4 * pin);
+	apple_s2ram_pins_ok = true;
+}
+
+static void apple_s2ram_pins_back(void)
+{
+	unsigned int pin, g, w, changed = 0;
+
+	/* genpd powered the pins' domain off, so apple_s2ram_ps_back() left it as the wake had it */
+	if (apple_s2ram_pins_ok && apple_s2ram_ps_gpio)
+		apple_s2ram_ps_gpio_on();
+	if (!apple_s2ram_pins_ok || !apple_s2ram_pins_on()) {
+		pr_err("apple_s2ram: the AP's pins not put back (%s): the ANS may not start\n",
+		       apple_s2ram_pins_ok ? "their domain is off" : "not read before the sleep");
+		return;
+	}
+	writel(1, apple_s2ram_pins + APPLE_S2RAM_PINS_CTL);
+	for (g = 0; g < APPLE_S2RAM_PINS_GROUPS; g++)
+		for (w = 0; w < DIV_ROUND_UP(APPLE_S2RAM_PINS_N, 32); w++)
+			writel(~0U, apple_s2ram_pins + APPLE_S2RAM_PINS_IRQ(g, w));
+	for (pin = 0; pin < APPLE_S2RAM_PINS_N; pin++) {
+		void __iomem *r = apple_s2ram_pins + 4 * pin;
+		u32 was = apple_s2ram_pins_was[pin], now;
+
+		if (apple_s2ram_pin_skipped(pin))
+			continue;
+		if (pin >= APPLE_S2RAM_PINS_PERST0 && pin <= APPLE_S2RAM_PINS_PERST1 &&
+		    FIELD_GET(APPLE_S2RAM_PIN_MODE, was) == APPLE_S2RAM_PIN_MODE_OUT)
+			was &= ~APPLE_S2RAM_PIN_DATA;
+		now = readl(r);
+		changed += now != was;
+		writel(now, r);
+		if (was & APPLE_S2RAM_PIN_LOCK)
+			writel(was & ~APPLE_S2RAM_PIN_LOCK, r);
+		writel(was, r);
+	}
+	pr_info("apple_s2ram: the AP's pins put back, %u of %u changed by the sleep\n", changed, APPLE_S2RAM_PINS_N);
+}
+
 static int apple_s2ram_enter(suspend_state_t state)
 {
 	unsigned int i;
@@ -3724,6 +3816,7 @@ static int apple_s2ram_enter(suspend_state_t state)
 		if (!(apple_s2ram_dbg & 2))
 			apple_s2ram_deadline_arm();
 		apple_s2ram_ps_back();
+		apple_s2ram_pins_back();
 	}
 	apple_s2ram_socd_mark(0x183, (u32)ret, apple_s2ram_wfis);
 
@@ -4295,6 +4388,7 @@ static int __init apple_s2ram_init(void)
 		apple_s2ram_pcie_axi2af = ioremap_np(APPLE_S2RAM_PCIE_AXI2AF_PA, 4);
 	apple_s2ram_pcie_aus4l = ioremap_np(APPLE_S2RAM_PCIE_AUS4L_PA, 0x80);
 	apple_s2ram_ps_gpio = ioremap_np(APPLE_S2RAM_PS_GPIO_PA, 4);
+	apple_s2ram_pins = ioremap_np(APPLE_S2RAM_PINS_PA, 0x4000);
 	if (apple_s2ram_pcie_axi2af && apple_s2ram_pcie_aus4l)
 		apple_s2ram_pcie_phyphy = ioremap_np(APPLE_S2RAM_PCIE_PHYPHY_PA, 8);
 	apple_s2ram_ptd = ioremap_np(APPLE_S2RAM_PTD_PA, APPLE_S2RAM_DVFS_SLOT + 8 * APPLE_S2RAM_ACCS);
