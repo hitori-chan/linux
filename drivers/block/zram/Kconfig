@@ -44,6 +44,16 @@ config ZRAM_BACKEND_842
 	select 842_COMPRESS
 	select 842_DECOMPRESS
 
+config ZRAM_BACKEND_WKDM
+	bool "wkdm compression support, by Apple's CPUs"
+	depends on ZRAM && ARM64_16K_PAGES
+	help
+	  The page compressor of Apple's CPUs (M3 Max), an instruction each
+	  way: 0.4 us a page on a P core, where lz4 takes 9 us to compress
+	  and 3 us to decompress. The pages take about a third more memory
+	  than with lz4, nearly twice zstd's. Not in a virtual
+	  machine.
+
 config ZRAM_BACKEND_FORCE_LZO
 	depends on ZRAM
 	def_bool !ZRAM_BACKEND_LZ4 && !ZRAM_BACKEND_LZ4HC && \
