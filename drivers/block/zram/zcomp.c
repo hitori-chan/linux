@@ -104,6 +104,22 @@ const char *zcomp_lookup_backend_name(const char *comp)
 	return NULL;
 }
 
+/*
+ * The configured default, or where this CPU does not have it the first
+ * backend that it has
+ */
+const char *zcomp_default_backend_name(const char *comp)
+{
+	const char *name = zcomp_lookup_backend_name(comp);
+	int i;
+
+	for (i = 0; !name && backends[i]; i++) {
+		if (backend_supported(backends[i]))
+			name = backends[i]->name;
+	}
+	return name ?: comp;
+}
+
 /* show available compressors */
 ssize_t zcomp_available_show(const char *comp, char *buf, ssize_t at)
 {
