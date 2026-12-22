@@ -100,6 +100,13 @@ config ZRAM_DEF_COMP_842
 	bool "842"
 	depends on ZRAM_BACKEND_842
 
+config ZRAM_DEF_COMP_WKDM
+	bool "wkdm"
+	depends on ZRAM_BACKEND_WKDM
+	help
+	  Another CPU than the ones that have it takes the first compressor
+	  of the list above that is built.
+
 endchoice
 
 config ZRAM_DEF_COMP
@@ -112,6 +119,7 @@ config ZRAM_DEF_COMP
 	default "zstd" if ZRAM_DEF_COMP_ZSTD
 	default "deflate" if ZRAM_DEF_COMP_DEFLATE
 	default "842" if ZRAM_DEF_COMP_842
+	default "wkdm" if ZRAM_DEF_COMP_WKDM
 	default "unset-value"
 
 config ZRAM_WRITEBACK
