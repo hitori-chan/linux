@@ -475,13 +475,23 @@ fn g15_user_va(kernel: &core::ops::Range<u64>, va: u64, len: u64) -> bool {
     va == 0 || (end <= mmu::IOVA_USER_TOP && (end <= kernel.start || va >= kernel.end))
 }
 
+/// The most a depth or stencil layer takes: 16384 x 16384 of 4 samples of 4
+/// bytes. The layer's own size would need its format and layout; Mesa keeps
+/// its buffers far more than this below the kernel range.
+const G15_LAYER_MAX: u64 = 1 << 32;
+
+/// The most a draw's index names in the arrays the fixed function reads:
+/// 65,536 scissors of 16 bytes (depth biases are 12, the occlusion counters 8
+/// by a 15-bit index).
+const G15_INDEXED_MAX: u64 = 1 << 20;
+
 /// A layered depth or stencil buffer's span to check: from its base to its
-/// last layer's first byte (layer `i` at `base + i * stride`). The ZLS takes
+/// last layer's last byte (layer `i` at `base + i * stride`). The ZLS takes
 /// the strides as packed words, as Mesa writes them: the main buffer's
 /// `(pages - 1) << 14 | 1` in 16 KiB pages, the metadata's `(lines - 1) << 14`
 /// in 128-byte cache lines.
 fn g15_layers_span(stride: u32, unit: u64, layers: u16) -> u64 {
-    ((u64::from(stride) >> 14) + 1) * unit * u64::from(layers.saturating_sub(1)) + 1
+    ((u64::from(stride) >> 14) + 1) * unit * u64::from(layers.saturating_sub(1)) + G15_LAYER_MAX
 }
 
 #[versions(AGX)]
@@ -541,9 +551,9 @@ impl Queue::ver {
                 r.stencil.comp_base,
                 lines(r.stencil.comp_stride),
             ),
-            ("scissor", r.isp_scissor_base, 1),
-            ("depth bias", r.isp_dbias_base, 1),
-            ("occlusion query", r.isp_oclqry_base, 1),
+            ("scissor", r.isp_scissor_base, G15_INDEXED_MAX),
+            ("depth bias", r.isp_dbias_base, G15_INDEXED_MAX),
+            ("occlusion query", r.isp_oclqry_base, G15_INDEXED_MAX),
             ("background program", g.bg[1], 1),
             ("end-of-tile program", g.eot[1], 1),
             ("partial background program", g.partial_bg[1], 1),
