@@ -785,6 +785,13 @@ static void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 		return;
 	}
 
+	if (ep == APPLE_RTKIT_EP_MGMT && READ_ONCE(rtk->rx_inline_ap_ack) &&
+	    FIELD_GET(APPLE_RTKIT_MGMT_TYPE, msg.msg0) ==
+		    APPLE_RTKIT_MGMT_SET_AP_PWR_STATE_ACK) {
+		apple_rtkit_management_rx_ap_pwr_ack(rtk, msg.msg0);
+		return;
+	}
+
 	if (!test_bit(ep, rtk->endpoints))
 		dev_warn(rtk->dev,
 			 "RTKit: Message to undiscovered endpoint 0x%02x\n",
@@ -1028,8 +1035,11 @@ static int apple_rtkit_set_ap_power_state(struct apple_rtkit *rtk,
 	if (ret)
 		return ret;
 
-	if (rtk->ap_power_state != state)
+	if (rtk->ap_power_state != state) {
+		dev_warn(rtk->dev, "RTKit: AP power state 0x%x asked, 0x%x acked\n", state,
+			 rtk->ap_power_state);
 		return -EINVAL;
+	}
 	return 0;
 }
 
@@ -1458,6 +1468,76 @@ int apple_rtkit_ap_asleep_acked(struct apple_rtkit *rtk, bool asleep)
 	return rtk->ap_power_state == apple_rtkit_ap_asleep_state(asleep) ? 1 : -EINVAL;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_ap_asleep_acked);
+
+/*
+ * Build 48: the AP asleep (0x201) from a context that can neither sleep nor
+ * wait for rtk->wq, the boot CPU's last step of a suspend to RAM with
+ * interrupts off, as macOS's SMC sleep action follows the PMGR's quiesce: sent
+ * atomically, its echo handled in the mailbox's rx (apple_rtkit_poll()), so
+ * apple_rtkit_ap_asleep_acked() sees it. apple_rtkit_ap_ack_inline(rtk, false)
+ * once the system is back.
+ */
+int apple_rtkit_send_ap_asleep_atomic(struct apple_rtkit *rtk)
+{
+	u64 msg = FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, apple_rtkit_ap_asleep_state(true)) |
+		  FIELD_PREP(APPLE_RTKIT_MGMT_TYPE, APPLE_RTKIT_MGMT_SET_AP_PWR_STATE);
+
+	int ret;
+
+	WRITE_ONCE(rtk->rx_inline_ap_ack, true);
+	reinit_completion(&rtk->ap_pwr_ack_completion);
+	ret = apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_MGMT, msg, NULL, true);
+	if (ret < 0)	/* no echo is coming */
+		WRITE_ONCE(rtk->rx_inline_ap_ack, false);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_send_ap_asleep_atomic);
+
+void apple_rtkit_ap_ack_inline(struct apple_rtkit *rtk, bool on)
+{
+	WRITE_ONCE(rtk->rx_inline_ap_ack, on);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_ap_ack_inline);
+
+/*
+ * SetIOPPower(0x201) alone, waiting for its ack, as macOS's RTBuddy sleeps a
+ * user-power-managed coprocessor before it stops its CPU and powers it off
+ * (docs/hardware/DCP.md): the firmware saves its context and parks.
+ */
+int apple_rtkit_iop_sleep(struct apple_rtkit *rtk)
+{
+	return apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_iop_sleep);
+
+/*
+ * The way back from apple_rtkit_iop_sleep() with the CPU left running, as
+ * macOS's RTBuddyManagementEndpoint::wakeQuiesced (0xfffffe000b3fa40c) does:
+ * SetIOPPower(0x220), and the firmware acks ON (0x20, its state byte). Not
+ * apple_rtkit_wake(): that waits for a boot handshake an idled IOP never
+ * sends. A firmware parked in a WFI only a CPU restart leaves (the DCP,
+ * docs/hardware/DCP.md) does not answer: -ETIME.
+ */
+int apple_rtkit_iop_wake(struct apple_rtkit *rtk)
+{
+	int ret = apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_INIT);
+
+	if (ret)
+		return ret;
+	return (rtk->iop_power_state & 0xff) == APPLE_RTKIT_PWR_STATE_ON ? 0 : -EINVAL;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_iop_wake);
+
+/*
+ * The mailbox's receive enable around a coprocessor's sleep, as RTBuddy runs
+ * stopCPU after the 0x201 ack (off) and startCPUWithOptions before 0x220
+ * (on). Returns the I2A control word read before the write.
+ */
+u32 apple_rtkit_mbox_recv(struct apple_rtkit *rtk, bool on)
+{
+	return on ? apple_mbox_recv_enable(rtk->mbox) : apple_mbox_recv_disable(rtk->mbox);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_mbox_recv);
 
 void apple_rtkit_free(struct apple_rtkit *rtk)
 {

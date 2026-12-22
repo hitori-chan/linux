@@ -8,6 +8,7 @@
 #ifndef _LINUX_MFD_MACSMC_H
 #define _LINUX_MFD_MACSMC_H
 
+#include <linux/ktime.h>
 #include <linux/soc/apple/rtkit.h>
 
 /**
@@ -101,6 +102,9 @@ enum apple_smc_boot_stage {
  * @mutex: Mutex for non-atomic mode
  * @lock: Spinlock for atomic mode
  */
+/* The steps of a suspend to RAM's handshake (macsmc.s2r_handshake) */
+extern unsigned int apple_smc_s2r_handshake;
+
 struct apple_smc {
 	struct device *dev;
 
@@ -123,6 +127,13 @@ struct apple_smc {
 
 	bool atomic_mode;
 	bool atomic_pending;
+	bool s2r;
+	bool s2r_told;
+	bool s2r_asleep;
+	bool s2r_ap_told;
+	bool s2r_pmvc;		/* build 46: pmVC written for this sleep */
+	int s2r_pmvc_ret;	/* build 49: its result, for the last step's summary */
+	ktime_t s2r_pmvc_at;
 	struct completion cmd_done;
 	u64 cmd_ret;
 

@@ -38,6 +38,8 @@ struct apple_rtkit {
 
 	unsigned int iop_power_state;
 	unsigned int ap_power_state;
+	/* build 48: the AP power echo handled in the mailbox's rx itself (no rtk->wq: interrupts off) */
+	bool rx_inline_ap_ack;
 	bool crashed;
 	bool sync_syslog_ack;
 	bool keep_awake;

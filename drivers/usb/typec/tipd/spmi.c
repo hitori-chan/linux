@@ -241,6 +241,29 @@ static void sn201202x_remove(struct spmi_device *device)
 	spmi_command_sleep(sn->sdev);
 }
 
+/*
+ * macOS puts each port controller in system power state S3 about a second before its sleep's
+ * commit and back in S0 at the wake (Aurora's M3 Max entry does too: tipd/core.c cd321x_prepare).
+ * Off by default until a sleep measures it.
+ */
+static bool ssps_s3;
+module_param(ssps_s3, bool, 0644);
+MODULE_PARM_DESC(ssps_s3, "System power state S3 for a system sleep, S0 at the resume, as macOS (default false)");
+
+static int sn201202x_power_state(struct tps6598x *tps, u8 state)
+{
+	int err;
+
+	mutex_lock(&tps->lock);
+	err = tps->data->switch_power_state(tps, state);
+	mutex_unlock(&tps->lock);
+	if (err)
+		dev_warn(tps->dev, "system power state S%u: %d\n", state, err);
+	else
+		dev_dbg(tps->dev, "system power state S%u\n", state);
+	return err;
+}
+
 static int __maybe_unused sn201202x_resume(struct device *dev)
 {
 	struct tps6598x *tps = dev_get_drvdata(dev);
@@ -253,6 +276,10 @@ static int __maybe_unused sn201202x_resume(struct device *dev)
 		return err;
 	if (!wait_for_completion_timeout(&sn->wake_completion, msecs_to_jiffies(100)))
 		return -ETIMEDOUT;
+	if (sn->s3_sent) {
+		sn->s3_sent = false;
+		sn201202x_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+	}
 	return tipd_resume(tps);
 }
 
@@ -265,6 +292,8 @@ static int __maybe_unused sn201202x_suspend(struct device *dev)
 	err = tipd_suspend(tps);
 	if (err)
 		return err;
+	sn->s3_sent = READ_ONCE(ssps_s3) && tps->data->switch_power_state &&
+		      !sn201202x_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
 	reinit_completion(&sn->sleep_completion);
 	err = spmi_command_sleep(sn->sdev);
 	if (err)
@@ -275,6 +304,10 @@ static int __maybe_unused sn201202x_suspend(struct device *dev)
 	return 0;
 
 out_resume:
+	if (sn->s3_sent) {
+		sn->s3_sent = false;
+		sn201202x_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+	}
 	tipd_resume(tps);
 	return err;
 }

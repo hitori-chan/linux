@@ -110,8 +110,9 @@
 //! sks's size and address ops and the key store's three start-up requests, at stage 7 the identity's eight commands, at stage 8 scrd's and sbio's enables, stage 8's
 //! SBIO queries and scrd's INITIALIZE, at stage 12 the enrolment's ops, at stage 13 the save's; with the FIDO2
 //! authenticator on (`apple_sep.fido`, stage 17), the key store's kc_wrap, kc_unwrap and perform_operation. The module has no APFS
-//! code; its block-device access is disk.c's (stage 13), its sensor access sensor.c's; it sends no boot, reset or
-//! power message.
+//! code; its block-device access is disk.c's (stage 13), its sensor access sensor.c's; it sends no boot or reset
+//! message. With `apple_s2ram` flag 8192, experimental, its late suspend sends SLEEP and its early resume the boot
+//! ROM's resume (sleep.rs, proto::power_allowed, through `SepData::send_power` only).
 
 /// The lab's logging (`apple_sep.verbose=1`): every message, SBIO transaction, key store reply and the sensor's
 /// status. Without it the driver logs that /dev/apple-sep-bio is ready, one line per operation and the errors. No
@@ -142,6 +143,7 @@ mod proto;
 mod rk;
 mod shmem;
 mod sks;
+mod sleep;
 mod xarm;
 mod xart;
 
@@ -367,6 +369,13 @@ struct State {
     /// Stage 17: each user's last lock state from the SEP's request 1 (proto::SEP_REQ_LOCK_STATE), {uid, state}.
     locks: [(u32, u16); LOCKS_MAX],
     n_locks: usize,
+    /// The system sleep's resume (sleep.rs): the boot ROM's reply op it waits for and that reply; the ROM's panic and
+    /// the words of its report still to come; the SEP's OS-active op seen since the resume began.
+    rom_wait: Option<u8>,
+    rom_reply: Option<proto::Word>,
+    rom_panic: bool,
+    rom_dump_left: u32,
+    os_active: bool,
 }
 
 /// Stage 8's traffic, for the summary.
@@ -1431,6 +1440,13 @@ struct SepData {
     /// Stage 15: `/dev/apple-sep-bio`, from probe until remove().
     #[pin]
     service: Mutex<Option<Pin<KBox<bio::Service>>>>,
+    /// The SEP's power in a system sleep (sleep.rs: PWR_AWAKE and on), read by `post` under the mailbox's lock.
+    sep_power: core::sync::atomic::AtomicU32,
+    /// The SEP let its DART go for a system sleep (sleep.rs: dart_release, dart_take), as macOS sets its mappers
+    /// inactive before SLEEP and active again before the ROM's resume.
+    dart_released: Atomic<bool>,
+    /// [tr] build 39's control (sleep::S2RAM_SEP_TR_OLD): this sleep runs in the order before it.
+    tr_old_order: Atomic<bool>,
 
     #[pin]
     rx_work: Work<SepData, 0>,
@@ -1641,6 +1657,11 @@ impl SepData {
                     sbio: SbioCounts::default(),
                     locks: [(0, 0); LOCKS_MAX],
                     n_locks: 0,
+                    rom_wait: None,
+                    rom_reply: None,
+                    rom_panic: false,
+                    rom_dump_left: 0,
+                    os_active: false,
                 }),
                 wq <- new_condvar!("SepData::wq"),
                 rx: inbox::Inbox::new(),
@@ -1676,6 +1697,9 @@ impl SepData {
                 catacomb_dirty: Atomic::new(false),
                 capture_armed: Atomic::new(false),
                 service <- new_mutex!(None),
+                sep_power: core::sync::atomic::AtomicU32::new(sleep::PWR_AWAKE),
+                dart_released: Atomic::new(false),
+                tr_old_order: Atomic::new(false),
                 rx_work <- new_work!("SepData::rx_work"),
                 bringup_work <- new_work!("SepData::bringup_work"),
                 fido_work <- new_work!("SepData::fido_work"),
@@ -1684,7 +1708,8 @@ impl SepData {
         )
     }
 
-    /// The only way to the mailbox: refuses anything outside step 2's allowlist.
+    /// The way to the mailbox: refuses anything outside step 2's allowlist, and what the SEP's sleep does not let
+    /// through (sleep::may_send).
     fn send(&self, msg: Message, what: &str) -> Result {
         if !proto::allowed(&msg) {
             dev_err!(
@@ -1696,12 +1721,35 @@ impl SepData {
             );
             return Err(EPERM);
         }
+        self.post(msg, what, false)
+    }
+
+    /// The system sleep's own messages (sleep.rs): SLEEP, the ROM's resume and the timebase word, refused unless
+    /// proto::power_allowed; they go out whatever the SEP's power.
+    fn send_power(&self, msg: Message, what: &str) -> Result {
+        if !proto::power_allowed(&msg) {
+            dev_err!(self.dev, "[sep2] tx REFUSED, not a sleep or resume message ({}): msg0 {:#018x} msg1 {:#x}\n", what, msg.msg0, msg.msg1);
+            return Err(EPERM);
+        }
+        self.post(msg, what, true)
+    }
+
+    /// One message to the mailbox. The SEP's power is read under the mailbox's lock, which sep_sleep takes to close
+    /// the gate, so nothing but `power`'s goes out once it closed.
+    fn post(&self, msg: Message, what: &str, power: bool) -> Result {
         if self.closing.load(Relaxed) {
             return Err(ENODEV);
         }
+        let f = proto::Word::of(&msg);
+        let mbox = self.mbox.lock();
+        let pwr = self.sep_power.load(CR);
+        if !power && !sleep::may_send(pwr, f.ep) {
+            drop(mbox);
+            dev_err!(self.dev, "[sep2] tx refused while the SEP sleeps or wakes (state {}; {}): ep {:#04x} op {:#04x}\n", pwr, what, f.ep, f.op);
+            return Err(EBUSY);
+        }
         let n = self.tx_count.load(Relaxed) + 1;
         self.tx_count.store(n, Relaxed);
-        let f = proto::Word::of(&msg);
         vinfo!(
             self.dev,
             "[sep2] tx #{} ep {:#04x} tag {:#04x} op {:#04x} param {:#04x} data {:#010x} (msg0 {:#018x}): {}\n",
@@ -1717,7 +1765,8 @@ impl SepData {
         // The buffers a message points at are written before it: the mailbox leaves the barrier to its callers
         // (rtkit.c has its own).
         barrier::dma_mb(barrier::Write);
-        let r = self.mbox.lock().as_ref().ok_or(ENODEV)?.send(msg, false);
+        let r = mbox.as_ref().ok_or(ENODEV)?.send(msg, false);
+        drop(mbox);
         if let Err(e) = r {
             dev_err!(self.dev, "[sep2] tx #{} failed: {:?}\n", n, e);
         }
@@ -1764,6 +1813,19 @@ impl SepData {
         st.rx_total += 1;
         let n = st.rx_total;
         let log = n <= RX_LOG_MAX || n % 256 == 0;
+
+        // After the boot ROM's panic every word, any endpoint, is its report (sleep.rs, proto::ROM_PANIC); only logged.
+        if st.rom_dump_left > 0 {
+            st.rom_dump_left -= 1;
+            let left = st.rom_dump_left;
+            drop(st);
+            vinfo!(self.dev, "[sep2] the boot ROM's panic report, word {}/{}: {:#018x}\n", proto::ROM_PANIC_WORDS - left, proto::ROM_PANIC_WORDS, msg.msg0);
+            if left == 0 {
+                dev_err!(self.dev, "[sep2] the boot ROM's panic report ended ({} words; logged with apple_sep.verbose=1)\n", proto::ROM_PANIC_WORDS);
+            }
+            self.wq.notify_all();
+            return;
+        }
 
         let dev = &self.dev;
         // The annotation is formatted by its own fmt! (a literal first: its arguments go through the kernel's
@@ -1812,12 +1874,22 @@ impl SepData {
                 }
             }
             proto::EP_CONTROL => match f.op {
-                0x0d => rx!("control: op 0x0d, the OS is active (after the boot or a resume)"),
+                proto::OP_OS_ACTIVE | proto::OP_OS_ACTIVE_2 => {
+                    if f.op == proto::OP_OS_ACTIVE {
+                        rx!("control: op 0x0d, the OS is active (after the boot or a resume)");
+                    } else {
+                        rx!("control: op 0x15, the OS is active");
+                    }
+                    // after the ROM's resume, the endpoints open (sleep.rs; macOS's _notifyOSActiveGated, 6 to 8)
+                    st.os_active = true;
+                    if self.sep_power.compare_exchange(sleep::PWR_WAIT_ACTIVE, sleep::PWR_AWAKE, CR, CR).is_ok() {
+                        dev_info!(self.dev, "[sep2] s2r: the SEP is active again (op {:#04x}): the endpoints open\n", f.op);
+                    }
+                }
                 0x10 => rx!("control: op 0x10, wrapping active (not answered)"),
                 0x11 => {
                     rx!("control: op 0x11; macOS answers it with op 0x12 (nap ok): NOT answered")
                 }
-                0x15 => rx!("control: op 0x15, the OS is active"),
                 0x29 => rx!("control: op 0x29, SEP info"),
                 _ => rx!("control: unsolicited op (not answered)"),
             },
@@ -1925,7 +1997,20 @@ impl SepData {
                 st.sbio.sep_msgs += 1;
                 rx!("scrd: a message for no request in flight (not answered)");
             }
-            proto::EP_BOOT => rx!("the boot ROM endpoint (not answered)"),
+            proto::EP_BOOT => {
+                if f.op == proto::ROM_PANIC {
+                    st.rom_panic = true;
+                    st.rom_dump_left = proto::ROM_PANIC_WORDS;
+                    dev_err!(self.dev, "[sep2] the boot ROM panicked (endpoint 0xff, op 0xff, msg0 {:#018x}); its next {} words are its report\n", msg.msg0, proto::ROM_PANIC_WORDS);
+                } else if st.rom_wait == Some(f.op) && st.rom_reply.is_none() {
+                    st.rom_reply = Some(f);
+                    rx!("the boot ROM: the reply the resume waits for");
+                } else if self.sep_power.load(CR) != sleep::PWR_AWAKE {
+                    dev_info!(self.dev, "[sep2] s2r: the boot ROM's message for nothing awaited: tag {:#04x} op {:#04x} param {:#04x} data {:#010x}\n", f.tag, f.op, f.param, f.data);
+                } else {
+                    rx!("the boot ROM endpoint (not answered)");
+                }
+            }
             proto::EP_SHMEM => rx!("the shared-memory endpoint"),
             proto::EP_HDCP => rx!("hdcp's endpoint (not answered)"),
             proto::EP_STAC => rx!("stac's endpoint (not answered)"),
@@ -7158,6 +7243,60 @@ impl platform::Driver for SepDriver {
         this: Pin<&Self::Data<'bound>>,
     ) {
         this.0.shutdown_sleep();
+    }
+
+    // Suspend to RAM, experimental (SLEEP.md, apple_s2ram flag 8192), in macOS's order (AppleSEPManager_272
+    // `_sleepSEPAsync` 0xfffffe0009dacd9c, `_setPowerState` 0xfffffe0009db0a84): the SEP lets its DART go in the
+    // suspend, before the DART's own suspend saves it, as macOS sets the SEP's mappers inactive before SLEEP; SLEEP in
+    // the late suspend; in the resume, after the DART's (which then leaves it alone), the SEP takes its DART back and so
+    // restores it, then the boot ROM's resume, as macOS sets the mappers active again just before `bootSEP` (sleep.rs).
+    // None fails the suspend or the resume: an outcome is logged and kept for the wake.
+    const HAS_SUSPEND: bool = true;
+    const HAS_RESUME: bool = true;
+    const HAS_SLEEP_LATE: bool = true;
+
+    fn suspend<'bound>(_pdev: &'bound platform::Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
+        // SAFETY: a plain read of the kernel's flags.
+        let flags = unsafe { bindings::apple_s2ram_mem_flags() };
+        if flags & sleep::S2RAM_SEP == 0 {
+            return Ok(());
+        }
+        // [tr] the control: the order before build 39
+        if flags & sleep::S2RAM_SEP_TR_OLD != 0 {
+            this.0.tr_old_order.store(true, Relaxed);
+            dev_info!(this.0.dev, "[sep2] s2r: [tr] control: the DART kept through the sleep, the ROM's resume in the early resume (the order before build 39)\n");
+            return Ok(());
+        }
+        this.0.dart_release();
+        Ok(())
+    }
+
+    fn suspend_late<'bound>(_pdev: &'bound platform::Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
+        // SAFETY: a plain read of the kernel's flags.
+        if unsafe { bindings::apple_s2ram_mem_flags() } & sleep::S2RAM_SEP == 0 {
+            return Ok(());
+        }
+        this.0.sep_sleep();
+        Ok(())
+    }
+
+    fn resume_early<'bound>(_pdev: &'bound platform::Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
+        // the wake waits for the resume, after the DART's ([tr] but the control's, here as before build 39)
+        if this.0.tr_old_order.load(Relaxed) {
+            SepData::sep_wake(&this.0);
+        }
+        Ok(())
+    }
+
+    fn resume<'bound>(_pdev: &'bound platform::Device<device::Core<'_>>, this: Pin<&Self::Data<'bound>>) -> Result {
+        // [tr] the control woke it in the early resume
+        if this.0.tr_old_order.load(Relaxed) {
+            this.0.tr_old_order.store(false, Relaxed);
+            return Ok(());
+        }
+        // only what dart_release and sep_sleep did: they keep the state, and the flags may be gone by now
+        SepData::sep_wake(&this.0);
+        Ok(())
     }
 
     fn probe<'bound>(

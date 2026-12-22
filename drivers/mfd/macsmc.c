@@ -5,12 +5,14 @@
  * Copyright The Asahi Linux Contributors
  */
 
+#include <clocksource/arm_arch_timer.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
 #include <linux/math.h>
+#include <linux/math64.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/notifier.h>
@@ -19,7 +21,10 @@
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
+
+#include <asm/arch_timer.h>
 
 #define SMC_ENDPOINT			0x20
 
@@ -68,6 +73,9 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 		return -EIO;
 	if (smc->atomic_mode)
 		return -EIO;
+	/* Told the AP sleeps: macOS blocks every key command until the wake */
+	if (smc->s2r_asleep)
+		return -EBUSY;
 
 	reinit_completion(&smc->cmd_done);
 
@@ -273,6 +281,8 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 
 	ret = apple_rtkit_send_message(smc->rtk, SMC_ENDPOINT, msg, NULL, true);
 	if (ret < 0) {
+		/* no reply is coming: a pending flag left set would swallow the next command's */
+		smc->atomic_pending = false;
 		dev_err(smc->dev, "Failed to send command (%d)\n", ret);
 		return ret;
 	}
@@ -283,6 +293,8 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 	 */
 	while (smc->atomic_pending) {
 		if (polls++ >= SMC_TIMEOUT_MS * 10) {
+			/* the atomic mode ends at a resume: a flag left set would swallow the next reply */
+			smc->atomic_pending = false;
 			dev_err(smc->dev, "Atomic command timed out (%llx)", msg);
 			return -ETIMEDOUT;
 		}
@@ -498,6 +510,251 @@ static int apple_smc_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * A suspend to RAM, as macOS 27.2 tells the SMC (AppleSMCPMU, AppleSMC, AppleSMCKeysEndpoint): MBSE = slpw before
+ * the drivers sleep, WKTP = 2 when the SMC sleeps, MBSE = slpa after its children (no key command after it until
+ * the wake) and the AP power state 0x201; at the wake 0x20, MBSE and MBSW (the wake reasons) read, MBSE = waka.
+ * Only for mem, which this platform offers only with arch/arm64's apple_s2ram.
+ */
+#define SMC_S2R_SLPW	BIT(0)
+#define SMC_S2R_WKTP	BIT(1)
+#define SMC_S2R_SLPA	BIT(2)
+#define SMC_S2R_APPWR	BIT(3)
+#define SMC_S2R_STAGE	BIT(4)	/* macsmc-reboot's boot stage 0x50 */
+/* [tr] iBoot's halt word, slps, in place of slpa (pmu-sleep.md §2): an attended entry only */
+#define SMC_S2R_SLPS	BIT(5)
+/*
+ * Build 46: pmVC, the VDD_CIO rail's request, as macOS 27.2's PMGR writes it at each sleep (syncVddCioState, rda
+ * AppleT6031PMGR_272 0xfffffe0009f8c904; 0x101 while any ATC's usb_aon is on, else 0x100: IDLE-SOC.md), at the
+ * spacings macOS keeps on the M3 Pro (the M3 Pro's apple,smc-sleep-policy, minimums; not read here): 286.3 ms after
+ * slpw, again in the late suspend, 4.446 s before slpa, and the AP power state 560 us after slpa. At the wake again,
+ * after waka, by the same rule (macOS writes it at each wake).
+ */
+#define SMC_S2R_PMVC	BIT(6)
+/*
+ * Build 48: slpa and the AP power state late, in the boot CPU's last step with interrupts off (atomic SMC write,
+ * the echo polled), after quiesceHW as macOS's SMC sleep actions follow the PMGR's (S2RAM.md "The order"), the
+ * commit 9.51 ms or more after the echo (the M3 Pro's apple,smc-sleep-policy, not read here: slpa, 560 us, AP idle,
+ * 9510 us, the commit). Not in ->suspend_late then.
+ */
+#define SMC_S2R_LATE	BIT(7)
+#define SMC_S2R_ACK_POLL_US	50000
+#define SMC_S2R_SLPW_PMVC_US	286300
+#define SMC_S2R_PMVC_SLPA_MS	4446
+#define SMC_S2R_SLPA_IDLE_US	560
+unsigned int apple_smc_s2r_handshake = 0x1f;
+EXPORT_SYMBOL_GPL(apple_smc_s2r_handshake);
+module_param_named(s2r_handshake, apple_smc_s2r_handshake, uint, 0644);
+MODULE_PARM_DESC(s2r_handshake, "Tell the SMC of a suspend to RAM as macOS does: 1 slpw, 2 WKTP, 4 slpa, 8 AP power, 16 boot stage; 32 [tr] slps for slpa; 64 pmVC at macOS's spacings; 128 slpa and the AP power late, in the boot CPU's last step");
+
+/* build 48: the SMC armed for the late notice (handshake 128), for the boot CPU's last step */
+static struct apple_smc *apple_smc_late;
+
+static int apple_smc_s2r_late_notice(void)
+{
+	struct apple_smc *smc = READ_ONCE(apple_smc_late);
+	u64 f = arch_timer_get_cntfrq(), t0, t1;
+	unsigned int us;
+	int ret, acked = 0;
+
+	if (!smc)
+		return -ENODEV;
+	/* atomic for its own length: after it, s2r_asleep refuses commands until the wake (not -EIO) */
+	smc->atomic_mode = true;
+	ret = apple_smc_write_u32_atomic(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
+	apple_s2ram_socd(0x192, 0, (u32)ret);	/* [tr] */
+	/* [tr] build 49: the summary the last step marks (0x1a1): pmVC sent and its result, slpa's */
+	apple_s2ram_late_info = (u16)ret | (u64)smc->s2r_pmvc << 48 | (u64)(u8)smc->s2r_pmvc_ret << 56;
+	if (ret < 0) {
+		smc->atomic_mode = false;
+		return ret;
+	}
+	smc->s2r_told = true;
+	udelay(SMC_S2R_SLPA_IDLE_US);
+	t0 = __arch_counter_get_cntvct();
+	ret = apple_rtkit_send_ap_asleep_atomic(smc->rtk);
+	smc->s2r_asleep = true;
+	smc->s2r_ap_told = !ret;
+	for (us = 0; !ret && us < SMC_S2R_ACK_POLL_US; us += 10) {
+		acked = apple_rtkit_ap_asleep_acked(smc->rtk, true);
+		if (acked)
+			break;
+		udelay(10);
+	}
+	t1 = __arch_counter_get_cntvct();
+	/* [tr] 0x194's neighbour: the echo (1, 0 none, negative another) and its microseconds */
+	apple_s2ram_socd(0x195, (u32)(ret ?: acked), div64_u64((t1 - t0) * USEC_PER_SEC, f));
+	/* [tr] build 49: the echo (or the send's error) and its microseconds */
+	apple_s2ram_late_info |= (u64)(u16)(ret ?: acked) << 16 |
+				 (u64)min_t(u64, div64_u64((t1 - t0) * USEC_PER_SEC, f), 0xffff) << 32;
+	smc->atomic_mode = false;
+	if (ret)
+		return ret;
+	return acked == 1 ? 0 : (acked ?: -ETIMEDOUT);
+}
+
+static int apple_smc_s2r_pmvc(struct apple_smc *smc, u32 val)
+{
+	int ret = apple_smc_write_u32(smc, SMC_KEY(pmVC), val);
+
+	if (ret)
+		dev_warn(smc->dev, "s2r: pmVC = %#x: %d\n", val, ret);
+	smc->s2r_pmvc = true;
+	smc->s2r_pmvc_ret = ret;
+	smc->s2r_pmvc_at = ktime_get();
+	apple_s2ram_socd(0x194, val, (u32)ret);	/* [tr] */
+	return ret;
+}
+
+static int apple_smc_prepare(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+	int ret;
+
+	smc->s2r = apple_smc_s2r_handshake && pm_suspend_target_state == PM_SUSPEND_MEM;
+	if (!smc->s2r)
+		return 0;
+	smc->s2r_pmvc = false;
+	dev_info(dev, "s2r: handshake %#x\n", apple_smc_s2r_handshake);
+	if (!(apple_smc_s2r_handshake & SMC_S2R_SLPW))
+		return 0;
+	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpw));
+	if (ret)
+		dev_warn(dev, "s2r: MBSE = slpw: %d\n", ret);
+	apple_s2ram_socd(0x190, (u32)ret, 0);	/* [tr] */
+	smc->s2r_told = true;
+	if (apple_smc_s2r_handshake & SMC_S2R_PMVC) {
+		fsleep(SMC_S2R_SLPW_PMVC_US);
+		apple_smc_s2r_pmvc(smc, apple_s2ram_vdd_cio());
+	}
+	return 0;
+}
+
+static int apple_smc_suspend(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+	int ret;
+
+	if (!smc->s2r || !(apple_smc_s2r_handshake & SMC_S2R_WKTP) || !apple_smc_key_exists(smc, SMC_KEY(WKTP)))
+		return 0;
+	ret = apple_smc_write_u8(smc, SMC_KEY(WKTP), 2);
+	if (ret)
+		dev_warn(dev, "s2r: WKTP = 2: %d\n", ret);
+	apple_s2ram_socd(0x191, (u32)ret, 0);	/* [tr] */
+	return 0;
+}
+
+static int apple_smc_suspend_late(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+	int ret;
+
+	if (!smc->s2r || !(apple_smc_s2r_handshake & (SMC_S2R_SLPA | SMC_S2R_APPWR)))
+		return 0;
+	if (apple_smc_s2r_handshake & SMC_S2R_PMVC) {
+		s64 left;
+
+		/* again after the other devices' suspend (macOS's after ANS's stop), then its wait before slpa */
+		apple_smc_s2r_pmvc(smc, apple_s2ram_vdd_cio());
+		left = SMC_S2R_PMVC_SLPA_MS - ktime_ms_delta(ktime_get(), smc->s2r_pmvc_at);
+		if (left > 0)
+			msleep(left);
+	}
+	if (apple_smc_s2r_handshake & SMC_S2R_LATE) {
+		/* the boot CPU's last step tells it (apple_smc_s2r_late_notice) */
+		WRITE_ONCE(apple_smc_late, smc);
+		WRITE_ONCE(apple_s2ram_late_notice, apple_smc_s2r_late_notice);
+		dev_info(dev, "s2r: slpa and the AP power left to the boot CPU's last step\n");
+		return 0;
+	}
+	if (apple_smc_s2r_handshake & SMC_S2R_SLPA) {
+		bool slps = apple_smc_s2r_handshake & SMC_S2R_SLPS;
+
+		apple_s2ram_socd(0x192, slps, 0);	/* [tr] */
+		ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), slps ? SMC_KEY(slps) : SMC_KEY(slpa));
+		if (ret) {
+			dev_err(dev, "s2r: MBSE = %s: %d\n", slps ? "slps" : "slpa", ret);
+			return ret;
+		}
+		smc->s2r_told = true;
+		if (apple_smc_s2r_handshake & SMC_S2R_PMVC)
+			fsleep(SMC_S2R_SLPA_IDLE_US);
+	}
+	mutex_lock(&smc->mutex);
+	smc->s2r_asleep = true;
+	mutex_unlock(&smc->mutex);
+	/* Sent, its echo or not: the SMC holds the state from the message on */
+	smc->s2r_ap_told = apple_smc_s2r_handshake & SMC_S2R_APPWR;
+	ret = smc->s2r_ap_told ? apple_rtkit_set_ap_asleep(smc->rtk, true) : -ENOEXEC;
+	apple_s2ram_socd(0x193, (u32)ret, 0);	/* [tr] */
+	dev_info(dev, "s2r: told the SMC (%s, AP power 0x201: %d)\n",
+		 (apple_smc_s2r_handshake & SMC_S2R_SLPS) ? "slps" : "slpa", ret);
+	return 0;
+}
+
+static void apple_smc_s2r_wake(struct apple_smc *smc)
+{
+	u32 mbse = 0;
+	u64 mbsw = 0;
+	int ret, r1, r2;
+
+	/*
+	 * 0x20 only after a 0x201: the SMC panics on the AP power state it already holds
+	 * ("Invalid AP power", then a reset), which an entry stopped before ->suspend_late met
+	 * through ->complete (#801)
+	 */
+	ret = smc->s2r_ap_told ? apple_rtkit_set_ap_asleep(smc->rtk, false) : -ENOEXEC;
+	smc->s2r_ap_told = false;
+	mutex_lock(&smc->mutex);
+	smc->s2r_asleep = false;
+	mutex_unlock(&smc->mutex);
+	r1 = apple_smc_read_u32(smc, SMC_KEY(MBSE), &mbse);
+	r2 = apple_smc_read(smc, SMC_KEY(MBSW), &mbsw, sizeof(mbsw));
+	dev_info(smc->dev, "s2r: AP power 0x20: %d; MBSE %#x (%d), wake reasons MBSW %#llx (%d)\n",
+		 ret, mbse, r1, mbsw, r2);
+	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
+	if (ret)
+		dev_warn(smc->dev, "s2r: MBSE = waka: %d\n", ret);
+	if (smc->s2r_pmvc) {
+		apple_smc_s2r_pmvc(smc, apple_s2ram_vdd_cio());
+		smc->s2r_pmvc = false;
+	}
+	smc->s2r_told = false;
+}
+
+static int apple_smc_resume_early(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+
+	if (READ_ONCE(apple_smc_late) == smc) {
+		WRITE_ONCE(apple_s2ram_late_notice, NULL);
+		WRITE_ONCE(apple_smc_late, NULL);
+		apple_rtkit_ap_ack_inline(smc->rtk, false);
+		smc->atomic_mode = false;
+	}
+
+	if (smc->s2r && smc->s2r_asleep)
+		apple_smc_s2r_wake(smc);
+	return 0;
+}
+
+/* An entry that stopped before ->suspend_late still told the SMC slpw: undo it as the wake does */
+static void apple_smc_complete(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+
+	if (smc->s2r && smc->s2r_told)
+		apple_smc_s2r_wake(smc);
+	smc->s2r = false;
+}
+
+static const struct dev_pm_ops apple_smc_pm_ops = {
+	.prepare = apple_smc_prepare,
+	.complete = apple_smc_complete,
+	SYSTEM_SLEEP_PM_OPS(apple_smc_suspend, NULL)
+	LATE_SYSTEM_SLEEP_PM_OPS(apple_smc_suspend_late, apple_smc_resume_early)
+};
+
 static const struct of_device_id apple_smc_of_match[] = {
 	{ .compatible = "apple,t8103-smc" },
 	{ .compatible = "apple,smc" },
@@ -509,6 +766,7 @@ static struct platform_driver apple_smc_driver = {
 	.driver = {
 		.name = "macsmc",
 		.of_match_table = apple_smc_of_match,
+		.pm = pm_sleep_ptr(&apple_smc_pm_ops),
 	},
 	.probe = apple_smc_probe,
 };
