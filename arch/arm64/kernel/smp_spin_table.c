@@ -289,11 +289,13 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 #define S2RAM_B46_AURW		BIT(17)	/* build 65: Aurora's commit: GP clocks, PCIe words, its words off (with 32768) */
 #define S2RAM_B46_SPMIACK	BIT(18)	/* build 67: after the commit, every SPMI status acked, the notify enable, commit again */
 #define S2RAM_B46_STAGES	BIT(19)	/* [tr] build 68: the boot core's last step in the PMU's boot stage, 0x43-0x46 */
+#define S2RAM_B46_PWRGATE	BIT(20)	/* build 69: the SoC's power-gate enables, which macOS has set and iBoot leaves clear */
 #define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE | \
 				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC | S2RAM_B46_ATC | S2RAM_B46_GATED | \
 				 S2RAM_B46_AESPHY | S2RAM_B46_OCLA | S2RAM_B46_PCIE | S2RAM_B46_PCIE_RC | \
 				 S2RAM_B46_QUIET | S2RAM_B46_DVFM | S2RAM_B46_WITNESS | S2RAM_B46_EL1 | \
-				 S2RAM_B46_PTD0 | S2RAM_B46_AURW | S2RAM_B46_SPMIACK | S2RAM_B46_STAGES)
+				 S2RAM_B46_PTD0 | S2RAM_B46_AURW | S2RAM_B46_SPMIACK | S2RAM_B46_STAGES | \
+				 S2RAM_B46_PWRGATE)
 static unsigned int apple_s2ram_b46;
 core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -3274,6 +3276,31 @@ static int apple_s2ram_valid(suspend_state_t state)
 	return state == PM_SUSPEND_MEM && (apple_s2ram & S2RAM_ENTER);
 }
 
+/*
+ * b46 1048576 (build 69): bit 31 of the PMGR's SoC power-gate words, set for the die at +0 and at +0x40 by macOS's
+ * restoreHW (AppleT6031PMGR_273 0xfffffe0009fb4808, through write/readPMGRSOCPwrGateReg) and, on this SoC's bigger
+ * bin, by Aurora's driver at its probe and at each wake. Set before any domain goes off and left set, as there: an idle
+ * boot with both set ran as one without (docs/power/IDLE-SOC.md).
+ */
+#define APPLE_S2RAM_PWRGATE_PA	0x292828000ULL
+#define APPLE_S2RAM_PWRGATE_EN	BIT(31)
+static const u8 apple_s2ram_pwrgate_off[] = { 0x00, 0x40 };
+static void __iomem *apple_s2ram_pwrgate;
+
+static void apple_s2ram_pwrgate_enable(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_pwrgate_off); i++) {
+		void __iomem *r = apple_s2ram_pwrgate + apple_s2ram_pwrgate_off[i];
+		u32 v = readl(r);
+
+		writel(v | APPLE_S2RAM_PWRGATE_EN, r);
+		pr_info("apple_s2ram: build 69's step: the power-gate word +%#x %#010x -> %#010x\n",
+			apple_s2ram_pwrgate_off[i], v, readl(r));
+	}
+}
+
 static int apple_s2ram_begin(suspend_state_t state)
 {
 	apple_s2ram_entering = state == PM_SUSPEND_MEM;
@@ -3323,6 +3350,13 @@ static int apple_s2ram_begin(suspend_state_t state)
 			str_yes_no(apple_s2ram_b46 & S2RAM_B46_GATED), str_yes_no(apple_s2ram_b46 & S2RAM_B46_AESPHY),
 			str_yes_no(apple_s2ram_b46 & S2RAM_B46_OCLA), str_yes_no(apple_s2ram_b46 & S2RAM_B46_PCIE),
 			str_yes_no(apple_s2ram_b46 & S2RAM_B46_PCIE_RC));
+	}
+	if (apple_s2ram_entering && (apple_s2ram_b46 & S2RAM_B46_PWRGATE)) {
+		if (!apple_s2ram_pwrgate) {
+			pr_err("apple_s2ram: b46 1048576 refused: the power-gate words are not mapped\n");
+			return -ENOMEM;
+		}
+		apple_s2ram_pwrgate_enable();
 	}
 	apple_s2ram_socd_begin();
 	apple_s2ram_socd_vals(0x180);
@@ -3857,6 +3891,8 @@ static int __init apple_s2ram_init(void)
 	unsigned int cpu;
 	u64 addr = 0;
 
+	/* a boot of one CPU sets up no other, whose init is where this is learnt (smp_init_cpus()) */
+	apple_cpu_init();
 	if (!apple_parks || !(apple_s2ram & S2RAM_ENTER))
 		return 0;
 
@@ -3927,6 +3963,10 @@ static int __init apple_s2ram_init(void)
 	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_aurw_base); cpu++)
 		apple_s2ram_aurw_base[cpu] = ioremap_np(apple_s2ram_aurw_base_pa[cpu], apple_s2ram_aurw_size[cpu]);
 	apple_s2ram_gpclk = ioremap_np(APPLE_S2RAM_GPCLK_PA, 4);
+	apple_s2ram_pwrgate = ioremap_np(APPLE_S2RAM_PWRGATE_PA, 0x44);
+	if (apple_s2ram_pwrgate)
+		pr_info("apple_s2ram: [tr] the power-gate words at boot %#010x %#010x\n",
+			readl(apple_s2ram_pwrgate), readl(apple_s2ram_pwrgate + 0x40));
 	apple_s2ram_fpwm0 = ioremap_np(APPLE_S2RAM_FPWM0_PA, APPLE_S2RAM_PWM_ON + 4);
 	for (cpu = 0; cpu < APPLE_S2RAM_PCIE_PORTS; cpu++) {
 		apple_s2ram_pcie_port[cpu] = ioremap_np(APPLE_S2RAM_PCIE_PORT_PA(cpu), S2RAM_PCIE_PERST + 4);
