@@ -291,12 +291,13 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 #define S2RAM_B46_SPMIACK	BIT(18)	/* build 67: after the commit, every SPMI status acked, the notify enable, commit again */
 #define S2RAM_B46_STAGES	BIT(19)	/* [tr] build 68: the boot core's last step in the PMU's boot stage, 0x43-0x46 */
 #define S2RAM_B46_PWRGATE	BIT(20)	/* build 69: the SoC's power-gate enables, which macOS has set and iBoot leaves clear */
+#define S2RAM_B46_HALTPS	BIT(21)	/* build 71: the AOP's and MTP's words off, as iBoot's halt takes them (macOS keeps them) */
 #define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE | \
 				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC | S2RAM_B46_ATC | S2RAM_B46_GATED | \
 				 S2RAM_B46_AESPHY | S2RAM_B46_OCLA | S2RAM_B46_PCIE | S2RAM_B46_PCIE_RC | \
 				 S2RAM_B46_QUIET | S2RAM_B46_DVFM | S2RAM_B46_WITNESS | S2RAM_B46_EL1 | \
 				 S2RAM_B46_PTD0 | S2RAM_B46_AURW | S2RAM_B46_SPMIACK | S2RAM_B46_STAGES | \
-				 S2RAM_B46_PWRGATE)
+				 S2RAM_B46_PWRGATE | S2RAM_B46_HALTPS)
 static unsigned int apple_s2ram_b46;
 core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -2448,6 +2449,48 @@ static void apple_s2ram_lower_words(void)
 }
 
 /*
+ * b46 2097152 (build 71): the AOP's 31 power words and the MTP's 11 off, in the order and with the writes of iBoot's own
+ * halt (27.3, sub_10071AD5618, sub_10071AD5258, sub_10071AFA4BC): AUTO_ENABLE cleared, the target 0, the actual state
+ * waited for before the next word. iBoot's wait has no end; ours is 1 ms. macOS sleeps with both running: a diagnosis of
+ * who keeps the memory or the SoC busy. The keyboard, the trackpad and the sensors are gone until a reset.
+ */
+static const u64 apple_s2ram_halt_pa[] = {
+	0x2a02840e0ULL, 0x2a02840b8ULL, 0x2a02840c0ULL, 0x2a02840c8ULL, 0x2a02840d0ULL,
+	0x2a02840a0ULL, 0x2a02840a8ULL, 0x2a02840b0ULL, 0x2a02840d8ULL, 0x2a0284030ULL,
+	0x2a0284038ULL, 0x2a0284070ULL, 0x2a0284078ULL, 0x2a0284040ULL, 0x2a0284048ULL,
+	0x2a0284050ULL, 0x2a0284060ULL, 0x2a0284068ULL, 0x2a0284028ULL, 0x2a0284080ULL,
+	0x2a0284058ULL, 0x2a0284088ULL, 0x2a0284098ULL, 0x2a0284090ULL, 0x2a0284020ULL,
+	0x2a0284008ULL, 0x2a0284010ULL, 0x2a0284018ULL, 0x2a0284000ULL, 0x2a02840f0ULL,
+	0x2a02840f8ULL, 0x2a0282020ULL, 0x2a0282018ULL, 0x2a0282010ULL, 0x2a0282008ULL,
+	0x2a0282028ULL, 0x2a0282030ULL, 0x2a0282038ULL, 0x2a0282040ULL, 0x2a0282050ULL,
+	0x2a0282048ULL, 0x2a0282000ULL,
+};
+#define APPLE_S2RAM_HALT_PA	0x2a0282000ULL	/* pmgr_mini: the MTP's words at +0x0, the AOP's at +0x2000 */
+#define APPLE_S2RAM_HALT_SZ	0x2100
+static void __iomem *apple_s2ram_halt;
+/* [tr] the waits that timed out, the first one's index << 32 | its word */
+static u32 apple_s2ram_halt_to;
+static u64 apple_s2ram_halt_first;
+
+static void apple_s2ram_halt_words(void)
+{
+	unsigned int i;
+
+	apple_s2ram_halt_to = 0;
+	apple_s2ram_halt_first = 0;
+	for (i = 0; apple_s2ram_halt && i < ARRAY_SIZE(apple_s2ram_halt_pa); i++) {
+		void __iomem *r = apple_s2ram_halt + (apple_s2ram_halt_pa[i] - APPLE_S2RAM_HALT_PA);
+		u32 v;
+
+		writel(readl(r) & ~BIT(28), r);
+		writel(readl(r) & ~0xf, r);
+		v = apple_s2ram_poll_1ms(r, 0xf0, 0);
+		if ((v & 0xf0) && !apple_s2ram_halt_to++)
+			apple_s2ram_halt_first = (u64)i << 32 | v;
+	}
+}
+
+/*
  * b63 16384: the keyboard's light as the owner's witness. The LED core turns every pwm-leds light off at the
  * devices' suspend (LED_CORE_SUSPENDRESUME), and genpd may power FPWM0's domain down after it, so the light went dark
  * with the screen and could not show when the engine powers FPWM0 off after its bit-2 wait. Just before the commit,
@@ -3058,6 +3101,11 @@ static int apple_s2ram_down(unsigned long unused)
 		/* b50 64, 128, b51 256 and b52 512: words off just before the commit, as macOS's M3 Pro commit has them (a capture) */
 		if (apple_s2ram_b46 & (S2RAM_B46_ATC | S2RAM_B46_GATED | S2RAM_B46_AESPHY | S2RAM_B46_OCLA))
 			apple_s2ram_lower_words();
+		/* b71 2097152: the AOP and the MTP off, only where nothing returns */
+		if ((apple_s2ram_b46 & S2RAM_B46_HALTPS) && own && apple_s2ram_el1_due()) {
+			apple_s2ram_halt_words();
+			apple_s2ram_socd_mark(0x1ad, apple_s2ram_halt_to, apple_s2ram_halt_first);
+		}
 		/* b63 16384: the keyboard's light on again, the owner's witness of the engine */
 		if (apple_s2ram_b46 & S2RAM_B46_WITNESS)
 			apple_s2ram_witness_on();
@@ -3341,7 +3389,7 @@ static int apple_s2ram_begin(suspend_state_t state)
 			(u32)MPIDR_AFFINITY_LEVEL(cpu_logical_map(apple_s2ram_obs), 1),
 			apple_s2ram_clu_in(apple_s2ram_obs) ? "takes part" : "stays out", apple_s2ram_clu_mask);
 	}
-	if (apple_s2ram_entering && apple_s2ram_b46) {
+	if (apple_s2ram_entering && apple_s2ram_b46 && !apple_s2ram_sample) {
 		/* build 46's steps run in macOS's order only, the PMP's after its CPU's stop */
 		if (!(apple_s2ram & S2RAM_MACOS_ORDER) || (apple_s2ram & S2RAM_BOOT_AWAKE) ||
 		    ((apple_s2ram_b46 & S2RAM_B46_PMP_OFF) && !(apple_s2ram & S2RAM_PMP_STOP)) ||
@@ -3478,6 +3526,13 @@ static int apple_s2ram_sample_run(void)
 	apple_s2ram_sample_phase("quiet 1", NULL);
 	apple_s2ram_sample_phase("traffic", apple_s2ram_sample_buf);
 	apple_s2ram_sample_phase("quiet 2", NULL);
+	/* b71: with b46 2097152, again with the AOP and the MTP off; they stay off until the next boot */
+	if ((apple_s2ram_b46 & S2RAM_B46_HALTPS) && apple_s2ram_halt) {
+		apple_s2ram_halt_words();
+		pr_info("apple_s2ram: [tr] the AOP's and MTP's words off: %u waits timed out, the first %#llx\n",
+			apple_s2ram_halt_to, apple_s2ram_halt_first);
+		apple_s2ram_sample_phase("no AOP, no MTP", NULL);
+	}
 	return 0;
 }
 
@@ -4069,6 +4124,7 @@ static int __init apple_s2ram_init(void)
 	}
 	apple_s2ram_sps = ioremap_np(APPLE_S2RAM_SPS_PA, 4 * APPLE_S2RAM_SPS_WORDS);
 	apple_s2ram_aon = ioremap_np(APPLE_S2RAM_AON_PA, 0x504);
+	apple_s2ram_halt = ioremap_np(APPLE_S2RAM_HALT_PA, APPLE_S2RAM_HALT_SZ);
 	apple_s2ram_psw_init();
 	apple_s2ram_socdpe = ioremap_np(APPLE_S2RAM_SOCDPE_PA, APPLE_S2RAM_SOCDPE_OFF(APPLE_S2RAM_SOCDPE_N - 1) + 0x304);
 	apple_s2ram_mpmgr = ioremap_np(APPLE_S2RAM_MPMGR_PA, 0x404);
