@@ -225,19 +225,24 @@ struct apple_nvme {
 	spinlock_t lock;
 
 	/*
-	 * Delayed cache flush handling state
+	 * Barriers and the full flush behind them, apple_nvme_flush_as_barrier()
 	 */
 	struct nvme_ns *flush_ns;
-	unsigned long flush_interval;
 	unsigned long last_flush;
 	struct delayed_work flush_dwork;
+	bool flush_full;
+	bool flush_failed;
 
 	bool s2idle_running;
 };
 
-unsigned int flush_interval = 1000;
+/* A flush's CDW10: order the writes around it, program nothing */
+#define APPLE_NVME_FLUSH_BARRIER 1
+
+static unsigned int flush_interval = 1000;
 module_param(flush_interval, uint, 0644);
-MODULE_PARM_DESC(flush_interval, "Grace period in msecs between flushes");
+MODULE_PARM_DESC(flush_interval,
+		 "Longest time in ms the data of a completed flush may stay in the drive's cache (0: none, each flush waits for the flash)");
 
 static_assert(sizeof(struct nvme_command) == 64);
 static_assert(sizeof(struct apple_nvmmu_tcb) == 128);
@@ -798,24 +803,52 @@ static int apple_nvme_remove_sq(struct apple_nvme *anv)
 	return nvme_submit_sync_cmd(anv->ctrl.admin_q, &c, NULL, 0);
 }
 
-static bool apple_nvme_delayed_flush(struct apple_nvme *anv, struct nvme_ns *ns,
-				     struct request *req)
+/*
+ * A full flush programs the flash and takes milliseconds. The firmware also has
+ * a barrier, which completes at once and keeps later writes in its cache until
+ * the earlier ones have left it: macOS's F_BARRIERFSYNC, and all that APFS puts
+ * between a checkpoint and its superblock.
+ *
+ * The first flush in flush_interval is a full one. Those that follow it are
+ * barriers, so a crash loses the newest writes but never their order, and the
+ * first of them arms a full flush flush_interval later.
+ */
+static bool apple_nvme_flush_as_barrier(struct apple_nvme *anv,
+					struct nvme_ns *ns)
 {
-	if (!anv->flush_interval || req_op(req) != REQ_OP_FLUSH)
+	unsigned long interval = msecs_to_jiffies(READ_ONCE(flush_interval));
+
+	/* macOS sends barriers to the first namespace only */
+	if (ns->head->ns_id != 1)
 		return false;
-	if (delayed_work_pending(&anv->flush_dwork))
-		return true;
-	if (time_before(jiffies, anv->last_flush + anv->flush_interval)) {
-		kblockd_mod_delayed_work_on(WORK_CPU_UNBOUND, &anv->flush_dwork,
-						anv->flush_interval);
-		if (WARN_ON_ONCE(anv->flush_ns && anv->flush_ns != ns))
-			goto out;
-		anv->flush_ns = ns;
-		return true;
+
+	if (interval && !READ_ONCE(anv->flush_full) &&
+	    !READ_ONCE(anv->flush_failed)) {
+		if (delayed_work_pending(&anv->flush_dwork))
+			return true;
+		if (time_before(jiffies,
+				READ_ONCE(anv->last_flush) + interval)) {
+			anv->flush_ns = ns;
+			kblockd_mod_delayed_work_on(WORK_CPU_UNBOUND,
+						    &anv->flush_dwork, interval);
+			return true;
+		}
 	}
-out:
-	anv->last_flush = jiffies;
+
+	WRITE_ONCE(anv->last_flush, jiffies);
 	return false;
+}
+
+/* From here on every flush is a full one, the one the last barrier armed first */
+static void apple_nvme_flush_all(struct apple_nvme *anv)
+{
+	WRITE_ONCE(anv->flush_full, true);
+	/* A dispatch, under RCU, may still be arming it */
+	synchronize_rcu();
+	/* Twice if it runs now, fails and arms its retry */
+	do {
+		flush_delayed_work(&anv->flush_dwork);
+	} while (delayed_work_pending(&anv->flush_dwork));
 }
 
 static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
@@ -852,12 +885,10 @@ static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
 			goto out_free_cmd;
 	}
 
-	nvme_start_request(req);
+	if (req_op(req) == REQ_OP_FLUSH && apple_nvme_flush_as_barrier(anv, ns))
+		cmnd->common.cdw10 = cpu_to_le32(APPLE_NVME_FLUSH_BARRIER);
 
-	if (apple_nvme_delayed_flush(anv, ns, req)) {
-                blk_mq_complete_request(req);
-                return BLK_STS_OK;
-        }
+	nvme_start_request(req);
 
 	if (anv->hw->has_lsq_nvmmu)
 		apple_nvme_submit_cmd_t8103(q, cmnd);
@@ -1524,14 +1555,24 @@ static void apple_nvme_flush_work(struct work_struct *work)
 	if (WARN_ON_ONCE(!ns))
 		return;
 
+	/* Before it is sent: a barrier from here on arms the next one */
+	WRITE_ONCE(anv->last_flush, jiffies);
+
 	c.common.opcode = nvme_cmd_flush;
-	c.common.nsid = cpu_to_le32(anv->flush_ns->head->ns_id);
+	c.common.nsid = cpu_to_le32(ns->head->ns_id);
 	err = nvme_submit_sync_cmd(ns->queue, &c, NULL, 0);
-	if (err) {
-		dev_err(anv->dev, "Deferred flush failed: %d\n", err);
-	} else {
-		anv->last_flush = jiffies;
-	}
+	WRITE_ONCE(anv->flush_failed, err != 0);
+	if (!err)
+		return;
+
+	/*
+	 * What the barriers ordered is not on the flash yet: until a retry gets
+	 * through, every flush is a full one, whose caller learns of an error.
+	 */
+	dev_err_ratelimited(anv->dev, "Flush behind a barrier failed: %d\n", err);
+	if (!READ_ONCE(anv->flush_full) && !nvme_state_terminal(&anv->ctrl))
+		kblockd_mod_delayed_work_on(WORK_CPU_UNBOUND, &anv->flush_dwork,
+					    HZ);
 }
 
 static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
@@ -1701,12 +1742,7 @@ static int apple_nvme_probe(struct platform_device *pdev)
 		goto out_uninit_ctrl;
 	}
 
-	if (flush_interval) {
-		anv->flush_interval = msecs_to_jiffies(flush_interval);
-		anv->flush_ns = NULL;
-		anv->last_flush = jiffies - anv->flush_interval;
-	}
-
+	anv->last_flush = jiffies - msecs_to_jiffies(READ_ONCE(flush_interval));
 	INIT_DELAYED_WORK(&anv->flush_dwork, apple_nvme_flush_work);
 
 	nvme_reset_ctrl(&anv->ctrl);
@@ -1729,6 +1765,8 @@ static void apple_nvme_remove(struct platform_device *pdev)
 	nvme_change_ctrl_state(&anv->ctrl, NVME_CTRL_DELETING);
 	flush_work(&anv->ctrl.reset_work);
 	nvme_stop_ctrl(&anv->ctrl);
+	/* The armed flush goes to a namespace: send it before they go */
+	apple_nvme_flush_all(anv);
 	nvme_remove_namespaces(&anv->ctrl);
 	apple_nvme_disable(anv, true);
 	if (anv->ctrl.admin_q && !blk_queue_dying(anv->ctrl.admin_q)) {
@@ -1755,7 +1793,7 @@ static void apple_nvme_shutdown(struct platform_device *pdev)
 {
 	struct apple_nvme *anv = platform_get_drvdata(pdev);
 
-	flush_delayed_work(&anv->flush_dwork);
+	apple_nvme_flush_all(anv);
 	apple_nvme_disable(anv, true);
 	if (apple_rtkit_is_running(anv->rtk)) {
 		apple_rtkit_shutdown(anv->rtk);
@@ -1767,6 +1805,11 @@ static void apple_nvme_shutdown(struct platform_device *pdev)
 static int apple_nvme_resume(struct device *dev)
 {
 	struct apple_nvme *anv = dev_get_drvdata(dev);
+
+	WRITE_ONCE(anv->flush_full, false);
+	if (READ_ONCE(anv->flush_failed))
+		kblockd_mod_delayed_work_on(WORK_CPU_UNBOUND, &anv->flush_dwork,
+					    HZ);
 
 	if (anv->s2idle_running) {
 		anv->s2idle_running = false;
@@ -1793,11 +1836,10 @@ static bool apple_nvme_suspend_running(struct apple_nvme *anv, struct device *de
 		return false;
 
 	/*
-	 * The sync before the sleep may have left its flush deferred
-	 * (flush_interval): send it now, or the data sits in the controller's
-	 * cache through the sleep, as the shutdown path does.
+	 * The sync before the sleep may have ended in a barrier: its data goes
+	 * to the flash now, not after the sleep.
 	 */
-	flush_delayed_work(&anv->flush_dwork);
+	apple_nvme_flush_all(anv);
 
 	nvme_start_freeze(&anv->ctrl);
 	nvme_wait_freeze_timeout(&anv->ctrl);
@@ -1821,6 +1863,12 @@ static int apple_nvme_suspend(struct device *dev)
 	if (apple_nvme_suspend_running(anv, dev))
 		return 0;
 
+	/*
+	 * The flush behind a barrier goes out before the controller stops, as at
+	 * shutdown; a reset its timeout started ends first.
+	 */
+	apple_nvme_flush_all(anv);
+	flush_work(&anv->ctrl.reset_work);
 	apple_nvme_disable(anv, true);
 
 	if (apple_rtkit_is_running(anv->rtk)) {
