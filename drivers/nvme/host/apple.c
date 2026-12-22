@@ -1507,12 +1507,15 @@ static void apple_nvme_detach_genpd(struct apple_nvme *anv)
 		if (!IS_ERR_OR_NULL(anv->pd_dev[i]))
 			dev_pm_domain_detach(anv->pd_dev[i], true);
 	}
+
+	/* A failed attach detaches, and so does its caller */
+	anv->pd_count = 0;
 }
 
 static int apple_nvme_attach_genpd(struct apple_nvme *anv)
 {
 	struct device *dev = anv->dev;
-	int i;
+	int i, ret;
 
 	anv->pd_count = of_count_phandle_with_args(
 		dev->of_node, "power-domains", "#power-domain-cells");
@@ -1521,19 +1524,19 @@ static int apple_nvme_attach_genpd(struct apple_nvme *anv)
 
 	anv->pd_dev = devm_kcalloc(dev, anv->pd_count, sizeof(*anv->pd_dev),
 				   GFP_KERNEL);
-	if (!anv->pd_dev)
-		return -ENOMEM;
-
 	anv->pd_link = devm_kcalloc(dev, anv->pd_count, sizeof(*anv->pd_link),
 				    GFP_KERNEL);
-	if (!anv->pd_link)
+	if (!anv->pd_dev || !anv->pd_link) {
+		anv->pd_count = 0;
 		return -ENOMEM;
+	}
 
 	for (i = 0; i < anv->pd_count; i++) {
 		anv->pd_dev[i] = dev_pm_domain_attach_by_id(dev, i);
 		if (IS_ERR(anv->pd_dev[i])) {
+			ret = PTR_ERR(anv->pd_dev[i]);
 			apple_nvme_detach_genpd(anv);
-			return PTR_ERR(anv->pd_dev[i]);
+			return ret;
 		}
 
 		anv->pd_link[i] = device_link_add(dev, anv->pd_dev[i],
