@@ -147,6 +147,9 @@ static void apple_crtc_atomic_begin(struct drm_crtc *crtc,
 
 	if (crtc->state->event) {
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
+		/* A swap that was lost left its event: its waiter goes on */
+		if (apple_crtc->event)
+			drm_crtc_send_vblank_event(crtc, apple_crtc->event);
 		apple_crtc->event = crtc->state->event;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		crtc->state->event = NULL;
