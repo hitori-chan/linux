@@ -2,7 +2,7 @@
 //
 // The xART service on endpoint 0x13: the SEP's requests and the host's answers, as macOS's
 // AppleSEPXART::_handle_sep_driven_msg reads and answers them (rda AppleSEPManager 0xfffffe0009d203d0; 27.0.1's
-// 0xfffffe0009d89c64 and 27.2's 0xfffffe0009db4b24 answer ops 0-7, 0x0e and 0x13 the same). macOS holds every request
+// 0xfffffe0009d89c64 and 27.3's 0xfffffe0009de0a5c answer ops 0-7, 0x0e and 0x13 the same). macOS holds every request
 // until gl_initialize has opened the .gl file (the handler sleeps on its ready flag at +0xC0 before it reads the
 // operation); the lab holds them until its copy is open.
 //

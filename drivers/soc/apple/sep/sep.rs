@@ -241,7 +241,7 @@ const SCRD_TIMEOUT_MS: u32 = 5000;
 const CAPTURE_MS: u32 = 120_000;
 const CAPTURE_POLL_MS: u32 = 10;
 /// With the sensor's interrupt, the longest wait between status reads: AppleMesa's capture watchdog
-/// (`captureWatchdogAction` 0xfffffe00091fa408, 500 ms; work/scratch/agents/sep-users-lock-irq.md sec. 1).
+/// (`captureWatchdogAction` 0xfffffe000920d8c8, 500 ms; work/scratch/agents/sep-users-lock-irq.md sec. 1).
 const CAPTURE_WATCHDOG_MS: u32 = 500;
 /// At shutdown: how long the clients' requests in flight may take to end before SLEEP, and SLEEP's own answer
 /// (macOS's `systemWillShutdown` waits 15 s for it).
@@ -2190,7 +2190,7 @@ impl SepData {
     // --- stage 5: the writes, into the copy in memory ---
 
     /// A write's byte 5: bit 0 the owner, the SEP's records or the user's. macOS reads only that bit
-    /// (_handle_sep_driven_msg, AppleSEPManager_272 0xfffffe0009db4b24: the key type `(byte5 & 1) + 1` or `+ 3`), so
+    /// (_handle_sep_driven_msg, AppleSEPManager_273 0xfffffe0009de0a5c: the key type `(byte5 & 1) + 1` or `+ 3`), so
     /// another bit is logged and the write served as macOS serves it: a stopped service leaves the SEP waiting at
     /// its next lock state change. The traces have no other bit set.
     fn write_owner(&self, r: &xarm::Req) -> bool {
@@ -2412,8 +2412,8 @@ impl SepData {
         }
     }
 
-    /// Stage 7: the ops macOS 27.2's xART service has and 14.8.3's lacks (rda AppleSEPManager_272,
-    /// AppleSEPXART::_handle_sep_driven_msg 0xfffffe0009db4b24), as 27.2 handles them. 0x1d (register_disable, a 4CC
+    /// Stage 7: the ops macOS 27.3's xART service has and 14.8.3's lacks (rda AppleSEPManager_273,
+    /// AppleSEPXART::_handle_sep_driven_msg 0xfffffe0009de0a5c), as 27.3 handles them. 0x1d (register_disable, a 4CC
     /// in bytes 3-6), 0x1e (log_disable_begin) and 0x1f (log_disable_acknowledge) go to its XARTDisableLog and are
     /// never answered; 0x21 (the SEP's secure storage analytics: a version byte and a u32 at 0 of xarm's out buffer,
     /// 5 bytes) is answered status 0, length 0. True if `msg` was one of them.
@@ -3104,7 +3104,7 @@ impl SepData {
     }
 
     /// Where a request went unanswered: the SEP's panic channel read. CINP's byte 0 is its boot stage, a panic above
-    /// 0x1f with the panic's text after it (macOS's isPanicked 0xfffffe0009dab2c4, getBootStage 0xfffffe0009dab308;
+    /// 0x1f with the panic's text after it (macOS's isPanicked 0xfffffe0009dd70a4, getBootStage 0xfffffe0009dd70e8;
     /// no message announces one). A panic's text goes to a devcoredump (`/sys/class/devcoredump`), once a boot, with
     /// where it was found. macOS panics the whole machine then; here the SEP is gone until a reboot.
     fn check_panic(&self, at: &str) {
@@ -3192,7 +3192,7 @@ impl SepData {
     }
 
     /// At power-off, restart and kexec (SepDriver's shutdown): SLEEP type 4, as macOS's `systemWillShutdown`
-    /// (rda AppleSEPManager_272 0xfffffe0009db40e8) sends it for both once the SEP has booted, the key store's endpoint
+    /// (rda AppleSEPManager_273 0xfffffe0009de0018) sends it for both once the SEP has booted, the key store's endpoint
     /// disabled before it, and waits up to 15 s for its answer, status 0 or 1 (macOS panics on any other; here it is
     /// logged). The driver's users stop first: the operation in flight cancelled, sealing and the hwrng unregistered,
     /// no app's or key store's answer awaited; then only SLEEP and the xART service's replies go out, and after its
@@ -3297,7 +3297,7 @@ impl SepData {
     }
 
     /// The SEP asked to panic so that its report reaches a devcoredump, as macOS's `_requestPanicGated`
-    /// (rda AppleSEPManager_272 0xfffffe0009dafb30): unless it has panicked already, control op 0x27 twice, raw, then
+    /// (rda AppleSEPManager_273 0xfffffe0009ddb7d4): unless it has panicked already, control op 0x27 twice, raw, then
     /// CINP's byte 0 polled every 10 ms for 500 ms, then check_panic. The SEP is gone until a reboot after it: only
     /// root, through `/dev/apple-sep-bio`'s PANIC_TEST, and only with the `lab_tests` parameter set at boot.
     pub(crate) fn request_panic(&self, why: &str) -> Result {
@@ -3329,7 +3329,7 @@ impl SepData {
     }
 
     /// CHANGE_SECRET (bio.rs): the session's secret replaced, as macOS's AKSIdentityChangePasscode reaches
-    /// identity_change_secret (rda AppleSEPKeyStore_272 0xfffffe0009d9a8a0): change_secret v3 on the session's
+    /// identity_change_secret (rda AppleSEPKeyStore_273 0xfffffe0009dc6680): change_secret v3 on the session's
     /// designated bag, then copy_keybag of the session for the rewrapped bag, which replaces the kept one. `old` is
     /// checked against the secret this session holds before anything is sent, so the SEP never counts a wrong one
     /// (its bag locks after `mua` of them, perhaps for good). Then the new secret is the session's: REARM and the
@@ -4099,8 +4099,8 @@ impl SepData {
     /// As sbio_query, and a reply of up to `max_total` bytes may come in more than one packet (0: one only): the
     /// first packet's chunk below its total, then for packet k (from 0) the host's 0xFE with sequence k and nothing
     /// in its buffer, and the SEP's 0xFD with the next chunk at the bytes received so far, until they make the
-    /// total; nothing is sent after the last (_gt_read_first_packet 0xfffffe0009d57cf4, _gt_read_next_packet
-    /// 0xfffffe0009d5807c, _gt_transfer_reading_complete 0xfffffe0009d5ac40). Each chunk is copied out before the
+    /// total; nothing is sent after the last (_gt_read_first_packet 0xfffffe0009d83ad4, _gt_read_next_packet
+    /// 0xfffffe0009d83e5c, _gt_transfer_reading_complete 0xfffffe0009d86a20). Each chunk is copied out before the
     /// next request, as the SEP reuses its buffer.
     fn sbio_transact(
         &self,
@@ -4124,7 +4124,7 @@ impl SepData {
         self.state.lock().sbio.sent += 1;
         let mut r = self.app_request_ms(msg, name, SBIO_TIMEOUT_MS)?;
         // a request longer than one packet: the SEP asks for each next one (0xFE), the host writes it at its offset
-        // and sends 0xFD with its own sequence, from 1 (gt_handle_generic_transaction 0xfffffe0009d583d8)
+        // and sends 0xFD with its own sequence, from 1 (gt_handle_generic_transaction 0xfffffe0009d841b8)
         let mut wseq = 1u16;
         while proto::Word::of(&r).tag == proto::GT_MORE {
             let f = proto::Word::of(&r);
@@ -6077,8 +6077,8 @@ impl SepData {
     }
 
     /// One encrypted parameter blob (0x5D's, 0x5C's) as SetEncryptedParameters: the 0x40-byte frame with 0x50 at 0x27
-    /// (AppleSandDollar::tryFillSetParamBuffer 0xfffffe000920e538), one 0x40-byte transfer, then the event, [8] 0x29
-    /// or 0. Or 0x6A's: the 0x4D-byte frame in a 0x12B-byte transfer (_sendEncryptedCommand 0xfffffe0009203dc8).
+    /// (AppleSandDollar::tryFillSetParamBuffer 0xfffffe00092219f8), one 0x40-byte transfer, then the event, [8] 0x29
+    /// or 0. Or 0x6A's: the 0x4D-byte frame in a 0x12B-byte transfer (_sendEncryptedCommand 0xfffffe0009217288).
     fn mesa_param(&self, op: u8, blob: &[u8]) -> bool {
         let (len, xfer, fill, max): (usize, usize, &[(usize, u8)], usize) = if op == 0x6a {
             (0x4d, mesa::ENC_XFER, &[], 0x44)
@@ -6120,7 +6120,7 @@ impl SepData {
     }
 
     /// Stage 9 after stage 8: the sensor's bring-up as 27.2's AppleMesaSEPDriver runs it (resetSensorAndLoadPatch
-    /// 0xfffffe0009abcb18; work/scratch/agents/sep-step9-relay.md sec. 1), each SBIO op's answer relayed to the sensor
+    /// 0xfffffe0009aee164; work/scratch/agents/sep-step9-relay.md sec. 1), each SBIO op's answer relayed to the sensor
     /// in that op's frame and the sensor's answer back, stopping at the first surprise with the power off:
     /// 1. the power cycle and its reset event; the sensor's ID 0x3352, provisioned (0x20); SBIO 0x80 {the ID};
     /// 2. GetSerialNumber, READ(0x1B), SBIO 0x17 {the serial at 9};
@@ -6205,12 +6205,12 @@ impl SepData {
     }
 
     /// Stage 12 on, after the first bring-up: the factory calibration as biometrickitd starts it (performSpecificCommandGated
-    /// case 0x20 → setCalibrationData 0xfffffe0009ab9210, the source FDR): SBIO 0x5B {u32 3, the record}, in packets,
+    /// case 0x20 → setCalibrationData 0xfffffe0009aea85c, the source FDR): SBIO 0x5B {u32 3, the record}, in packets,
     /// then 0x63's 0x1c-byte info. The SEP refuses every image from an uncalibrated sensor: 0x65 answered status 1
     /// (2026-11-08, build 26). macOS then resets the sensor and loads the patch again (resetSensorAndLoadPatch(4, 0)
-    /// 0xfffffe0009abcb18: run_mesa's steps again, patch type 4 asked as 2, the module serial number since the source
+    /// 0xfffffe0009aee164: run_mesa's steps again, patch type 4 asked as 2, the module serial number since the source
     /// is not 4 or 5), and sends the Mac's serial number as 0x48 only when it has 12 characters
-    /// (sendDeviceSerialNumberToSbio 0xfffffe0009abd280): this Mac's has 10, so it is skipped as macOS skips it.
+    /// (sendDeviceSerialNumberToSbio 0xfffffe0009aee8cc): this Mac's has 10, so it is skipped as macOS skips it.
     fn mesa_calibrate(&self) -> bool {
         let Some(cal) = self.calibration.as_ref() else {
             return self.mesa_end("no calibration input");
@@ -6260,10 +6260,10 @@ impl SepData {
     }
 
     /// run_mesa's steps 1-8, once; false after mesa_end. `again`: a reset after the bring-up, which sends 0x19 where
-    /// the first sends 0x80 (resetSensor 0xfffffe0009ac0674: the ID once per boot, 0x19 once the sensor's state is not
+    /// the first sends 0x80 (resetSensor 0xfffffe0009af1cc0: the ID once per boot, 0x19 once the sensor's state is not
     /// 0; without it the SEP refuses the next key exchange 0x15, status 1, 2026-11-08 build 27).
     fn mesa_pass(&self, again: bool) -> bool {
-        // 1. resetSensor's Reset(2) (ResetGated 0xfffffe000920713c → powerOnReset): off 10 ms, on 7 ms, the reset's event
+        // 1. resetSensor's Reset(2) (ResetGated 0xfffffe000921a5fc → powerOnReset): off 10 ms, on 7 ms, the reset's event
         if mesa::power(false).is_err() || mesa::power(true).is_err() {
             return self.mesa_end("the power cycle failed");
         }
@@ -6292,7 +6292,7 @@ impl SepData {
             return self.mesa_end("SBIO 0x80 was not answered status 0");
         }
 
-        // 2. syncSensorIdentifiersWithSep (0xfffffe0009abe56c): the serial number, unchecked as macOS leaves it
+        // 2. syncSensorIdentifiersWithSep (0xfffffe0009aefbb8): the serial number, unchecked as macOS leaves it
         if mesa::command(mesa::T_SERIAL).is_err() {
             return self.mesa_end("GetSerialNumber was not sent");
         }
@@ -6303,7 +6303,7 @@ impl SepData {
             return self.mesa_end("SBIO 0x17 was not answered status 0");
         }
 
-        // 3. prepareSession → performKeyExchange(1) (0xfffffe0009abec30): the UID session's share both ways
+        // 3. prepareSession → performKeyExchange(1) (0xfffffe0009af027c): the UID session's share both ways
         let Some(r) = self.mesa_sbio(0x15, &1u32.to_le_bytes(), Some(40), false) else {
             return self.mesa_end("SBIO 0x15 did not give a 40-byte share");
         };
@@ -6317,7 +6317,7 @@ impl SepData {
             return self.mesa_end("SBIO 0x16 was not answered status 0");
         }
 
-        // 4. initializeSequenceCounter (0xfffffe0009ac1aa0)
+        // 4. initializeSequenceCounter (0xfffffe0009af30ec)
         let Some(r) = self.mesa_sbio(0x42, &[], Some(64), false) else {
             return self.mesa_end("SBIO 0x42 did not give a 64-byte challenge");
         };
@@ -6332,7 +6332,7 @@ impl SepData {
             return self.mesa_end("SBIO 0x18 was not answered status 0");
         }
 
-        // 5. loadPatch (0xfffffe0009ac1090): the patch from the SEP, then to the sensor raw after SetupPatchEnable
+        // 5. loadPatch (0xfffffe0009af26dc): the patch from the SEP, then to the sensor raw after SetupPatchEnable
         let Some(r) = self.sbio_transact(0x5f, &2u16.to_le_bytes(), false, 0x50_0000) else {
             return self.mesa_end("SBIO 0x5F's patch did not come");
         };
@@ -6379,7 +6379,7 @@ impl SepData {
             s.patch_version()
         );
 
-        // 6. applySensorParams(0) (0xfffffe0009abc2b4)
+        // 6. applySensorParams(0) (0xfffffe0009aed900)
         for (op, data) in [(0x5d, &[0u8; 4][..]), (0x5c, &[0u8; 8][..])] {
             let Some(r) = self.sbio_query(op, data, false) else {
                 return self.mesa_end("a parameter op was not answered");
@@ -6417,7 +6417,7 @@ impl SepData {
             return self.mesa_end("the sensor did not take 0x6A's frame");
         }
 
-        // 7. GetStatus, then getSensorModuleSerialNumberRaw (0xfffffe0009abfdd8)
+        // 7. GetStatus, then getSensorModuleSerialNumberRaw (0xfffffe0009af1424)
         match mesa::status() {
             Ok(s) => self.mesa_log("GetStatus", &s),
             Err(_) => return self.mesa_end("GetStatus failed"),
@@ -7707,7 +7707,7 @@ impl fido::Keys for SepData {
     }
 
     /// By the blob's key type: 3 an Ed25519 key's 32 bytes, as they are (libaks's `aks_ref_key_get_public_key`,
-    /// rda AppleKeyStore 0xfffffe0009d62e34); 4, or none given, a P-256 point (X9.63).
+    /// rda AppleKeyStore 0xfffffe0009d8ec14); 4, or none given, a P-256 point (X9.63).
     fn key_public(&self, blob: &[u8]) -> Option<fido::Public> {
         let (_, _, rk) = sks::der_get(blob, b"rk")?;
         let (t, public, _) = sks::der_get(rk, b"pub")?;

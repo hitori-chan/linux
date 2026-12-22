@@ -114,7 +114,7 @@ struct Op {
     uid: u32,
     flags: u32,
     /// An enrolment's credential, its ACM context (cred_open), open until the save ends. A match opens none, as
-    /// macOS's (biometrickitd `performMatchCommand:` 0x100015ae8, the kext's `commandStartMatch` 0xfffffe0009ab7920):
+    /// macOS's (biometrickitd `performMatchCommand:` 0x100015ae8, the kext's `commandStartMatch` 0xfffffe0009ae8f6c):
     /// the secret's check is what clears the SEP's failed-match count, so a credential per match never let it lock out.
     acm: Option<[u8; proto::ACM_HANDLE_LEN]>,
     touches: u32,
@@ -920,7 +920,7 @@ fn match_named(data: &SepData, m: &proto::MatchResult, i: u32, o: &mut Outcome) 
 
 /// The SEP's background operation after a capture (its template update): once its request 3 came
 /// (SepData::bgops_ready), the result fetched with 0x21, as checkBgOpsResult fetches it after each 0x09 and on the
-/// request (rda `AppleMesaSEPDriver_272` 0xfffffe0009ac210c). An updated template list marks the catacombs dirty; a
+/// request (rda `AppleMesaSEPDriver_273` 0xfffffe0009af3758). An updated template list marks the catacombs dirty; a
 /// short answer leaves the request pending for the next call, as the kext's.
 fn bgops_check(data: &SepData) {
     if !data.bgops_ready.load(Relaxed) {
@@ -956,11 +956,11 @@ fn bgops_check(data: &SepData) {
 const TOKEN_REPORT_NS: u64 = 5_000_000_000;
 
 /// macOS's rule for Touch ID's matches: a match needs the user's unlock token (UnlockTokenPresent 0x8 in the SEP's lock
-/// state; AppleMesaSEPDriver's checkAutoMatchLockoutConditions, rda `AppleMesaSEPDriver_272` 0xfffffe0009ab8560, drops
+/// state; AppleMesaSEPDriver's checkAutoMatchLockoutConditions, rda `AppleMesaSEPDriver_273` 0xfffffe0009ae9bac, drops
 /// a match's images without it), which only a validated password gives back: REARM, after the host accepted the
 /// password. The boot's UNLOCK is no password, so before the first REARM the token is dropped (0x26); after
 /// `token_lifetime` seconds with neither a REARM nor a match naming the user it goes with the biometric tokens (0x72), as
-/// IOBiometricFamily's bio-token timer drops them (`bioTokenExpirationHandler` 0xfffffe000abd12a4). The age is on the
+/// IOBiometricFamily's bio-token timer drops them (`bioTokenExpirationHandler` 0xfffffe000ac104c4). The age is on the
 /// boot clock, so time asleep counts; it is checked as a match begins, not by a timer. True: the match is refused.
 fn token_gone(data: &SepData, uid: u32) -> bool {
     let lifetime = u64::from(crate::module_parameters::token_lifetime.value());
@@ -1085,7 +1085,7 @@ fn match_relay(data: &SepData, op: &Op, i: u32, img: &[u8], ticks: u64, o: &mut 
         }
     }
     if a.for_match != 0 {
-        // the match policy again after each 0x09, as handleMatch reads it (0xfffffe0009acb664); logged
+        // the match policy again after each 0x09, as handleMatch reads it (0xfffffe0009afccc0); logged
         let _ = data.sbio_query(proto::SBIO_MATCH_POLICY, &[], true);
         // and the background operation's result, as handleMatch's checkBgOpsResult after each 0x09
         bgops_check(data);
@@ -1440,8 +1440,8 @@ fn stop(data: &SepData, op: &Op) {
             }
         );
     }
-    // a match's end, as macOS's commandCancel in match mode and checkMatchStop send it (AppleMesaSEPDriver_272
-    // 0xfffffe0009ada3b4): 0x0B with no data
+    // a match's end, as macOS's commandCancel in match mode and checkMatchStop send it (AppleMesaSEPDriver_273
+    // 0xfffffe0009b0b964): 0x0B with no data
     if op.kind == Kind::Match && ready(data) {
         let ended = data.enrol_sbio(proto::SBIO_MATCH_END, &[], false).is_some();
         vinfo!(

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // The SEP's mailbox words as macOS 14.8.3's and 27.2's AppleSEPManager send and read them (rda AppleSEPManager,
-// AppleSEPManager_272; work/scratch/trace14/sep-1.log), the lab's step tables in macOS's order, and the one list of
+// AppleSEPManager_273; work/scratch/trace14/sep-1.log), the lab's step tables in macOS's order, and the one list of
 // what the lab may send (allowed).
 
 use kernel::prelude::*;
@@ -121,19 +121,19 @@ pub(crate) const OP_OOL_IN_SIZE: u8 = 0x04;
 pub(crate) const OP_OOL_OUT_SIZE: u8 = 0x05;
 pub(crate) const OP_SECMODE: u8 = 0x14;
 /// 32 random bits in the reply's data, its param the status (2: not supported): macOS's
-/// AppleSEPControl::cmsgGET_ENTROPY_FOR_XNU_PRNG (rda AppleSEPManager_272 0xfffffe0009dc9b90).
+/// AppleSEPControl::cmsgGET_ENTROPY_FOR_XNU_PRNG (rda AppleSEPManager_273 0xfffffe0009df5b30).
 pub(crate) const OP_ENTROPY: u8 = 0x36;
 /// Control op 0x0C, SLEEP: the sleep type in byte 3 and a tag the reply echoes, data 0; the reply's byte 3 is its
-/// status (`AppleSEPControl::cmsgSLEEP`, rda AppleSEPManager_272 0xfffffe0009dca448; `_cmsgAction` 0xfffffe0009dc978c).
+/// status (`AppleSEPControl::cmsgSLEEP`, rda AppleSEPManager_273 0xfffffe0009df63e8; `_cmsgAction` 0xfffffe0009df572c).
 pub(crate) const OP_SLEEP: u8 = 0x0c;
 /// SLEEP's type at shutdown and restart: 4 (2 a system sleep, 3 when hibernating; `systemWillShutdown`
-/// 0xfffffe0009db40e8, `_sleepSEPAsync` 0xfffffe0009dace5c).
+/// 0xfffffe0009de0018, `_sleepSEPAsync` 0xfffffe0009dd8c54).
 pub(crate) const SLEEP_SHUTDOWN: u8 = 4;
 /// SLEEP's tag. macOS takes one from its command pool; here one no other control request uses (TAG_OWN, the bring-up's
 /// 0x06-0x08), so a late answer to one of those is never taken for SLEEP's.
 pub(crate) const TAG_SLEEP: u8 = 0x02;
 /// SLEEP's status: 0 done, 1 a bad argument (`systemWillShutdown` takes both), 2 aborted, 3 and up a device error (the
-/// table at 0xfffffe0007745ed0).
+/// table at 0xfffffe000774dee0).
 pub(crate) const SLEEP_DONE: u8 = 0;
 pub(crate) const SLEEP_BAD_ARG: u8 = 1;
 
@@ -150,8 +150,8 @@ pub(crate) static SHUTDOWN_ARMED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 
 /// Control op 0x27, SEPOS_PANIC: the host asks the sepOS to panic, so that its panic channel (CINP) holds its report
-/// (rda AppleSEPManager_272 `_requestPanicGated` 0xfffffe0009dafb30 posts `0x270000` raw, twice, when a client gives
-/// up on the SEP; `cmsgSEPOS_PANIC` 0xfffffe0009dcae1c is also the user client's test request). Sent only while
+/// (rda AppleSEPManager_273 `_requestPanicGated` 0xfffffe0009ddb7d4 posts `0x270000` raw, twice, when a client gives
+/// up on the SEP; `cmsgSEPOS_PANIC` 0xfffffe0009df6dbc is also the user client's test request). Sent only while
 /// [`PANIC_ARMED`] is set, by `SepData::request_panic`.
 pub(crate) const OP_SEPOS_PANIC: u8 = 0x27;
 /// Set by `SepData::request_panic` just before it sends [`OP_SEPOS_PANIC`]; never cleared, as the SEP is gone after.
@@ -352,7 +352,7 @@ pub(crate) const fn encode_gt_ep(ep: u8, command: u8) -> Message {
     Word::new(ep, GT_FIRST, command, 0, 0).msg()
 }
 
-/// A generic-transfer error packet's marker (_gt_read_error 0xfffffe0009d58318 on 27.2: the status at +0x10).
+/// A generic-transfer error packet's marker (_gt_read_error 0xfffffe0009d840f8 on 27.3: the status at +0x10).
 pub(crate) const GT_ERROR: u8 = 0xff;
 /// A packet's flags macOS's host refuses (bits 1, 2 and 5: no anti-replay, a static or a command-specific buffer;
 /// _gt_get_*_buffer, 0xE00002C7).
@@ -360,7 +360,7 @@ pub(crate) const GT_FLAGS_REFUSED: u32 = 0x26;
 /// 0x73's value on 27.2 (14.8.3 sent 3): likely the host's protocol generation (inferred).
 pub(crate) const SBIO_GENERATION: u32 = 8;
 
-/// Stage 8's SBIO ops, by 27.2's names (enumSBIOCommandToString 0xfffffe0009acfe48), for the log.
+/// Stage 8's SBIO ops, by 27.3's names (enumSBIOCommandToString 0xfffffe0009b013f0), for the log.
 pub(crate) const fn sbio_name(op: u8) -> &'static str {
     match op {
         0x73 => "sbio 0x73, the communication init",
@@ -415,18 +415,18 @@ pub(crate) const fn sbio_name(op: u8) -> &'static str {
 }
 
 /// Stage 8's SBIO queries, none of which needs the sensor (work/scratch/agents/sep-step8.md, sec. 3 and 6), and the
-/// communication init 0x73 27.2 sends first (AppleMesaSEPDriver::initSbioCommunication 0xfffffe0009acec28, data 8).
+/// communication init 0x73 27.3 sends first (AppleMesaSEPDriver::initSbioCommunication 0xfffffe0009b001d0, data 8).
 pub(crate) const SBIO_STAGE8: [u8; 14] = [
     0x73, 0x7c, 0x40, 0x6b, 0x79, 0x7a, 0x38, 0x39, 0x33, 0x2b, 0x2e, 0x36, 0x63, 0x1f,
 ];
 
-/// Stage 9's SBIO ops, the sensor's bring-up in 27.2's order (M272 resetSensorAndLoadPatch 0xfffffe0009abcb18,
+/// Stage 9's SBIO ops, the sensor's bring-up in 27.3's order (M273 resetSensorAndLoadPatch 0xfffffe0009aee164,
 /// work/scratch/agents/sep-step9-relay.md sec. 1), after stage 8's: never 0x19 (a first run), 0x6F (only after a
 /// calibration upload) or any provisioning, key or factory op (0x1B, 0x24, 0x30, 0x67, 0x84, 0x86).
 pub(crate) const SBIO_STAGE9: [u8; 13] = [
     0x80, 0x17, 0x15, 0x16, 0x42, 0x18, 0x5f, 0x5d, 0x5c, 0x6a, 0x31, 0x32, 0x01,
 ];
-/// The host's request for a reply's next packet, and the SEP's next packet (_gt_read_next_packet 0xfffffe0009d5807c).
+/// The host's request for a reply's next packet, and the SEP's next packet (_gt_read_next_packet 0xfffffe0009d83e5c).
 pub(crate) const GT_MORE: u8 = 0xfe;
 pub(crate) const GT_NEXT: u8 = 0xfd;
 /// The only op whose reply comes in more than one packet in the bring-up, and the packets it may take: 0x500000
@@ -435,7 +435,7 @@ pub(crate) const SBIO_MULTI_OP: u8 = 0x5f;
 pub(crate) const GT_MORE_MAX: u64 = 0x142;
 
 /// The host's request for packet `seq + 1` of `command`'s reply: `seq << 48 | command << 16 | 0xfe << 8 | ep`,
-/// nothing in its buffer (_gt_send_transact_message 0xfffffe0009d57914; seq from 0).
+/// nothing in its buffer (_gt_send_transact_message 0xfffffe0009d836f4; seq from 0).
 pub(crate) const fn encode_gt_more(ep: u8, command: u8, seq: u16) -> Message {
     Word::new(ep, GT_MORE, command, 0, (seq as u32) << 16).msg()
 }
@@ -444,7 +444,7 @@ static_assert!(encode_gt_more(EP_SBIO, 0x5f, 0).msg0 == 0x5f_fe08);
 
 /// The host's next packet of a request longer than one packet, after the SEP's 0xFE asked for it: `seq << 48 |
 /// command << 16 | 0xfd << 8 | ep`, the packet in the in buffer at its offset (gt_handle_generic_transaction
-/// 0xfffffe0009d583d8: 0xFE runs _gt_write_next_packet, then 0xFD goes out). The host's sequence counts every word
+/// 0xfffffe0009d841b8: 0xFE runs _gt_write_next_packet, then 0xFD goes out). The host's sequence counts every word
 /// of the transaction from the first packet's 0 (_gt_send_transact_message), so the first next packet is 1.
 pub(crate) const fn encode_gt_next(ep: u8, command: u8, seq: u16) -> Message {
     Word::new(ep, GT_NEXT, command, 0, (seq as u32) << 16).msg()
@@ -452,7 +452,7 @@ pub(crate) const fn encode_gt_next(ep: u8, command: u8, seq: u16) -> Message {
 
 static_assert!(encode_gt_next(EP_SBIO, 0x65, 1).msg0 == 0x0001_0000_0065_fd08);
 
-/// One packet of a request into `out` (_gt_write_next_packet 0xfffffe0009d57b48): the header {u32 version 1, the
+/// One packet of a request into `out` (_gt_write_next_packet 0xfffffe0009d83928): the header {u32 version 1, the
 /// total length, this packet's offset, the u64 flags, the command, this packet's length} and the chunk. Its length,
 /// or None for no room.
 pub(crate) fn gt_packet_at(
@@ -481,11 +481,11 @@ pub(crate) fn gt_packet_at(
     Some(n)
 }
 
-/// Stage 12 (Touch ID step 10c), an enrolment cancelled before its save, by 27.2's names (M272
-/// enumSBIOCommandToString 0xfffffe0009acfe48 and the callers' assert strings): the context (0x2d
+/// Stage 12 (Touch ID step 10c), an enrolment cancelled before its save, by 27.3's names (M273
+/// enumSBIOCommandToString 0xfffffe0009b013f0 and the callers' assert strings): the context (0x2d
 /// `cmd_no_catacomb_in_v1_t` {i32 user}, case 0x31; 0x2b {i32 user}), BEGIN_ENROL 0x03, per image 0x23, 0x06, 0x65,
-/// 0x07, 0x08 (an image the SEP took for the enrolment), 0x22 (asyncCaptureHandler 0xfffffe0009aac864,
-/// handleEnrollment 0xfffffe0009acaae0), and 0x05 (commandCancel 0xfffffe0009ab7330).
+/// 0x07, 0x08 (an image the SEP took for the enrolment), 0x22 (asyncCaptureHandler 0xfffffe0009addeb4,
+/// handleEnrollment 0xfffffe0009afc12c), and 0x05 (commandCancel 0xfffffe0009ae897c).
 pub(crate) const SBIO_CANCEL: u8 = 0x05;
 pub(crate) const SBIO_BEGIN_ENROL: u8 = 0x03;
 pub(crate) const SBIO_IMAGE_INIT: u8 = 0x06;
@@ -512,11 +512,11 @@ pub(crate) const SBIO_STAGE12: [u8; 10] = [
 pub(crate) const GT_NEXT_MAX: u64 = 3;
 
 /// Stage 12 on, before the enrolment: the sensor's factory calibration, as biometrickitd hands it to the kext
-/// (performSpecificCommandGated case 0x20 → setCalibrationData 0xfffffe0009ab9210): 0x5B {u32 the source, the
+/// (performSpecificCommandGated case 0x20 → setCalibrationData 0xfffffe0009aea85c): 0x5B {u32 the source, the
 /// record}, the source 3 (FDR, the kext's names: 1 SysCfg, 2 EEPROM, 3 FDR, 4 Override, 5 File), then 0x63's info,
 /// 0x1c bytes, the version at 0x10. 0x5B's refusals: 0x12e the signature, 0x12f the sensor's serial number.
 pub(crate) const SBIO_LOAD_CALIBRATION: u8 = 0x5b;
-/// A later reset's word to the SEP (resetSensor 0xfffffe0009ac0674): 0x80, the sensor's ID, goes once per boot
+/// A later reset's word to the SEP (resetSensor 0xfffffe0009af1cc0): 0x80, the sensor's ID, goes once per boot
 /// (+0x23a); every reset after the bring-up (the sensor's state not 0) sends 0x19, no data, in its place before the
 /// identifiers and the key exchange again.
 pub(crate) const SBIO_SENSOR_RESET: u8 = 0x19;
@@ -536,8 +536,8 @@ static_assert!((4 + CALIBRATION_MAX).div_ceil(0x3fe4) as u64 <= GT_CAL_NEXT_MAX)
 pub(crate) const SBIO_SAVE_PREPARE: u8 = 0x6c;
 pub(crate) const SBIO_SAVE_CONFIRM: u8 = 0x37;
 pub(crate) const SBIO_LOCKOUT_SAVE: u8 = 0x70;
-/// Stage 17, a delete (RemoveTemplate, the kext's performSpecificCommandGated case 0xD, rda `AppleMesaSEPDriver_272`
-/// 0xfffffe0009ab3f94; biometrickitd's removeIdentity): {u32 uid, the identity's UUID}, no reply data, no credential;
+/// Stage 17, a delete (RemoveTemplate, the kext's performSpecificCommandGated case 0xD, rda `AppleMesaSEPDriver_273`
+/// 0xfffffe0009ae55e0; biometrickitd's removeIdentity): {u32 uid, the identity's UUID}, no reply data, no credential;
 /// then the save of the save-pending catacombs without the lockout record (touchid-lift.md §2).
 pub(crate) const SBIO_REMOVE_TEMPLATE: u8 = 0x57;
 pub(crate) const REMOVE_TEMPLATE_LEN: usize = 0x14;
@@ -557,22 +557,22 @@ pub(crate) const COMPONENT_SAVE_PENDING: u32 = 4;
 /// and not loaded; rda BiometricSupport 27.2 0x238a26fc4, touchid-lift.md §3).
 pub(crate) const COMPONENT_KNOWN: u32 = 1;
 
-/// The SEP's own sbio request 1 (AppleMesaSEPDriver::handleSEPMessage case 1, rda `AppleMesaSEPDriver_272`
-/// 0xfffffe0009abe2a8): a user's lock state in bytes 2-3, the uid in 4-7. biometrickitd's names: 0x1 DeviceLocked, 0x2
+/// The SEP's own sbio request 1 (AppleMesaSEPDriver::handleSEPMessage case 1, rda `AppleMesaSEPDriver_273`
+/// 0xfffffe0009aef8f4): a user's lock state in bytes 2-3, the uid in 4-7. biometrickitd's names: 0x1 DeviceLocked, 0x2
 /// PasscodeLockout, 0x4 BioLockout, 0x8 UnlockTokenPresent, 0x10 BeforeFirstUnlock, 0x20 PasscodeValidated, 0x40
 /// IdentificationLockout, 0x80 CatacombCorrupted. The kext refuses a match's images with 0x4 or 0x2 (status 0x53,
 /// checkAutoMatchLockoutConditions): the SEP reports the lockout, the host enforces it (touchid-lift.md §2b).
 pub(crate) const SEP_REQ_LOCK_STATE: u8 = 1;
 /// The SEP's request 3: its background operation after a capture (the template update) has a result for 0x21
-/// (handleSEPMessage case 3 sets `_bgOpsResultReady`, rda `AppleMesaSEPDriver_272` 0xfffffe0009abe420).
+/// (handleSEPMessage case 3 sets `_bgOpsResultReady`, rda `AppleMesaSEPDriver_273` 0xfffffe0009aefa6c).
 pub(crate) const SEP_REQ_BGOPS_READY: u8 = 3;
 pub(crate) const LOCK_PASSCODE: u16 = 0x2;
 pub(crate) const LOCK_BIO: u16 = 0x4;
 pub(crate) const LOCK_UNLOCK_TOKEN: u16 = 0x8;
-/// Raw sbio messages with no reply (rda `AppleSEPGenericTransfer_272` sendMessage 0xfffffe0009d5a254 and
-/// sendRawMessage 0xfffffe0009d5a0c4: the op in byte 1, the uid in bytes 4-7): 0x26 drops the user's unlock token
-/// (`AppleMesaSEPDriver_272` dropUnlockToken 0xfffffe0009ac1ff4), 0x72 their biometric tokens (dropBiometricTokens
-/// 0xfffffe0009ac2080), which IOBiometricFamily's token timers send. Only a validated password gives 0x8 back.
+/// Raw sbio messages with no reply (rda `AppleSEPGenericTransfer_273` sendMessage 0xfffffe0009d86034 and
+/// sendRawMessage 0xfffffe0009d85ea4: the op in byte 1, the uid in bytes 4-7): 0x26 drops the user's unlock token
+/// (`AppleMesaSEPDriver_273` dropUnlockToken 0xfffffe0009af3640), 0x72 their biometric tokens (dropBiometricTokens
+/// 0xfffffe0009af36cc), which IOBiometricFamily's token timers send. Only a validated password gives 0x8 back.
 pub(crate) const SBIO_DROP_UNLOCK_TOKEN: u8 = 0x26;
 pub(crate) const SBIO_DROP_BIO_TOKENS: u8 = 0x72;
 
@@ -588,7 +588,7 @@ pub(crate) const MATCH_STATUS_END: u32 = 0x56;
 pub(crate) const SBIO_LOAD_CATACOMB: u8 = 0x6d;
 pub(crate) const SBIO_LOAD_LOCKOUT: u8 = 0x71;
 pub(crate) const SBIO_MATCH_RESULT: u8 = 0x09;
-/// A match's end, no data (AppleMesaSEPDriver_272 commandCancel in match mode, checkMatchStop).
+/// A match's end, no data (AppleMesaSEPDriver_273 commandCancel in match mode, checkMatchStop).
 pub(crate) const SBIO_MATCH_END: u8 = 0x0b;
 /// The match policy, two bytes (`05 05` here, not named in any binary).
 pub(crate) const SBIO_MATCH_POLICY: u8 = 0x1f;
@@ -598,7 +598,7 @@ pub(crate) const SBIO_MATCH_POLICY: u8 = 0x1f;
 /// `0x10002282c`).
 pub(crate) const SBIO_IDENTITIES_LIST: u8 = 0x6e;
 pub(crate) const IDENTITY_LIST_REC: usize = 20;
-/// The background operation's result (checkBgOpsResult 0xfffffe0009ac210c), no data: `bgops_result_v3_t`, at least
+/// The background operation's result (checkBgOpsResult 0xfffffe0009af3758), no data: `bgops_result_v3_t`, at least
 /// BGOPS_RESULT_LEN bytes, a u16 at 0 (a result) and a u16 at 2 (the template list updated).
 pub(crate) const SBIO_BGOPS_RESULT: u8 = 0x21;
 pub(crate) const BGOPS_RESULT_LEN: usize = 0xca5;
@@ -631,9 +631,9 @@ pub(crate) const MATCH_UNLOCK: u32 = 1;
 
 /// 0x09's `match_info_t` (handleMatch): the matched identity at 0 (u32 the user, 0xffffffff for none, then its
 /// 16-byte UUID), the retry-after-a-button-press flag at 0x14, at 0x18 a u32 that is not 0 when the match updated
-/// the identity's template (read at 0xfffffe0009acc1b4; handleMatch then marks the catacomb dirty), and the match's
+/// the identity's template (read at 0xfffffe0009afd8ec; handleMatch then marks the catacomb dirty), and the match's
 /// result flags at 0xC8A, an unaligned u32 (0x40 CredentialAdded, 0x20 Unlocked; handleMatch copies them from there:
-/// rda AppleMesaSEPDriver_272 0xfffffe0009acc178, work/scratch/agents/sep-keys-next.md sec. 1).
+/// rda AppleMesaSEPDriver_273 0xfffffe0009afd8b0, work/scratch/agents/sep-keys-next.md sec. 1).
 pub(crate) struct MatchResult {
     pub(crate) user: u32,
     pub(crate) uuid: [u8; 16],
@@ -695,17 +695,17 @@ pub(crate) fn begin_enrol(user: u32, acm: &[u8; ACM_HANDLE_LEN]) -> [u8; BEGIN_E
 /// on) and the match's at 9, u8 1 at 0x13 (the command mode 3, an enrolment), u64 the capture's time in 24 MHz ticks
 /// at 0x40, u32 the capture's counter in the touch at 0x48 (IOMesaCaptureDataLocal::getCaptureCounter, +0x1bbc),
 /// u8 the wake-on-menu pin and the button at 0x4c and 0x4d (0), `biodevice_v1_t` at 0x4f {u32 1, the built-in
-/// sensor; 16 zero bytes} (bioDeviceFromCaptureData 0xfffffe0009aca8b0), and u32 the match context's user at 0x67
-/// (+0x1d00; 0xffffffff once cleared, clearMatchingContext 0xfffffe0009ace874).
+/// sensor; 16 zero bytes} (bioDeviceFromCaptureData 0xfffffe0009afbefc), and u32 the match context's user at 0x67
+/// (+0x1d00; 0xffffffff once cleared, clearMatchingContext 0xfffffe0009affe1c).
 pub(crate) const IMAGE_INIT_LEN: usize = 0x97;
 /// BKOptionMatchForCredentialSet: the match puts its credential (type 3) into the ACM context given with it; the
-/// kext refuses it together with flags 2 and 0x10 (commandStartMatch 0xfffffe0009ab7920).
+/// kext refuses it together with flags 2 and 0x10 (commandStartMatch 0xfffffe0009ae8f6c).
 pub(crate) const MATCH_CREDENTIAL_SET: u32 = 8;
 /// 0x09's result flag (MatchResult::flags, at 0xC8A) once that credential is in the context (CredentialAdded).
 pub(crate) const MATCH_CREDENTIAL_ADDED: u32 = 0x40;
 pub(crate) const IMAGE_INIT_CRED_LEN: usize = IMAGE_INIT_LEN + ACM_HANDLE_LEN;
 /// As image_init_match for a match with MATCH_CREDENTIAL_SET: the ACM context's length at 0x93 and its bytes after
-/// the struct, on every image of the match (asyncCaptureHandler 0xfffffe0009aac864).
+/// the struct, on every image of the match (asyncCaptureHandler 0xfffffe0009addeb4).
 pub(crate) fn image_init_match_cred(
     in_touch: u32,
     ticks: u64,
@@ -845,8 +845,8 @@ pub(crate) const fn encode_scrd(request: u8, len: u16) -> Message {
 // scrd's INITIALIZE as 14.8.3 sent it (sep-1.log 1934), bit for bit
 static_assert!(encode_scrd(1, 8).msg0 == 0x0008_010a);
 
-/// 27.2's scrd INITIALIZE (AppleCredentialManager performSCRDInitialization 0xfffffe000933ff00, sendSEPCommand
-/// 0xfffffe00093400e0, writeToSEPBuffer 0xfffffe00093420cc; not verified on the wire): request 4, an
+/// 27.3's scrd INITIALIZE (AppleCredentialManager performSCRDInitialization 0xfffffe000935345c, sendSEPCommand
+/// 0xfffffe000935363c, writeToSEPBuffer 0xfffffe0009355628; not verified on the wire): request 4, an
 /// SCRDRequestPayload_v1 {u8 1, u8 0, u16 0x1c, u32 the request ID, 20 zero bytes}, then the 8-byte command
 /// {'DRCS', 0x0a, the log level 0x28, 0, 0}.
 pub(crate) const SCRD_REQ_V1: u8 = 4;
@@ -869,16 +869,16 @@ pub(crate) const fn scrd_init_v1() -> [u8; SCRD_INIT_LEN as usize] {
     b
 }
 
-/// Stage 10, the enrolment's credential: ACM's commands as 27.2's kernel library builds them (rda
-/// AppleCredentialManager_272 `LibCall_BuildCommand` 0xfffffe0009349f68: {'DRCS', the command, 0, 0, version 2}, then
-/// the data) and `_performCommand` (0xfffffe000933f8cc) frames them: request 4, the 0x1c-byte SCRDRequestPayload_v1
+/// Stage 10, the enrolment's credential: ACM's commands as 27.3's kernel library builds them (rda
+/// AppleCredentialManager_273 `LibCall_BuildCommand` 0xfffffe000935d4c4: {'DRCS', the command, 0, 0, version 2}, then
+/// the data) and `_performCommand` (0xfffffe0009352e28) frames them: request 4, the 0x1c-byte SCRDRequestPayload_v1
 /// {u8 1, u8 0, u16 0x1c, u32 the request ID, u32 0, u32 the caller, 12 zero bytes}. The caller is 0, as stage 8's
 /// INITIALIZE (the kernel's own ACMKernelTransport passes 0xfffffffe, which the kext maps to a permission bit
 /// 0x24's, 0x13's and 0x02's masks lack; how the sepOS maps it is not known). The data, as the engine's
-/// ProcessRawCommand (0xfffffe00092e4d08) parses it: 0x24 a u32 uid (CreateCredentialSet 0xfffffe00092e638c); 0x13
-/// and 0x02 the 16-byte handle (externalizeContextSerialized 0xfffffe00092e807c); 0x03 the handle, the policy's name
+/// ProcessRawCommand (0xfffffe00092f81f0) parses it: 0x24 a u32 uid (CreateCredentialSet 0xfffffe00092f9874); 0x13
+/// and 0x02 the 16-byte handle (externalizeContextSerialized 0xfffffe00092fb564); 0x03 the handle, the policy's name
 /// and its NUL, the preflight byte, a u32 maximum credential age and a u32 parameter count
-/// (DeserializeVerifyPolicy 0xfffffe0009325c08, deserializeParameters 0xfffffe0009326074).
+/// (DeserializeVerifyPolicy 0xfffffe0009339164, deserializeParameters 0xfffffe00093395d0).
 pub(crate) const SCRD_CMD_CONTEXT_DELETE: u8 = 0x02;
 pub(crate) const SCRD_CMD_VERIFY_POLICY: u8 = 0x03;
 pub(crate) const SCRD_CMD_EXTERNALIZE: u8 = 0x13;
@@ -887,7 +887,7 @@ pub(crate) const SCRD_CMD_VERSION: u8 = 2;
 pub(crate) const SCRD_HEADER_V1: usize = 0x1c;
 pub(crate) const ACM_HANDLE_LEN: usize = 16;
 pub(crate) const POLICY_TOUCHID_ENROLLMENT: &[u8] = b"TouchIdEnrollment";
-/// The reply's SCRDResponsePayloadHead (sendSEPCommand 0xfffffe00093400e0): u8 version (> 0), u8 an ack, u16 its own
+/// The reply's SCRDResponsePayloadHead (sendSEPCommand 0xfffffe000935363c): u8 version (> 0), u8 an ack, u16 its own
 /// length (0x20 on 27.2, stage 8), u32 the request ID; at least 0xc bytes. The command's output follows it.
 pub(crate) const SCRD_REPLY_HEAD_MIN: usize = 0xc;
 

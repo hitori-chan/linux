@@ -8,10 +8,10 @@
 //! SEP's blob at 7 and a CRC-16/ANSI (poly 0xA001 reflected, init 0) over the bytes before it. The status is one
 //! 23-byte full-duplex transfer, its 16 bytes from offset 7. The sensor signals an event by its level interrupt
 //! (pinctrl_ap 34); here the status is polled instead, and a status counts as an event when [11] & 0x88 is set,
-//! with macOS's checks (BS272 `_handleInterrupt` 0xfffffe000920443c): [11] bit 0 an SPI error, [11] & 0x70 the
+//! with macOS's checks (BS273 `_handleInterrupt` 0xfffffe00092178fc): [11] bit 0 an SPI error, [11] & 0x70 the
 //! event code (0x10 a reset, 0x40 a watchdog reset, 0x20 and 0x30 a recovery).
 //! READ(n): an event in state 7 with n bytes ready at [12..15], then the 11-byte read command and n bytes in
-//! (BS272 `readSensorData` 0xfffffe0009201ac0), then the status again.
+//! (BS273 `readSensorData` 0xfffffe0009214f80), then the status again.
 
 use kernel::prelude::*;
 use kernel::time::delay::fsleep;
@@ -81,7 +81,7 @@ pub(crate) fn state_name(state: u8) -> &'static str {
         _ => "?",
     }
 }
-/// The image (BS272 `AppleSandDollar::start` 0xfffffe000920e17c, ID 0x3352): 12 slices, 0x7200 or 0x4800 bytes;
+/// The image (BS273 `AppleSandDollar::start` 0xfffffe000922163c, ID 0x3352): 12 slices, 0x7200 or 0x4800 bytes;
 /// `handleStateMachine` reads the larger when that much is ready, else the smaller.
 pub(crate) const IMAGE_LEN: usize = 0x7200;
 pub(crate) const IMAGE_LEN_SHORT: usize = 0x4800;
@@ -355,7 +355,7 @@ pub(crate) fn ticks() -> u64 {
     unsafe { ffi::apple_mesa_lab_ticks() }
 }
 
-/// What the image's checks found: macOS's per slice (BS272 `AppleSandDollar::_checkImageCRC` 0xfffffe000920e2b0:
+/// What the image's checks found: macOS's per slice (BS273 `AppleSandDollar::_checkImageCRC` 0xfffffe0009221770:
 /// each of the 12 slices' u32 at 3 is its length, and its last two bytes the CRC-16/ANSI of the rest) and
 /// one over the whole read (its last two bytes the CRC-16 of the rest), the rule M1 and M2 sensors were seen to use.
 pub(crate) struct ImageCheck {

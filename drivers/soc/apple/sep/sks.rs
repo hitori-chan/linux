@@ -36,7 +36,7 @@ pub(crate) const CMD_NULL_D_KEY: u8 = 0x0a;
 pub(crate) const CMD_SET_ENV: u8 = 0x2a;
 pub(crate) const CMD_GET_CAPABILITIES: u8 = 0x4d;
 // Stage 7, the identity key bag as macOS 27.2's AppleKeyStore::identity_create, identity_open and identity_load make
-// it and AppleKeyStoreUserClient's session unlock opens it (rda AppleSEPKeyStore_272; 27.0.1's is the same).
+// it and AppleKeyStoreUserClient's session unlock opens it (rda AppleSEPKeyStore_273; 27.0.1's is the same).
 pub(crate) const CMD_CREATE_KEYBAG: u8 = 0x01;
 pub(crate) const CMD_COPY_KEYBAG: u8 = 0x02;
 /// The passcode's change (CHANGE_SECRET): only with the identity armed.
@@ -411,7 +411,7 @@ pub(crate) fn parse_version_only(body: &[u8]) -> bool {
 /// requests 1).
 const CLIENT: u64 = 1;
 
-/// create_keybag version 5, as identity_create (rda AppleSEPKeyStore_272, 27.0.1's 0xfffffe0009d6f6e0) calls
+/// create_keybag version 5, as identity_create (rda AppleSEPKeyStore_273, 27.0.1's 0xfffffe0009d6f6e0) calls
 /// __ipc_create_keybag_v5 (0xfffffe0009d7209c) and _code_ipc_create_keybag (0xfffffe0009d5664c) codes it: word 5,
 /// lword client, word the flags (identity_create's options 0: 0), word the parent (-1), blob the secret, blob the
 /// second OSData (none), blob the 16-byte UUID, fv_data (a blob; none), lword (options bit 1 << 8: 0), lword (the
@@ -431,14 +431,14 @@ pub(crate) fn create_identity(secret: &[u8], uuid: &[u8; 16]) -> Result<Body> {
         .blob(&[])
 }
 
-/// copy_keybag version 0 (_code_ipc_copy_keybag, 27.2's 0xfffffe0009d81998): lword client, word handle. The reply:
+/// copy_keybag version 0 (_code_ipc_copy_keybag, 27.3's 0xfffffe0009dad778): lword client, word handle. The reply:
 /// word 0, blob the wrapped bag, which load_keybag takes back. 27.2's AppleKeyStore::copy_keybag sends version 1,
 /// which adds a blob the user client may pass; version 0 is the form without it.
 pub(crate) fn copy_keybag(handle: i32) -> Result<Body> {
     Body::new().word(0)?.lword(CLIENT)?.word(handle as u32)
 }
 
-/// copy_keybag_uuid version 0 (_code_ipc_copy_keybag_uuid, 27.2's 0xfffffe0009d82208): lword client, word handle.
+/// copy_keybag_uuid version 0 (_code_ipc_copy_keybag_uuid, 27.3's 0xfffffe0009dadfe8): lword client, word handle.
 /// The reply: word 0, blob the bag's UUID.
 pub(crate) fn copy_keybag_uuid(handle: i32) -> Result<Body> {
     Body::new().word(0)?.lword(CLIENT)?.word(handle as u32)
@@ -468,9 +468,9 @@ pub(crate) fn make_system_keybag(handle: i32, session: i32) -> Result<Body> {
         .lword(0)
 }
 
-/// device_state_transition version 0 (_code_ipc_device_state_transition, 27.2's 0xfffffe0009d85030), macOS's identity
+/// device_state_transition version 0 (_code_ipc_device_state_transition, 27.3's 0xfffffe0009db0e10), macOS's identity
 /// unlock: AppleKeyStore.framework's AKSIdentityUnlockSession calls the user client's selector 0x7b
-/// (AKSIdentityUnlockInternal, 27.2's dyld cache 0x187d77d6c), which reaches unlock_the_device (0xfffffe0009d66e58):
+/// (AKSIdentityUnlockInternal, 27.2's dyld cache 0x187d77d6c), which reaches unlock_the_device (0xfffffe0009d92c38):
 /// lword client, word the session handle, word the state (0), lword the flags (0; 0x100 for selector 0x9a), blob the
 /// secret. The reply: word 0, lword the action mask handle_device_state_return reads, lword the lock timer's time.
 pub(crate) fn device_state_unlock(session: i32, secret: &[u8]) -> Result<Body> {
@@ -483,10 +483,10 @@ pub(crate) fn device_state_unlock(session: i32, secret: &[u8]) -> Result<Body> {
         .blob(secret)
 }
 
-/// verify_secret version 1, as 27.2's AppleKeyStore::identity_verify (rda AppleSEPKeyStore_272 0xfffffe0009d71624)
-/// sends it: it loads the wrapped bag, calls verify_password (0xfffffe0009d692f8) with the loaded handle, the secret,
+/// verify_secret version 1, as 27.3's AppleKeyStore::identity_verify (rda AppleSEPKeyStore_273 0xfffffe0009d9d404)
+/// sends it: it loads the wrapped bag, calls verify_password (0xfffffe0009d950d8) with the loaded handle, the secret,
 /// the ACM context and the flags 0x100 (its arguments 0, 1, and the caller's flag, 0x200, unset), then unloads it.
-/// __ipc_verify_secret_v1 (0xfffffe0009d7fc0c) and _code_ipc_verify_secret (0xfffffe0009d86504): word 1, lword client,
+/// __ipc_verify_secret_v1 (0xfffffe0009dab9ec) and _code_ipc_verify_secret (0xfffffe0009db22e4): word 1, lword client,
 /// word the handle, blob the secret, blob the ACM context's 16-byte handle, lword the flags. The reply: word 1, lword the
 /// action mask handle_device_state_return reads, as the unlock's.
 /// Step 10b's first run (build 19, 2026-11-08) sent that form, the kept bag loaded again, and the SEP answered -1 at
@@ -509,9 +509,9 @@ pub(crate) fn verify_secret(
         .lword(flags)
 }
 
-/// change_secret version 3, the only one 27.2 sends (__ipc_change_secret_v3, rda AppleSEPKeyStore_272
-/// 0xfffffe0009d9d378; coded by _code_ipc_change_secret 0xfffffe0009d823d8), as identity_change_secret
-/// (0xfffffe0009d9a8a0) fills it for AKSIdentityChangePasscode: word 3, lword client, word the session's handle, blob
+/// change_secret version 3, the only one 27.3 sends (__ipc_change_secret_v3, rda AppleSEPKeyStore_273
+/// 0xfffffe0009dc9158; coded by _code_ipc_change_secret 0xfffffe0009dae1b8), as identity_change_secret
+/// (0xfffffe0009dc6680) fills it for AKSIdentityChangePasscode: word 3, lword client, word the session's handle, blob
 /// the old secret, blob the new, blob and blob (none: a second and third secret, aks_change_secret_with_kek's), word
 /// 0xff (change_password's default byte), word 0 (the generation option), word 0 (the flags; bit 3 asks for fv_data).
 /// The reply: word 3, word the generation, fv_data (a blob).
@@ -573,8 +573,8 @@ pub(crate) fn parse_version(body: &[u8], version: u32) -> bool {
     body.len() == 4 && u32_at(body, 0) == Some(version)
 }
 
-/// get_device_state version 0 (_code_ipc_get_device_state, 27.2's 0xfffffe0009d85270, command 0x19 in the table at
-/// 0xfffffe00082fb4b8), as AppleKeyStore::get_device_state (0xfffffe0009d66828) sends it: lword client, word the
+/// get_device_state version 0 (_code_ipc_get_device_state, 27.3's 0xfffffe0009db1050, command 0x19 in the table at
+/// 0xfffffe0008305cc0), as AppleKeyStore::get_device_state (0xfffffe0009d92608) sends it: lword client, word the
 /// handle, word 0. The reply: word 0, blob a DER dictionary (the lock state, the generation: AppleKeyStore::generation
 /// reads der_key_state_generation_state from it). A read.
 pub(crate) fn get_device_state(handle: i32) -> Result<Body> {
@@ -600,7 +600,7 @@ pub(crate) fn parse_device_state(body: &[u8]) -> Option<(u64, u64)> {
         .then(|| Some((u64_at(body, 4)?, u64_at(body, 12)?)))?
 }
 
-/// The error AppleKeyStore::handle_device_state_return (27.2's 0xfffffe0009d66a60) makes of an action mask: 0x20
+/// The error AppleKeyStore::handle_device_state_return (27.3's 0xfffffe0009d92840) makes of an action mask: 0x20
 /// before 0x10 before 0x8 (keystore errors, IOKit subsystem 0x1f, and kIOReturnNotReadable); None for none of them.
 /// Bit 0 arms the lock timer, 4 and 0x40 notify a state change, 0x80 posts a client event. An identity unlock answers
 /// 0x20, which AKSIdentityUnlockInternal takes as success, as it takes 0.
@@ -618,8 +618,8 @@ pub(crate) fn state_error(mask: u64) -> Option<u32> {
 
 // --- sealing: kc_wrap and kc_unwrap ---
 
-/// kc_wrap version 0 (_code_ipc_kc_wrap, rda AppleSEPKeyStore_272 0xfffffe0009d82844), as AppleKeyStore::kc_wrap_data
-/// (0xfffffe0009d6a5c4) sends it through __ipc_kc_wrap (command 8): lword client, word the bag's handle, word the
+/// kc_wrap version 0 (_code_ipc_kc_wrap, rda AppleSEPKeyStore_273 0xfffffe0009dae624), as AppleKeyStore::kc_wrap_data
+/// (0xfffffe0009d963a4) sends it through __ipc_kc_wrap (command 8): lword client, word the bag's handle, word the
 /// class, blob the data, word 1 when the caller has no output buffer (0: it has one). The reply: word 0, blob the
 /// wrapped data, word the class. The user client's selector 9 passes a 0x80-byte output buffer.
 pub(crate) fn kc_wrap(handle: i32, class: u32, data: &[u8]) -> Result<Body> {
@@ -632,8 +632,8 @@ pub(crate) fn kc_wrap(handle: i32, class: u32, data: &[u8]) -> Result<Body> {
         .word(0)
 }
 
-/// kc_unwrap version 0 (_code_ipc_kc_unwrap 0xfffffe0009d8b3ac), as AppleKeyStore::unwrap_data (0xfffffe0009d6a7bc)
-/// sends it in its mode 3 through __ipc_kc_unwrap (0xfffffe0009da0c64): lword client, word the handle, word the class,
+/// kc_unwrap version 0 (_code_ipc_kc_unwrap 0xfffffe0009db718c), as AppleKeyStore::unwrap_data (0xfffffe0009d9659c)
+/// sends it in its mode 3 through __ipc_kc_unwrap (0xfffffe0009dcca44): lword client, word the handle, word the class,
 /// blob the wrapped data, word the flags (bit 0: the caller has no output buffer, unwrap_data's a14; build 61 sent 1
 /// and the SEP answered status 0 with no data). The reply: word 0, blob the data, blob (the optional output), word.
 pub(crate) fn kc_unwrap(handle: i32, class: u32, wrapped: &[u8]) -> Result<Body> {
@@ -672,8 +672,8 @@ pub(crate) fn parse_kc_unwrap(body: &[u8]) -> Option<(&[u8], usize, u32)> {
 
 // --- ref keys: perform_operation ---
 
-/// perform_operation (command 0x22, `_code_ipc_perform_operation`, rda AppleSEPKeyStore_272's table at
-/// 0xfffffe00082fb788), as the kernel's aks_ref_key_* send it: word 0, lword client, word the handle, word the caller's
+/// perform_operation (command 0x22, `_code_ipc_perform_operation`, rda AppleSEPKeyStore_273's table at
+/// 0xfffffe0008305f90), as the kernel's aks_ref_key_* send it: word 0, lword client, word the handle, word the caller's
 /// flags (27.2's kernel path 2, 14.8.3's 3), blob a DER dictionary. The reply: word 0, blob a DER result.
 pub(crate) fn perform_operation(handle: i32, kind: u32, der: &[u8]) -> Result<Body> {
     Body::new()
@@ -690,7 +690,7 @@ pub(crate) enum DerVal<'a> {
     Utf8(&'a [u8]),
     Octets(&'a [u8]),
     Bool(bool),
-    /// DER inserted as it is (`rk`, _encode_list_add_der 0xfffffe0009da3260).
+    /// DER inserted as it is (`rk`, _encode_list_add_der 0xfffffe0009dcf040).
     Raw(&'a [u8]),
 }
 
@@ -710,7 +710,7 @@ fn der_tlv(v: &mut KVec<u8>, tag: u8, content: &[u8]) -> Result {
     Ok(())
 }
 
-/// A ref-key dictionary (_encode_list_dict 0xfffffe0009da3018): a SET of SEQUENCE {UTF8String key, value}, the keys
+/// A ref-key dictionary (_encode_list_dict 0xfffffe0009dcedf8): a SET of SEQUENCE {UTF8String key, value}, the keys
 /// in byte order, the shorter first on a common prefix; numbers minimal INTEGERs, data OCTET STRINGs.
 pub(crate) fn der_dict(entries: &[(&[u8], DerVal<'_>)]) -> Result<KVec<u8>> {
     if entries.windows(2).any(|w| w[0].0 >= w[1].0) {

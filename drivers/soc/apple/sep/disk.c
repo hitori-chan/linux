@@ -3,7 +3,7 @@
  * The xART store's disk side for sep.rs's stage 13 (Touch ID step 10d, the first planned xART write).
  *
  * macOS writes the gigalocker's slots through the `.gl` file's raw device with IO_SYNC, then flushes the disk's cache
- * (AppleSEPManager_272 gl_write, _block_dev_read_write: VNOP_WRITE, then DKIOCSYNCHRONIZE). The file is preallocated
+ * (AppleSEPManager_273 gl_write, _block_dev_read_write: VNOP_WRITE, then DKIOCSYNCHRONIZE). The file is preallocated
  * and its size never changes, so its data blocks are written in place and APFS's metadata is never touched. Here the
  * lab's script finds the file's extents with a read-only APFS reader and hands them to sep.rs, which maps a byte
  * range of the file to the partition and calls these:

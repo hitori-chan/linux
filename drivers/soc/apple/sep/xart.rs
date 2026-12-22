@@ -108,7 +108,7 @@ pub(crate) struct Store {
     fixes: KVec<Fix>,
 }
 
-/// A slot gl_fixup_rev_init (rda AppleSEPManager_272 0xfffffe0009da77c4) deletes at every open: a used slot that
+/// A slot gl_fixup_rev_init (rda AppleSEPManager_273 0xfffffe0009dd35a4) deletes at every open: a used slot that
 /// fails its checks, or the lower revision of two valid slots with one key (fixup_duplicate_records: the later
 /// slot kept on a tie), which a crash between gl_rec_write's new slot and the old one's delete leaves.
 pub(crate) struct Fix {

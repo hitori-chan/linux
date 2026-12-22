@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Stage 13 (Touch ID step 10d): the xART store's writes carried to the disk as macOS carries them (AppleSEPManager_272
-// gl_rec_write 0xfffffe0009da8104 and gl_write: the new slot whole, then the old slot's first 0x1000 bytes cleared,
+// Stage 13 (Touch ID step 10d): the xART store's writes carried to the disk as macOS carries them (AppleSEPManager_273
+// gl_rec_write 0xfffffe0009dd3ee4 and gl_write: the new slot whole, then the old slot's first 0x1000 bytes cleared,
 // each written through the `.gl` file's raw device with IO_SYNC and the disk's cache flushed after). The `.gl` is
 // preallocated, so a slot's bytes are written in place in the file's extents and APFS's metadata is never touched.
 // The extents come from the lab's script (a read-only APFS reader) through the firmware loader, as the `.gl` copy
