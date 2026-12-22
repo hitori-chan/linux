@@ -2109,6 +2109,9 @@ impl GpuManager for GpuManager::ver {
         let mut guard = self.rtkit.lock();
         let mut rtk = guard.as_mut().as_pin_mut().ok_or(EIO)?;
         rtk.as_mut().iop_sleep()?;
+        // Nothing starts this firmware again, and after a real sleep its block has no power: every
+        // later job fails, as after a crash, rather than ring its doorbell.
+        self.crashed.store(true, Ordering::Relaxed);
         Ok(rtk.mbox_recv(false))
     }
 
