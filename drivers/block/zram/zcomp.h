@@ -66,6 +66,9 @@ struct zcomp_ops {
 	int (*setup_params)(struct zcomp_params *params);
 	void (*release_params)(struct zcomp_params *params);
 
+	/* Optional: whether this machine has what the backend runs on */
+	bool (*supported)(void);
+
 	const char *name;
 };
 
