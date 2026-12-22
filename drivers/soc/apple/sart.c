@@ -73,6 +73,12 @@ struct apple_sart_ops {
 	size_t size_max;
 };
 
+struct apple_sart_entry {
+	u8 flags;
+	phys_addr_t paddr;
+	size_t size;
+};
+
 struct apple_sart {
 	struct device *dev;
 	void __iomem *regs;
@@ -81,6 +87,9 @@ struct apple_sart {
 
 	unsigned long protected_entries;
 	unsigned long used_entries;
+
+	/* What each entry holds, to write it back after the SART lost its power */
+	struct apple_sart_entry entries[APPLE_SART_MAX_ENTRIES];
 };
 
 static void sart0_get_entry(struct apple_sart *sart, int index, u8 *flags,
@@ -208,6 +217,7 @@ static int apple_sart_probe(struct platform_device *pdev)
 			"SART bootloader entry: index %02d; flags: 0x%02x; paddr: %pa; size: 0x%zx\n",
 			i, flags, &paddr, size);
 		set_bit(i, &sart->protected_entries);
+		sart->entries[i] = (struct apple_sart_entry){ flags, paddr, size };
 	}
 
 	platform_set_drvdata(pdev, sart);
@@ -257,14 +267,12 @@ static int sart_set_entry(struct apple_sart *sart, int index, u8 flags,
 		return -EINVAL;
 	if (paddr & ((1 << sart->ops->paddr_shift) - 1))
 		return -EINVAL;
-
-	paddr >>= sart->ops->paddr_shift;
-	size >>= sart->ops->size_shift;
-
-	if (size > sart->ops->size_max)
+	if ((size >> sart->ops->size_shift) > sart->ops->size_max)
 		return -EINVAL;
 
-	sart->ops->set_entry(sart, index, flags, paddr, size);
+	sart->ops->set_entry(sart, index, flags, paddr >> sart->ops->paddr_shift,
+			     size >> sart->ops->size_shift);
+	sart->entries[index] = (struct apple_sart_entry){ flags, paddr, size };
 	return 0;
 }
 
@@ -312,19 +320,15 @@ int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 		&paddr, size);
 
 	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
-		u8 eflags;
-		size_t esize;
-		phys_addr_t epaddr;
+		const struct apple_sart_entry *e = &sart->entries[i];
 
 		if (test_bit(i, &sart->protected_entries))
 			continue;
-
-		sart->ops->get_entry(sart, i, &eflags, &epaddr, &esize);
-
-		if (epaddr != paddr || esize != size)
+		/* not from the registers: they may have lost the entry */
+		if (!test_bit(i, &sart->used_entries) || e->paddr != paddr || e->size != size)
 			continue;
 
-		sart->ops->set_entry(sart, i, 0, 0, 0);
+		sart_set_entry(sart, i, 0, 0, 0);
 
 		clear_bit(i, &sart->used_entries);
 		dev_dbg(sart->dev, "cleared entry %d\n", i);
@@ -337,6 +341,28 @@ int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 	return -EINVAL;
 }
 EXPORT_SYMBOL_GPL(apple_sart_remove_allowed_region);
+
+int apple_sart_restore(struct apple_sart *sart)
+{
+	int i, lost = 0;
+
+	for (i = 0; i < APPLE_SART_MAX_ENTRIES; ++i) {
+		const struct apple_sart_entry e = sart->entries[i];
+		u8 flags;
+		phys_addr_t paddr;
+		size_t size;
+
+		sart->ops->get_entry(sart, i, &flags, &paddr, &size);
+		if (flags == e.flags && paddr == e.paddr && size == e.size)
+			continue;
+		sart->ops->set_entry(sart, i, e.flags, e.paddr >> sart->ops->paddr_shift,
+				     e.size >> sart->ops->size_shift);
+		lost++;
+	}
+
+	return lost;
+}
+EXPORT_SYMBOL_GPL(apple_sart_restore);
 
 static void apple_sart_shutdown(struct platform_device *pdev)
 {

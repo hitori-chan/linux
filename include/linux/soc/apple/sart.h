@@ -50,4 +50,14 @@ int apple_sart_add_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 int apple_sart_remove_allowed_region(struct apple_sart *sart, phys_addr_t paddr,
 				     size_t size);
 
+/*
+ * Writes back each entry that the registers no longer hold, the bootloader's
+ * included: a sleep that takes the SART's power empties it. Call it with the
+ * SART powered and before the device behind it runs, with no add or remove in
+ * flight. Returns the number of entries written.
+ *
+ * @sart: SART reference
+ */
+int apple_sart_restore(struct apple_sart *sart);
+
 #endif /* _LINUX_SOC_APPLE_SART_H_ */

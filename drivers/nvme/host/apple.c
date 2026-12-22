@@ -49,6 +49,12 @@
 
 #define APPLE_ANS_T8103_MAX_PEND_CMDS_CTRL 0x1210
 
+/*
+ * Gates the co-processor's SART. The bootloader leaves it set and a sleep that
+ * takes the ANS's power clears it (Aurora's driver, measured on the M1).
+ */
+#define APPLE_ANS_SART_POWER	 0x13e8
+
 #define APPLE_ANS_BOOT_STATUS	 0x1300
 #define APPLE_ANS_BOOT_STATUS_OK 0xde71ce55
 
@@ -237,6 +243,10 @@ struct apple_nvme {
 	bool flush_failed;
 
 	bool s2idle_running;
+
+	/* a suspend to RAM may have taken the ANS's power: what its start needs is put back once */
+	bool restore;
+	u32 sart_power;
 };
 
 /* A flush's CDW10: order the writes around it, program nothing */
@@ -1143,6 +1153,27 @@ static void apple_nvme_init_queue(struct apple_nvme_queue *q)
 	apple_nvme_enable_queue(q);
 }
 
+/*
+ * After a suspend to RAM, the ANS out of reset and before it runs: the word
+ * that gates its SART, the SART's entries, the bootloader's among them, and the
+ * mailbox's receive enable, which only the bootloader sets here. Each is
+ * written only where it reads otherwise, so nothing is after a suspend that
+ * kept the ANS's power.
+ */
+static void apple_nvme_restore(struct apple_nvme *anv)
+{
+	u32 power = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER), ctrl;
+	int lost = 0;
+
+	if (power != anv->sart_power)
+		writel(anv->sart_power, anv->mmio_nvme + APPLE_ANS_SART_POWER);
+	if (anv->sart)
+		lost = apple_sart_restore(anv->sart);
+	ctrl = apple_rtkit_mbox_recv(anv->rtk, true);
+	dev_info(anv->dev, "ANS after a suspend to RAM: the SART's power %#x (%#x before), %d entries lost, the mailbox's receive control %#x\n",
+		 power, anv->sart_power, lost, ctrl);
+}
+
 static void apple_nvme_reset_work(struct work_struct *work)
 {
 	unsigned int nr_io_queues = 1;
@@ -1197,6 +1228,11 @@ static void apple_nvme_reset_work(struct work_struct *work)
 		ret = reset_control_deassert(anv->reset);
 		if (ret)
 			goto out;
+
+		if (anv->restore) {
+			anv->restore = false;
+			apple_nvme_restore(anv);
+		}
 
 		writel(APPLE_ANS_COPROC_CPU_CONTROL_RUN,
 		       anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
@@ -1922,6 +1958,10 @@ static int apple_nvme_suspend(struct device *dev)
 	apple_nvme_disable(anv, true);
 
 	if (apple_rtkit_is_running(anv->rtk)) {
+		if (pm_suspend_target_state == PM_SUSPEND_MEM) {
+			anv->sart_power = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
+			anv->restore = true;
+		}
 		ret = apple_rtkit_shutdown(anv->rtk);
 
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
