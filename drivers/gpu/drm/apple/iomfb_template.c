@@ -951,11 +951,17 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 
 	dcp_swap_start(dcp, false, &swap_req, dcp_swap_clear_started, cookie);
 
-	ret = wait_for_completion_timeout(&cookie->done, msecs_to_jiffies(50));
+	/*
+	 * As long as the abort below gets: a DCP that napped answers late. A
+	 * timeout is not a crash, which RTKit reports: dcp->crashed would refuse
+	 * every commit until a reboot.
+	 */
+	ret = wait_for_completion_timeout(&cookie->done,
+					  msecs_to_jiffies(1000));
 	swap_id = cookie->swap_id;
 	kref_put(&cookie->refcount, release_swap_cookie);
-	if (ret <= 0) {
-		dcp->crashed = true;
+	if (ret == 0) {
+		dev_warn(dcp->dev, "power-off clear swap timeout %u ms\n", 1000);
 		return;
 	}
 
