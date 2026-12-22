@@ -1050,7 +1050,8 @@ static enum blk_eh_timer_return apple_nvme_timeout(struct request *req)
 		spin_lock_irqsave(&anv->lock, flags);
 		apple_nvme_handle_cq(q, false);
 		spin_unlock_irqrestore(&anv->lock, flags);
-		if (blk_mq_request_completed(req)) {
+		/* a completed request may already be freed, its state idle */
+		if (blk_mq_rq_state(req) != MQ_RQ_IN_FLIGHT) {
 			dev_warn(anv->dev,
 				 "I/O %d(aq:%d) timeout: completion polled\n",
 				 req->tag, q->is_adminq);
