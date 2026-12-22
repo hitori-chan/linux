@@ -3867,10 +3867,19 @@ static int apple_s2ram_enter(suspend_state_t state)
 			apple_s2ram_wdt_rearm();
 		if (!(apple_s2ram_dbg & 2))
 			apple_s2ram_deadline_arm();
+		/*
+		 * [tr] a real wake's own marks in the PMU's boot stage, which the next boot reads (b46 524288; no SPMI
+		 * before the power words are back): 0x31 the power words back, 0x32 the pins, 0x33 the AIC, 0x34 the
+		 * blocks the last step had lowered, 0x35 the clusters, 0x36 the memory cache; then macsmc-reboot's
+		 * writer: 0x37 ->wake, the secondaries back, 0x38 ->finish, after its own 0x30 in the early resume
+		 */
 		apple_s2ram_ps_back();
+		apple_s2ram_stage(0x31);
 		apple_s2ram_pins_back();
+		apple_s2ram_stage(0x32);
 		pr_info("apple_s2ram: the AIC's state put back, %d IRQ words changed by the sleep\n",
 			apple_aic_s2r_restore());
+		apple_s2ram_stage(0x33);
 	}
 	apple_s2ram_socd_mark(0x183, (u32)ret, apple_s2ram_wfis);
 
@@ -3966,7 +3975,11 @@ static int apple_s2ram_enter(suspend_state_t state)
 		pr_info("apple_s2ram: b53: the PCIe ports went down (%#llx %#llx; the park %#llx %#llx): not brought back, the deadline stays armed, the Mac resets\n",
 			apple_s2ram_pcie_seen[0], apple_s2ram_pcie_seen[1], apple_s2ram_pcie_park_seen[0],
 			apple_s2ram_pcie_park_seen[1]);
+	if (!ret)
+		apple_s2ram_stage(0x34);
 	apple_s2ram_clusters_on();
+	if (!ret)
+		apple_s2ram_stage(0x35);
 	/* the ACCs are the clusters': put back once they are on */
 	if (apple_s2ram_acc_set) {
 		apple_s2ram_quiesce_acc(true);
@@ -3982,6 +3995,8 @@ static int apple_s2ram_enter(suspend_state_t state)
 		pr_info("apple_s2ram: the memory cache did not go off (ways %#x), on again (ways %#x)\n",
 			apple_s2ram_slc_seen[0], apple_s2ram_slc_seen[1]);
 	}
+	if (!ret)
+		apple_s2ram_stage(0x36);
 	if (apple_s2ram_wake_set) {
 		apple_s2ram_wake_mask_set(false);
 		pr_info("apple_s2ram: the wake mask restored (was %#x...), AIC masks %s\n",
@@ -4043,6 +4058,8 @@ static void apple_s2ram_finish(void)
 		if (!(apple_s2ram_dbg & 2))
 			apple_s2ram_deadline_arm();
 	}
+	if (apple_s2ram_slept)
+		apple_s2ram_mark(0x38);
 	pr_info("apple_s2ram: finished (dbg %#x)\n", apple_s2ram_dbg);
 }
 
@@ -4193,6 +4210,8 @@ static void apple_s2ram_wake_cb(void)
 {
 	if (apple_s2ram_dbg & 64)
 		apple_s2ram_report();
+	if (apple_s2ram_slept)
+		apple_s2ram_mark(0x37);
 }
 
 static const struct platform_suspend_ops apple_s2ram_ops = {
