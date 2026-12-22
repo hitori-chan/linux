@@ -428,6 +428,30 @@ static int copy_thread_za(struct task_struct *dst, struct task_struct *src)
 
 asmlinkage void ret_from_fork(void) asm("ret_from_fork");
 
+#ifdef CONFIG_ARM64_ACTLR_STATE
+/* A task's saved ACTLR_EL1 keeps the DSB mode's bits as the CPU booted. */
+u64 apple_actlr_read(void)
+{
+	return (read_sysreg(actlr_el1) & ~ACTLR_APPLE_MDSB_MASK) |
+	       (current->thread.actlr & ACTLR_APPLE_MDSB_MASK);
+}
+
+static u64 task_actlr(struct task_struct *t)
+{
+	u64 actlr = t->thread.actlr;
+
+	if (static_branch_unlikely(&apple_mild_dsb))
+		actlr = (actlr & ~ACTLR_APPLE_MDSB_CLEAR) | ACTLR_APPLE_MDSB;
+
+	return actlr;
+}
+
+void apple_actlr_refresh(void)
+{
+	write_sysreg(task_actlr(current), actlr_el1);
+}
+#endif
+
 int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 {
 	u64 clone_flags = args->flags;
@@ -464,7 +488,7 @@ int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
 
 #ifdef CONFIG_ARM64_ACTLR_STATE
 		if (system_has_actlr_state())
-			p->thread.actlr = read_sysreg(actlr_el1);
+			p->thread.actlr = apple_actlr_read();
 #endif
 
 		if (stack_start) {
@@ -771,6 +795,8 @@ int arch_prctl_mem_model_set(struct task_struct *t, unsigned long val)
 	if (alternative_has_cap_unlikely(ARM64_HAS_TSO_APPLE)) {
 		WARN_ON(!system_has_actlr_state());
 
+		/* Against the IPI that changes the DSB mode. */
+		guard(irqsave)();
 		switch (val) {
 		case PR_SET_MEM_MODEL_TSO:
 			t->thread.actlr |= ACTLR_APPLE_TSO;
@@ -781,7 +807,7 @@ int arch_prctl_mem_model_set(struct task_struct *t, unsigned long val)
 		default:
 			return -EINVAL;
 		}
-		write_sysreg(t->thread.actlr, actlr_el1);
+		write_sysreg(task_actlr(t), actlr_el1);
 		return 0;
 	}
 
@@ -802,8 +828,8 @@ static void actlr_thread_switch(struct task_struct *next)
 	if (!system_has_actlr_state())
 		return;
 
-	current->thread.actlr = read_sysreg(actlr_el1);
-	write_sysreg(next->thread.actlr, actlr_el1);
+	current->thread.actlr = apple_actlr_read();
+	write_sysreg(task_actlr(next), actlr_el1);
 }
 #else
 static inline void actlr_thread_switch(struct task_struct *next)

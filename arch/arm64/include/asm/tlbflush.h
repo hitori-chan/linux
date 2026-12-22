@@ -15,6 +15,7 @@
 #include <linux/sched.h>
 #include <linux/mmu_notifier.h>
 #include <linux/p3s/mm.h>
+#include <asm/apple_cpufeature.h>
 #include <asm/cputype.h>
 #include <asm/mmu.h>
 
@@ -273,6 +274,8 @@ static inline void __tlbi_sync_s1ish_batch(void)
 static inline void __tlbi_sync_s1ish_kernel(void)
 {
 	dsb(ish);
+	/* The range may have mapped I/O, or be mapped uncached next. */
+	apple_strong_dsb_ish();
 	__repeat_tlbi_sync(vale1is, 0);
 }
 

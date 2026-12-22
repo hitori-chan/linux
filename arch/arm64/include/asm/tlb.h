@@ -67,11 +67,15 @@ static inline void tlb_flush(struct mmu_gather *tlb)
 	if (tlb->fullmm) {
 		if (tlb->freed_tables)
 			flush_tlb_mm(tlb->mm);
+		/* vma_pfn is not tracked here: any of it may have been I/O. */
+		apple_strong_dsb_ish();
 		return;
 	}
 
 	__flush_tlb_range(&vma, tlb->start, tlb->end, stride,
 			  tlb_level, flags);
+	if (tlb->vma_pfn) /* may be I/O */
+		apple_strong_dsb_ish();
 }
 
 static inline void __pte_free_tlb(struct mmu_gather *tlb, pgtable_t pte,

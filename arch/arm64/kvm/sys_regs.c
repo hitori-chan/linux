@@ -1008,6 +1008,10 @@ static u64 reset_amair_el1(struct kvm_vcpu *vcpu, const struct sys_reg_desc *r)
 static u64 reset_actlr(struct kvm_vcpu *vcpu, const struct sys_reg_desc *r)
 {
 	u64 actlr = read_sysreg(actlr_el1);
+
+	/* The host's DSB mode is not the guest's. */
+	if (system_has_actlr_state())
+		actlr = apple_actlr_read();
 	vcpu_write_sys_reg(vcpu, actlr, ACTLR_EL1);
 	return actlr;
 }
