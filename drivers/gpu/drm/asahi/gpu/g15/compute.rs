@@ -22,10 +22,10 @@ const G15_RQ_SIMDGROUPS_A_CORE: usize = 96;
 
 /// The data master a ray-unit state is for. Each has its own copy of the
 /// unit's registers, which the 27.2 kext's list builders write from its
-/// descriptors: `AGXCLChannelG15::generateRegisterList` (`AGXG15C_272`
-/// `0xfffffe0008bb6938`), `AGXTAChannelG15::generateRegisterList`
-/// (`0xfffffe0008bb9cec`, from the TA descriptor's `+0x13B8`...`+0x140C`) and
-/// `AGX3DChannelG15::generateRegisterListFor3D` (`0xfffffe0008bb105c`, from
+/// descriptors: `AGXCLChannelG15::generateRegisterList` (`AGXG15C_273`
+/// `0xfffffe0008bcab80`), `AGXTAChannelG15::generateRegisterList`
+/// (`0xfffffe0008bcdf34`, from the TA descriptor's `+0x13B8`...`+0x140C`) and
+/// `AGX3DChannelG15::generateRegisterListFor3D` (`0xfffffe0008bc52a4`, from
 /// the 3D descriptor's `+0xA20`...`+0xA74`) (isa/ray-tracing-job.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum G15RqStage {
@@ -63,10 +63,10 @@ impl G15RqStage {
 /// stage's `DRM_ASAHI_RENDER_RAY_QUERY_VERTEX` or `_FRAGMENT`), checked by
 /// the submit path: the values the 27.2 kext's list builders
 /// ([`G15RqStage`]) write from their descriptors, which
-/// `AGXCommandQueue::processComputeSetup` (`0xfffffe0008b69734`) and
-/// `processRenderSetup` (`0xfffffe0008b6d44c`, with
+/// `AGXCommandQueue::processComputeSetup` (`0xfffffe0008b7d938`) and
+/// `processRenderSetup` (`0xfffffe0008b81650`, with
 /// `AGXHardwareKernelCommandUtil::copy3DCommonPassthroughData`
-/// `0xfffffe0008bc17d8`) fill from the command (isa/ray-tracing-job.md;
+/// `0xfffffe0008bd5a20`) fill from the command (isa/ray-tracing-job.md;
 /// register-lists.md).
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct G15ClRq {

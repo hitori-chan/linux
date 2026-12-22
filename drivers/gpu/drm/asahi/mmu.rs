@@ -119,8 +119,8 @@ const DEBUG_CLASS: DebugFlags = DebugFlags::Mmu;
 /// each UAT operation. The M1/M2 firmware's; 27.2's is `PPL_MAGIC_272`.
 #[allow(dead_code)] // M1/M2 only (make_uat)
 pub(crate) const PPL_MAGIC: u64 = 0x4b1d000000000002;
-/// macOS 27.2's handoff magic (`__rtk_arm_start_bootstrap_area`
-/// 0xfffffc0000040cf0, armfw_g15c_272; the check, `magic_ap == magic_fw`:
+/// macOS 27.3's handoff magic (`__rtk_arm_start_bootstrap_area`
+/// 0xfffffc0000040e84, armfw_g15c_273; the check, `magic_ap == magic_fw`:
 /// `sub_FFFFFC0000054724`). Its firmware takes no handoff lock: it never
 /// writes `lock_fw` or `turn`, so `Handoff::lock` passes at once.
 pub(crate) const PPL_MAGIC_272: u64 = 0x4b1d000000000003;

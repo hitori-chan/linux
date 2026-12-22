@@ -525,7 +525,7 @@ impl<'a> InitDataBuilder::ver<'a> {
         if crate::module_parameters::perfctr.value() {
             // The performance counters' core layout, +0x401C…+0x4027, as
             // `AGXPerfCtrSampler::init` writes it once (asahi.perfctr;
-            // `AGXG15C_272` 0xfffffe0008bd2908).
+            // `AGXG15C_273` 0xfffffe0008be6b84).
             // SAFETY: the area (+0x18, 0x4280 bytes, 4-aligned) lies within
             // the page (0xede0 bytes), which nothing else references yet:
             // the firmware has not booted.
@@ -711,8 +711,8 @@ impl<'a> InitDataBuilder::ver<'a> {
             raw.dom2_0x90 = 100;
             raw.arm2_0x7c = raw.arm_0x3c;
             // The clock descriptor's low bound (+0x2204, f32) and floor
-            // (+0x2220) are `chip+0x11564`, base·100, in 27.2's Arm P&P
-            // and `setupConfig` (0xfffffe0008ba6768, 0xfffffe0008baa644,
+            // (+0x2220) are `chip+0x11564`, base·100, in 27.3's Arm P&P
+            // and `setupConfig` (0xfffffe0008bba988, 0xfffffe0008bbe890,
             // T), where 14.8.3's were the minimum duty cycle.
             let base100 = 100 * pw.perf_base_pstate;
             raw.clock_0x2200[4..8].copy_from_slice(&F32::from(base100).to_bits().to_le_bytes());
@@ -954,7 +954,7 @@ impl<'a> InitDataBuilder::ver<'a> {
             raw.const_0x40 = 0x78;
             raw.cmd_submission_enabled = 1;
             // 27.2's default timeouts (the `getDefault*` clones at
-            // 0xfffffe0008bab598…5d4).
+            // 0xfffffe0008bbf7e0…81c).
             raw.relaxed_cl_kill_timeout = 3000;
             raw.cl_ctx_switch_timeout = 40;
             raw.cl_kill_timeout = 50;
@@ -989,7 +989,7 @@ impl<'a> InitDataBuilder::ver<'a> {
             // Feature-word bits 0 and 1.
             raw.chip_0x690_bit0 = 1;
             raw.feature_bit1 = 1;
-            // As macOS 27.2 on t6034 (T, `AGXG15C_272`): chip+0x699 |= 6, so
+            // As macOS 27.3 on t6034 (T, `AGXG15C_273`): chip+0x699 |= 6, so
             // +0x38 is 1 and the quick process exit is G15X's 250 ms; QoS
             // billing on, the tick's per-queue share billing that 14.8.3's
             // firmware ran ungated.

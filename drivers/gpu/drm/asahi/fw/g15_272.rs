@@ -49,12 +49,12 @@ pub(crate) const FMC_MAGIC_V27_3: u64 = 0x0c8a_836f_049a_04b8;
 /// §1.8, T).
 pub(crate) const TA_RECORDS_SIZE: usize = 0xc18;
 /// The control ring's storage: 256 entries of 0x40 (was 0x38;
-/// `submitDeviceControl` 0xfffffe0008b7f15c, T).
+/// `submitDeviceControl` 0xfffffe0008b93370, T).
 pub(crate) const CONTROL_RING_SIZE: usize = 0x4000;
 /// The event page, 0xc3d0 → 0xede0 (spec/agx-g15c/alloc.md#the-four-descriptor-blocks, T).
 pub(crate) const EVENT_PAGE_SIZE: usize = 0xede0;
 /// The event page's word set to 1 by the base `initFirmwareData` (`MOV
-/// W9,#0x51B4` at 0xfffffe0008b81668; was +0x45c4, T).
+/// W9,#0x51B4` at 0xfffffe0008b9587c; was +0x45c4, T).
 pub(crate) const EVENT_PAGE_ONE: usize = 0x51b4;
 /// The event page's memory-descriptor ring head and storage fields (was
 /// +0x4568/+0x4570; `AGXArmFirmware::init`, T).
@@ -71,8 +71,8 @@ pub(crate) const EVENT_PAGE_PERF_AREA: usize = 0x18;
 /// A select of the perf area (APS, TPU or PBE): the firmware writes `value`
 /// under `mask` into register `reg` at device control 4 and clears `mask`
 /// from it at device control 5; a mask of 0 ends its list (Gen15's
-/// `commitSourceCounterList` 0xfffffe0008bd53b8; the firmware's setup
-/// `sub_FFFFFC000002835C`, T).
+/// `commitSourceCounterList` 0xfffffe0008be9638; the firmware's setup
+/// `sub_FFFFFC00000283AC`, T).
 #[derive(Debug)]
 #[repr(C)]
 pub(crate) struct PerfSelectV27_2 {
@@ -83,8 +83,8 @@ pub(crate) struct PerfSelectV27_2 {
 }
 
 /// The event page's performance-counter area, +0x18…+0x4297, up to the job
-/// table (`AGXPerfCtrSampler` in `AGXG15C_272`; the firmware reads it at
-/// device controls 4 and 5, `sub_FFFFFC00000035BC`, and at the executor's
+/// table (`AGXPerfCtrSampler` in `AGXG15C_273`; the firmware reads it at
+/// device controls 4 and 5, `sub_FFFFFC00000035E4`, and at the executor's
 /// type-4 marker; T). The host writes it before device control 4 and leaves
 /// it alone while a session runs; the firmware writes only `running`. The
 /// comments give the event page's offsets.
@@ -97,7 +97,7 @@ pub(crate) struct PerfAreaV27_2 {
     pub(crate) ncmds: u32,
     /// +0x401C the clusters, +0x401D the cores a cluster can hold, +0x401E
     /// the enabled cores, +0x4020 each cluster's enabled-core mask
-    /// (`AGXPerfCtrSampler::init` 0xfffffe0008bd2908)
+    /// (`AGXPerfCtrSampler::init` 0xfffffe0008be6b84)
     pub(crate) nclusters: u8,
     pub(crate) cores_per: u8,
     pub(crate) ncores: u16,
@@ -108,11 +108,11 @@ pub(crate) struct PerfAreaV27_2 {
     /// firmware's recovery clear it
     pub(crate) running: u32,
     pad_0x4044: Pad<4>,
-    /// +0x4048 command 4's flags (`sourceSamplerStart` 0xfffffe0008bd1d50)
+    /// +0x4048 command 4's flags (`sourceSamplerStart` 0xfffffe0008be5fcc)
     pub(crate) flags: u32,
     /// +0x404C the sample cache, +0x4054 the part device control 4 clears
     /// (0x4000), +0x4058 the cache past it (`fwSourceDataAlloc`
-    /// 0xfffffe0008bd13bc)
+    /// 0xfffffe0008be5638)
     pub(crate) cache: U64,
     pub(crate) cache_size: u32,
     pub(crate) cache_end: U64,
@@ -140,7 +140,7 @@ pub(crate) struct PerfAreaV27_2 {
     pub(crate) aps_state: u32,
     pub(crate) aps_b: u8,
     pad_0x428d: Pad<3>,
-    /// +0x4290 the APS source's index (Gen15's init 0xfffffe0008bd7758)
+    /// +0x4290 the APS source's index (Gen15's init 0xfffffe0008beb9d8)
     pub(crate) aps_src: u32,
     /// +0x4294…+0x4297, up to the job table
     pad_0x4294: Pad<4>,
@@ -152,7 +152,7 @@ pub(crate) const PWR_CTL_SIZE: usize = 0x6a0;
 pub(crate) const FMC_BUF_SIZE: usize = 0x60;
 /// The new 8-byte block-2 buffer (`this+0x360/0x368`, HwDataA +0x4bb0): a
 /// max-temperature sequence word (`getOverallMaxTemperature`
-/// 0xfffffe0008b9cf1c, T).
+/// 0xfffffe0008bb1134, T).
 pub(crate) const HWDATA_A_BUF8_SIZE: usize = 8;
 /// The new block-4 AON PTD entries buffer (`this+0xfe8/0xfe0`, HwDataA
 /// +0x9360): 19 rows of 12 bytes (T).
@@ -160,7 +160,7 @@ pub(crate) const AONPTD_ROWS: usize = 19;
 pub(crate) const AONPTD_SIZE: usize = AONPTD_ROWS * 12;
 /// The GPU power-assertion counter (channel table +0x18): a u32 macOS keeps
 /// in the Fender scratch (`allocGPUPowerAssertionCounters`
-/// 0xfffffe0008b90340, T). The driver keeps it in the ring area, the
+/// 0xfffffe0008ba4540, T). The driver keeps it in the ring area, the
 /// scratch's stand-in, past region 1's 13 rings (I: whether the firmware
 /// accepts it outside the SRAM is not verified). The host increments it
 /// per asserting device-control command (spec/agx-g15c/device-control.md#the-power-assertion-counter).
@@ -183,26 +183,26 @@ pub(crate) const FW_RINGS: [(usize, &[u8; 4]); 9] = [
 ];
 
 /// FMC channel header, 0xc0 → 0xc8 (spec/agx-g15c/channel-table.md#the-fmc-header-0xc8-b). The firmware's
-/// grab copies 0xc8 bytes (`LDR X10,[X8,#0xC0]` at 0xfffffc0000032d28).
+/// grab copies 0xc8 bytes (`LDR X10,[X8,#0xC0]` at 0xfffffc0000032d78).
 #[derive(Debug)]
 #[repr(C)]
 pub(crate) struct FmcHeaderV27_2 {
     /// +0x00…+0xbf 14.8.3's header, unchanged but for its magic
     /// (`FMC_MAGIC_V27_3`): ring 2, the channel table, the PB table, the
     /// 0x1_0000_0000 word, the GART table (`initGartInfo`
-    /// 0xfffffe0008bb7d40, the same values), the control block, the event
+    /// 0xfffffe0008bcbf88, the same values), the control block, the event
     /// page and the power-control block (T)
     pub(crate) base: FmcHeader,
     /// +0xc0 new: `conv(this+0x358)`, the zeroed 0x60 block-2 buffer
-    /// (Arm `initFirmwareData` 0xfffffe0008ba7bbc). The firmware stores it
-    /// at qword_FFFFFC0000182F20 (0xfffffc0000032d74); no reader found (T;
+    /// (Arm `initFirmwareData` 0xfffffe0008bbbe04). The firmware stores it
+    /// at qword_FFFFFC0000182F20 (0xfffffc0000032dc4); no reader found (T;
     /// its use I)
     pub(crate) buf_0x358_fwva: U64,
 }
 
 /// Channel info table, 0x490 → 0x4b8 (spec/agx-g15c/channel-table.md#the-channel-table-0x4b8-b): everything after
 /// +0x18 moves by +8 … +0x38. Writers: the base `initFirmwareData`
-/// (0xfffffe0008b81008), `initFirmwareSharedData` (0xfffffe0008b970cc), the
+/// (0xfffffe0008b9521c), `initFirmwareSharedData` (0xfffffe0008bab2e4), the
 /// Arm `initFirmwareData` and `AGXArmFirmware::init`.
 #[derive(Debug)]
 #[repr(C)]
@@ -210,12 +210,12 @@ pub(crate) struct ChannelTableV27_2 {
     /// +0x00 `conv(HwDataB)` (T)
     pub(crate) hwdata_b_fwva: U64,
     /// +0x08 `conv(FWBRN table)`, size 0 (`getSizeOfFWBRNTable`
-    /// 0xfffffe0008bbd1a4, T)
+    /// 0xfffffe0008bd13ec, T)
     pub(crate) fwbrn_fwva: U64,
     /// +0x10 `conv(this+0x288)`, the 0x88 buffer (T)
     pub(crate) buf_0x248_fwva: U64,
     /// +0x18 new: the FW VA of the GPU power-assertion counter, a u32
-    /// (`this+0x330`; base `initFirmwareData` 0xfffffe0008b813c4). The
+    /// (`this+0x330`; base `initFirmwareData` 0xfffffe0008b955d8). The
     /// firmware's control handler compares it with event page +0xedc8 (T)
     pub(crate) pwr_assert_ctr_fwva: U64,
     /// +0x20…+0x19f the ring table, the same 0x60 rows (was +0x18; base
@@ -283,9 +283,9 @@ pub(crate) const CHANNEL_TAIL_HWDATA_A: usize = 0xa1;
 
 /// The PB table (power block), 0x1208 → 0x1258 (spec/agx-g15c/power-block.md#the-power-block-0x1268-b): it
 /// shifts at about ten points (+4 … +0x34), with 17 new fields. Writers:
-/// the base and Arm `initFirmwareData`, the base (0xfffffe0008b80418) and
-/// Arm (0xfffffe0008ba45ac) `initPowerAndPerformanceData`, the Arm
-/// `setupConfig` (0xfffffe0008ba9170), `AGXArmFirmware::init` and the
+/// the base and Arm `initFirmwareData`, the base (0xfffffe0008b9462c) and
+/// Arm (0xfffffe0008bb87cc) `initPowerAndPerformanceData`, the Arm
+/// `setupConfig` (0xfffffe0008bbd3bc), `AGXArmFirmware::init` and the
 /// setters, compared function by function (T).
 ///
 /// 27.3: 0x1268, 0x14 bytes inserted at +0x66 (`qos_0x66`), every field
@@ -315,7 +315,7 @@ pub(crate) struct PBTable {
     pub(crate) disable_cswitch: u32,
     /// +0x20 `chip+0x12038` (was +0x1c; T, 0 as the 14.8.3 driver)
     pub(crate) frg_timeout: u32,
-    /// +0x24 `setRelaxedCLKillTimeout` 3000 (0xfffffe0008b9a908; was
+    /// +0x24 `setRelaxedCLKillTimeout` 3000 (0xfffffe0008baeb20; was
     /// +0x20, T)
     pub(crate) relaxed_cl_kill_timeout: u32,
     /// +0x28 `setFRGTaskTimeout(chip+0x1203c)` (was +0x24; T, 0 as the
@@ -329,7 +329,7 @@ pub(crate) struct PBTable {
     /// +0x34 feature bit 1 (`setSmartIdleOffEnable`; was +0x30, T)
     pub(crate) feature_bit1: u32,
     /// +0x38 new: `(chip+0x699 & 4) != 0` (Arm P&P; T): 1, `configureDevice`
-    /// ORs chip+0x699 with 6 (0xfffffe0008b44b1c, T); no firmware reader
+    /// ORs chip+0x699 with 6 (0xfffffe0008b58b50, T); no firmware reader
     pub(crate) chip_0x699_bit2: u32,
     /// +0x3c 0 if `gpu-noise-suppression` (was +0x34, T)
     pub(crate) noise_suppression: u32,
@@ -351,7 +351,7 @@ pub(crate) struct PBTable {
     pub(crate) zero_0x5e: u16,
     pad_0x60: Pad<2>,
     /// +0x62 new, 4 bytes: `isQOSBillingEnabled()` (chip vtbl 0xee8): 1, G15X's
-    /// slot 0xfffffe0008bbd278 (T). Gates the tick's share billing, which
+    /// slot 0xfffffe0008bd14c0 (T). Gates the tick's share billing, which
     /// 14.8.3's tick runs ungated (`AGFA_BackgroundTick`)
     pub(crate) qos_billing: [u8; 4],
     // 27.3 +0x66…+0x79, new: five 2-aligned words, 1, 0x78, 1, 0, 0,
@@ -371,11 +371,11 @@ pub(crate) struct PBTable {
     pub(crate) power_sample_period: u8,
     /// +0x6f…+0x7b unwritten at init; +0x72 `setCDMCSModeChange` (T)
     pad_0x6f: Pad<0xd>,
-    /// +0x7c `setCommandSubmissionEnabled` 1 (0xfffffe0008bab7e0; was
+    /// +0x7c `setCommandSubmissionEnabled` 1 (0xfffffe0008bbfa28; was
     /// +0x70, T)
     pub(crate) cmd_submission_enabled: u32,
     /// +0x80 submissions in progress: `updateSubmitInProgress`
-    /// (0xfffffe0008ba3384) increments it and +0x84 at a submit's start
+    /// (0xfffffe0008bb75a4) increments it and +0x84 at a submit's start
     /// and decrements only it (was +0x74, T)
     pub(crate) submit_in_progress: AtomicU32,
     /// +0x84 new: the monotonic submit counter, only incremented (T)
@@ -446,20 +446,20 @@ pub(crate) struct PBTable {
     /// +0x9e4 `setCDMBackoffTimeout` 4 (was +0x9bc, T)
     pub(crate) cdm_backoff_timeout: u8,
     /// +0x9e5…+0x1210 `populateFwUtilPerfTunables` (unchanged,
-    /// 0xfffffe0008bbd86c): the same 0x74 bytes of constants (was +0x9bd,
+    /// 0xfffffe0008bd1ab4): the same 0x74 bytes of constants (was +0x9bd,
     /// T)
     pub(crate) fw_util_perf_tunables: [u8; 0x82c],
     /// +0x1211…+0x1214 0
     pad_0x1211: [u8; 4],
     /// +0x1215 the quick process exit, `halGetProcessExitDefaultTimeoutMS()`
-    /// with `chip+0x699` bit 1 set: 250 ms (G15X 0xfffffe0008bbc398, T; was
+    /// with `chip+0x699` bit 1 set: 250 ms (G15X 0xfffffe0008bd05e0, T; was
     /// +0x11ed); no reader in 27.2's firmware
     pub(crate) quick_exit_ms: [u8; 4],
     /// +0x1219…+0x1228 the keep-alive words, +0x1229/+0x122d/+0x1231 the UMA
     /// recall parameters (runtime) (T)
     tail_0x1219: [u8; 0x1c],
     /// +0x1235 the soft-fault settings, `initSoftFaultSettings(true)` = 3
-    /// (`updateSoftFaultSettings` 0xfffffe0008bab448; was +0x1201; odd
+    /// (`updateSoftFaultSettings` 0xfffffe0008bbf690; was +0x1201; odd
     /// offset, T)
     pub(crate) soft_fault: [u8; 4],
     /// +0x1239 new: 1 (base, after P&P, T)
@@ -504,7 +504,7 @@ pub(crate) const WINDOWS: usize = 60;
 /// ten points after 0x640; 5 fields go, about 25 are new; the volt tables
 /// and the AFR table double. Writers: the base and Arm `initFirmwareData`,
 /// the Arm `setupConfig`, the base and Arm P&P and `setAbsTimeOffset`
-/// (0xfffffe0008b7cba4). The feature word moved from `chip+0x650` (u32) to
+/// (0xfffffe0008b90db8). The feature word moved from `chip+0x650` (u32) to
 /// `chip+0x690` (u64) with some bits renumbered; the per-field values carry
 /// over (I).
 ///
@@ -523,7 +523,7 @@ pub(crate) struct HwDataB {
     pub(crate) const_0x18: U64,
     pub(crate) const_0x20: U64,
     /// +0x28 the timestamp base: macOS's is `conv(0xfffffc2181400000)` (was
-    /// 0xfffffc2011800000; base 0xfffffe0008b81c38, T). The firmware drops
+    /// 0xfffffc2011800000; base 0xfffffe0008b95e78, T). The firmware drops
     /// a timestamp store outside [base, base + 0x3FFFFF8]; whether it
     /// accepts the driver's base is not verified
     pub(crate) egart_fwva: U64,
@@ -540,7 +540,7 @@ pub(crate) struct HwDataB {
     /// +0xfa0 `conv((this+0x1818)->vtbl[0x158]())` (was +0xa20, T)
     pub(crate) arm_0xfa0: U64,
     /// +0xfa8 new: the coredump copy buffer
-    /// (`getCoredumpCopyBufferEDTProperty`, 0xfffffe0008b816b8; T, 0 not
+    /// (`getCoredumpCopyBufferEDTProperty`, 0xfffffe0008b958cc; T, 0 not
     /// verified)
     pub(crate) coredump_buf: U64,
     /// +0xfb0/+0xfb8 `chip+0x20c0…0x20cf`: the chip ID, 1, 2, 0 (was
@@ -548,7 +548,7 @@ pub(crate) struct HwDataB {
     pub(crate) chip_0x20c0: U64,
     pub(crate) chip_0x20c8: U64,
     /// +0xfc0 the probe byte's bit 1 (was +0xa38). With +0x26c8 the
-    /// firmware's power-up gate (`armfw_g15c_272` sub_FFFFFC00000101CC
+    /// firmware's power-up gate (`armfw_g15c_273` sub_FFFFFC000001020C
     /// +0x760…0x93c, T)
     pub(crate) probe_da2_bit1: u32,
     /// +0xfc4 feature bit 8 (was +0xa3c, T)
@@ -557,7 +557,7 @@ pub(crate) struct HwDataB {
     /// +0xfc8 the probe byte's bit 4 (was +0xa44, +0x584, T)
     pub(crate) probe_da2_bit4: u32,
     /// +0xfcc…+0xfdb {0, 0, 0, 1}: one 16-byte store (base
-    /// `initFirmwareData` 0xfffffe0008b81808, T). 14.8.3's +0xa48…+0xa57
+    /// `initFirmwareData` 0xfffffe0008b95a4c, T). 14.8.3's +0xa48…+0xa57
     /// was {0 (u64), 1, 0}: the 1 sits one word later than the +0x584
     /// shift gives (I mapping)
     pub(crate) zero_0xfcc: u32,
@@ -680,15 +680,15 @@ pub(crate) struct HwDataB {
     /// to the AFR clocks (T)
     pub(crate) perf_0x1a64: [F32; 0x10],
     /// +0x1aa4 new, unused: no kext writer, and the grab reads +0x1a64…
-    /// +0x1aa0, then +0x1ae4 (`armfw_g15c_272` 0xfffffc0000033240…324c);
+    /// +0x1aa0, then +0x1ae4 (`armfw_g15c_273` 0xfffffc0000033240…324c);
     /// zero (T)
     pub(crate) perf_0x1aa4: [u32; 0x10],
     /// +0x1ae4 the state-map words, MAP_A then MAP_B at +0x1b24 (was
-    /// +0x10dc; Arm P&P 0xfffffe0008ba55d0, T)
+    /// +0x10dc; Arm P&P 0xfffffe0008bb97f0, T)
     pub(crate) perf_state_map: [u32; 0x20],
     /// +0x1b64…+0x1cab the CS table (was +0x115c): count − 1, the cap,
     /// clocks at +0x1b6c, volts at +0x1bac, SRAM volts at +0x1c2c (Arm
-    /// P&P 0xfffffe0008ba5288; the grab copies 0x148 bytes, T)
+    /// P&P 0xfffffe0008bb94a8; the grab copies 0x148 bytes, T)
     pub(crate) cs_max_pstate: u32,
     pub(crate) cs_cap: u32,
     pub(crate) cs_freq_mhz: [u32; 0x10],
@@ -743,7 +743,7 @@ pub(crate) struct HwDataB {
     pub(crate) feat_0x26c0: [u32; 2],
     /// +0x26c8 0x1_0000_0001, now the power-up gate with +0xfc0 (was
     /// +0x1810; Arm `initFirmwareData`, the grab stores it at
-    /// 0xfffffc0000033424, T)
+    /// 0xfffffc000003347c, T)
     pub(crate) pwr_gate_0x26c8: [u32; 2],
     /// +0x26d0 feature bit 7, +0x26d4 0 (I: 14.8.3's +0x1818 at +0xeb8)
     pub(crate) feat_0x26d0: [u32; 2],
@@ -771,7 +771,7 @@ pub(crate) struct HwDataB {
     /// (0xA0B0, 0xBC48), and the power-up enables 0xBC08 bit 0. At 0 a lone
     /// CL kick still running once its last workgroup has dispatched is taken
     /// for a lockup about 0.5 s in. 14.8.3 does both unconditionally. (T;
-    /// 2-aligned; AGXArmFirmware::initFirmwareData 0xfffffe0008ba8140)
+    /// 2-aligned; AGXArmFirmware::initFirmwareData 0xfffffe0008bbc38c)
     pub(crate) cdm_progress_0x2786: [u8; 4],
     /// +0x278a 1 (T; 2-aligned)
     pub(crate) one_0x278a: [u8; 4],
@@ -780,7 +780,7 @@ pub(crate) struct HwDataB {
 }
 
 /// HwDataA, 0x6e48 → 0x9c68 (spec/agx-g15c/hwdata-a.md#hwdataa-0x9c68-b; size: the base P&P bzero
-/// 0xfffffe0008b80418; writer: the Arm P&P 0xfffffe0008ba45ac). Only the
+/// 0xfffffe0008b9462c; writer: the Arm P&P 0xfffffe0008bb87cc). Only the
 /// head (0x00–0x37) keeps its offsets.
 ///
 /// The blocks 27.2 carries over from 14.8.3 are byte regions here, filled
@@ -796,7 +796,7 @@ pub(crate) struct HwDataAV27_2 {
     pub(crate) head: [u8; 0x38],
     pad_0x38: Pad<4>,
     /// +0x3c…+0x4b the Arm override: 0, base·100, 1, c34·100 (was +0x40;
-    /// Arm P&P 0xfffffe0008ba6b9c, T)
+    /// Arm P&P 0xfffffe0008bbadc0, T)
     pub(crate) arm_0x3c: [u32; 4],
     pad_0x4c: Pad<4>,
     /// +0x50 100 (was +0x54, base, T)
@@ -805,13 +805,13 @@ pub(crate) struct HwDataAV27_2 {
     /// +0x5c…+0x93 a second power domain's record, the first's (+0x0c,
     /// +0x14, +0x28…+0x37, +0x50) again: 0, 4, 1.0f, then 0, 1, 1, 0 (its
     /// perf-state indices) and 100; +0x78 is its current perf state, the
-    /// firmware's (base P&P 0xfffffe0008b804e4…0xb804f8, T)
+    /// firmware's (base P&P 0xfffffe0008b946f8…0xb9470c, T)
     pub(crate) dom2_0x5c: [u32; 2],
     pub(crate) dom2_0x64: f32,
     pub(crate) dom2_0x68: [u32; 4],
     pad_0x78: Pad<4>,
     /// +0x7c…+0x8b the second domain's override, +0x3c…+0x4b again (Arm
-    /// P&P `0xfffffe0008ba6768`, T; no reader in the firmware's perf code
+    /// P&P `0xfffffe0008bba988`, T; no reader in the firmware's perf code
     /// found)
     pub(crate) arm2_0x7c: [u32; 4],
     pad_0x8c: Pad<4>,
@@ -819,12 +819,12 @@ pub(crate) struct HwDataAV27_2 {
     pad_0x94: Pad<8>,
     /// +0x9c…+0xab the power-up perf states, `chip+0x10ea4` and
     /// `chip+0x10ea8` twice (1, 1: `AGXAccelerator::
-    /// configurePowerAndPerformanceController` 0xfffffe0008b3e3e0/0xb3e3ec;
-    /// Arm P&P 0xfffffe0008ba5878…0xba5880, T). The firmware's power-up
-    /// (`sub_FFFFFC0000010BA8`, from its power task's case 0x29) moves the
+    /// configurePowerAndPerformanceController` 0xfffffe0008b523f0/0xb523fc;
+    /// Arm P&P 0xfffffe0008bb9a98…0xbb9aa0, T). The firmware's power-up
+    /// (`sub_FFFFFC0000010BE8`, from its power task's case 0x29) moves the
     /// GPU to +0xa4 and the second domain to +0xa8; with 0 the GPU stays at
     /// perf state 0 and the firmware aborts "GPU is not powered on after
-    /// power kick!" (`sub_FFFFFC000003732C` 0x37580, T)
+    /// power kick!" (`sub_FFFFFC0000037384` 0x375d8, T)
     pub(crate) pwrup_0x9c: [u32; 4],
     pad_0xac: Pad<4>,
     /// +0xb0…+0x20f the P&E block, the static config (was +0x60, +0x50,
@@ -833,12 +833,12 @@ pub(crate) struct HwDataAV27_2 {
     /// +0x210…+0x9c7 firmware-owned perf counters and tables (T)
     pub(crate) fw_0x210: [u8; 0x7b8],
     /// +0x9c8…+0xa4b the power config: 14.8.3's +0x658…+0x6a7 at +0x370
-    /// and +0x6a8…+0x6d7 at +0x374 (base P&P 0xfffffe0008b80418: +0xa08
+    /// and +0x6a8…+0x6d7 at +0x374 (base P&P 0xfffffe0008b9462c: +0xa08
     /// and +0xa48 the same word, 14.8.3's +0x698 and +0x6d4; +0xa44 and
     /// +0xa4c, 14.8.3's +0x6d0 and +0x6d8; +0xa1c a new 0, T). +0xa48 is
-    /// the perf target's cap 1 (`sub_FFFFFC0000015C6C`, 14.8.3's +0x6d4 in
+    /// the perf target's cap 1 (`sub_FFFFFC0000015CBC`, 14.8.3's +0x6d4 in
     /// `sub_FFFFFC00000163E4`, T), which the firmware recomputes only
-    /// without power zones (`sub_FFFFFC0000010BA8` 0x11898, T). +0xa04,
+    /// without power zones (`sub_FFFFFC0000010BE8` 0x118d8, T). +0xa04,
     /// the high word of base P&P's 8-byte store at +0xa00 (14.8.3: a u32 at
     /// +0x690), is 0 (not verified)
     pub(crate) pwr_cfg_0x9c8: [u8; 0x84],
@@ -846,14 +846,14 @@ pub(crate) struct HwDataAV27_2 {
     pub(crate) pwr_cfg_0xa4c: u32,
     pad_0xa50: Pad<0x30>,
     /// +0xa80…+0xb07 the PPM governor: 14.8.3's +0x6f0…+0x73f at +0x390
-    /// and +0x740…+0x773 at +0x394 (Arm P&P 0xfffffe0008ba45ac: +0xacc the
+    /// and +0x740…+0x773 at +0x394 (Arm P&P 0xfffffe0008bb87cc: +0xacc the
     /// max power, 14.8.3's +0x73c; +0xad8 and +0xae0 the filter time
     /// constant and its u64, 14.8.3's +0x744 and +0x74c; +0xad4 and +0xaf8
     /// new zeros, T). New: +0xad4 the error's dead zone, 0 = none as on
     /// 14.8.3; +0xafc/+0xb04 the output's overrides (`chip+0x11388/
     /// 0x1138c`, 0 = none, not verified); and the cap 8 at +0xb00,
     /// `chip+0x11378` as +0xac0 (14.8.3's +0x730, 0), which the firmware's
-    /// PPM governor stores on every pass (`sub_FFFFFC0000025CF4`, T)
+    /// PPM governor stores on every pass (`sub_FFFFFC0000025D44`, T)
     pub(crate) ppm_0xa80: [u8; 0x88],
     pad_0xb08: Pad<0x30>,
     /// +0xb38…+0xb9f the perf controller's head: 14.8.3's +0x788…+0x7ef
@@ -861,7 +861,7 @@ pub(crate) struct HwDataAV27_2 {
     /// the firmware's controller to +0xba0, T)
     pub(crate) perf_0xb38: [u8; 0x14],
     /// +0xb4c new: `gpu-perf-dz` (`chip+0x1151c`; Arm P&P's store at
-    /// 0xfffffe0008ba5748, T; t6034's value not verified: 0)
+    /// 0xfffffe0008bb9968, T; t6034's value not verified: 0)
     pub(crate) perf_dz_0xb4c: u32,
     pub(crate) perf_0xb50: [u8; 0x4c],
     /// +0xb9c the target utilization − the dead zone (was +0x7ec = the
@@ -880,7 +880,7 @@ pub(crate) struct HwDataAV27_2 {
     pub(crate) perf_0xbcc: [u8; 0xc],
     pad_0xbd8: Pad<0x27>,
     /// +0xbff…+0x21fe new: three 16-entry arrays (Arm P&P, after the base
-    /// P&P call, 0xfffffe0008ba4640, T): 0x100 bytes zero at
+    /// P&P call, 0xfffffe0008bb8860, T): 0x100 bytes zero at
     /// +0xbff + 0x100i, 0x40 bytes of u16 0x8000 at +0x1bff + 0x40i, and
     /// 0x20 bytes zero at +0x1fff + 0x20i (u8, u32, u32, u8, u32, u32, u8,
     /// u32, u32, 5 × u8)
@@ -890,7 +890,7 @@ pub(crate) struct HwDataAV27_2 {
     pad_0x21ff: Pad<1>,
     /// +0x2200…+0x2227 the clock descriptor: 14.8.3's +0x838…+0x847 at
     /// +0x19c8 and +0x84c…+0x85b at +0x19cc, by the floor's two versions
-    /// (`sub_FFFFFC0000027314` and 14.8.3's `sub_FFFFFC000002AFA4`: the
+    /// (`sub_FFFFFC0000027364` and 14.8.3's `sub_FFFFFC000002AFA4`: the
     /// divisor +0x2200, the clamps +0x2204/+0x2208, the multiplier
     /// +0x220c, the floor +0x2220, the PB copies +0x2218/+0x2224, T). The
     /// values are 14.8.3's (not verified)
@@ -903,11 +903,11 @@ pub(crate) struct HwDataAV27_2 {
     /// (was +0x8a8): its sensor mask at +0x2278, now 8-aligned, and
     /// 14.8.3's fields to +0x93f at the mask's +0x19cc (Arm P&P, +0x2278…
     /// +0x22e4, T). The perf target's cap 3, 14.8.3's +0x940, is at +0x2310
-    /// (+0x19d0: `sub_FFFFFC0000015C6C` and 14.8.3's
+    /// (+0x19d0: `sub_FFFFFC0000015CBC` and 14.8.3's
     /// `sub_FFFFFC00000163E4`; Arm P&P stores `chip+0x10f04` there and at
     /// +0x22d0, T). New: +0x230c and +0x2314, `chip+0x10f24/0x10f28`, which
     /// the controller takes from the power-control block's +0xe0/+0xe4
-    /// (`sub_FFFFFC0000025808`, T); 0 (not verified)
+    /// (`sub_FFFFFC0000025858`, T); 0 (not verified)
     pub(crate) fastdie_0x2270: [u8; 8],
     pub(crate) fastdie_sensor_mask: U64,
     pub(crate) fastdie_0x2280: [u8; 0x4b0],
@@ -931,7 +931,7 @@ pub(crate) struct HwDataAV27_2 {
     /// 14.8.3's +0x1348; +0x2fd4/+0x2fd8 the two sp × tc, +0x2fdc/+0x2fe4
     /// their u64s, +0x2ff0, +0x3018, +0x301c and +0x3020…+0x3033, 14.8.3's
     /// +0x1350…+0x13af, T). New: +0x2fd0 `chip+0x113e4`, the error's dead
-    /// zone (`sub_FFFFFC000002A760`, T), 0 = none as on 14.8.3 (not
+    /// zone (`sub_FFFFFC000002A7B0`, T), 0 = none as on 14.8.3 (not
     /// verified)
     pub(crate) gov_0x2f50: [u8; 0xe4],
     pad_0x3034: Pad<0x2c>,
@@ -972,8 +972,8 @@ pub(crate) struct HwDataAV27_2 {
     pub(crate) dpe_leak: [u8; 0x98],
     /// +0x9360 the AON PTD state (was +0x6c58, restructured): +0x00 the FW
     /// VA of the 0xe4 entries buffer, which the firmware dereferences
-    /// (`getAONPTDFromOSDictionary` 0xfffffe0008b51770, Arm P&P
-    /// 0xfffffe0008ba6e90, T)
+    /// (`getAONPTDFromOSDictionary` 0xfffffe0008b65940, Arm P&P
+    /// 0xfffffe0008bbb0b4, T)
     pub(crate) aonptd_entries_fwva: U64,
     /// +0x9368 the "g" identifiers, 16 (I: the IDs start at state +0x08,
     /// T; 14.8.3's 8 widened to fill up to the first mask)
@@ -989,7 +989,7 @@ pub(crate) struct HwDataAV27_2 {
     /// +0x93c4 the "f" found mask (state +0x64, T)
     pub(crate) aonptd_found_f: U64,
     /// +0x93cc…+0x9407 the source types 3–5 (state +0x70…+0x9c; G15X
-    /// `populateAONPTDIdentifiers` 0xfffffe0008bbdb98, T): their
+    /// `populateAONPTDIdentifiers` 0xfffffe0008bd1de0, T): their
     /// identifiers are not in the spec (zero, not verified)
     pub(crate) aonptd_0x93cc: [u8; 0x3c],
     /// +0x9408 new: `chip+0x11734` (Arm P&P, T; the value not given: 0)
@@ -1541,7 +1541,7 @@ const _: () = assert!(
 );
 // 14.8.3's zero gaps in them are not moved.
 const _: () = assert!(moved(0x7f0) == usize::MAX && moved(0x11d4) == usize::MAX);
-// The inputs of the firmware's perf target (`sub_FFFFFC0000015C6C`, 14.8.3's
+// The inputs of the firmware's perf target (`sub_FFFFFC0000015CBC`, 14.8.3's
 // `sub_FFFFFC00000163E4`): the caps 1, 3 and 4 and the request; and the
 // traced points of the blocks that changed shift inside (the kext's base and
 // Arm P&P stores, the floor's two versions).

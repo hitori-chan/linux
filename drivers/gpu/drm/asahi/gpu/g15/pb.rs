@@ -36,19 +36,19 @@ pub(super) fn pb_cap() -> usize {
 
 /// 1: a buffer's host 3D count runs one past the 3D jobs submitted on it, so
 /// the firmware's 3D post-process never finds them all done and skips its
-/// cleanup (`AGFParameterBufferCleanup`, `armfw_g15c_272`
-/// 0xfffffc000000f778, called at 0xfffffc00000233d8 when `**(info+0x60) ==
+/// cleanup (`AGFParameterBufferCleanup`, `armfw_g15c_273`
+/// 0xfffffc000000f7b8, called at 0xfffffc0000023428 when `**(info+0x60) ==
 /// info+0x00`). The cleanup selects, saves and deselects the buffer on the
 /// GPU once per entry of the TA and 3D slot maps, 128 times, each with two
 /// polls, before the post-process that sends the command buffer's
 /// completion: a 176 us gap at every command buffer's end in a firmware
 /// trace. What it does once is not needed at an idle buffer's end: the
 /// firmware saves every buffer's descriptor (`0x1C870` = 3) and resets the
-/// slot maps before the GPU powers down (`sub_F288`, from the idle loop
-/// `sub_38A58`); the registry keeps the info, which the driver keeps for the
+/// slot maps before the GPU powers down (`sub_F2C8`, from the idle loop
+/// `sub_38AB0`); the registry keeps the info, which the driver keeps for the
 /// ID's lifetime ([`G15PbState`]); the info's clean and invalidate is done
 /// before the ID's next buffer (`g15_pb_new`); and after a firmware stop the
-/// walk (`sub_3C770`) gates the buffer, whose next TA rebuilds it once its
+/// walk (`sub_3C8F4`) gates the buffer, whose next TA rebuilds it once its
 /// 3D completions equal its TA's. The kext keeps the count exact and sets
 /// `info+0x08` to -1 once the buffer's last bound TA has completed
 /// (`AGXTACommandDescriptor::complete`), which skips the flushes only where
@@ -63,8 +63,8 @@ pub(super) fn pb_cap() -> usize {
 /// another VM, or its 3D hung; 10 stops in four dEQP-VK tenths at eight
 /// jobs, none without). The first TA job on such an ID's next buffer
 /// carries a PMRebuild record with a head of 0 ([`G15Pm::Full`]), so the
-/// firmware runs its full rebuild there (`sub_2FBC4`, from the TA can-kick
-/// `sub_21BE0`): the same select-save-deselect once, then the page list and
+/// firmware runs its full rebuild there (`sub_2FC14`, from the TA can-kick
+/// `sub_21C30`): the same select-save-deselect once, then the page list and
 /// the descriptor written again from the info, as after a firmware stop.
 /// With it, the same dEQP-VK runs at eight jobs stopped the GPU no time in
 /// four, and 17 times without it (#841).
@@ -139,9 +139,9 @@ pub(super) enum G15Pm {
     None,
     /// PMRebuild (type 6): the first TA job on a buffer, and the first after
     /// a host stop. Its head is the published count, which the firmware's
-    /// append (`sub_3023C`) finds already appended and returns at once.
+    /// append (`sub_3028C`) finds already appended and returns at once.
     Rebuild,
-    /// PMRebuild with a head of 0: the firmware's full rebuild (`sub_2FBC4`)
+    /// PMRebuild with a head of 0: the firmware's full rebuild (`sub_2FC14`)
     /// instead, which selects, saves and deselects the ID on the GPU before
     /// it writes the page list and the descriptor from the info: the first
     /// TA job on a buffer whose ID's last buffer skipped the cleanup.
@@ -169,8 +169,8 @@ pub(crate) struct G15PbState {
     /// How far the info's fields from `+0x24` sit past 14.8.3's: 0, or 8 on
     /// 27.2's firmware, which puts the page list's GPU address at `+0x24`
     /// and keeps its firmware address at `+0x1C` (the kext's
-    /// `resetHWParamBufferState`, rda `AGXG15C_272` 0xfffffe0008bcbe44, and
-    /// the firmware's `AGFA_PBAppend`, `armfw_g15c_272` 0xfffffc000003023c).
+    /// `resetHWParamBufferState`, rda `AGXG15C_273` 0xfffffe0008be008c, and
+    /// the firmware's `AGFA_PBAppend`, `armfw_g15c_273` 0xfffffc000003028c).
     pub(crate) shift: usize,
     /// The 0x80-byte block control, with the statistics at +0x40, mapped
     /// firmware non-cacheable as macOS maps it: the firmware's append reads
@@ -511,10 +511,10 @@ impl GpuManager::ver {
             .as_ref()
             .is_some_and(|st| st.ahead.load(Ordering::Relaxed));
         if let Some(st) = &old {
-            // The cleanup's clean and invalidate of the info (`sub_22D94`),
+            // The cleanup's clean and invalidate of the info (`sub_22DE4`),
             // which the writes below rely on: the firmware's cache may still
             // hold dirty lines of it, which the next TA kick's clean
-            // (`sub_21790`) would write back over them. With the firmware
+            // (`sub_217E0`) would write back over them. With the firmware
             // stopped (EBUSY) the pass waits for its resources.
             if skipped {
                 self.g15_fw_flush()?;

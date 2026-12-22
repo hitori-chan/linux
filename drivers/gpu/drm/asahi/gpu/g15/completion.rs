@@ -32,8 +32,8 @@ pub(crate) static G15_POLL_SLOW_MS: AtomicU32 = AtomicU32::new(0);
 /// poller's last pass of a busy period waits out this long with nothing
 /// pending and then drops the keep-awake reference `g15_start` takes, so
 /// the firmware's coprocessor hibernates at the GPU's next idle, as
-/// macOS's does (its RTBuddy sends no keep-awake, rda `RTBuddy_272`
-/// `readyPowerNap` `0xfffffe000b79fdb8`, called only from
+/// macOS's does (its RTBuddy sends no keep-awake, rda `RTBuddy_273`
+/// `readyPowerNap` `0xfffffe000b7e43a8`, called only from
 /// `_handleEPRollCall`). The next message takes it again first
 /// (`g15_send`). The spell keeps the reference through a light load's
 /// gaps between frames, where a hibernate and wake each frame costs more

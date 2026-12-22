@@ -307,8 +307,8 @@ impl GpuManager::ver {
         s.u32(p(st.ctx_flags + 8), 0);
         // `desc+0xA88`: the fragment stage has an SCS (macOS: P != 0).
         // The firmware's 3D kick then sets the slot's bit in its ray mask
-        // (`armfw_g15c_272` `0xfffffc0000019ef8`, BSS `0xC4330`), and
-        // `AGFA_KickFlush` appends `0x17D9` = 1 (`0xfffffc0000024d54`).
+        // (`armfw_g15c_273` `0xfffffc0000019f48`, BSS `0xC4330`), and
+        // `AGFA_KickFlush` appends `0x17D9` = 1 (`0xfffffc0000024da4`).
         s.u32(p(st.ctx_flags + 0xC), u32::from(cmd.rq_3d.is_some()));
         s.u64(p(st.ctx_a58), js + 0xA58);
         s.u64(p(st.ctx_frag_barrier), js + o.frag_barrier as u64);

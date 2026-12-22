@@ -118,8 +118,8 @@ fn leakage(leak: u64, (a, b, c): (u64, u64, u64), mv: u32, cap: u64) -> u64 {
     ((la * u128::from(exp_q48(x))) >> 48).min(u128::from(cap)) as u64
 }
 
-/// 27.2's G15X `populateMaximumPerformancePower` (AGXG15C_272
-/// `0xfffffe0008bbcaac`): the bands of mV (below 700, below 900, the rest),
+/// 27.3's G15X `populateMaximumPerformancePower` (AGXG15C_273
+/// `0xfffffe0008bd0cf4`): the bands of mV (below 700, below 900, the rest),
 /// then a, b and c of the GPU's L · a · e^(b · mV + c), L a cluster's
 /// fused leakage, the f32 constants in Q48 (truncated).
 const G15X_LEAK: [(u32, (u64, u64, u64)); 3] = [
@@ -129,7 +129,7 @@ const G15X_LEAK: [(u32, (u64, u64, u64)); 3] = [
 ];
 
 /// The CS's, as `G15X_LEAK` (`populateMaximumPerformancePowerCS`,
-/// `0xfffffe0008bbc760`), L a die's fused CS leakage.
+/// `0xfffffe0008bd09a8`), L a die's fused CS leakage.
 const G15X_CS_LEAK: [(u32, (u64, u64, u64)); 3] = [
     (700, (0x2a6999c0000, 0x6da62d0000, 0x33140cc000000)),
     (900, (0x1aa41d60000, 0xa5c84b0000, 0x3152a80000000)),

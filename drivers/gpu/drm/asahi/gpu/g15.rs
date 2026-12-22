@@ -304,8 +304,8 @@ pub(crate) struct G15State {
 /// 37, `FenderScratchRam`), where macOS keeps every command ring
 /// (`AGXArmFirmware::allocAccelRingInScratchRAM`, the ring objects'
 /// storage and index words; `AGXFenderScratchRAM::initWithRegion`
-/// 0xfffffe0008b7a148 maps it for the firmware with options 0x10800000004
-/// and 0x800000004: Device, range 8). The consumer (`sub_FFFFFC00000391C8`)
+/// 0xfffffe0008b8e34c maps it for the firmware with options 0x10800000004
+/// and 0x800000004: Device, range 8). The consumer (`sub_FFFFFC0000039330`)
 /// reads each entry field by field and the read index three times an entry
 /// with no cache maintenance: about 15 uncached loads an entry, from the
 /// GPU's own SRAM on macOS, from DRAM in the fork's ring area. The rows in
@@ -921,7 +921,7 @@ impl GpuManager::ver {
     /// the Fender scratch SRAM, as macOS keeps all of its rings
     /// (`G15Scratch`): their index words and storages zeroed at the kext's
     /// offsets, which the ring area copies, as `initializeScratchRAMContents`
-    /// (0xfffffe0008b8e9cc) zeroes each ring's indices before the boot, and
+    /// (0xfffffe0008ba2c0c) zeroes each ring's indices before the boot, and
     /// the ring table's words for them pointed at the firmware's mapping of
     /// the region (window 37, Device as `initWithRegion`'s). The CPU maps
     /// it with `ioremap_np`, as the kext's `kIOMapInhibitCache`. Before the
@@ -1096,8 +1096,8 @@ impl GpuManager::ver {
     /// `apple_rtkit_send_message`'s `dma_wmb()` (`dmb oshst`; device memory
     /// is outer shareable). The kext has no barrier at all from
     /// `setWriteIndex` to the mailbox store (27.2: `RTBuddy::_postMailbox`,
-    /// `AppleA7IOP::postMailbox` `0xfffffe0008c12f4c`, its `STP` in
-    /// `AppleASCWrapV6::_inbox` `0xfffffe0008c0e718`).
+    /// `AppleA7IOP::postMailbox` `0xfffffe0008c2720c`, its `STP` in
+    /// `AppleASCWrapV6::_inbox` `0xfffffe0008c229d8`).
     pub(super) fn g15_send_ordered(&self, ep: u8, msg: u64) -> Result {
         if self.is_crashed() {
             return Err(ENODEV);

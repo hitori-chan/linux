@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! A counter session's packing, as 27.2's kext does it (`AGXG15C_272`,
+//! A counter session's packing, as 27.3's kext does it (`AGXG15C_273`,
 //! ported as `gen.py --fw 272`): the partition table, the checks a counter
 //! list passes, the event page's counter records ([`record`]) and the RDE
 //! program's words ([`read_word`]). It uses `core` only, so that the same
@@ -19,7 +19,7 @@
 //! period of at least `PERIOD_MIN`.
 
 /// A partition of 27.2's table (`sPerfCtrPartitionInfoList_G15`,
-/// `AGXG15C_272` 0xfffffe000cc388e0; 14.8.3's `sAGXPerfCtr_G15_*` after
+/// `AGXG15C_273` 0xfffffe000ccb48e0; 14.8.3's `sAGXPerfCtr_G15_*` after
 /// `AGXPerfCtrSamplerGen11::init`, which leaves every instance count 1 on
 /// this GPU, but for the DCDM and DCMP banks): its name, the sources it may
 /// be read from (`1 << source`), its enable and bank registers (0: not
@@ -145,8 +145,8 @@ const FMT: [&[u32]; 2] = [
     &[0xa0100, 0xa0200, 0xa0400, 0xa0800],
 ];
 
-/// The sources (`sPerfCtrSourceConfigList_G15`, `AGXG15C_272`
-/// 0xfffffe000cc38a28; the index is the state's
+/// The sources (`sPerfCtrSourceConfigList_G15`, `AGXG15C_273`
+/// 0xfffffe000ccb4a28; the index is the state's
 /// type, the source's mask `1 << index`) and their RDE prologue's length
 /// (`sPerfCtrSourceRDEHeaderCmdSeq*`, without the 16 timestamp words of
 /// source flag 0x80).
@@ -208,7 +208,7 @@ pub(crate) const PPP_BATCH: u64 = 0x800;
 /// RDE's timer, one record every `period` ticks; `MODE_KICK` (2) at each TA,
 /// 3D and CL kick's start and end (the firmware arms the RDE's six kick
 /// triggers, `agfHALPerfCtrSourceSamplerRDESetupTrigger`
-/// `0xfffffc000002f1b0`), each record holding what was counted since the
+/// `0xfffffc000002f200`), each record holding what was counted since the
 /// one before, so a kick's end record holds what the kick counted.
 pub(crate) const MODE_TIMER: u32 = 8;
 pub(crate) const MODE_KICK: u32 = 2;
@@ -690,7 +690,7 @@ impl<'a> Session<'a> {
     }
 
     /// A pixel-format counter (`AGXPerfCtrSamplerGen15::addSelectedCounter`,
-    /// `AGXG15C_272` 0xfffffe0008bd5d0c): the select goes into the n-th byte
+    /// `AGXG15C_273` 0xfffffe0008be9f44): the select goes into the n-th byte
     /// of the format's value, and the n-th format select stands for it.
     fn pixfmt(&mut self, k: usize, select: u64) -> Result<u64, Refusal> {
         let (n, v) = self.fmt[k];
@@ -749,7 +749,7 @@ impl<'a> Session<'a> {
             if part < NGLOBAL {
                 let kind = select >> 60;
                 // A kind-4 read's whole register field, bits 0-14, as the
-                // kext checks it (`addSelectedCounter` 0xfffffe0008bd5d0c).
+                // kext checks it (`addSelectedCounter` 0xfffffe0008be9f44).
                 let off = if kind == 4 {
                     8 * (select & 0x7FFF)
                 } else {
@@ -827,8 +827,8 @@ impl<'a> Session<'a> {
 
     /// The bytes of the TPU (0) or PBE (1) pixel-format value its counters
     /// set: the mask the firmware writes the value under
-    /// (`AGXPerfCtrSamplerGen15::addSelectedCounter`, `AGXG15C_272`
-    /// 0xfffffe0008bd5d0c: `0xFF << 8 * n` for the n-th).
+    /// (`AGXPerfCtrSamplerGen15::addSelectedCounter`, `AGXG15C_273`
+    /// 0xfffffe0008be9f44: `0xFF << 8 * n` for the n-th).
     pub(crate) fn fmt_mask(&self, k: usize) -> u64 {
         match self.fmt[k].0 {
             0 => 0,
@@ -873,8 +873,8 @@ fn record_words(c: &Ctr) -> (u32, u32, u32, u32) {
 }
 
 /// A counter's event-page record
-/// (`PerfCtrCommandGen11::generatePerfCtrCommandList`, `AGXG15C_272`
-/// 0xfffffe0008bd3004; read by `armfw_g15c_272` `sub_FFFFFC00000273F0`):
+/// (`PerfCtrCommandGen11::generatePerfCtrCommandList`, `AGXG15C_273`
+/// 0xfffffe0008be7280; read by `armfw_g15c_273` `sub_FFFFFC0000027440`):
 /// +0 the partition | the enable register >> 2 << 8, +4 the first slot's
 /// select and +8 counter registers, +0xC the enable and +0x10 the disable
 /// words, +0x14 the select, +0x18 the bank register, +0x1C the instances,
@@ -901,15 +901,15 @@ pub(crate) fn record(c: &Ctr) -> [u8; 0x20] {
 }
 
 /// A counter's RDE program word (`AGXPerfCtrSamplerGen11::
-/// commitSourceCounterList`'s RDE branch, `AGXG15C_272` 0xfffffe0008bd3824,
+/// commitSourceCounterList`'s RDE branch, `AGXG15C_273` 0xfffffe0008be7aa4,
 /// its LABEL_64 block for reads of kinds 0, 1 and 3 and a partition's slot,
-/// packed by `AGXPerfCtrRDECommand::pack` 0xfffffe0008bc0ed8; source flag
+/// packed by `AGXPerfCtrRDECommand::pack` 0xfffffe0008bd5120; source flag
 /// 0x40): bits 0–14 the register >> 3, 16–17 width B / 16 (0 for 64 bits),
 /// 18–21 the sub-index; for a banked read bit 35 and the bank at 27–34, 3,
 /// or 0 with counter flag 0x20; a BMPR partition's word also bit 40 when
 /// banked, the bank at 41–42 on every read, and bit 43 for an AGC bank
 /// register. A Global read of kind 4 goes through `unpack`
-/// (0xfffffe0008bc0e34) and `pack`: the select's fields, the width replaced.
+/// (0xfffffe0008bd507c) and `pack`: the select's fields, the width replaced.
 pub(crate) fn read_word(c: &Ctr) -> u64 {
     /// `pack`'s fields: bits 15, 36-39, 44, 47 and 50-63 are dropped.
     const FIELDS: u64 = 0x0003_6F0F_FFFF_7FFF;

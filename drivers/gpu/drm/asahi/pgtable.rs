@@ -61,7 +61,7 @@ const UAT_IASMSK: u64 = (1u64 << UAT_IAS) - 1;
 /// holds the kernel's VA range. 14.8.3's firmware writes it once at its
 /// start; 27.2's clears it before each sleep and writes it again at the wake
 /// (`__rtk_mmu_uat_idle` / `__rtk_mmu_uat_wake`, `root + 0x10`,
-/// armfw_g15c_272 0xfffffc0000054610 / 0xfffffc0000054654), so the entry can
+/// armfw_g15c_273 0xfffffc0000054610 / 0xfffffc0000054654), so the entry can
 /// read 0 at any time and is never the host's to fill.
 const FW_SHARED_L2_IDX: usize = 2;
 

@@ -304,8 +304,8 @@ impl GpuManager::ver {
         s.u32(p(0x58), 0);
         // `desc+0x1420`: the vertex stage has an SCS (macOS: P != 0). The
         // firmware's TA kick then sets the slot's bit in its ray mask
-        // (`armfw_g15c_272` `0xfffffc000001a6f0`, BSS `0xC4498`), and
-        // `AGFA_KickFlush` appends `0x17D9` = 1 (`0xfffffc0000024d54`).
+        // (`armfw_g15c_273` `0xfffffc000001a740`, BSS `0xC4498`), and
+        // `AGFA_KickFlush` appends `0x17D9` = 1 (`0xfffffc0000024da4`).
         s.u32(p(0x5C), u32::from(cmd.rq_ta.is_some()));
         s.u64(p(0x60), js + 0x784);
         s.u64(p(0x68), js + o.barrier as u64);

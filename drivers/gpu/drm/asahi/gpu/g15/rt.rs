@@ -295,8 +295,8 @@ impl GpuManager::ver {
         } else {
             // The instance as the last pass in it left it, as on macOS: its
             // ring (resource A) is zero only when allocated, and no CPU or
-            // firmware store reaches it after (27.2: `updateRenderTarget`
-            // 0xfffffe0008bdc984 computes offsets only), while instances of
+            // firmware store reaches it after (27.3: `updateRenderTarget`
+            // 0xfffffe0008bf0c04 computes offsets only), while instances of
             // different sizes overlap the earlier ones' metadata in its byte
             // ring. The CPU holds no line of it (`rt_array`).
             RtMem::Ring(i)

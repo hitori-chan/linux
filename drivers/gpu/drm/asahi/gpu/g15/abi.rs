@@ -100,7 +100,7 @@ pub(super) const CTL: Ctl = {
 /// bumps the counter channel table +0x18 points at for each
 /// (spec/agx-g15c/device-control.md#the-power-assertion-counter). The firmware counts the ones it has consumed
 /// (event page +0xEDC8) and, finding the two apart with the GPU off, powers
-/// it on before it runs the ring (`sub_FFFFFC00000035BC`, `sub_3732C`).
+/// it on before it runs the ring (`sub_FFFFFC00000035E4`, `sub_37384`).
 pub(super) const fn ctl_asserts_272(cmd: u32) -> bool {
     matches!(
         cmd,
@@ -162,7 +162,7 @@ pub(super) struct TsRec {
 
 #[versions(AGX)]
 pub(super) const TS_REC: TsRec = {
-    // `encodeTimeStamp` 0xfffffe0008be8738: +0x2C/+0x34 one 16-byte store
+    // `encodeTimeStamp` 0xfffffe0008bfc9c8: +0x2C/+0x34 one 16-byte store
     // of the job state + {end slot, block}; +0x3C the multi-timestamp list
     // only when the job state's pointer array is set (never here: left 0).
     let t = TsRec {
@@ -199,8 +199,8 @@ pub(super) struct JobCommon {
     pub(super) ts_block: usize,
     /// The first and last batch the counters count (u32 each), which the
     /// executor writes into their batch filter at a perf marker
-    /// (`AGFA_Executor` case 4; 27.2's `sub_FFFFFC0000018020`: TA
-    /// 0xfffffc000001b3c0, 3D 0xfffffc000001a2dc, CL 0xfffffc000001b1f0):
+    /// (`AGFA_Executor` case 4; 27.3's `sub_FFFFFC0000018070`: TA
+    /// 0xfffffc000001b410, 3D 0xfffffc000001a32c, CL 0xfffffc000001b240):
     /// TA +0x844, 3D +0xB8C, CL +0x7E4, the tick block's +8 for every
     /// class.
     pub(super) perf_range: usize,
@@ -443,7 +443,7 @@ pub(super) struct TaStrm {
 
 #[versions(AGX)]
 pub(super) const TA_STRM: TaStrm = {
-    // The context record's map: `encodeTACommandSKUStream` 0xfffffe0008bb96bc
+    // The context record's map: `encodeTACommandSKUStream` 0xfffffe0008bcd904
     // against 1483's 0xfffffe0008e9d3bc (the 0x1C8-byte payload built on
     // the stack and copied); +0x00…+0x74 keep their places.
     let t = TaStrm {
@@ -503,8 +503,8 @@ pub(super) struct D3Js {
 pub(super) const D3_JS: D3Js = {
     // The allocation: the firmware's 3D record size (I: macOS's pool
     // element not read). `process_empty` is the executor's read for the
-    // tile word's bit 16, +0xBAC the reload pass's (`sub_FFFFFC0000018020`
-    // 0x1c794, 0x1c2b4; 14.8.3's `AGFA_Executor` 0x1d4d4 +0xB98, 0x1d018
+    // tile word's bit 16, +0xBAC the reload pass's (`sub_FFFFFC0000018070`
+    // 0x1c7e4, 0x1c304; 14.8.3's `AGFA_Executor` 0x1d4d4 +0xB98, 0x1d018
     // +0xB9C).
     let t = D3Js {
         c: JobCommon {
@@ -593,7 +593,7 @@ pub(super) struct D3Strm {
 
 #[versions(AGX)]
 pub(super) const D3_STRM: D3Strm = {
-    // The context record's map: `encode3DCommandSKUStream` 0xfffffe0008baeb2c
+    // The context record's map: `encode3DCommandSKUStream` 0xfffffe0008bc2d74
     // against 1483's 0xfffffe0008e92e0c (the payload built on the stack and
     // copied, 0x1E0 bytes, was 0x1D8).
     let t = D3Strm {
@@ -673,13 +673,13 @@ pub(super) struct EvPage {
 #[versions(AGX)]
 pub(super) const EVP: EvPage = {
     // The job table: `restartWorkQueue` passes event page + 0x4298
-    // (0xfffffe0008b41038), and `processFirmwareInitiatedRecovery` walks
+    // (0xfffffe0008b55068), and `processFirmwareInitiatedRecovery` walks
     // 0x1C0 entries. The restart record's fields keep their places:
     // `drainFirmwareEventRing` reads +0x00, +0x0C…+0x20 and +0x28…+0xC0
     // from 0x509C, 1483's from 0x44A0; the firmware fills +0x04 as 14.8.3's
-    // does (`sub_FFFFFC000000772C` 0x87b0, 1483's `agx_recovery_handler`
+    // does (`sub_FFFFFC0000007754` 0x87d8, 1483's `agx_recovery_handler`
     // 0xc140). The stopped flag
-    // (`isFirmwareStopped*` 0xfffffe0008b9c2b4…2f4), the host-requested
+    // (`isFirmwareStopped*` 0xfffffe0008bb04cc…50c), the host-requested
     // word (`isFirmwareStoppedForHostRecovery`) and the progress word
     // (`checkGPUProgress`) are the kext's reads; 27.2 resumes through the
     // stopped flag (`resumeFirmwarePre/PostRecovery`), with no resume word.
@@ -701,7 +701,7 @@ pub(super) const EVP: EvPage = {
 
 /// The host-stop message (EP 0x21), the stop count in its low 44 bits,
 /// which the firmware compares with the event page's (`EVP::stops`):
-/// 14.8.3's type 5, 27.2's 6 (its handler `sub_FFFFFC000003891C`; type 5
+/// 14.8.3's type 5, 27.2's 6 (its handler `sub_FFFFFC0000038974`; type 5
 /// is now the memory-descriptor kick).
 #[versions(AGX)]
 pub(super) const HOST_STOP: u64 = {
@@ -728,7 +728,7 @@ pub(super) struct PwrCtl {
 #[versions(AGX)]
 pub(super) const PWR_CTL: PwrCtl = {
     // `setPPMControllerTarget` and `getGPUAccumulatedEnergy`
-    // (0xfffffe0008ba1d3c).
+    // (0xfffffe0008bb5f54).
     let t = PwrCtl {
         ppm_target: 0x12C,
         ppm_bell: 0x128,
@@ -753,7 +753,7 @@ pub(super) struct FwRings {
 pub(super) const FW_RINGS: FwRings = {
     // The log: 9 sub-rings of 256 entries of 0x48 bytes and 0xD8 bytes of
     // text per entry (0x1B0, 0x28800, 0x79800); the sub-ring states, the
-    // entries and the text are 14.8.3's (the writer `sub_FFFFFC00000377E8`,
+    // entries and the text are 14.8.3's (the writer `sub_FFFFFC0000037840`,
     // which leaves the multiplier 0).
     let t = FwRings {
         event: 0x48,
@@ -805,7 +805,7 @@ pub(super) const EV_PROC_EXIT: u32 = {
 /// 27.2's statistics record types for the two the counters take
 /// (utilization; the performance state), and 14.8.3's numbers for them,
 /// which `G15Perf::stats_record` matches: the kext's
-/// `AGXStatistics::recordStatisticsEntryFromFW` (0xfffffe0008bef1c4; 1483
+/// `AGXStatistics::recordStatisticsEntryFromFW` (0xfffffe0008c03454; 1483
 /// 0xfffffe0008ec95b8) takes 0x13 and 0x1C as 14.8.3's 4 and 0xF, field
 /// for field.
 pub(super) const STATS_272: [(u32, u32); 2] = [(0x13, 4), (0x1C, 0xF)];

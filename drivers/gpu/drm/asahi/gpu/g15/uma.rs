@@ -35,8 +35,8 @@ pub(crate) struct G15Uma {
     /// rung or not. The host frees a rung job after its host stamp word,
     /// which the firmware writes after the job's post-process, and each data
     /// master's post-process retires the pool first (`AGFA_UMAPoolRetire`;
-    /// 27.2 `sub_FFFFFC000002BE84`, from `sub_FFFFFC0000021FB0` TA,
-    /// `sub_FFFFFC0000022D94` 3D and `sub_FFFFFC0000023D74` CL): with none
+    /// 27.3 `sub_FFFFFC000002BED4`, from `sub_FFFFFC0000022000` TA,
+    /// `sub_FFFFFC0000022DE4` 3D and `sub_FFFFFC0000023DC4` CL): with none
     /// held and the completion count at the submit count, the firmware is
     /// done with the pool (`G15Uma::done`). A compute job is built at the
     /// submit ioctl, its pool's state and slot in its stream, and rung when
@@ -155,11 +155,11 @@ pub(super) const G15_GPU_VA_MASK: u64 = 0x7FF_FFFF_FFFF;
 /// ID, slot, page list, capacity, head, tail, flag and free pages before it
 /// keep their places).
 ///
-/// 27.2 (`AGXUSCPrivMemFList::populateInitialFirmwareState` 0xfffffe0008bf97c4;
-/// the firmware's kick gate `sub_FFFFFC000002BBF0`, register
-/// `sub_FFFFFC000002B8B0` and retire `sub_FFFFFC000002BE84` against 14.8.3's
+/// 27.3 (`AGXUSCPrivMemFList::populateInitialFirmwareState` 0xfffffe0008c0da54;
+/// the firmware's kick gate `sub_FFFFFC000002BC40`, register
+/// `sub_FFFFFC000002B900` and retire `sub_FFFFFC000002BED4` against 14.8.3's
 /// `AGFA_UMAPoolCanKick`, `AGFA_UMAPoolRegister` and `AGFA_UMAPoolRetire`;
-/// the store counts in `sub_FFFFFC0000016B30` and `sub_FFFFFC0000016E58`, T)
+/// the store counts in `sub_FFFFFC0000016B80` and `sub_FFFFFC0000016EA8`, T)
 /// puts the backup list at +0x30 and the reset state at +0x44, and the backup
 /// entries, the submit count's address, the completion count, the shared flag
 /// and the four store and stored-kick bytes four bytes on. The state grows to
@@ -579,7 +579,7 @@ impl GpuManager::ver {
         // The next free slot after the last one taken, round the table, so a
         // freed pool's slot comes back last: a retire the firmware deferred
         // behind a pool-table flush in flight runs when the flush ends
-        // (`sub_FFFFFC000003CD9C`) and must not find the slot another pool's.
+        // (`sub_FFFFFC000003CF20`) and must not find the slot another pool's.
         let n = 256 - G15_UMA_POOLS;
         let from = self.g15.uma_slot_next.load(Ordering::Relaxed);
         let Some(slot) = (0..n)

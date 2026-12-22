@@ -117,16 +117,16 @@ pub(super) const PERF_MARKER: usize = 0x14;
 /// A stream's slot size (job state TA `+0x778`, 3D `+0x1C`, CL `+0x768`)
 /// with `m` bytes of each perf marker: the bytes its records take, the
 /// terminator's included (`used`), and both markers, rounded up to 0x40 as
-/// `AGXSKUEncoder::finishEncode` stores it (`AGXG15C_272`
-/// 0xfffffe0008be85fc). `m` 0 gives the stream's `slot`.
+/// `AGXSKUEncoder::finishEncode` stores it (`AGXG15C_273`
+/// 0xfffffe0008bfc88c). `m` 0 gives the stream's `slot`.
 ///
 /// The firmware cleans and invalidates the stream by it at the kick and at
-/// the retire (the 3D's `sub_FFFFFC0000022450`, `sub_FFFFFC0000022D94`): a
+/// the retire (the 3D's `sub_FFFFFC00000224A0`, `sub_FFFFFC0000022DE4`): a
 /// record past it is read from a stale line. The markers push the TA's and
 /// the 3D's records past their slot without them (3D 0x360 bytes in 0x340):
 /// a slot that leaves them out has the firmware read the 3D finish's stream
-/// pointer (+0x98, the stream's +0x340) as 0 (`sub_FFFFFC0000018020`
-/// 0xfffffc000001b12c).
+/// pointer (+0x98, the stream's +0x340) as 0 (`sub_FFFFFC0000018070`
+/// 0xfffffc000001b17c).
 pub(super) const fn perf_slot(used: usize, m: usize) -> u32 {
     ((used + 2 * m + 0x3F) & !0x3F) as u32
 }
@@ -195,22 +195,22 @@ struct PerfLay {
     st_ring: usize,
 }
 
-/// The layout. The kext (`AGXG15C_272`): `fwSourceDataAlloc`
-/// (0xfffffe0008bd13bc: the cache +0x404C/+0x4054/+0x4058, the states
+/// The layout. The kext (`AGXG15C_273`): `fwSourceDataAlloc`
+/// (0xfffffe0008be5638: the cache +0x404C/+0x4054/+0x4058, the states
 /// +0x4060/+0x4068, 0x938 bytes each, their config 0xE0 bytes, the samplers
-/// +0x406C/+0x4074), `sourceSamplerStart` (0xfffffe0008bd1d50: the flags
-/// +0x4048), Gen11's `commitSourceCounterList` (0xfffffe0008bd3824: the
+/// +0x406C/+0x4074), `sourceSamplerStart` (0xfffffe0008be5fcc: the flags
+/// +0x4048), Gen11's `commitSourceCounterList` (0xfffffe0008be7aa4: the
 /// mode +0xE4, flags +0xE8, period +0xEC, the byte +0xF0, the partition
 /// test +0xF4, the program +0x110 and its count +0x910; the context ID
-/// +0x4078 and its byte +0x407A), Gen15's (0xfffffe0008bd53b8: the TPU and
+/// +0x4078 and its byte +0x407A), Gen15's (0xfffffe0008be9638: the TPU and
 /// PBE triples +0x4210 and +0x4258, the APS ones from +0x4090), Gen15's
 /// `init` (the APS index +0x4290) and `processSetSourceBuffer`
-/// (0xfffffe0008bd0d94: the ring fields +0x918…+0x937). The firmware
-/// (`armfw_g15c_272`) reads the same: device control 4
-/// `sub_FFFFFC00000035BC` case 4 and its setup `sub_FFFFFC000002835C`
+/// (0xfffffe0008be5010: the ring fields +0x918…+0x937). The firmware
+/// (`armfw_g15c_273`) reads the same: device control 4
+/// `sub_FFFFFC00000035E4` case 4 and its setup `sub_FFFFFC00000283AC`
 /// (the running word +0x4040, the active word +0xE0), the stop (case 5),
-/// the counters' and RDEs' enable `sub_FFFFFC00000273F0` and the kick
-/// triggers `sub_FFFFFC000002DE3C`. The perf area's fields are
+/// the counters' and RDEs' enable `sub_FFFFFC0000027440` and the kick
+/// triggers `sub_FFFFFC000002DE8C`. The perf area's fields are
 /// [`fw::g15_272::PerfAreaV27_2`]'s.
 const LAY: PerfLay = {
     use core::mem::offset_of;
@@ -522,8 +522,8 @@ const fn area_off(s: usize) -> usize {
 const RING_BYTES: usize = area_off(NSRC);
 
 /// The config the kext copies to a source state's start (0xE0 bytes,
-/// `sPerfCtrSourceConfigList_G15`, `AGXG15C_272` 0xfffffe000cc38a28): what
-/// the firmware reads (its setup `sub_FFFFFC000002835C`, the stop, the
+/// `sPerfCtrSourceConfigList_G15`, `AGXG15C_273` 0xfffffe000ccb4a28): what
+/// the firmware reads (its setup `sub_FFFFFC00000283AC`, the stop, the
 /// trigger setup; 14.8.3's `_agfHALPerfCtrSourceSamplerSetup`,
 /// `…EnableHW`, `…Stop` by name) and the kext's own fields. Past +0x1C it
 /// is 0 for a source without an RDE.
@@ -1229,7 +1229,7 @@ impl GpuManager::ver {
             // The TPU's first select and the PBE's: the value under its
             // bytes' mask and the register; the TPU's other two and the APS
             // ones stay clear (a mask of 0 ends each list: the setup
-            // `sub_FFFFFC000002835C` touches no bank or register for it), and
+            // `sub_FFFFFC00000283AC` touches no bank or register for it), and
             // so does a kind with no format counter, as the kext leaves it.
             core::ptr::write_bytes(ev.add(lay.fmt[0]), 0, (TPU_TRIPLES + 1) * FMT_TRIPLE);
             for (k, &at) in lay.fmt.iter().enumerate() {

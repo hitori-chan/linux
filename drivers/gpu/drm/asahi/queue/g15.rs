@@ -256,7 +256,7 @@ impl G15Run::ver {
     /// firmware's doorbell handler only sets its class's event bit, the scan
     /// it wakes takes every entry up to the write indices it reads as it
     /// starts, on every row and class, and a ring during a scan brings another
-    /// (27.2: `sub_FFFFFC000003891C`, `sub_FFFFFC00000391C8`), as does the
+    /// (27.3: `sub_FFFFFC0000038974`, `sub_FFFFFC0000039330`), as does the
     /// scan a job's finish starts: so every entry is taken at that last ring
     /// at the latest, and a pass taken earlier runs no later.
     fn advance(&mut self) -> Option<gpu::G15Hold> {
@@ -711,8 +711,8 @@ impl Queue::ver {
     /// Checks a command's ray-unit state (`DRM_ASAHI_COMPUTE_RAY_QUERY`, or
     /// a render stage's) against what is traced and what the queue's VM can
     /// back. macOS's kext checks none of it
-    /// (`AGXComputeHardwareKernelCommand::parseAndValidate`, `AGXG15C_272`
-    /// `0xfffffe0008b72770`, bounds the command only), as its client sizes
+    /// (`AGXComputeHardwareKernelCommand::parseAndValidate`, `AGXG15C_273`
+    /// `0xfffffe0008b86974`, bounds the command only), as its client sizes
     /// the pool, which here is the kernel's. Each address the unit reads from
     /// lies in the VM's user range, clear of its kernel range; the SCS holds
     /// the traversal stacks of its cliques; the compute pool, `cores` cores'

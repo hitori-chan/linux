@@ -67,7 +67,7 @@ impl G15After {
 /// A firmware channel: the state object and the buffers every job of the
 /// channel shares.
 /// A queue's priority (`drm_asahi_priority`), which picks its channels'
-/// form as `AGXArmFirmware::setChannelPriority` (27.2 0xfffffe0008b98974,
+/// form as `AGXArmFirmware::setChannelPriority` (27.3 0xfffffe0008bacb8c,
 /// 14.8.3 0xfffffe0008e7b8a0) sets it for the matching Metal priority, and
 /// the ring row its jobs go to. Metal's default queue is Normal (1) at QoS
 /// level 2: `-[IOGPUMetalCommandQueue initWithDevice:descriptor:args:argsSize:]`
@@ -104,7 +104,7 @@ impl G15Prio {
     /// 14.8.3 +0x48). Stage 0's registration threshold is 1, the others'
     /// 8 (`byte_FFFFFC0000058A00`): the executor wakes at each of a stage-0
     /// channel's registrations. The executor runs the sub-level-0 channels
-    /// first (`sub_586C` case 3).
+    /// first (`sub_5894` case 3).
     pub(crate) const fn form(self) -> (u32, u64, u32, u32) {
         match self {
             G15Prio::Realtime => (0, 0xFFFF_FFFF_FFFF_0000, 1, 0),
@@ -116,7 +116,7 @@ impl G15Prio {
 
     /// The priority class that keys a VM's shared UMA pools: 0 REALTIME, 1
     /// HIGH, 2 the rest, as `AGXAccelerator::createUMAPool`
-    /// (27.2 `0xfffffe0008b53448`) keys a client's (uma.md).
+    /// (27.3 `0xfffffe0008b67618`) keys a client's (uma.md).
     pub(crate) const fn uma_class(self) -> u8 {
         match self {
             G15Prio::Realtime => 0,
@@ -135,7 +135,7 @@ impl G15Prio {
 
     /// The ring row of the channel's jobs: its stage, as on macOS, so the
     /// firmware's per-row checks (a row walk's end, a doorbell on a lower
-    /// row mid-walk: `sub_391C8`) read the counts of the stage they serve.
+    /// row mid-walk: `sub_39330`) read the counts of the stage they serve.
     pub(crate) const fn row(self) -> usize {
         self.form().0 as usize
     }
@@ -247,7 +247,7 @@ pub(crate) struct G15ClChannel {
     pub(super) kill_unsure: bool,
     /// The queue priority the channel serves, fixed for its life: the
     /// firmware binds a channel's stage at its first registration
-    /// (`sub_1E49C`), so a pool hands a channel only to queues of its
+    /// (`sub_1E4EC`), so a pool hands a channel only to queues of its
     /// priority.
     pub(crate) prio: G15Prio,
 }
@@ -686,8 +686,8 @@ impl GpuManager::ver {
         W::of(&ch.chan_uncached).u32(0x50, G15_CHAN_SLOTS);
 
         // The job-slot object, empty: the firmware allocates on use. Set
-        // as the kext's `AGXCommandQueue::init` (0xfffffe0008e5154c; 27.2:
-        // `AGXCommandQueueReclaimableState::init` 0xfffffe0008b709e8, the
+        // as the kext's `AGXCommandQueue::init` (0xfffffe0008e5154c; 27.3:
+        // `AGXCommandQueueReclaimableState::init` 0xfffffe0008b84bec, the
         // same values at `CHAN`'s places) and the firmware's own reset
         // (`sub_263C0`) leave it. +0x22 0xFF is
         // "no TGMEM slot": `AGFA_TGMEMAllocSlot` takes a slot only for
@@ -696,8 +696,8 @@ impl GpuManager::ver {
         // overwrote the slot's job index; the tick then reclaimed that
         // index under the held slot and faulted on its NULL job-table
         // entry (`AGFA_BackgroundTick+0x6c8`, EGL at 8 jobs, 2026-11-10).
-        // The role weight is `AGXShared::init`'s byte at +0x100 (27.2:
-        // +0x120, 0xfffffe0008be6394), 2 in both.
+        // The role weight is `AGXShared::init`'s byte at +0x100 (27.3:
+        // +0x120, 0xfffffe0008bfa624), 2 in both.
         let p = W::of(&ch.job_slot);
         p.u8(0, 0xFF); // +0x00 no job-table slot
         p.u8(1, 0xFF); // +0x01 no job index
@@ -758,8 +758,8 @@ impl GpuManager::ver {
         Self::g15_chan_init(ch);
         let stamp = ch.submitted << 8;
         // The firmware cleans and invalidates its whole data cache before it
-        // stops (`sub_FFFFFC000000772C` 0x868c or 0x8950, the two ways to
-        // the stop's flag) and again at the host's resume (0x8a38, 0x8bd4),
+        // stops (`sub_FFFFFC0000007754` 0x86b4 or 0x8978, the two ways to
+        // the stop's flag) and again at the host's resume (0x8a60, 0x8bfc),
         // so it reads a firmware-cached word as written here; a channel set
         // up again lazily was idle at the stop, its word already at the
         // stamp in memory. A stamp barrier on a stamp up to the one forced
@@ -1052,8 +1052,8 @@ impl GpuManager::ver {
                     // job-slot object until then (`g15_kill_queue`). The
                     // worker takes its batch in order and a host stop leaves
                     // it pending (only the worker and the firmware's init
-                    // clear it: `sub_FFFFFC000003D380` 0x3d574,
-                    // `AGFA_InitDataGrab` 0x33514), so a late event holds
+                    // clear it: `sub_FFFFFC000003D504` 0x3d6f8,
+                    // `AGFA_InitDataGrab` 0x3356c), so a late event holds
                     // every later killed channel until it comes.
                     if d.chans().any(|c| c.lock().kill_unsure)
                         && self.g15.perf.kills_done.load(Ordering::Relaxed)
@@ -1207,16 +1207,16 @@ impl GpuManager::ver {
     /// (`G15_RING_WAIT_MS` at most; past that the firmware's consumer is
     /// stuck), and a killed channel is never reused (`kill_unsure`).
     ///
-    /// The command (0x29, `processExitTimeoutHandler` 0xfffffe0008b667ec)
+    /// The command (0x29, `processExitTimeoutHandler` 0xfffffe0008b7a9f0)
     /// is {+0x04 the job-slot object's FW VA, +0x0C a cookie, which event 0xC
     /// returns at +0x04}. The firmware's worker sets the object's +0x34
-    /// (`sub_FFFFFC000003D380`, 0x3d49c), asks for a context store (reason
+    /// (`sub_FFFFFC000003D504`, 0x3d620), asks for a context store (reason
     /// 0xC) of the channel's jobs on the GPU and posts the event; the context record of every later job on
     /// a stamp index bound to the object reads +0x34 through the job table
-    /// and ends the job as stale (`sub_FFFFFC0000018020` 0x19184 TA, 0x19410
-    /// 3D, 0x1a440 CL), and the scheduler's gate holds no stale job
-    /// (`sub_FFFFFC0000017B50`). Only the firmware's own reclaim of the job
-    /// index clears +0x34 (`sub_FFFFFC00000152CC`), so a killed channel
+    /// and ends the job as stale (`sub_FFFFFC0000018070` 0x191d4 TA, 0x19460
+    /// 3D, 0x1a490 CL), and the scheduler's gate holds no stale job
+    /// (`sub_FFFFFC0000017BA0`). Only the firmware's own reclaim of the job
+    /// index clears +0x34 (`sub_FFFFFC0000015318`), so a killed channel
     /// keeps `kill_unsure` and is released and freed, never reused
     /// (`g15_chans_retire`), once every kill sent has posted its event: the
     /// worker waits while the firmware is busy (its state bits 0x78), and
@@ -1722,7 +1722,7 @@ impl GpuManager::ver {
     /// are 8-aligned (an 8-byte index, then 24-byte entries, in a stride of
     /// 0x1808); in the scratch, device memory, each store is an access of
     /// its own (the kext's six, `encodeAcceleratorRingCommand`
-    /// `0xfffffe0008ba2e20`, store `+0` and `+8` as u64s). The firmware reads
+    /// `0xfffffe0008bb7040`, store `+0` and `+8` as u64s). The firmware reads
     /// an entry only once the write index covers it, which the publish
     /// stores after its `sync()`: the order within an entry is free.
     #[allow(clippy::too_many_arguments)]
