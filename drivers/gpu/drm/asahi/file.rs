@@ -425,6 +425,11 @@ impl File {
         data: &mut uapi::drm_asahi_vm_create,
         file: &DrmFile,
     ) -> Result<u32> {
+        if data.pad != 0 {
+            cls_pr_debug!(Errors, "vm_create: Unexpected pad\n");
+            return Err(EINVAL);
+        }
+
         let kernel_range = data.kernel_start..data.kernel_end;
 
         // Validate requested kernel range
@@ -532,6 +537,11 @@ impl File {
         data: &mut uapi::drm_asahi_vm_destroy,
         file: &DrmFile,
     ) -> Result<u32> {
+        if data.pad != 0 {
+            cls_pr_debug!(Errors, "vm_destroy: Unexpected pad\n");
+            return Err(EINVAL);
+        }
+
         let vm = file.inner().vms().remove(data.vm_id as usize);
         if let Some(vm) = vm {
             vm.vm.bo_deferred_cleanup();
@@ -555,10 +565,11 @@ impl File {
             data.size
         );
 
-        if (data.flags
-            & !(uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_WRITEBACK
-                | uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE))
-            != 0
+        if data.pad != 0
+            || (data.flags
+                & !(uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_WRITEBACK
+                    | uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE))
+                != 0
             || (data.flags & uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE == 0
                 && data.vm_id != 0)
         {
@@ -686,6 +697,11 @@ impl File {
             return Err(EINVAL); // Must be page aligned
         }
 
+        if data.range == 0 {
+            cls_pr_debug!(Errors, "gem_bind: Empty range\n");
+            return Err(EINVAL);
+        }
+
         if (data.flags
             & !(uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_READ
                 | uapi::drm_asahi_bind_flags_DRM_ASAHI_BIND_WRITE
@@ -798,6 +814,11 @@ impl File {
                 data.range
             );
             return Err(EINVAL); // Must be page aligned
+        }
+
+        if data.range == 0 {
+            cls_pr_debug!(Errors, "gem_unbind: Empty range\n");
+            return Err(EINVAL);
         }
 
         let start = data.addr;
@@ -923,6 +944,11 @@ impl File {
                 data.offset
             );
             return Err(EINVAL); // Must be page aligned
+        }
+
+        if data.range == 0 {
+            cls_pr_debug!(Errors, "gem_bind_object: Empty range\n");
+            return Err(EINVAL);
         }
 
         if data.flags != uapi::drm_asahi_bind_object_flags_DRM_ASAHI_BIND_OBJECT_USAGE_TIMESTAMPS {
@@ -1071,6 +1097,11 @@ impl File {
         data: &mut uapi::drm_asahi_queue_destroy,
         file: &DrmFile,
     ) -> Result<u32> {
+        if data.pad != 0 {
+            cls_pr_debug!(Errors, "queue_destroy: Unexpected pad\n");
+            return Err(EINVAL);
+        }
+
         // grab the queue so the xarray spinlock is dropped first
         let queue = file.inner().queues().remove(data.queue_id as usize);
         if queue.is_none() {
