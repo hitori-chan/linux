@@ -2,6 +2,7 @@
 
 #include "linux/dev_printk.h"
 #include <linux/iopoll.h>
+#include <linux/moduleparam.h>
 
 #include "avd.h"
 #include "avd-regs.h"
@@ -93,11 +94,26 @@ static const struct avd_tunable t6031_axi2af[] = {
 #define AVD_WRAP_CLOCKGATE_EN		0x18
 #define AVD_WRAP_ADS_KPS_CLOCKGATE_EN	0x48
 
+/* [tr] 0: the words as the power-up leaves them; read at each firmware boot */
+static bool tr_gating = true;
+module_param(tr_gating, bool, 0644);
+
 static void avd_gate(struct avd_dev *avd)
 {
 	const struct avd_tunable *t;
+	static int last = -1;
 
 	if (!avd->axi2af || !avd->wrap)
+		return;
+
+	if (last != tr_gating)
+		dev_info(avd->dev, "[tr] gating %d; at power-up CPG_CNTL %08x CLK_CNTL_CG %08x wrap %08x %08x %08x\n",
+			 tr_gating, readl(avd->axi2af + 0x600), readl(avd->axi2af + 0xc00),
+			 readl(avd->wrap + AVD_WRAP_IDLE), readl(avd->wrap + AVD_WRAP_CLOCKGATE_EN),
+			 readl(avd->wrap + AVD_WRAP_ADS_KPS_CLOCKGATE_EN));
+	last = tr_gating;
+	avd->tr_gated = tr_gating;
+	if (!tr_gating)
 		return;
 
 	for (t = t6031_axi2af; t < t6031_axi2af + ARRAY_SIZE(t6031_axi2af); t++)
@@ -117,7 +133,7 @@ static void avd_gate(struct avd_dev *avd)
  */
 void avd_idle(struct avd_dev *avd, bool idle)
 {
-	if (avd->wrap)
+	if (avd->wrap && avd->tr_gated)
 		writel(idle, avd->wrap + AVD_WRAP_IDLE);
 }
 

@@ -255,6 +255,7 @@ struct avd_dev {
 	/* the bridge to the fabric and the wrapper: t6031 and t6034 only */
 	void __iomem *axi2af;
 	void __iomem *wrap;
+	bool tr_gated; /* [tr] */
 
 	struct iommu_domain *domain;
 	struct iommu_domain *empty_domain;
