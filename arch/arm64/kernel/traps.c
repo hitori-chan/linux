@@ -198,6 +198,13 @@ static int __die(const char *str, long err, struct pt_regs *regs)
 	return ret;
 }
 
+#if defined(CONFIG_SUSPEND) && defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_KEXEC_CORE)
+/* [tr] apple_s2ram's record of a fatal exception on a real wake's way back (smp_spin_table.c) */
+void apple_s2ram_die_note(struct pt_regs *regs, unsigned long esr, unsigned int kind);
+#else
+static inline void apple_s2ram_die_note(struct pt_regs *regs, unsigned long esr, unsigned int kind) { }
+#endif
+
 static DEFINE_RAW_SPINLOCK(die_lock);
 
 /*
@@ -208,6 +215,7 @@ void die(const char *str, struct pt_regs *regs, long err)
 	int ret;
 	unsigned long flags;
 
+	apple_s2ram_die_note(regs, err, 1);
 	raw_spin_lock_irqsave(&die_lock, flags);
 
 	oops_enter();
@@ -906,6 +914,7 @@ void __noreturn panic_bad_stack(struct pt_regs *regs, unsigned long esr, unsigne
 	unsigned long irq_stk = (unsigned long)this_cpu_read(irq_stack_ptr);
 	unsigned long ovf_stk = (unsigned long)this_cpu_ptr(overflow_stack);
 
+	apple_s2ram_die_note(regs, esr, 3);
 	console_verbose();
 	pr_emerg("Insufficient stack space to handle exception!");
 
@@ -931,6 +940,7 @@ void __noreturn panic_bad_stack(struct pt_regs *regs, unsigned long esr, unsigne
 
 void __noreturn arm64_serror_panic(struct pt_regs *regs, unsigned long esr)
 {
+	apple_s2ram_die_note(regs, esr, 2);
 	add_taint(TAINT_MACHINE_CHECK, LOCKDEP_STILL_OK);
 	console_verbose();
 
