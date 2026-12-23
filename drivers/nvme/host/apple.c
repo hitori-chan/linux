@@ -1298,7 +1298,11 @@ booted:
 	apple_rtkit_set_ack_timeout(anv->rtk, 0);
 
 	if (ret) {
-		dev_err(anv->dev, "ANS did not boot");
+		dev_err(anv->dev, "ANS did not boot: %d, [tr] CPU_CONTROL %#x, CPU_STATUS %#x, NVMe status %#x\n", ret,
+			readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL),
+			readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_STATUS),
+			readl(anv->mmio_nvme + APPLE_ANS_BOOT_STATUS));
+		apple_rtkit_dump_state(anv->rtk);
 		goto out;
 	}
 
@@ -1311,6 +1315,7 @@ booted:
 		goto out;
 	}
 
+	apple_rtkit_dump_state(anv->rtk);	/* [tr] */
 	dev_dbg(anv->dev, "ANS booted successfully.");
 
 	/*

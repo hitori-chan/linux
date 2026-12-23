@@ -135,6 +135,9 @@ int apple_rtkit_wake(struct apple_rtkit *rtk);
  */
 int apple_rtkit_sleep(struct apple_rtkit *rtk);
 
+/* [tr] Logs how far the last start came */
+void apple_rtkit_dump_state(struct apple_rtkit *rtk);
+
 /*
  * Wake a co-processor put to sleep by apple_rtkit_sleep(), its domain powered
  * on again: apple_rtkit_prepare_resume() before its CPU runs (the mailbox up),

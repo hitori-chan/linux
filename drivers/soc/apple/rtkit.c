@@ -119,6 +119,16 @@ bool apple_rtkit_is_running(struct apple_rtkit *rtk)
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_is_running);
 
+/* [tr] how far a start came: the map, the IOP's answer, the AP's */
+void apple_rtkit_dump_state(struct apple_rtkit *rtk)
+{
+	dev_info(rtk->dev,
+		 "RTKit: [tr] crashed %d, endpoint map %d (result %d), a warm hello %d, IOP %#x, AP %#x\n",
+		 rtk->crashed, completion_done(&rtk->epmap_completion), rtk->boot_result,
+		 rtk->warm_hello, rtk->iop_power_state, rtk->ap_power_state);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_dump_state);
+
 bool apple_rtkit_is_crashed(struct apple_rtkit *rtk)
 {
 	return rtk->crashed;
