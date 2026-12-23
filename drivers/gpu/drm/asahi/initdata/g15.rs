@@ -53,12 +53,11 @@ fn top_pstate_x100(pw: &hw::PwrConfig) -> u32 {
     100 * (pw.perf_states.len() as u32).saturating_sub(1)
 }
 
-/// The idle-off predictor (PB table +0x7a8, 27.2 +0x7c8):
-/// `configurePowerAndPerformanceController`'s defaults with the ADT's
-/// gpu-idleoff-* overrides.
-fn g15_idleoff(pw: &hw::PwrConfig) -> [u32; 10] {
+/// The idle-off predictor past its standby timer (PB table +0x7ac, 27.2
+/// +0x7cc): `configurePowerAndPerformanceController`'s defaults with the
+/// ADT's gpu-idleoff-* overrides.
+fn g15_idleoff(pw: &hw::PwrConfig) -> [u32; 9] {
     [
-        pw.idle_off_standby_timer,
         0x3f80_0000, // prob-init-val 1.0
         0x3f4c_cccd, // fn-hit 0.8
         0x3e4c_cccd, // fi-hit 0.2
@@ -985,6 +984,7 @@ impl<'a> InitDataBuilder::ver<'a> {
             raw.ternary_0x9bc = 2;
             raw.ternary_0x9c0 = 40;
             raw.ternary_0x9c4 = 5;
+            raw.idleoff_standby = pw.idle_off_standby_timer.into();
             raw.idleoff = g15_idleoff(pw);
             // Feature-word bits 0 and 1.
             raw.chip_0x690_bit0 = 1;
