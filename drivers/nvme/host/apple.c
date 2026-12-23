@@ -2020,6 +2020,14 @@ static int apple_nvme_s2r_sleep(struct apple_nvme *anv)
 	if (!apple_rtkit_is_running(anv->rtk))
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
 
+	/*
+	 * Its buffers go back now, as at the end of apple_rtkit_shutdown(): the
+	 * reset after the sleep would do it before the SART has its power again,
+	 * and the access is an SError then.
+	 */
+	if (!ret)
+		ret = apple_rtkit_reinit(anv->rtk);
+
 	anv->restore = !ret;
 	apple_rtkit_set_ack_timeout(anv->rtk, APPLE_ANS_NAND_OFF_ACK_MS);
 
