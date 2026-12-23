@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * The Touch ID sensor's SPI side for sep.rs's stage 9 (the lab's relay).
+ * The Touch ID sensor's SPI side for sep.rs.
  *
  * Binds the sensor node "apple,mesa-lab" that spi2-on.ko adds at runtime under spi2 (mode 1, CS 0), takes its
  * power switch (enable-gpios, pinctrl_nub 53, active high) at its off level, and gives sep.rs five calls: whether a
@@ -15,11 +15,10 @@
  * set-parameter frame's goes in 0x40. The module serial number's 80 55 00 49 frame has the shape of the factory
  * clear's and the dev GID's: sep.rs sends it only with the blob that answers SBIO 0x31.
  *
- * Stage 11 (Touch ID step 10a, the capture alone) arms two more frames, StartCapture 80 40 and Idle 80 30, each a
- * 7-byte transfer as BS272 _handleCMD sends them (cases 6 and 1), and one image read of 0x7200 or 0x4800 bytes
- * (AppleSandDollar's two lengths for the 0x3352 sensor; handleStateMachine reads exactly one of them) into a buffer
- * of its own. The image is handed to sep.rs for its slice checks and never kept. Stage 12 (step 10c) uses the same
- * frames and read, and sep.rs relays the image to the SEP (SBIO 0x65) before it zeroes it.
+ * A capture arms two more frames, StartCapture 80 40 and Idle 80 30, each a 7-byte transfer as BS272 _handleCMD sends
+ * them (cases 6 and 1), and one image read of 0x7200 or 0x4800 bytes (AppleSandDollar's two lengths for the 0x3352
+ * sensor; handleStateMachine reads exactly one of them) into a buffer of its own. The image is handed to sep.rs, which
+ * relays it to the SEP (SBIO 0x65), zeroes it and never keeps it.
  *
  * The sensor's interrupt (irq-gpios: pinctrl_ap pin 34, level high in the ADT), while the power is on: each assertion
  * is noted against the transfers before it, masked until the next transfer (the status read that clears it), so a
@@ -49,7 +48,7 @@
 /* the largest transfer: the encrypted command frame is 0x12B bytes; the patch is checked on its own */
 #define MESA_XFER_MAX 0x200
 #define MESA_PATCH_MAX 0x40000
-/* stage 11: the image's two lengths (BS272 AppleSandDollar::start, 0x3352: 12 slices) */
+/* the image's two lengths (BS272 AppleSandDollar::start, 0x3352: 12 slices) */
 #define MESA_IMAGE_MAX 0x7200
 #define MESA_IMAGE_MIN 0x4800
 
@@ -68,7 +67,7 @@ static const struct {
 	{ 0x55, 0x49, 0x12b },	/* EncryptedGetModuleSerialNumber (SBIO 0x31's 64 bytes) */
 };
 
-/* stage 11's frames, allowed only while the capture is armed */
+/* the capture's frames, allowed only while the capture is armed */
 static const struct {
 	u8 type;
 	u16 len, xfer;
@@ -395,7 +394,7 @@ out:
 }
 EXPORT_SYMBOL_GPL(apple_mesa_lab_read);
 
-/* stage 11: arm (1) or disarm (0) the capture's frames and the image read; -ENODEV with no sensor */
+/* arm (1) or disarm (0) the capture's frames and the image read; -ENODEV with no sensor */
 int apple_mesa_lab_capture_arm(int on)
 {
 	int ret = 0;
@@ -411,7 +410,7 @@ int apple_mesa_lab_capture_arm(int on)
 EXPORT_SYMBOL_GPL(apple_mesa_lab_capture_arm);
 
 /*
- * Stage 11: the image's read, as apple_mesa_lab_read (80 13 00 0b 00 00 00 and the u32 length, then len bytes in, one
+ * The image's read, as apple_mesa_lab_read (80 13 00 0b 00 00 00 and the u32 length, then len bytes in, one
  * message), of exactly 0x7200 or 0x4800 bytes, only while the capture is armed. -EPERM otherwise.
  */
 int apple_mesa_lab_read_image(u8 *rx, size_t len)
@@ -600,5 +599,5 @@ static struct spi_driver mesa_driver = {
 };
 module_spi_driver(mesa_driver);
 
-MODULE_DESCRIPTION("The Touch ID sensor's SPI side for the SEP driver's lab stage");
+MODULE_DESCRIPTION("The Touch ID sensor's SPI side for the SEP driver");
 MODULE_LICENSE("GPL");

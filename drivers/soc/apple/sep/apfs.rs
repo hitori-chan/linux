@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// The two files the SEP takes from the iBoot System Container, found by the driver on the partition itself instead of
-// by the lab's script: the xART volume's `.gl` (its extents, through which disk.rs reads and writes it in place) and
-// the Hardware volume's factory calibration `/FactoryData/System/Library/Caches/com.apple.factorydata/FSCl-<serial>`
-// (its bytes, stage 12's input). A read-only APFS reader that reads the container as tools/re/apfs.py does (Apple's
-// File System Reference): the newest checkpoint's container superblock, the object maps, the volume by its role, the
-// file-system tree's directory entries, inodes, extended attributes and extents, and decmpfs's LZVN. Only what the two
-// lookups take: no sealed or encrypted volume, no snapshot, no hole in a file, no zlib, LZFSE or LZBITMAP.
+// The two files the SEP takes from the iBoot System Container, found by the driver on the partition itself: the xART
+// volume's `.gl` (its extents, through which disk.rs reads and writes it in place) and the Hardware volume's factory
+// calibration `/FactoryData/System/Library/Caches/com.apple.factorydata/FSCl-<serial>` (its bytes). A read-only APFS
+// reader that reads the container as tools/re/apfs.py does (Apple's File System Reference): the newest checkpoint's
+// container superblock, the object maps, the volume by its role, the file-system tree's directory entries, inodes,
+// extended attributes and extents, and decmpfs's LZVN. Only what the two lookups take: no sealed or encrypted volume,
+// no snapshot, no hole in a file, no zlib, LZFSE or LZBITMAP.
 //
 // The disk is not trusted: each object's Fletcher-64, type, subtype and oid are checked when it is read, every offset
 // taken from it is checked against its block or record, and every walk is bounded (the checkpoint area, the B-trees'
@@ -154,7 +154,8 @@ fn is_nx(b: &[u8; BLOCK]) -> bool {
 }
 
 /// The newest container superblock into `nx` (apfs.py's Container.latest): the checkpoint descriptor area's newest
-/// valid one, else block 0's. `b` is scratch.
+/// valid one, else block 0's. `b` is scratch. An area that is a B-tree of descriptors (the count's top bit) is an
+/// error: block 0's superblock may be an older checkpoint, whose `.gl` is an old store.
 fn checkpoint<D: Disk>(disk: &mut D, nx: &mut [u8; BLOCK], b: &mut [u8; BLOCK]) -> Result {
     disk.read(0, nx)?;
     if !is_nx(nx) {
@@ -163,9 +164,8 @@ fn checkpoint<D: Disk>(disk: &mut D, nx: &mut [u8; BLOCK], b: &mut [u8; BLOCK]) 
         );
     }
     let (count, base) = (le32(nx, 0x68)?, le64(nx, 0x70)?);
-    // the top bit: the area is a B-tree of descriptors, not read (apfs.py keeps block 0's)
     if count & 0x8000_0000 != 0 {
-        return Ok(());
+        return Err("the container's checkpoint descriptor area is a B-tree, which the reader does not read");
     }
     if count > DESC_MAX {
         return Err(

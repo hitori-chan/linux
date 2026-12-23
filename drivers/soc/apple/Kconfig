@@ -102,7 +102,7 @@ config APPLE_AOP
 	  Say 'y' here if you have an Apple laptop.
 
 config APPLE_SEP
-	tristate "Apple Secure Element Processor"
+	bool "Apple Secure Element Processor"
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on PM
 	depends on SPI
@@ -115,7 +115,8 @@ config APPLE_SEP
 	  A security co-processor persent on Apple SoCs, controlling transparent
 	  disk encryption, secure boot, HDCP, biometric auth and probably more.
 
-	  Say 'y' here if you have an Apple SoC.
+	  Say 'y' here if you have an Apple SoC. Touch ID also needs NVME_APPLE built in,
+	  for the SEP's records on the internal disk.
 
 config APPLE_PMP
 	tristate "Apple Power Management Processor"
