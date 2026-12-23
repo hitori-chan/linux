@@ -541,6 +541,11 @@ impl platform::Driver for PmpDriver {
         if unsafe { bindings::apple_s2ram_mem_flags() } & 512 == 0 {
             return Ok(());
         }
+        // An earlier sleep took it: nothing answers, and an access to its ASC block hangs.
+        // SAFETY: a plain read of the kernel's state.
+        if unsafe { bindings::apple_s2ram_pmp_lost() } {
+            return Ok(());
+        }
         // Flag 16384: the mailbox's receive enable off after the ack, as RTBuddy's stopCPU.
         // SAFETY: a plain read of the kernel's flags.
         let edge = unsafe { bindings::apple_s2ram_mem_flags() } & 16384 != 0;

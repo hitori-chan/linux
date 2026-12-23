@@ -177,15 +177,15 @@ unsigned int apple_s2ram_mem_flags(void);
 void apple_s2ram_gpu_stopped(bool stopped);
 extern void (*apple_s2ram_mark_fn)(u8 stage);
 void apple_s2ram_mark(u8 stage);
-/* the PMP's power domain went down for a suspend to RAM: its blocks (PTD, DART, ASC) are not to be touched until a reboot */
+/* a suspend to RAM took the PMP's power, this one or an earlier: its blocks (PTD, DART, ASC) are not to be touched */
 bool apple_s2ram_pmp_lost(void);
 /* b46 67108864: true when the boot CPU's last step sleeps the PMP itself, with @sleep, once the requests are withdrawn */
 bool apple_s2ram_pmp_later(struct apple_rtkit *rtk, int (*sleep)(struct apple_rtkit *rtk));
 /* apple_s2ram_b81 512: true when the boot CPU's last step takes the PMGR's TVMs down itself */
 bool apple_s2ram_tvm_later(void);
-/* the last suspend to RAM was a real sleep: every block the SoC powers was off */
+/* this suspend's sleep was a real one, every block the SoC powers off: from the wake until the next suspend begins */
 bool apple_s2ram_power_lost(void);
-/* the PCIe ports went down for a suspend to RAM: no access to the host's blocks until pcie-apple has put them back */
+/* the PCIe ports went down for a suspend to RAM, this one or an earlier: no access until pcie-apple has them back */
 bool apple_s2ram_pcie_lost(void);
 /* pcie-apple's resume: the root complex's power words on, else an error; then the ports are back */
 int apple_s2ram_pcie_power(void);

@@ -2106,6 +2106,10 @@ impl GpuManager for GpuManager::ver {
     }
 
     fn s2r_stop(&self) -> Result<u32> {
+        // Stopped by an earlier sleep already, or dead: nothing answers.
+        if self.crashed.load(Ordering::Relaxed) {
+            return Err(ENODEV);
+        }
         let mut guard = self.rtkit.lock();
         let mut rtk = guard.as_mut().as_pin_mut().ok_or(EIO)?;
         rtk.as_mut().iop_sleep()?;

@@ -191,7 +191,8 @@ static void apple_pmp_floor_write(struct apple_pmp_floor *fl, int s, u64 val)
 	struct apple_pmp_floor_side *sd = &fl->side[s];
 	unsigned int i;
 
-	if (sd->cur == val)
+	/* the PTD is in the PMP's power domain, and a suspend to RAM may have taken that */
+	if (sd->cur == val || apple_s2ram_pmp_lost())
 		return;
 	sd->cur = val;
 	for (i = 0; i < sd->ndev; i++)

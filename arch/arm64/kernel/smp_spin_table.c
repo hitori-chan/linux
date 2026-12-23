@@ -954,8 +954,17 @@ static u32 apple_s2ram_pmp_seen[4];	/* the PMP's word before, after; PMS_SRAM's 
 /* the PMP's domain was lowered: the deadline is never cleared, the resume would read an unpowered block */
 static bool apple_s2ram_pmp_lowered;
 
-/* a real sleep: the boot core came back through its reset vector. The blocks it took stay lost until a reboot. */
+/* this entry slept: the boot core came back through its reset vector. Kept to the next ->begin. */
 static bool apple_s2ram_slept;
+static unsigned int apple_s2ram_sleeps;	/* the real ones of this boot */
+/*
+ * build 95: taken by a real sleep and not brought back since, so lost in the later entries too: the PMP (its PTD, DART and
+ * ASC not to be touched; its PMGR words can be read), and PCIe (its power words up again, its ports and its PHY as a reset
+ * leaves them). The SEP's driver keeps its own.
+ */
+static bool apple_s2ram_pmp_gone, apple_s2ram_pcie_gone;
+bool apple_s2ram_pmp_lost(void);
+bool apple_s2ram_pcie_lost(void);
 
 /* b46 2: the KeepAlive entries, PMGR window 0 + 0x1DC000 and SOC East + 0x50000 */
 static const u64 apple_s2ram_ka_pa[] = { 0x2929dc000ULL, 0x2922d0000ULL };
@@ -1873,9 +1882,10 @@ static void apple_s2ram_clusters_on(void)
 static unsigned int apple_s2ram_dbg;
 core_param(apple_s2ram_dbg, apple_s2ram_dbg, uint, 0644);
 
+/* not after a real sleep: ->enter says why; WD1 alone is the later entries' way back */
 static void apple_s2ram_deadline_arm(void)
 {
-	if (apple_s2ram_dl && apple_s2ram_deadline)
+	if (apple_s2ram_dl && apple_s2ram_deadline && !apple_s2ram_sleeps)
 		writel(div_u64(read_sysreg(cntvct_el0), read_sysreg(cntfrq_el0)) + apple_s2ram_deadline,
 		       apple_s2ram_dl);
 }
@@ -4964,8 +4974,11 @@ static void apple_s2ram_aurw_pcie(bool parked)
 	apple_s2ram_aurw_seen[0] = seen;
 }
 
-/* the PCIe ports down (b46 1024, as macOS's drivers at sleep), their parents' words held by hand meanwhile (b75) */
-static void apple_s2ram_pcie_ports(bool last)
+/*
+ * the PCIe ports down (b46 1024, as macOS's drivers at sleep), their parents' words held by hand meanwhile (b75). @lost:
+ * an earlier sleep took them and pcie-apple has not brought them back: none of their registers is touched.
+ */
+static void apple_s2ram_pcie_ports(bool last, bool lost)
 {
 	unsigned int i;
 
@@ -4984,6 +4997,8 @@ static void apple_s2ram_pcie_ports(bool last)
 		}
 	}
 	apple_s2ram_ps_gpio_on();
+	if (lost)
+		return;
 	apple_s2ram_pcie_down(1);
 	apple_s2ram_pcie_down(0);
 }
@@ -5166,7 +5181,7 @@ static void __init apple_s2ram_left_init(void)
 	apple_s2ram_aop_pins = ioremap_np(APPLE_S2RAM_AOP_PINS_PA, 0x4000);
 }
 
-static void apple_s2ram_left(void)
+static void apple_s2ram_left(bool pmp)
 {
 	unsigned int i;
 
@@ -5174,7 +5189,7 @@ static void apple_s2ram_left(void)
 	for (i = 0; i < ARRAY_SIZE(apple_s2ram_left_dart); i++) {
 		void __iomem *d = apple_s2ram_left_dart[i];
 
-		if (!d || (apple_s2ram_b46 & (i ? S2RAM_B46_HALTPS : S2RAM_B46_PMP_OFF)))
+		if (!d || (apple_s2ram_b46 & (i ? S2RAM_B46_HALTPS : S2RAM_B46_PMP_OFF)) || (!i && !pmp))
 			continue;
 		writel(~0U, d + APPLE_S2RAM_DART_ERROR_MASK);
 		writel(readl(d + APPLE_S2RAM_DART_ERROR), d + APPLE_S2RAM_DART_ERROR);
@@ -5221,6 +5236,8 @@ static int apple_s2ram_down(unsigned long unused)
 	u32 fiq_first = 0, fiq_last = 0;
 	bool smc_first = own && apple_s2ram_b81_on(S2RAM_B81_SMC) && READ_ONCE(apple_s2ram_late_notice);
 	bool rc_down = false, disp, ptd;
+	bool pmp = own && !apple_s2ram_pmp_lost();	/* else its requests, slots and interrupts are skipped, and its sleep */
+	bool pcie_lost = apple_s2ram_pcie_lost();	/* before this entry's own marks of the ports are cleared */
 
 	/* b46 32768: the EL1 stub runs with the MMU and the caches off */
 	if (apple_s2ram_el1_due())
@@ -5245,7 +5262,7 @@ static int apple_s2ram_down(unsigned long unused)
 		/* ->finish counts WD1 again and ->end puts it back as prepare found it */
 		/* build 61: 0 clears the word, no deadline at all (m1n1 clears it at every boot): whether an armed
 		 * word holds the sleep, which macOS arms 10 s ahead */
-		writel(apple_s2ram_wdoff_s ?
+		writel(apple_s2ram_wdoff_s && !apple_s2ram_sleeps ?
 		       div_u64(read_sysreg(cntvct_el0), read_sysreg(cntfrq_el0)) + clamp(apple_s2ram_wdoff_s, 5U, 120U) : 0,
 		       apple_s2ram_dl);
 		if (!apple_s2ram_b81_on(S2RAM_B81_WD0))
@@ -5279,7 +5296,7 @@ static int apple_s2ram_down(unsigned long unused)
 		if (last && (apple_s2ram_b46 & S2RAM_B46_PCIE) && apple_s2ram_pcie_axi2af && apple_s2ram_ps_gpio)
 			apple_s2ram_always_on();
 		if (own && !smc_first)
-			apple_s2ram_pcie_ports(last);
+			apple_s2ram_pcie_ports(last, pcie_lost);
 		/* At Sleep: SPMI's notify enable */
 		if (apple_s2ram_b81_on(S2RAM_B81_SPMI)) {
 			apple_s2ram_spmi_notify(apple_s2ram_aurw_base[2]);
@@ -5299,7 +5316,7 @@ static int apple_s2ram_down(unsigned long unused)
 		if ((apple_s2ram_b46 & S2RAM_B46_MCAMUX) && own && apple_s2ram_el1_due() && apple_s2ram_ckg && apple_s2ram_nco)
 			apple_s2ram_mcasw_park();
 		/* b73: the display off now, so that its request goes while the PMP still answers */
-		pmp_late = own && apple_s2ram_pmp_rtk;
+		pmp_late = pmp && apple_s2ram_pmp_rtk;
 		disp = (apple_s2ram & S2RAM_DISP_OFF) && READ_ONCE(apple_s2ram_disp_stopped) && apple_s2ram_disp_ret &&
 		       apple_s2ram_clu && apple_s2ram_disp_psm[0] && apple_s2ram_disp_psm[1] && apple_s2ram_disp_psm[2];
 		if (pmp_late) {
@@ -5309,15 +5326,15 @@ static int apple_s2ram_down(unsigned long unused)
 		}
 		/* b47 4: the clusters' and DISPINT's device requests off (macOS: quiesceACC, after; here before the PMP's
 		 * domain) */
-		else if ((apple_s2ram_b46 & S2RAM_B46_PSREQ) && (apple_s2ram & S2RAM_PMP_STOP) && own && apple_s2ram_ptd)
+		else if ((apple_s2ram_b46 & S2RAM_B46_PSREQ) && (apple_s2ram & S2RAM_PMP_STOP) && pmp && apple_s2ram_ptd)
 			apple_s2ram_psreq_sleep(false, (apple_s2ram & S2RAM_DISP_OFF) &&
 						READ_ONCE(apple_s2ram_disp_stopped));
 		/* b48 32: quiesceACC's DVFS slots at no demand, in the PTD, so before the PMP's domain goes off */
-		if ((apple_s2ram_b46 & S2RAM_B46_ACC) && own && apple_s2ram_ptd)
+		if ((apple_s2ram_b46 & S2RAM_B46_ACC) && pmp && apple_s2ram_ptd)
 			apple_s2ram_dvfs_nodemand(false);
-		if (own && apple_s2ram_ptd && apple_s2ram_b81_on(S2RAM_B81_PTD) && (apple_s2ram_b46 & S2RAM_B46_ACC))
+		if (pmp && apple_s2ram_ptd && apple_s2ram_b81_on(S2RAM_B81_PTD) && (apple_s2ram_b46 & S2RAM_B46_ACC))
 			apple_s2ram_dvfs_slots();
-		if ((apple_s2ram_b46 & S2RAM_B46_LEFT) && own && apple_s2ram_el1_due() && apple_s2ram_ptd) {
+		if ((apple_s2ram_b46 & S2RAM_B46_LEFT) && pmp && apple_s2ram_el1_due() && apple_s2ram_ptd) {
 			if (!apple_s2ram_b81_on(S2RAM_B81_PTD))
 				writel(BIT(18), apple_s2ram_ptd + APPLE_S2RAM_PTD_IRQ_CLR);
 			writel(BIT(16), apple_s2ram_ptd + APPLE_S2RAM_PTD_IRQ_CLR);
@@ -5327,7 +5344,7 @@ static int apple_s2ram_down(unsigned long unused)
 		if (pmp_late)
 			apple_s2ram_pmp_sleep();
 		/* b46 1: the PMP's domain and its SRAM's off, as macOS after the PMP's sleep (before slpa there) */
-		if ((apple_s2ram_b46 & S2RAM_B46_PMP_OFF) && (apple_s2ram & S2RAM_PMP_STOP) && own && apple_s2ram_pmpps)
+		if ((apple_s2ram_b46 & S2RAM_B46_PMP_OFF) && (apple_s2ram & S2RAM_PMP_STOP) && pmp && apple_s2ram_pmpps)
 			apple_s2ram_pmp_off();
 		APPLE_S2RAM_STEP(2);
 		/* the PTD is the PMP's: not once its domain is off (b46 1) */
@@ -5337,10 +5354,11 @@ static int apple_s2ram_down(unsigned long unused)
 		if (apple_s2ram_order())
 			apple_s2ram_order_cut(ptd);
 		if (smc_first) {
-			apple_s2ram_pcie_ports(last);
+			apple_s2ram_pcie_ports(last, pcie_lost);
 			rc_down = apple_s2ram_pcie_rc_down();
+			/* lost ports: the last wake started the clock generator again */
 			if (apple_s2ram_b46 & S2RAM_B46_AURW)
-				apple_s2ram_aurw_pcie(rc_down);
+				apple_s2ram_aurw_pcie(rc_down || pcie_lost);
 			apple_s2ram_wd0_off();
 		}
 		/* Quiesce 89000: the memory controllers' errors, the memory cache */
@@ -5414,10 +5432,10 @@ static int apple_s2ram_down(unsigned long unused)
 		if (own && !smc_first)
 			rc_down = apple_s2ram_pcie_rc_down();
 		if ((apple_s2ram_b46 & S2RAM_B46_LEFT) && own && apple_s2ram_el1_due())
-			apple_s2ram_left();
+			apple_s2ram_left(pmp);
 		/* b65 131072: Aurora's commit's steps, only where nothing returns */
 		if ((apple_s2ram_b46 & S2RAM_B46_AURW) && own && apple_s2ram_el1_due() && !smc_first)
-			apple_s2ram_aurw_pcie(rc_down);
+			apple_s2ram_aurw_pcie(rc_down || pcie_lost);
 		if (!smc_first)
 			apple_s2ram_wd0_off();
 		if ((apple_s2ram_b46 & S2RAM_B46_AURW) && own && apple_s2ram_el1_due())
@@ -5627,11 +5645,11 @@ EXPORT_SYMBOL_GPL(apple_s2ram_mem_flags);
 
 bool apple_s2ram_pmp_lost(void)
 {
-	return apple_s2ram_slept || apple_s2ram_pmp_lowered;
+	return READ_ONCE(apple_s2ram_pmp_gone) || apple_s2ram_pmp_lowered;
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pmp_lost);
 
-/* the SoC slept: every block it powers was off */
+/* this suspend's sleep was a real one: every block the SoC powers was off. Until the next suspend begins. */
 bool apple_s2ram_power_lost(void)
 {
 	return apple_s2ram_slept;
@@ -5641,12 +5659,13 @@ EXPORT_SYMBOL_GPL(apple_s2ram_power_lost);
 bool apple_s2ram_pcie_lost(void)
 {
 	return !READ_ONCE(apple_s2ram_pcie_up) &&
-	       (apple_s2ram_slept || ((apple_s2ram_pcie_seen[0] | apple_s2ram_pcie_seen[1]) >> 63));
+	       (READ_ONCE(apple_s2ram_pcie_gone) || ((apple_s2ram_pcie_seen[0] | apple_s2ram_pcie_seen[1]) >> 63));
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pcie_lost);
 
 void apple_s2ram_pcie_back(void)
 {
+	WRITE_ONCE(apple_s2ram_pcie_gone, false);
 	WRITE_ONCE(apple_s2ram_pcie_up, true);
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pcie_back);
@@ -5781,14 +5800,42 @@ static u8 *apple_s2ram_sample_buf;
 
 static void apple_s2ram_pins_save(void);
 
+static void apple_s2ram_last_over(void);
+
+/*
+ * Build 95: a real sleep after another. The engine's program raises the PMP, waits with no time-out for its CPU's stopped
+ * bit, then lowers it. A PMP that is back is put to sleep and stopped by the entry. One that is lost has not run since its
+ * reset, so it should read stopped, as its CPU_STATUS does after the SoC's (0x2a), unless something started it and got no
+ * answer. The word is read only with the PMP's power word at 0xf, as the last step reads it: the wake leaves that at
+ * clock-gated (0xf000244), where a read is not known to end, and where nothing can have started the CPU.
+ */
+static bool apple_s2ram_again(void)
+{
+	bool lost = apple_s2ram_pmp_lost();
+	u32 ps = apple_s2ram_pmpps ? readl(apple_s2ram_pmpps) : 0, v = 0;
+
+	if (lost && apple_s2ram_pmp_stat && FIELD_GET(GENMASK(7, 4), ps) == 0xf) {
+		v = readl(apple_s2ram_pmp_stat);
+		if (!(v & APPLE_S2RAM_PMP_STOPPED)) {
+			pr_err("apple_s2ram: refused: the PMP was started and does not answer (its power word %#x, its status %#x): the engine would wait for its stop without end\n",
+			       ps, v);
+			return false;
+		}
+	}
+	pr_info("apple_s2ram: b95: real sleep %u of this boot; the PMP %s (its power word %#x, its status %#x), PCIe %s\n",
+		apple_s2ram_sleeps + 1, lost ? "lost" : "back", ps, v, apple_s2ram_pcie_lost() ? "lost" : "back");
+	return true;
+}
+
 static int apple_s2ram_begin(suspend_state_t state)
 {
-	/* the display, the PMP, the GPU and PCIe are gone until a reboot: their state is not there to be saved again */
-	if (state == PM_SUSPEND_MEM && apple_s2ram_slept) {
-		pr_err("apple_s2ram: one real sleep a boot: refused\n");
-		return -EBUSY;
-	}
+	/* build 95: the last sleep's end, then every test asks about this one (->end runs after a refusal here too) */
+	apple_s2ram_last_over();
+	apple_s2ram_slept = false;
+	apple_s2ram_pmp_rtk = NULL;	/* pmp.rs's late suspend sets it, if the PMP is there */
 	apple_s2ram_entering = state == PM_SUSPEND_MEM;
+	if (apple_s2ram_entering && apple_s2ram_sleeps && !apple_s2ram_again())
+		return -EBUSY;
 	WRITE_ONCE(apple_s2ram_ps_hold, false);
 	/* build 70: written, so that its reads go to the memory and not to the zero page's one line */
 	if (apple_s2ram_entering && apple_s2ram_sample && !apple_s2ram_sample_buf) {
@@ -6177,7 +6224,7 @@ static void apple_s2ram_ps_back_words(bool clustered)
  * them all again, PHY_SW to clock-gated (0xf000244, +0xbf4). So its own way up is taken once more, +0xac4 to +0xbc8 less
  * its writes to the ANS: each word awaited (5 ms here, no limit there), the root complex's clock generator between
  * SYS_GP and GE, where its block is on. The words' own autos and targets follow in apple_s2ram_ps_back_words(); GE and
- * SYS_GE, off before the sleep, stay on: there is one real sleep a boot.
+ * SYS_GE, off before the sleep, stay on: a later entry raises them itself (b81 16384) and lowers them.
  */
 static const u32 apple_s2ram_phy_sw_up[][2] = {
 	{ APPLE_S2RAM_AURW_GP, 0x0000024f }, { APPLE_S2RAM_AURW_SYS_GP, 0x0f00030f },
@@ -6390,6 +6437,9 @@ static int apple_s2ram_enter(suspend_state_t state)
 		u64 cnt = read_sysreg(cntvct_el0);
 
 		apple_s2ram_slept = true;
+		apple_s2ram_sleeps++;
+		WRITE_ONCE(apple_s2ram_pmp_gone, true);
+		WRITE_ONCE(apple_s2ram_pcie_gone, true);
 		apple_s2ram_wake_facts = BIT(7) | (cnt < apple_s2ram_cnt_was) |
 					 (read_sysreg(cntfrq_el0) != apple_s2ram_frq_was) << 1;
 		if (apple_s2ram_wdt && readl(apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME) == 24000000U * 100)
@@ -6471,6 +6521,8 @@ static int apple_s2ram_enter(suspend_state_t state)
 			apple_s2ram_pmp_lost() ? "; not put back, the PMP's domain is off" : "; put back");
 		if (!apple_s2ram_pmp_lost())
 			apple_s2ram_psreq_sleep(true, false);
+		else
+			apple_s2ram_psreq_set = false;
 	}
 	if (apple_s2ram_ka_set) {
 		apple_s2ram_keepalive(true);
@@ -6657,6 +6709,18 @@ static int apple_s2ram_end_set(const char *val, const struct kernel_param *kp)
 }
 static const struct kernel_param_ops apple_s2ram_end_ops = { .set = apple_s2ram_end_set, .get = param_get_uint };
 __core_param_cb(apple_s2ram_end_s, &apple_s2ram_end_ops, &apple_s2ram_end_s, 0644);
+
+/*
+ * Build 95: a suspend while the last sleep's end still runs: userspace is back, so no restart, and WD1 is its driver's or
+ * off again before ->prepare saves it; no more of the last wake's log goes to the PMU, where this entry's belongs.
+ */
+static void apple_s2ram_last_over(void)
+{
+	WRITE_ONCE(apple_s2ram_keep_late, 0);
+	cancel_delayed_work_sync(&apple_s2ram_keep_work);
+	if (cancel_delayed_work_sync(&apple_s2ram_end_work))
+		apple_s2ram_wdt_back();
+}
 
 static void apple_s2ram_ways_off(void)
 {
