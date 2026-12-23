@@ -294,12 +294,16 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 #define S2RAM_B46_PWRGATE	BIT(20)	/* build 69: the SoC's power-gate enables, which macOS has set and iBoot leaves clear */
 #define S2RAM_B46_HALTPS	BIT(21)	/* build 71: the AOP's and MTP's words off, as iBoot's halt takes them (macOS keeps them) */
 #define S2RAM_B46_SEP_LEFT	BIT(22)	/* after a real sleep the SEP is not resumed: lost until a reboot */
+#define S2RAM_B46_DISPCH	BIT(23)	/* build 72: the panel's child words off under their parents; no SPMI write after the commit */
+#define S2RAM_B46_SPMIQ		BIT(24)	/* build 72: the SPMI buses quiet before the commit: masks, statuses, notify enables */
+#define S2RAM_B46_AUX		BIT(25)	/* build 72: the voltage manager's error status cleared; the PMP's requests 0x1800 (with 4) */
 #define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE | \
 				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC | S2RAM_B46_ATC | S2RAM_B46_GATED | \
 				 S2RAM_B46_AESPHY | S2RAM_B46_OCLA | S2RAM_B46_PCIE | S2RAM_B46_PCIE_RC | \
 				 S2RAM_B46_QUIET | S2RAM_B46_DVFM | S2RAM_B46_WITNESS | S2RAM_B46_EL1 | \
 				 S2RAM_B46_PTD0 | S2RAM_B46_AURW | S2RAM_B46_SPMIACK | S2RAM_B46_STAGES | \
-				 S2RAM_B46_PWRGATE | S2RAM_B46_HALTPS | S2RAM_B46_SEP_LEFT)
+				 S2RAM_B46_PWRGATE | S2RAM_B46_HALTPS | S2RAM_B46_SEP_LEFT | S2RAM_B46_DISPCH | \
+				 S2RAM_B46_SPMIQ | S2RAM_B46_AUX)
 static unsigned int apple_s2ram_b46;
 core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -1482,14 +1486,87 @@ static u64 apple_s2ram_spmi_ack_all(void __iomem *b, unsigned int bus)
 }
 
 /*
+ * b72 16777216: every SPMI bus quiet before the commit, as Aurora's passing M3 Max entry has them (linux#6131,
+ * cb0df205ccdc): nub-spmi0's status 2 masked, nub-spmi-a0's and nub-spmi-a1's enables cut to the wake's, what was
+ * pending acked, the notify enables at the sleep's 0x2000001. The buses of the 27.3 ADT; one whose power word reads
+ * 0 is left alone. Its enables are put back at the wake.
+ */
+#define APPLE_S2RAM_SPMIQ_BUSES	10
+static const struct { u32 pa, ps; } apple_s2ram_spmiq_bus[APPLE_S2RAM_SPMIQ_BUSES] = {
+	{ 0xa1014000 }, { 0xa1054000 }, { 0xa1188000 },			/* nub-spmi0, nub-spmi1, nub-spmi-a0 */
+	{ 0xa1198000, 0x078 }, { 0xa11a8000, 0x080 },			/* nub-spmi-a1, -a2: their words in pmgr_mini */
+	{ 0xa1094000, 0x0f0 }, { 0xa10d4000, 0x0f8 }, { 0xa1114000, 0x100 },	/* nub-spmi2-4 */
+	{ 0xa8894000 }, { 0xa88d4000 },					/* aop-spmi0, aop-spmi1 */
+};
+static void __iomem *apple_s2ram_spmiq[APPLE_S2RAM_SPMIQ_BUSES];
+static struct { u32 en, mask[3]; bool set; } apple_s2ram_spmiq_was[APPLE_S2RAM_SPMIQ_BUSES];
+
+static void apple_s2ram_spmi_quiet(void __iomem *mini)
+{
+	static const u32 keep[3][3] = {
+		[1] = { 0, 0x2820, 0x82000000 },	/* nub-spmi-a0 */
+		[2] = { ~0U, ~0U, 0xa0 },		/* nub-spmi-a1 */
+	};
+	unsigned int i, j;
+
+	for (i = 0; i < APPLE_S2RAM_SPMIQ_BUSES; i++) {
+		void __iomem *b = apple_s2ram_spmiq[i];
+		const u32 *k = i == 2 ? keep[1] : i == 3 ? keep[2] : NULL;
+
+		apple_s2ram_spmiq_was[i].set = false;
+		if (!b || (apple_s2ram_spmiq_bus[i].ps &&
+			   (!mini || !(readl(mini + apple_s2ram_spmiq_bus[i].ps) & GENMASK(7, 4)))))
+			continue;
+		apple_s2ram_spmiq_was[i].en = readl(b + 0x40);
+		for (j = 0; j < 3; j++)
+			apple_s2ram_spmiq_was[i].mask[j] = readl(b + 0x20 + 4 * j);
+		apple_s2ram_spmiq_was[i].set = true;
+		if (i == 0)
+			writel(apple_s2ram_spmiq_was[i].mask[0] | BIT(2), b + 0x20);
+		for (j = 0; k && j < 3; j++) {
+			if (k[j] == ~0U)
+				continue;
+			writel(apple_s2ram_spmiq_was[i].mask[j] & k[j], b + 0x20 + 4 * j);
+			writel(apple_s2ram_spmiq_was[i].mask[j] & ~k[j], b + 0x60 + 4 * j);
+		}
+		for (j = 0; j <= 8; j++) {
+			u32 pend = readl(b + 0x60 + 4 * j);
+
+			if (pend)
+				writel(pend, b + 0x60 + 4 * j);
+		}
+	}
+	for (i = 0; i < APPLE_S2RAM_SPMIQ_BUSES; i++)
+		if (apple_s2ram_spmiq_was[i].set)
+			writel(0x2000001, apple_s2ram_spmiq[i] + 0x40);
+}
+
+static void apple_s2ram_spmi_unquiet(void)
+{
+	unsigned int i, j;
+
+	for (i = 0; i < APPLE_S2RAM_SPMIQ_BUSES; i++) {
+		if (!apple_s2ram_spmiq_was[i].set)
+			continue;
+		for (j = 0; j < 3; j++)
+			writel(apple_s2ram_spmiq_was[i].mask[j], apple_s2ram_spmiq[i] + 0x20 + 4 * j);
+		writel(apple_s2ram_spmiq_was[i].en, apple_s2ram_spmiq[i] + 0x40);
+		apple_s2ram_spmiq_was[i].set = false;
+	}
+}
+
+/*
  * [tr] b46 524288 (build 68): with every cluster down no SOCD mark outlives the watchdog's reset, but the PMU's boot
  * stage does (0x42, the PMP's, read after every such entry): the boot core's last step writes it, polled, by the
  * observer's writer: 0x43 its start, 0x44 after the step-11 commit, 0x45 after b46 262144's acks, 0x46 its last
  * instruction before the EL1 drop. With 262144 the write's own statuses on nub-spmi0 are acked again after it.
  */
+static bool apple_s2ram_stage_last;	/* b72 8388608: the entry's last stage is written, before the commit */
+
 static void apple_s2ram_stage(u8 stage)
 {
-	if (!(apple_s2ram_b46 & S2RAM_B46_STAGES) || !apple_s2ram_spmi || !apple_s2ram_el1_due())
+	if (!(apple_s2ram_b46 & S2RAM_B46_STAGES) || !apple_s2ram_spmi || !apple_s2ram_el1_due() ||
+	    apple_s2ram_stage_last)
 		return;
 	apple_s2ram_spmi_write(0xb, 0xf801, stage);
 	if (apple_s2ram_b46 & S2RAM_B46_SPMIACK)
@@ -2365,6 +2442,13 @@ static void apple_s2ram_psreq_sleep(bool on, bool disp)
 		writeq(0, apple_s2ram_ptd + APPLE_S2RAM_PSREQ_WR);
 		readq_poll_timeout_atomic(apple_s2ram_ptd + APPLE_S2RAM_PTD_ACTUAL,
 					  apple_s2ram_psreq[3], !apple_s2ram_psreq[3], 10, 10000);
+	} else if (apple_s2ram_b46 & S2RAM_B46_AUX) {
+		/* b72 33554432: P0's and P1's bits alone, as their passing entry leaves it before the PMP's stop */
+		u64 want = BIT_ULL(11) | BIT_ULL(12);
+
+		writeq(want, apple_s2ram_ptd + APPLE_S2RAM_PSREQ_WR);
+		readq_poll_timeout_atomic(apple_s2ram_ptd + APPLE_S2RAM_PTD_ACTUAL,
+					  apple_s2ram_psreq[3], apple_s2ram_psreq[3] == want, 10, 10000);
 	} else {
 		writeq(apple_s2ram_psreq[0] & ~(APPLE_S2RAM_PSREQ_CLU | (disp ? APPLE_S2RAM_PSREQ_DISP : 0)),
 		       apple_s2ram_ptd + APPLE_S2RAM_PSREQ_WR);
@@ -2402,12 +2486,15 @@ static void apple_s2ram_socdpe_quiesce(bool on)
 /* build 48: macsmc's late notice (include/linux/soc/apple/rtkit.h), its result for the report */
 int (*apple_s2ram_late_notice)(void);
 EXPORT_SYMBOL_GPL(apple_s2ram_late_notice);
+bool apple_s2ram_max_waits;	/* the SMC told at the M3 Max's spacings (macsmc's handshake 256) */
+EXPORT_SYMBOL_GPL(apple_s2ram_max_waits);
 static int apple_s2ram_late_ret = 1;
 /* [tr] build 49: the SMC's summary of the late notice (macsmc): slpa's result 15:0, the echo 31:16, its us 47:32,
  * pmVC sent 48, pmVC's result 63:56; marked 0x1a1 with the notice's return just before the WFIs */
 u64 apple_s2ram_late_info;
 EXPORT_SYMBOL_GPL(apple_s2ram_late_info);
 #define APPLE_S2RAM_IDLE_TO_COMMIT_US	9510
+#define APPLE_S2RAM_IDLE_TO_COMMIT_MAX_US	50000	/* the M3 Max's (macsmc's handshake 256) */
 
 /* b50 64 and 128: the words left clock-gated since boot, in the order they are lowered (children first); b51 256: AES
  * (its parent SIO stays on) and APCIE_PHY_SW, words that are on and that macOS's M3 Pro has off at its commit; b52 512:
@@ -2797,6 +2884,8 @@ static void apple_s2ram_pcie_park(void)
 static const u64 apple_s2ram_aurw_base_pa[3] = { 0x292280000ULL, 0x292800000ULL, 0x2a0280000ULL };
 static const u32 apple_s2ram_aurw_size[3] = { 0x4040, 0x470, 0x2058 };
 static void __iomem *apple_s2ram_aurw_base[3], *apple_s2ram_gpclk;
+#define APPLE_S2RAM_VOLMAN_PA	0x292850064ULL	/* pmgr-aux: the voltage manager's error status, two words, write 1 to clear */
+static void __iomem *apple_s2ram_volman;
 #define APPLE_S2RAM_AURW_PHY_SW	(APPLE_S2RAM_AURW_PS0 | 0x580)
 #define APPLE_S2RAM_AURW_SYS_GP	(APPLE_S2RAM_AURW_PS0 | 0x158)
 #define APPLE_S2RAM_AURW_GP	(APPLE_S2RAM_AURW_PS0 | 0x108)
@@ -2887,6 +2976,47 @@ static int apple_s2ram_aurw_set_off(u32 w, u32 pre, u32 off)
 		return -1;
 	apple_s2ram_poll_ms(r, BIT(11), 0, 1);
 	return 1;
+}
+
+/*
+ * b72 8388608: the panel's child words (27.3 ADT: DISP_BE to DISP_BLC, flag 0x10, so no domain of ours; DPTX_PHY and DP
+ * by Aurora's table). The DCP's firmware leaves them on, and FE went off above them: a child's gate closes only while
+ * its parent runs (read on DISPEXT0-3, r268: target and actual 0 with the parent off, busy bit 11 left set, 6 gates of
+ * 7 open, DISP_EXT's cluster busy for good). So off first, children before BE, as iBoot 27.3 takes DISPEXT's. The
+ * DISPEXT ones are the DT's (ps_dispext0_be on).
+ */
+static const u16 apple_s2ram_disp_child[] = {
+	0x530, 0x4e0, 0x4d8, 0x4d0, 0x4c8, 0x4c0, 0x4b8, 0x4b0, 0x4a8, 0x4a0, 0x498, 0x490,
+};
+static u32 apple_s2ram_disp_child_bad;	/* a bit a word whose wait timed out, or that stayed busy (+16) */
+
+static void apple_s2ram_disp_children(void)
+{
+	unsigned int i;
+
+	apple_s2ram_disp_child_bad = 0;
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_disp_child); i++) {
+		void __iomem *r = apple_s2ram_aurw_reg(APPLE_S2RAM_AURW_PS0 | apple_s2ram_disp_child[i]);
+
+		if (!r)
+			continue;
+		if (apple_s2ram_aurw_lower(r) < 0)
+			apple_s2ram_disp_child_bad |= BIT(i);
+		if (apple_s2ram_poll_ms(r, BIT(11), 0, 5) & BIT(11))
+			apple_s2ram_disp_child_bad |= BIT(i + 16);
+	}
+}
+
+/* [tr] the entry's last stage, before the commit: 0x60 | ANE0's, DISP_INT's, DISP_EXT's busy | a panel word's failure */
+static u8 apple_s2ram_clu_stage(void)
+{
+	u8 v = 0x60 | (apple_s2ram_disp_child_bad ? BIT(3) : 0);
+	unsigned int i;
+
+	for (i = 0; apple_s2ram_clu && i < 3; i++)
+		if (readl(apple_s2ram_clu + 4 * (3 + i)) & APPLE_PMGR_CLU_BUSY)
+			v |= BIT(i);
+	return v;
 }
 
 static void apple_s2ram_aurw_clu(void)
@@ -2993,6 +3123,7 @@ static int apple_s2ram_down(unsigned long unused)
 	/* b46 32768: the EL1 stub runs with the MMU and the caches off */
 	if (apple_s2ram_el1_due())
 		dcache_clean_poc((unsigned long)apple_s2ram_el1_stub, (unsigned long)apple_s2ram_el1_stub_end);
+	apple_s2ram_stage_last = false;
 	if (own)
 		apple_s2ram_stage(0x43);
 	/* The way back: m1n1's reset path jumps here with the MMU off (none from the package's m1n1: a cold boot) */
@@ -3035,6 +3166,14 @@ static int apple_s2ram_down(unsigned long unused)
 			apple_s2ram_spmi_old = readl(apple_s2ram_spmi + 0x40);
 			writel(0x2000001, apple_s2ram_spmi + 0x40);
 			apple_s2ram_spmi_set = true;
+		}
+		/* b72: the panel's children while FE still runs and DISPINT's request stands; the error status */
+		if ((apple_s2ram_b46 & S2RAM_B46_DISPCH) && own && apple_s2ram_el1_due() &&
+		    (apple_s2ram & S2RAM_DISP_OFF) && READ_ONCE(apple_s2ram_disp_stopped))
+			apple_s2ram_disp_children();
+		if ((apple_s2ram_b46 & S2RAM_B46_AUX) && own && apple_s2ram_el1_due() && apple_s2ram_volman) {
+			writel(0x00ffffff, apple_s2ram_volman);
+			writel(0x00ffffff, apple_s2ram_volman + 4);
 		}
 		/* b47 4: the clusters' and DISPINT's device requests off (macOS: quiesceACC, after; here before the PMP's
 		 * domain) */
@@ -3101,7 +3240,10 @@ static int apple_s2ram_down(unsigned long unused)
 		late = READ_ONCE(apple_s2ram_late_notice);
 		if (late) {
 			apple_s2ram_late_ret = late();
-			udelay(APPLE_S2RAM_IDLE_TO_COMMIT_US);
+			if (READ_ONCE(apple_s2ram_max_waits))
+				mdelay(APPLE_S2RAM_IDLE_TO_COMMIT_MAX_US / 1000);
+			else
+				udelay(APPLE_S2RAM_IDLE_TO_COMMIT_US);
 		}
 		/* b54 2048: the root complex's PHY parked, both ports down, before APCIE_PHY_SW's word goes (b51 256) */
 		if ((apple_s2ram_b46 & S2RAM_B46_PCIE_RC) && own && apple_s2ram_pcie_phyphy &&
@@ -3128,6 +3270,13 @@ static int apple_s2ram_down(unsigned long unused)
 		/* 97000, the AIC; 98000, the PMU's suspend_helper: the timer again */
 		if ((apple_s2ram & S2RAM_WAKE_MASK) && apple_s2ram_wake)
 			apple_s2ram_wake_mask_set(true);
+		/* b72: the last PMU write, then the buses quiet, both before the commit */
+		if ((apple_s2ram_b46 & S2RAM_B46_DISPCH) && own && apple_s2ram_el1_due()) {
+			apple_s2ram_stage(apple_s2ram_clu_stage());
+			apple_s2ram_stage_last = true;
+		}
+		if ((apple_s2ram_b46 & S2RAM_B46_SPMIQ) && own && apple_s2ram_el1_due())
+			apple_s2ram_spmi_quiet(apple_s2ram_aurw_base[2]);
 		APPLE_S2RAM_STEP(11);
 		if ((apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt)
 			writel(1, apple_s2ram_s2rt);
@@ -3941,6 +4090,8 @@ static int apple_s2ram_enter(suspend_state_t state)
 		pr_info("apple_s2ram: the PMP's word %#010x, then %#010x; PMS_SRAM's %#010x, then %#010x (left off)%s\n",
 			apple_s2ram_pmp_seen[0], apple_s2ram_pmp_seen[1], apple_s2ram_pmp_seen[2], apple_s2ram_pmp_seen[3],
 			apple_s2ram_pmp_lowered ? ": the deadline stays armed, the Mac resets" : "");
+	apple_s2ram_stage_last = false;
+	apple_s2ram_spmi_unquiet();
 	if (apple_s2ram_spmi_set) {
 		writel(apple_s2ram_spmi_old, apple_s2ram_spmi + 0x40);
 		apple_s2ram_spmi_set = false;
@@ -4445,6 +4596,9 @@ static int __init apple_s2ram_init(void)
 	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_aurw_base); cpu++)
 		apple_s2ram_aurw_base[cpu] = ioremap_np(apple_s2ram_aurw_base_pa[cpu], apple_s2ram_aurw_size[cpu]);
 	apple_s2ram_gpclk = ioremap_np(APPLE_S2RAM_GPCLK_PA, 4);
+	apple_s2ram_volman = ioremap_np(APPLE_S2RAM_VOLMAN_PA, 8);
+	for (cpu = 0; cpu < APPLE_S2RAM_SPMIQ_BUSES; cpu++)
+		apple_s2ram_spmiq[cpu] = ioremap_np(0x200000000ULL + apple_s2ram_spmiq_bus[cpu].pa, 0x100);
 	apple_s2ram_pwrgate = ioremap_np(APPLE_S2RAM_PWRGATE_PA, 0x44);
 	if (apple_s2ram_pwrgate)
 		pr_info("apple_s2ram: [tr] the power-gate words at boot %#010x %#010x\n",

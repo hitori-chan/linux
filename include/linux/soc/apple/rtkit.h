@@ -187,6 +187,7 @@ u32 apple_s2ram_vdd_cio(void);
  * quiesceHW and before the AIC: MBSE = slpa, then the AP asleep with its echo; 0 or a negative error
  */
 extern int (*apple_s2ram_late_notice)(void);
+extern bool apple_s2ram_max_waits;
 extern u64 apple_s2ram_late_info;
 
 /*

@@ -543,16 +543,30 @@ static int apple_smc_probe(struct platform_device *pdev)
 #define SMC_S2R_PMVC_SLPA_MS	4446
 #define SMC_S2R_SLPA_IDLE_US	560
 /*
+ * Build 72: the M3 Max's own spacings in place of the M3 Pro's above (Aurora's apple,smc-sleep-policy for t6031, in its
+ * first head that slept; linux#6131): slpw to pmVC 170 ms, pmVC to slpa 355 ms, slpa to the AP idle 2.3 ms, and 50 ms to
+ * the commit (the boot CPU's last step reads apple_s2ram_max_waits).
+ */
+#define SMC_S2R_MAX	BIT(8)
+#define SMC_S2R_MAX_SLPW_PMVC_US	170000
+#define SMC_S2R_MAX_PMVC_SLPA_MS	355
+#define SMC_S2R_MAX_SLPA_IDLE_US	2300
+/*
  * slpa late by default: sent from ->suspend_late (0x1f) it starts the SMC's own wait for the AP's power-down, and a
  * suspend that comes back short of its last step (pm_test, an error) is reset by the SMC some 70 s later.
  */
 unsigned int apple_smc_s2r_handshake = 0x9f;
 EXPORT_SYMBOL_GPL(apple_smc_s2r_handshake);
 module_param_named(s2r_handshake, apple_smc_s2r_handshake, uint, 0644);
-MODULE_PARM_DESC(s2r_handshake, "Tell the SMC of a suspend to RAM as macOS does: 1 slpw, 2 WKTP, 4 slpa, 8 AP power, 16 boot stage; 32 [tr] slps for slpa; 64 pmVC at macOS's spacings; 128 slpa and the AP power late, in the boot CPU's last step");
+MODULE_PARM_DESC(s2r_handshake, "Tell the SMC of a suspend to RAM as macOS does: 1 slpw, 2 WKTP, 4 slpa, 8 AP power, 16 boot stage; 32 [tr] slps for slpa; 64 pmVC at macOS's spacings; 128 slpa and the AP power late, in the boot CPU's last step; 256 the M3 Max's spacings");
 
 /* build 48: the SMC armed for the late notice (handshake 128), for the boot CPU's last step */
 static struct apple_smc *apple_smc_late;
+
+static bool apple_smc_s2r_max(void)
+{
+	return apple_smc_s2r_handshake & SMC_S2R_MAX;
+}
 
 static int apple_smc_s2r_late_notice(void)
 {
@@ -574,7 +588,7 @@ static int apple_smc_s2r_late_notice(void)
 		return ret;
 	}
 	smc->s2r_told = true;
-	udelay(SMC_S2R_SLPA_IDLE_US);
+	udelay(apple_smc_s2r_max() ? SMC_S2R_MAX_SLPA_IDLE_US : SMC_S2R_SLPA_IDLE_US);
 	t0 = __arch_counter_get_cntvct();
 	ret = apple_rtkit_send_ap_asleep_atomic(smc->rtk);
 	smc->s2r_asleep = true;
@@ -628,7 +642,7 @@ static int apple_smc_prepare(struct device *dev)
 	apple_s2ram_socd(0x190, (u32)ret, 0);	/* [tr] */
 	smc->s2r_told = true;
 	if (apple_smc_s2r_handshake & SMC_S2R_PMVC) {
-		fsleep(SMC_S2R_SLPW_PMVC_US);
+		fsleep(apple_smc_s2r_max() ? SMC_S2R_MAX_SLPW_PMVC_US : SMC_S2R_SLPW_PMVC_US);
 		apple_smc_s2r_pmvc(smc, apple_s2ram_vdd_cio());
 	}
 	return 0;
@@ -660,12 +674,14 @@ static int apple_smc_suspend_late(struct device *dev)
 
 		/* again after the other devices' suspend (macOS's after ANS's stop), then its wait before slpa */
 		apple_smc_s2r_pmvc(smc, apple_s2ram_vdd_cio());
-		left = SMC_S2R_PMVC_SLPA_MS - ktime_ms_delta(ktime_get(), smc->s2r_pmvc_at);
+		left = (apple_smc_s2r_max() ? SMC_S2R_MAX_PMVC_SLPA_MS : SMC_S2R_PMVC_SLPA_MS) -
+		       ktime_ms_delta(ktime_get(), smc->s2r_pmvc_at);
 		if (left > 0)
 			msleep(left);
 	}
 	if (apple_smc_s2r_handshake & SMC_S2R_LATE) {
 		/* the boot CPU's last step tells it (apple_smc_s2r_late_notice) */
+		WRITE_ONCE(apple_s2ram_max_waits, apple_smc_s2r_max());
 		WRITE_ONCE(apple_smc_late, smc);
 		WRITE_ONCE(apple_s2ram_late_notice, apple_smc_s2r_late_notice);
 		dev_info(dev, "s2r: slpa and the AP power left to the boot CPU's last step\n");
@@ -682,7 +698,7 @@ static int apple_smc_suspend_late(struct device *dev)
 		}
 		smc->s2r_told = true;
 		if (apple_smc_s2r_handshake & SMC_S2R_PMVC)
-			fsleep(SMC_S2R_SLPA_IDLE_US);
+			fsleep(apple_smc_s2r_max() ? SMC_S2R_MAX_SLPA_IDLE_US : SMC_S2R_SLPA_IDLE_US);
 	}
 	mutex_lock(&smc->mutex);
 	smc->s2r_asleep = true;
