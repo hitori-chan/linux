@@ -227,6 +227,13 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 			genpd->name, pstate, reg);
 	else if (pstate == APPLE_PMGR_PS_ACTIVE)
 		apple_pmgr_ps_retention(ps, true);
+	else if (pstate == APPLE_PMGR_PS_PWRGATE)
+		/*
+		 * The actual state reads 0 before the gate has closed, and the gate
+		 * closes only while the parent runs, which genpd may turn off next.
+		 */
+		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur, !(cur & APPLE_PMGR_BUSY), 1,
+						APPLE_PMGR_PS_SET_TIMEOUT);
 
 	/* read again at each power-on, so a property added at runtime holds from the next one */
 	if (auto_enable && !ps->no_auto_pm &&
