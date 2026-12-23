@@ -2230,8 +2230,26 @@ static unsigned long apple_s2ram_keep_busy, apple_s2ram_died;
 static u16 apple_s2ram_keep_at;
 static struct kmsg_dump_iter apple_s2ram_keep_iter;
 static unsigned int apple_s2ram_keep_late;	/* half seconds left after ->end */
-static char *apple_s2ram_keep_match;	/* only the lines that hold it */
+static char *apple_s2ram_keep_match;	/* only the lines that hold one of its words (a comma between two) */
 core_param(apple_s2ram_keep_match, apple_s2ram_keep_match, charp, 0644);
+
+static bool apple_s2ram_keep_wanted(const char *line, size_t len)
+{
+	const char *w = apple_s2ram_keep_match;
+
+	if (!w || !*w)
+		return true;
+	while (*w) {
+		size_t n = strcspn(w, ","), i;
+
+		for (i = 0; n && i + n <= len; i++)
+			if (!memcmp(line + i, w, n))
+				return true;
+		w += n;
+		w += *w == ',';
+	}
+	return false;
+}
 
 static void apple_s2ram_keep_prepare(void)
 {
@@ -2289,7 +2307,7 @@ static void apple_s2ram_keep_log(bool force)
 			i++;
 		if (i < ARRAY_SIZE(not))
 			continue;
-		if (apple_s2ram_keep_match && *apple_s2ram_keep_match && !strnstr(line, apple_s2ram_keep_match, len))
+		if (!apple_s2ram_keep_wanted(line, len))
 			continue;
 		i = 0;
 		/* "[   12.345678] " to "12.345 " */
