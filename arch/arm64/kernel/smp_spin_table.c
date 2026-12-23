@@ -339,9 +339,10 @@ core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
  * 2048 (not in the default) left out: the other ~60 PS words of b65 131072 and b50-52. macOS does not write them, but at
  *      its commit they read off (0x200, 0x300), where Linux leaves some at 0x244.
  * 4096 (not in the default) left out: the wait for the PMP to stand still before its RUN goes (build 83).
- * 16384 (not in the default) build 87: APCIE_GE and SYS_GE on before PHY_SW is touched. In the ADT PHY_SW's parents are
- *      SYS_GP and SYS_GE; macOS has both at F as PHY_SW goes down (0x2ff, 0x1f0003ff, a guest's trace), Linux never turns
- *      them on (0x200, 0x0f000300). The values and the order are the engines' wake program's (0x2a140af60).
+ * 16384 APCIE_GE and SYS_GE on before PHY_SW is touched. In the ADT PHY_SW's parents are SYS_GP and SYS_GE; macOS has both
+ *      at F as PHY_SW goes down (0x2ff, 0x1f0003ff, a guest's trace), Linux never turns them on (0x200, 0x0f000300).
+ *      The values and the order are the engines' wake program's (0x2a140af60). Without it (2047) PHY_SW stays busy after
+ *      our lowering, and program 0x20 waits for it for good (#1034).
  */
 #define S2RAM_B81_ORDER		BIT(0)
 #define S2RAM_B81_SIO		BIT(1)
@@ -357,7 +358,7 @@ core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 #define S2RAM_B81_LEAVE_PS	BIT(11)
 #define S2RAM_B81_LEAVE_IDLE	BIT(12)
 #define S2RAM_B81_GE_ON		BIT(14)
-#define S2RAM_B81_ALL		GENMASK(10, 0)
+#define S2RAM_B81_ALL		(GENMASK(10, 0) | S2RAM_B81_GE_ON)
 static unsigned int apple_s2ram_b81 = S2RAM_B81_ALL;
 core_param(apple_s2ram_b81, apple_s2ram_b81, uint, 0644);
 /*
@@ -380,24 +381,26 @@ core_param(apple_s2ram_b81, apple_s2ram_b81, uint, 0644);
  *      out before that (87 ms, inferred), so it finds what they left; 0x98, after 0x91: the AON's program has answered
  *      and the master has not let go
  *   8  the wait for bit 2 with the timeout of the master's first wait: 0xb1 left there, bit 2 came later than that, or never
- * Build 83, added to 2 (18) or 3 (19) alone: on through the rest of program 0x20 (offsets in it; its waits here have no
- * timeout). No marks of P1's own; 0x90 to 0x92, 0x94 and 0x96 only as waits. A mark says that its word reads so, most of them
- * the program's own next wait; those with = are values it writes that stay until the wake, so the program was there:
- *  16  0xa1 = GPIO's target 0 (+0x24c: it came on); 0xa4 = SIO's target 0 (+0x518: the 33 waits up to +0x4a8, the
- *      ADMA, SPI_P, UART_P and AUDIO_P passed), 0xa5 its off done (+0x524); 0xa6 0x292290280 and 0xa7 0x292290200 bit
- *      30 (+0x534, +0x544); build 84, each read 100 us after the mark before it, so after the program's 0 to the word,
- *      which no read shows: 0xb2 APCIE_PHY_SW (+0x560), 0xb3 APCIE_SYS_ST (+0x580), 0xb4 SYS_ST1 (+0x590) not busy;
- *      0xa8 = APCIE_ST's target 4 (+0x5a0); ST 0xa9, GP 0xaa and GE 0xab at 4 (+0x5b8, +0x600, +0x638; 0xaa and 0xab
- *      = too); 0xac ANS off again (+0x674: its 0x349408000 bit 1 passed); 0xad 0x292291700 and 0xae 0x292291680 bit 30
- *      (+0x690, +0x6a0); 0xc0 = the PMP's target 0 (+0x6dc: its 0x290c08000 bit 1 passed); 0xc1 0x292829818 bit 30
- *      (+0x714); 0xc2 = 0x2a0240070 switched (+0x724, +0x730); 0xc3 = AON +0x38 bit 0 (+0x1464: the clocks, ANE's and
- *      the memory's words passed), the observer's end: +0x1480 starts the memory controllers' programs, on this engine maybe.
- *      Two PMU bytes then say what became of APCIE_PHY_SW (build 86), not of the clusters. 0xa2fe: 1 the PHY was parked;
- *      2 port 0 and 4 port 1 returned early (APPCLK off); the park's wait for the PHY's bit 3 (8) and bit 2 (16) timed out;
- *      32 busy before our first write to it (0x0f00000f, before the ports go down); 64 at F after 0x0400004f; 128 busy
- *      after 0x04000340 and its waits, the clock generator still on. The last stage: 0x60 | 1 busy before the timer |
- *      2 busy before 0x0400004f, the ports and the PHY down | 4 SYS_GE at F then (build 87) | 8 the clock
- *      generator was not stopped | 16 another of PCIe's nine words busy or not at 0 before the timer.
+ * Added to 2 (18) or 3 (19) alone: on through the rest of program 0x20 (offsets in it; its waits here have no timeout). No
+ * marks of P1's own, the ones above but 0x97 only as waits. #1034 passed all up to 0xc2, so build 88 keeps few of builds
+ * 83 to 87's marks. Those with = are values the program writes that stay until the wake, so it was there:
+ *  16  0xa7 SIO's gate 0x292290200 bit 30 (+0x544); 0xb2 APCIE_PHY_SW not busy (+0x560), read 100 us later; 0xab =
+ *      APCIE_GE at 4 (+0x638); 0xc1 the PMP's gate 0x292829818 bit 30 (+0x714), perhaps set before; 0xc2 = 0x2a0240070 on
+ *      source 1 (+0x724; iBoot has it on 2) and not busy; 0xc4 = the first of the 134 clock switches on the crystal and not
+ *      busy (+0x740, +0xa04; on PLL1 awake); 0xd0 = PLL0 told to stop (0x290000004 at 5, +0x12c0): the 134 switches and
+ *      ANE_SYS passed; 0xd1 the twelve PLLs not busy (to +0x1400); 0xc3 = AON +0x38 bit 0 (+0x1464): 0x408eb0800, the
+ *      GPU's switch, which nothing of ours reads, passed (+0x143c). The observer's end: +0x1480 starts the memory
+ *      controllers' programs, on this engine maybe.
+ *  32 * set, added to that: looks at the switches themselves (bit 30), in the program's order, between 0xc4 and 0xd0, its
+ *      end then; for an entry that stopped at 0xc4. A mark, 0xe0 on, says that the words up to it are not busy, so the
+ *      stuck one is among the next:
+ *      1 (50) the likely ones: 0xe0 298 and 010, 0xe1 014, 0xe2 04c, 0xe3 054, 0xe4 0a8 (a display's), 0xe5 1f8, 0xe6 108,
+ *        0xe7 118 11c, 0xe8 120 (MCA2's), 0xe9 124, 0xea 134, 0xeb 1e8, 0xec 1ec, 0xed 1f0 1f4, 0xee 294, 0xef 280 (the
+ *        panel's), 0xf0 284 288 28c 290
+ *      2 to 5 (82, 114, 146, 178) the other 111, 28 a set in apple_s2ram_ckg_sw[]'s order, a mark for each three
+ *      Two PMU bytes then say of the 134 as the boot core reads them last before the timer, not of the clusters. 0xa2fe: the
+ *      place in apple_s2ram_ckg_sw[] of the first already busy, 0xff none, 0xfe not read. The last stage: 0x60 | 16 more
+ *      than one busy | the low four bits of 0x290038280, the panel's (2 awake with the panel on, 0xc as the engine sets it).
  */
 #define S2RAM_EOBS_P1		1
 #define S2RAM_EOBS_P1_AON	2
@@ -406,6 +409,8 @@ core_param(apple_s2ram_b81, apple_s2ram_b81, uint, 0644);
 #define S2RAM_EOBS_QUIET	BIT(2)
 #define S2RAM_EOBS_TIMED	BIT(3)
 #define S2RAM_EOBS_LATE		BIT(4)
+#define S2RAM_EOBS_SET		GENMASK(7, 5)
+#define S2RAM_EOBS_SETS		5
 static unsigned int apple_s2ram_eobs;
 core_param(apple_s2ram_eobs, apple_s2ram_eobs, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -2090,6 +2095,7 @@ static void apple_s2ram_stage(u8 stage)
 #define APPLE_S2RAM_CE_PS0	0x292280000ULL	/* the PMGR's power words */
 #define APPLE_S2RAM_CE_PS1	0x292800000ULL
 #define APPLE_S2RAM_CE_QUIET	60		/* delays of 40000 ticks, the longest in iBoot's programs: 100 ms */
+#define APPLE_S2RAM_CE_PLL	0x290000000ULL	/* the PLLs, +0x2000 each: bit 31 busy, +4 5 as the program stops one */
 #define APPLE_S2RAM_CE_MASTER	0x2a05c4008ULL	/* the master's side of its barrier with the AON's program: bit 24 its answer */
 #define APPLE_S2RAM_EOBS_REG	0xa2ffU
 static void __iomem *apple_s2ram_ce_ram, *apple_s2ram_ce_ps;
@@ -2104,27 +2110,81 @@ static const struct apple_s2ram_ce {
 	{ 3, 1, 0x4b, 0x34dde40f },	/* ANE0's, 0x40 */
 };
 
+/*
+ * Program 0x20's 134 clock switches, from 0x290038000, in its order (+0x740 its writes, +0xa04 its waits): S2RAM_EOBS_SET 1's
+ * looks have bit 0, and bit 1 with a mark after them. Bit 30 of a word: busy.
+ */
+#define APPLE_S2RAM_CE_CKG	0x290038000ULL
+#define CKG_WITH(o)		((o) | 1)
+#define CKG_ONE(o)		((o) | 3)
+static const u16 apple_s2ram_ckg_sw[] = {
+	0x000, 0x004, 0x008, 0x00c, CKG_WITH(0x298), CKG_ONE(0x010), CKG_ONE(0x014), 0x018, 0x01c, 0x020, 0x024,
+	0x028, 0x02c, 0x030, 0x034, 0x038, 0x03c, 0x040, 0x044, 0x048, CKG_ONE(0x04c), 0x050, CKG_ONE(0x054), 0x058,
+	0x05c, 0x07c, 0x080, 0x084, 0x088, 0x08c, 0x090, 0x094, 0x098, 0x060, 0x064, 0x068, 0x06c, 0x070, 0x074,
+	0x078, 0x09c, 0x0a0, 0x0a4, CKG_ONE(0x0a8), 0x0ac, 0x0b0, 0x0b4, 0x0b8, 0x0bc, 0x0c0, 0x0c4, 0x0c8, 0x0cc,
+	0x0d0, 0x0d4, 0x0d8, 0x0dc, 0x0e0, 0x0e4, 0x0e8, 0x0ec, 0x0f0, 0x0f4, 0x0f8, 0x0fc, 0x100, 0x104,
+	CKG_ONE(0x1f8), CKG_ONE(0x108), 0x10c, 0x110, 0x114, CKG_WITH(0x118), CKG_ONE(0x11c), CKG_ONE(0x120),
+	CKG_ONE(0x124), 0x128, 0x12c, 0x130, CKG_ONE(0x134), 0x138, 0x13c, 0x140, 0x144, 0x148, 0x14c, 0x154, 0x150,
+	0x158, 0x15c, 0x160, 0x164, 0x168, 0x16c, 0x178, 0x170, 0x174, 0x17c, 0x180, CKG_ONE(0x1e8), CKG_ONE(0x1ec),
+	CKG_WITH(0x1f0), CKG_ONE(0x1f4), 0x184, 0x188, 0x18c, 0x194, 0x190, 0x198, 0x1a0, 0x19c, 0x1a4, 0x1ac, 0x1b0,
+	0x1b4, 0x1b8, 0x1bc, 0x1c0, 0x1a8, CKG_ONE(0x294), 0x1c4, 0x1c8, 0x1cc, 0x1d0, CKG_ONE(0x280), 0x1d4,
+	CKG_WITH(0x284), 0x1d8, CKG_WITH(0x288), 0x1dc, CKG_WITH(0x28c), 0x1e0, CKG_ONE(0x290), 0x1e4,
+};
+
+/* One word more, while there is room; the builder looks at the count at its end */
+static unsigned int apple_s2ram_ce_put(u32 *o, unsigned int n, u32 v)
+{
+	if (n < APPLE_S2RAM_CE_MAX)
+		o[n] = v;
+	return n + 1;
+}
+
 static unsigned int apple_s2ram_ce_mark(u32 *o, unsigned int n, u8 b)
 {
-	o[n++] = APPLE_S2RAM_CE_SPMI;
-	o[n++] = 0x00010129;		/* +0xa4 the FIFO flushed, +4 the command, +4 the byte */
-	o[n++] = 1;
-	o[n++] = APPLE_S2RAM_EOBS_REG << 16 | 0xbb30;
-	o[n++] = b;
-	o[n++] = (20 * 24) << 6 | 4;
-	return n;
+	n = apple_s2ram_ce_put(o, n, APPLE_S2RAM_CE_SPMI);
+	n = apple_s2ram_ce_put(o, n, 0x00010129);	/* +0xa4 the FIFO flushed, +4 the command, +4 the byte */
+	n = apple_s2ram_ce_put(o, n, 1);
+	n = apple_s2ram_ce_put(o, n, APPLE_S2RAM_EOBS_REG << 16 | 0xbb30);
+	n = apple_s2ram_ce_put(o, n, b);
+	return apple_s2ram_ce_put(o, n, (20 * 24) << 6 | 4);
 }
 
 static unsigned int apple_s2ram_ce_poll(u32 *o, unsigned int n, u64 pa, u32 mask, u32 val, bool timed)
 {
-	o[n++] = (u32)(pa >> 4 & ~0x3fULL) | 2;
-	o[n++] = (timed ? 0x54000000 : 0x0100ff00) | (pa & 0x3ff) >> 2;	/* the master's own timeout, or none */
-	o[n++] = mask;
-	o[n++] = val;
-	return n;
+	n = apple_s2ram_ce_put(o, n, (u32)(pa >> 4 & ~0x3fULL) | 2);
+	/* the master's own timeout, or none */
+	n = apple_s2ram_ce_put(o, n, (timed ? 0x54000000 : 0x0100ff00) | (pa & 0x3ff) >> 2);
+	n = apple_s2ram_ce_put(o, n, mask);
+	return apple_s2ram_ce_put(o, n, val);
 }
 
-/* W's N words with the marks of OBS into O (APPLE_S2RAM_CE_MAX words): how many, the end included; 0 one not known */
+/* S2RAM_EOBS_SET's looks: the likely switches, or a part of the others */
+static unsigned int apple_s2ram_ce_looks(u32 *o, unsigned int m, unsigned int set)
+{
+	unsigned int i, n = 0;
+	u8 b = 0xe0;
+
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_ckg_sw); i++) {
+		u16 w = apple_s2ram_ckg_sw[i];
+		bool mark;
+
+		if ((w & 1) != (set == 1))
+			continue;
+		if (set == 1) {
+			mark = w & 2;
+		} else {
+			if (n++ / 28 != set - 2)
+				continue;
+			mark = !(n % 28 % 3);	/* the 28th too */
+		}
+		m = apple_s2ram_ce_poll(o, m, APPLE_S2RAM_CE_CKG + (w & ~3), BIT(30), 0, false);
+		if (mark)
+			m = apple_s2ram_ce_mark(o, m, b++);
+	}
+	return m;
+}
+
+/* W's N words with the marks of OBS into O (APPLE_S2RAM_CE_MAX words): how many, the end included; 0 one not known, or no room */
 static unsigned int apple_s2ram_ce_build(const u32 *w, unsigned int n, unsigned int obs, u32 *o)
 {
 	/*
@@ -2135,47 +2195,44 @@ static unsigned int apple_s2ram_ce_build(const u32 *w, unsigned int n, unsigned 
 		u64 pa;
 		u32 mask, val;
 		u8 mark;
+		u8 how;		/* with S2RAM_EOBS_LATE; 0: not there */
+#define CE_WAIT		BIT(0)
+#define CE_MARK		BIT(1)	/* the mark as well, with no set */
+#define CE_MARK_SET	BIT(2)	/* with one */
+#define CE_NO_SET	BIT(3)	/* the row only with no set */
+#define CE_SLOW		BIT(4)	/* 100 us after the mark before it: after the program's own write, which no read shows */
 	} aon[] = {
-		{ APPLE_S2RAM_CE_AON + 0x114, 0x1ff, 0, 0xb1 },
-		{ APPLE_S2RAM_CE_AON + 0x44, BIT(2), BIT(2), 0x82 },
-		{ APPLE_S2RAM_CE_AON + 0x44, BIT(3), 0, 0x83 },
-		{ APPLE_S2RAM_CE_AON + 0x40, BIT(8), 0, 0x90 },
-		{ APPLE_S2RAM_CE_DCS, BIT(2), BIT(2), 0x91 },
-		{ APPLE_S2RAM_CE_MASTER, BIT(24), BIT(24), 0x98 },	/* only after the 100 ms: it may pulse */
-		{ APPLE_S2RAM_CE_DCS, 0xf, 4, 0x92 },
-		{ APPLE_S2RAM_CE_DCS, 0x80000f00, 0x400, 0x93 },
-		{ APPLE_S2RAM_CE_FAB, 0xf, 2, 0x94 },
-		{ APPLE_S2RAM_CE_FAB, 0x80000f00, 0x200, 0x95 },
-		{ APPLE_S2RAM_CE_MASTER, BIT(24), 0, 0x96 },
-		{ APPLE_S2RAM_CE_AON + 0x120, 0xff, 0x10, 0x97 },
+		{ APPLE_S2RAM_CE_AON + 0x114, 0x1ff, 0, 0xb1, CE_WAIT },
+		{ APPLE_S2RAM_CE_AON + 0x44, BIT(2), BIT(2), 0x82, CE_WAIT },
+		{ APPLE_S2RAM_CE_AON + 0x44, BIT(3), 0, 0x83, CE_WAIT },
+		{ APPLE_S2RAM_CE_AON + 0x40, BIT(8), 0, 0x90, CE_WAIT },
+		{ APPLE_S2RAM_CE_DCS, BIT(2), BIT(2), 0x91, CE_WAIT },
+		{ APPLE_S2RAM_CE_MASTER, BIT(24), BIT(24), 0x98, 0 },	/* only after the 100 ms: it may pulse */
+		{ APPLE_S2RAM_CE_DCS, 0xf, 4, 0x92, CE_WAIT },
+		{ APPLE_S2RAM_CE_DCS, 0x80000f00, 0x400, 0x93, CE_WAIT },
+		{ APPLE_S2RAM_CE_FAB, 0xf, 2, 0x94, CE_WAIT },
+		{ APPLE_S2RAM_CE_FAB, 0x80000f00, 0x200, 0x95, CE_WAIT },
+		{ APPLE_S2RAM_CE_MASTER, BIT(24), 0, 0x96, CE_WAIT },
+		{ APPLE_S2RAM_CE_AON + 0x120, 0xff, 0x10, 0x97, CE_MARK | CE_MARK_SET },
 		/* S2RAM_EOBS_LATE: from here on */
-		{ APPLE_S2RAM_CE_PS1 + 0x160, 0xf, 0, 0xa1 },
-		{ APPLE_S2RAM_CE_PS0 + 0x1f8, 0xf, 0, 0xa4 },
-		{ APPLE_S2RAM_CE_PS0 + 0x1f8, BIT(11), 0, 0xa5 },
-		{ APPLE_S2RAM_CE_PS0 + 0x10280, BIT(30), BIT(30), 0xa6 },
-		{ APPLE_S2RAM_CE_PS0 + 0x10200, BIT(30), BIT(30), 0xa7 },
-		{ APPLE_S2RAM_CE_PS0 + 0x580, BIT(11), 0, 0xb2 },
-		{ APPLE_S2RAM_CE_PS0 + 0x560, BIT(11), 0, 0xb3 },
-		{ APPLE_S2RAM_CE_PS0 + 0x570, BIT(11), 0, 0xb4 },
-		{ APPLE_S2RAM_CE_PS0 + 0x118, 0xf, 4, 0xa8 },
-		{ APPLE_S2RAM_CE_PS0 + 0x118, 0xf0, 0x40, 0xa9 },
-		{ APPLE_S2RAM_CE_PS0 + 0x108, 0xff, 0x44, 0xaa },
-		{ APPLE_S2RAM_CE_PS0 + 0x110, 0xff, 0x44, 0xab },
-		{ APPLE_S2RAM_CE_PS0 + 0x550, 0xf, 0, 0xac },	/* on for its check since 0xab's 20 us, or past it */
-		{ APPLE_S2RAM_CE_PS0 + 0x11700, BIT(30), BIT(30), 0xad },
-		{ APPLE_S2RAM_CE_PS0 + 0x11680, BIT(30), BIT(30), 0xae },
-		{ APPLE_S2RAM_CE_PS1 + 0x550, 0xf, 0, 0xc0 },
-		{ APPLE_S2RAM_CE_PS1 + 0x29818, BIT(30), BIT(30), 0xc1 },
-		{ 0x2a0240070ULL, 0x4f000000, 0x01000000, 0xc2 },
-		{ APPLE_S2RAM_CE_AON + 0x38, BIT(0), BIT(0), 0xc3 },
+		{ APPLE_S2RAM_CE_PS0 + 0x10200, BIT(30), BIT(30), 0xa7, CE_MARK | CE_NO_SET },
+		{ APPLE_S2RAM_CE_PS0 + 0x580, BIT(11), 0, 0xb2, CE_MARK | CE_NO_SET | CE_SLOW },
+		{ APPLE_S2RAM_CE_PS0 + 0x110, 0xff, 0x44, 0xab, CE_MARK },
+		{ APPLE_S2RAM_CE_PS1 + 0x29818, BIT(30), BIT(30), 0xc1, CE_MARK },
+		{ 0x2a0240070ULL, 0x4f000000, 0x01000000, 0xc2, CE_MARK | CE_MARK_SET },
+		{ APPLE_S2RAM_CE_CKG, 0x4f000000, 0, 0xc4, CE_MARK | CE_MARK_SET },
+		{ APPLE_S2RAM_CE_PLL + 4, 0xf, 5, 0xd0, CE_MARK | CE_MARK_SET },
+		{ APPLE_S2RAM_CE_AON + 0x38, BIT(0), BIT(0), 0xc3, CE_MARK | CE_NO_SET },
 	};
-	unsigned int i, k, m = 0, flags = obs, tail;
+	/* the PLLs whose stop the program awaits, in its order */
+	static const u32 pll[] = {
+		0x1c000, 0x14000, 0x16000, 0x18000, 0x1a000, 0x0000, 0x2000, 0x4000, 0x6000, 0x8000, 0xa000, 0xc000,
+	};
+	unsigned int i, k, m = 0, flags = obs, set = FIELD_GET(S2RAM_EOBS_SET, obs);
 	bool late = obs & S2RAM_EOBS_LATE;
 	u8 b = 0x61;
 
 	obs &= S2RAM_EOBS_MODE;
-	/* the longest tail: with LATE all but 0x98, five of them without their mark's other five words, three with a delay */
-	tail = late ? (ARRAY_SIZE(aon) - 1) * 10 - 5 * 5 + 3 : 13 * 10 + 6 + APPLE_S2RAM_CE_QUIET;
 	for (i = 0; i < n; i += k) {
 		u32 h = w[i];
 		bool poll = false;
@@ -2194,8 +2251,7 @@ static unsigned int apple_s2ram_ce_build(const u32 *w, unsigned int n, unsigned 
 		} else {
 			return 0;
 		}
-		/* this record, its mark, P1's last one, the tail, the end */
-		if (i + k > n || m + k + (late ? 0 : 12) + tail + 1 > APPLE_S2RAM_CE_MAX)
+		if (i + k > n || m + k > APPLE_S2RAM_CE_MAX)
 			return 0;
 		memcpy(o + m, w + i, k * 4);
 		m += k;
@@ -2207,27 +2263,42 @@ static unsigned int apple_s2ram_ce_build(const u32 *w, unsigned int n, unsigned 
 	for (i = 0; obs != S2RAM_EOBS_P1 && i < ARRAY_SIZE(aon); i++) {
 		if (aon[i].mark == 0x98 && !(flags & S2RAM_EOBS_QUIET))
 			continue;
-		if (aon[i].mark >= 0xa0 && aon[i].mark != 0xb1 && !late)
-			break;
-		if (aon[i].mark >= 0xb2 && aon[i].mark <= 0xb4)
-			o[m++] = (100 * 24) << 6 | 4;
-		m = apple_s2ram_ce_poll(o, m, aon[i].pa, aon[i].mask, aon[i].val,
-					aon[i].mark == 0x82 && (flags & S2RAM_EOBS_TIMED));
-		if (late && ((aon[i].mark >= 0x90 && aon[i].mark <= 0x92) || aon[i].mark == 0x94 || aon[i].mark == 0x96)) {
-			o[m++] = (20 * 24) << 6 | 4;	/* the same pace as build 82's */
+		if (late) {
+			u8 how = aon[i].how;
+
+			if (set && (how & CE_NO_SET))
+				continue;
+			if (how & CE_SLOW)
+				m = apple_s2ram_ce_put(o, m, (100 * 24) << 6 | 4);
+			m = apple_s2ram_ce_poll(o, m, aon[i].pa, aon[i].mask, aon[i].val, false);
+			if (how & (set ? CE_MARK_SET : CE_MARK))
+				m = apple_s2ram_ce_mark(o, m, aon[i].mark);
+			else
+				m = apple_s2ram_ce_put(o, m, (20 * 24) << 6 | 4);	/* the same pace as build 82's */
+			if (aon[i].mark == 0xc4 && set)
+				m = apple_s2ram_ce_looks(o, m, set);
+			if (aon[i].mark == 0xd0 && !set) {
+				for (k = 0; k < ARRAY_SIZE(pll); k++)
+					m = apple_s2ram_ce_poll(o, m, APPLE_S2RAM_CE_PLL + pll[k], BIT(31), 0, false);
+				m = apple_s2ram_ce_mark(o, m, 0xd1);
+			}
 			continue;
 		}
+		if (aon[i].mark >= 0xa0 && aon[i].mark != 0xb1)
+			break;
+		m = apple_s2ram_ce_poll(o, m, aon[i].pa, aon[i].mask, aon[i].val,
+					aon[i].mark == 0x82 && (flags & S2RAM_EOBS_TIMED));
 		m = apple_s2ram_ce_mark(o, m, aon[i].mark);
 		if (aon[i].mark == 0x83 && (flags & S2RAM_EOBS_QUIET)) {
 			for (k = 0; k < APPLE_S2RAM_CE_QUIET; k++)
-				o[m++] = 40000 << 6 | 4;
+				m = apple_s2ram_ce_put(o, m, 40000 << 6 | 4);
 			m = apple_s2ram_ce_mark(o, m, 0x84);
 		}
 	}
 	if (late)
 		m--;	/* the last mark's delay: the engine is free at once */
-	o[m++] = 0;
-	return m;
+	m = apple_s2ram_ce_put(o, m, 0);
+	return m > APPLE_S2RAM_CE_MAX ? 0 : m;
 }
 
 static bool apple_s2ram_ce_power(bool on)
@@ -2311,7 +2382,7 @@ static int apple_s2ram_eobs_install(void)
 		goto out;
 	n = apple_s2ram_ce_build(w, c->n, apple_s2ram_eobs, o);
 	if (!n) {
-		why = "a word it does not know";
+		why = "a word it does not know, or no room";
 		goto out;
 	}
 	for (i = 0; i < n; i++)
@@ -3670,7 +3741,7 @@ static void __iomem *apple_s2ram_ps_gpio;
 /* [tr] the word before and after, for the heartbeat */
 static u64 apple_s2ram_ps_gpio_seen;
 
-/* b75: GP, SYS_GP and PHY_SW held on, auto-PM off, while the ports go down; GE and SYS_GE with b81 16384 alone */
+/* b75: GP, SYS_GP and PHY_SW held on, auto-PM off, while the ports go down; GE and SYS_GE with b81 16384 */
 static const u32 apple_s2ram_by_hand[][2] = {
 	{ (0U << 16) | 0x108, 0x0000000f }, { (0U << 16) | 0x158, 0x0f0000ff },
 	{ (0U << 16) | 0x110, 0x0000024f }, { (0U << 16) | 0x540, 0x0f00030f },
@@ -3916,8 +3987,6 @@ static const u32 apple_s2ram_aurw_list[] = {
  * timeout's word (63:32); a3 CLU3-5 before (7:0 each, 23:0) and after (55:32)
  */
 static u64 apple_s2ram_aurw_seen[2];
-/* [tr] build 86: APCIE_PHY_SW's way down: 0xa2fe in 7:0, the last stage's low bits in 12:8 (S2RAM_EOBS_LATE's table) */
-static u16 apple_s2ram_pcie_early;
 
 static void __iomem *apple_s2ram_aurw_reg(u32 w)
 {
@@ -3961,8 +4030,7 @@ static int apple_s2ram_aurw_set_off(u32 w, u32 pre, u32 off)
 		return 0;
 	if (pre) {
 		writel(pre, r);
-		if (apple_s2ram_aurw_wait(r, 0xf) && w == APPLE_S2RAM_AURW_PHY_SW)
-			apple_s2ram_pcie_early |= BIT(6);
+		apple_s2ram_aurw_wait(r, 0xf);
 	}
 	writel(off, r);
 	if (!apple_s2ram_aurw_wait(r, 0))
@@ -4000,25 +4068,8 @@ static void apple_s2ram_disp_children(void)
 	}
 }
 
-/* [tr] build 84: PCIe's nine power words, reads alone: bit i word i busy (bit 11), bit 16 + i its actual state not 0 */
-static u32 apple_s2ram_pcie_words(void)
-{
-	/* PHY_SW, SYS_ST, SYS_ST1, ANS; GP, GE, ST, SYS_GP, SYS_GE */
-	static const u16 off[] = { 0x580, 0x560, 0x570, 0x550, 0x108, 0x110, 0x118, 0x158, 0x540 };
-	unsigned int i;
-	u32 seen = 0;
-
-	for (i = 0; i < ARRAY_SIZE(off); i++) {
-		void __iomem *r = apple_s2ram_aurw_reg(APPLE_S2RAM_AURW_PS0 | off[i]);
-		u32 v = r ? readl(r) : ~0U;
-
-		seen |= (v & BIT(11) ? BIT(i) : 0) | (v & GENMASK(7, 4) ? BIT(16 + i) : 0);
-	}
-	return seen;
-}
-
 /* [tr] the entry's last stage, before the commit: 0x60 | ANE0's, DISP_INT's, DISP_EXT's busy | a panel word's failure
- * | 16 the PMP unanswering, or an audio clock switch stuck; with S2RAM_EOBS_LATE PCIe's words in place of all that */
+ * | 16 the PMP unanswering, or an audio clock switch stuck; with S2RAM_EOBS_LATE the engine's clock switches in place of all that */
 static u8 apple_s2ram_clu_stage(void)
 {
 	u8 v = 0x60 | (apple_s2ram_disp_child_bad ? BIT(3) : 0) | ((apple_s2ram_pmp_rtk && apple_s2ram_pmp_bad) ||
@@ -4029,12 +4080,21 @@ static u8 apple_s2ram_clu_stage(void)
 		return 0x80 | apple_s2ram_tell_at;
 
 	if (apple_s2ram_eobs & S2RAM_EOBS_LATE) {
-		u32 w = apple_s2ram_pcie_words();
+		u8 first = apple_s2ram_ckg ? 0xff : 0xfe, more = 0;
 
-		apple_s2ram_spmi_write(0xb, APPLE_S2RAM_EOBS_REG - 1, apple_s2ram_pcie_early & 0xff);
+		for (i = 0; apple_s2ram_ckg && i < ARRAY_SIZE(apple_s2ram_ckg_sw); i++) {
+			if (!(readl(apple_s2ram_ckg + (apple_s2ram_ckg_sw[i] & ~3)) & BIT(30)))
+				continue;
+			if (first != 0xff) {
+				more = BIT(4);
+				break;
+			}
+			first = i;
+		}
+		apple_s2ram_spmi_write(0xb, APPLE_S2RAM_EOBS_REG - 1, first);
 		if (apple_s2ram_b46 & S2RAM_B46_SPMIACK)
 			apple_s2ram_spmi_ack_all(apple_s2ram_spmi, 0);
-		return 0x60 | apple_s2ram_pcie_early >> 8 | (w & BIT(0)) | ((w | w >> 16) & GENMASK(8, 1) ? BIT(4) : 0);
+		return 0x60 | more | (apple_s2ram_ckg ? readl(apple_s2ram_ckg + 0x280) & 0xf : 0);
 	}
 	for (i = 0; apple_s2ram_clu && i < 3; i++)
 		if (readl(apple_s2ram_clu + 4 * (3 + i)) & APPLE_PMGR_CLU_BUSY)
@@ -4066,25 +4126,14 @@ static void apple_s2ram_aurw_clu(void)
 	apple_s2ram_aurw_seen[1] = before | after << 32;
 }
 
-static bool apple_s2ram_phy_sw_busy(void)
-{
-	void __iomem *r = apple_s2ram_aurw_reg(APPLE_S2RAM_AURW_PHY_SW);
-
-	return r && (readl(r) & BIT(11));
-}
-
 static void apple_s2ram_aurw_pcie(bool parked)
 {
 	u64 seen = apple_s2ram_aurw_seen[0];
 	void __iomem *gp = apple_s2ram_aurw_reg(APPLE_S2RAM_AURW_GP);
-	void __iomem *sys_ge = apple_s2ram_aurw_reg(APPLE_S2RAM_AURW_PS0 | 0x540);
 	int r;
 
 	APPLE_S2RAM_SUB(0x301);
-	apple_s2ram_pcie_early |= (apple_s2ram_phy_sw_busy() ? BIT(9) : 0) |
-				  (sys_ge && (readl(sys_ge) & GENMASK(7, 4)) == GENMASK(7, 4) ? BIT(10) : 0);
 	r = apple_s2ram_aurw_set_off(APPLE_S2RAM_AURW_PHY_SW, 0x0400004f, 0x04000340);
-	apple_s2ram_pcie_early |= apple_s2ram_phy_sw_busy() ? BIT(7) : 0;
 	seen |= (u64)(r > 0) << 24 | (u64)(r < 0) << 28;
 	/* the clock generator only while its domain is up: a read of it unpowered could stall the core */
 	if (parked && apple_s2ram_gpclk && gp && ((readl(gp) >> 4) & 0xf) == 0xf) {
@@ -4105,7 +4154,6 @@ static void apple_s2ram_aurw_pcie(bool parked)
 		seen |= BIT_ULL(25);
 	} else {
 		seen |= BIT_ULL(30);
-		apple_s2ram_pcie_early |= BIT(11);
 	}
 	APPLE_S2RAM_SUB(0x304);
 	r = apple_s2ram_aurw_set_off(APPLE_S2RAM_AURW_SYS_GP, 0x0f0000ff, 0x0f0003f0);
@@ -4137,7 +4185,6 @@ static void apple_s2ram_pcie_ports(bool last)
 	if (!(apple_s2ram_b46 & S2RAM_B46_PCIE) || !apple_s2ram_pcie_axi2af || !apple_s2ram_ps_gpio)
 		return;
 	APPLE_S2RAM_SUB(0x301);
-	apple_s2ram_pcie_early |= apple_s2ram_phy_sw_busy() ? BIT(5) : 0;
 	for (i = 0; last && i < ARRAY_SIZE(apple_s2ram_by_hand); i++) {
 		void __iomem *w = apple_s2ram_aurw_reg(apple_s2ram_by_hand[i][0]);
 
@@ -4160,13 +4207,8 @@ static bool apple_s2ram_pcie_rc_down(void)
 	bool parked = (apple_s2ram_b46 & S2RAM_B46_PCIE_RC) && apple_s2ram_pcie_phyphy &&
 		      (apple_s2ram_pcie_seen[0] >> 63) && (apple_s2ram_pcie_seen[1] >> 63);
 
-	apple_s2ram_pcie_early |= parked | (apple_s2ram_pcie_seen[0] >> 63 ? 0 : BIT(1)) |
-				  (apple_s2ram_pcie_seen[1] >> 63 ? 0 : BIT(2));
-	if (parked) {
+	if (parked)
 		apple_s2ram_pcie_park();
-		apple_s2ram_pcie_early |= ((apple_s2ram_pcie_park_seen[1] & 0xff) == 0xff ? BIT(3) : 0) |
-					  ((apple_s2ram_pcie_park_seen[1] >> 8 & 0xff) == 0xff ? BIT(4) : 0);
-	}
 	return parked;
 }
 
@@ -4410,7 +4452,6 @@ static int apple_s2ram_down(unsigned long unused)
 	apple_s2ram_tell_bad = false;
 	apple_s2ram_dvfm_missed = 0;
 	apple_s2ram_aurw_seen[0] = 0;
-	apple_s2ram_pcie_early = 0;
 	apple_s2ram_smc_told = 0;
 	apple_s2ram_clu_lost = 0;
 	memset(apple_s2ram_clu_saved, 0, sizeof(apple_s2ram_clu_saved));
@@ -4944,7 +4985,9 @@ static int apple_s2ram_begin(suspend_state_t state)
 		unsigned int mode = apple_s2ram_eobs & S2RAM_EOBS_MODE;
 		int ret = -EINVAL;
 
-		if (apple_s2ram_eobs >= 32 || !mode || (apple_s2ram_eobs > S2RAM_EOBS_MODE && mode == S2RAM_EOBS_P1) ||
+		if (apple_s2ram_eobs >= 32 * (S2RAM_EOBS_SETS + 1) || !mode ||
+		    ((apple_s2ram_eobs & S2RAM_EOBS_SET) && !(apple_s2ram_eobs & S2RAM_EOBS_LATE)) ||
+		    (apple_s2ram_eobs > S2RAM_EOBS_MODE && mode == S2RAM_EOBS_P1) ||
 		    ((apple_s2ram_eobs & S2RAM_EOBS_LATE) && (apple_s2ram_eobs & (S2RAM_EOBS_QUIET | S2RAM_EOBS_TIMED))) ||
 		    (apple_s2ram & S2RAM_OBSERVER) ||
 		    !(apple_s2ram_b46 & S2RAM_B46_LAST) || !apple_s2ram_el1_due() ||
@@ -6126,7 +6169,7 @@ static int __init apple_s2ram_init(void)
 	apple_s2ram_disp_ret = ioremap_np(APPLE_S2RAM_DISP_RET_PA, 0x28);
 	apple_s2ram_wake = ioremap_np(APPLE_S2RAM_WAKE_PA, 0x54);
 	apple_s2ram_soce = ioremap_np(APPLE_S2RAM_SOCE_PA, APPLE_S2RAM_SEP_PS + 4);
-	apple_s2ram_ckg = ioremap_np(APPLE_S2RAM_CKG_PA, APPLE_S2RAM_MCASW + 0x10);
+	apple_s2ram_ckg = ioremap_np(APPLE_S2RAM_CKG_PA, 0x29c);
 	apple_s2ram_nco = ioremap_np(APPLE_S2RAM_NCO_PA, 0x10000);
 	apple_s2ram_mini5d = ioremap_np(APPLE_S2RAM_MINI_5D010_PA, 4);
 	apple_s2ram_gpupm = ioremap_np(APPLE_S2RAM_GPU_PM_PA, APPLE_S2RAM_GPU_C220 + 4);
