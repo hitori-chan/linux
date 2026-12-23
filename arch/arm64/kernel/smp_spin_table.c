@@ -4999,6 +4999,31 @@ static bool apple_s2ram_pcie_rc_down(void)
 	return parked;
 }
 
+/*
+ * [tr] a real entry's steps for PCIe alone, for pcie-apple's s2r_try in a dry run: port 1, port 0, the root complex's
+ * PHY; the power words stay as they are. True when both ports went down.
+ */
+bool apple_s2ram_pcie_drop(void)
+{
+	unsigned long flags;
+
+	if (!apple_s2ram_pcie_phyphy || !apple_s2ram_ps_gpio)
+		return false;
+	WRITE_ONCE(apple_s2ram_pcie_up, false);
+	local_irq_save(flags);
+	apple_s2ram_ps_gpio_on();
+	apple_s2ram_pcie_down(1);
+	apple_s2ram_pcie_down(0);
+	if ((apple_s2ram_pcie_seen[0] >> 63) && (apple_s2ram_pcie_seen[1] >> 63))
+		apple_s2ram_pcie_park();
+	local_irq_restore(flags);
+	pr_info("apple_s2ram: [tr] the PCIe ports down in a dry run: %#llx %#llx, the park %#llx %#llx\n",
+		apple_s2ram_pcie_seen[0], apple_s2ram_pcie_seen[1], apple_s2ram_pcie_park_seen[0],
+		apple_s2ram_pcie_park_seen[1]);
+	return (apple_s2ram_pcie_seen[0] >> 63) && (apple_s2ram_pcie_seen[1] >> 63);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pcie_drop);
+
 static void apple_s2ram_aurw(bool disp)
 {
 	u64 seen = apple_s2ram_aurw_seen[0];

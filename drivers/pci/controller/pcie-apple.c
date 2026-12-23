@@ -43,6 +43,11 @@ static int link_up_timeout = 500;
 module_param(link_up_timeout, int, 0644);
 MODULE_PARM_DESC(link_up_timeout, "PCIe link training timeout in milliseconds");
 
+/* [tr] a dry run (pm_test) of a suspend to RAM takes the ports down as the entry does, and the resume brings them back */
+static bool s2r_try;
+module_param(s2r_try, bool, 0644);
+MODULE_PARM_DESC(s2r_try, "[tr] suspend to RAM: the ports down and the PHY parked in the noirq suspend, once");
+
 /* T8103 (original M1) and related SoCs */
 #define CORE_RC_PHYIF_CTL		0x00024
 #define   CORE_RC_PHYIF_CTL_RUN		BIT(0)
@@ -1451,6 +1456,22 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 			port->intmsk = readl(port->base + PORT_INTMSK);
 		for (int i = 0; i < port->sid_map_sz; i++)
 			port->rid2sid[i] = test_bit(i, port->sid_map) ? readl(port_rid2sid_addr(port, i)) : 0;
+	}
+	/* [tr] with the bus empty, as an entry wants it; no port interrupt while its registers go away */
+	if (s2r_try) {
+		struct pci_bus *bus = pci_host_bridge_from_priv(pcie)->bus;
+
+		s2r_try = false;
+		if (!list_empty(&bus->devices)) {
+			dev_warn(dev, "[tr] s2r_try: the bus is not empty: refused\n");
+			return 0;
+		}
+		list_for_each_entry(port, &pcie->ports, entry) {
+			writel(~0, port->base + PORT_INTMSK);
+			readl(port->base + PORT_INTMSK);
+		}
+		if (!apple_s2ram_pcie_drop())
+			dev_warn(dev, "[tr] s2r_try: a port did not go down\n");
 	}
 	return 0;
 }

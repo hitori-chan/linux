@@ -190,6 +190,8 @@ bool apple_s2ram_pcie_lost(void);
 /* pcie-apple's resume: the root complex's power words on, else an error; then the ports are back */
 int apple_s2ram_pcie_power(void);
 void apple_s2ram_pcie_back(void);
+/* [tr] pcie-apple's s2r_try: the ports down and the PHY parked, the power left */
+bool apple_s2ram_pcie_drop(void);
 /* apple_s2ram_b46 4194304: after a real sleep the SEP is left as the wake has it, its block untouched */
 bool apple_s2ram_sep_left(void);
 /* [tr] a mark in the SMC's push buffer only (SOCD, outlives the SMC's reset): step, two values */
