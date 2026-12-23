@@ -7,10 +7,15 @@
  *
  * One device a cluster: reg 0 the CPM's accumulators (+0, +8) and their enable (+0x80), reg 1 + N core N's (MPIDR
  * Aff0) accumulators (+0 the core, +8 its SRAM); apple,cpufreq the cluster's cpufreq node, whose CPUs it counts.
- * The words are read on one of the cluster's CPUs, so the cluster is powered while they are.
+ * The words are read on one of the cluster's CPUs, so the cluster is powered while they are. With its last CPU
+ * offline the cluster may lose its power, and the counts and their enable with it (drivers/soc/apple/cpu-cluster.c):
+ * what they stood at is kept, and the first CPU back adds it when it finds the enable gone.
  */
 
 #include <linux/bits.h>
+#include <linux/cleanup.h>
+#include <linux/cpu.h>
+#include <linux/cpuhotplug.h>
 #include <linux/cpumask.h>
 #include <linux/hwmon.h>
 #include <linux/io.h>
@@ -32,7 +37,12 @@ struct ace {
 	void __iomem *core[MAX_CORES];
 	cpumask_t cpus;
 	const char *label;
+	struct hlist_node node;
+	/* counts: those of the powers before this one, and where this one's stood when the last CPU went */
+	u64 base, last;
 };
+
+static int ace_cpuhp;
 
 struct ace_read {
 	struct ace *a;
@@ -60,6 +70,34 @@ static void ace_enable_on_cluster(void *arg)
 		writeq_relaxed(w | CPM_ENABLE_BITS, a->cpm + CPM_ENABLE);
 }
 
+/* The first of the cluster's CPUs to come back: did the cluster lose its counts? */
+static int ace_cpu_online(unsigned int cpu, struct hlist_node *node)
+{
+	struct ace *a = hlist_entry(node, struct ace, node);
+
+	if (!cpumask_test_cpu(cpu, &a->cpus))
+		return 0;
+	if ((readq_relaxed(a->cpm + CPM_ENABLE) & CPM_ENABLE_BITS) != CPM_ENABLE_BITS) {
+		a->base += a->last;
+		a->last = 0;
+		ace_enable_on_cluster(a);
+	}
+	return 0;
+}
+
+static int ace_cpu_offline(unsigned int cpu, struct hlist_node *node)
+{
+	struct ace *a = hlist_entry(node, struct ace, node);
+	struct ace_read r = { .a = a };
+
+	if (!cpumask_test_cpu(cpu, &a->cpus) ||
+	    cpumask_any_and_but(&a->cpus, cpu_online_mask, cpu) < nr_cpu_ids)
+		return 0;
+	ace_read_on_cluster(&r);
+	a->last = r.sum;
+	return 0;
+}
+
 static umode_t ace_is_visible(const void *data, enum hwmon_sensor_types type, u32 attr, int channel)
 {
 	return 0444;
@@ -72,11 +110,17 @@ static int ace_read(struct device *dev, enum hwmon_sensor_types type, u32 attr, 
 
 	if (type != hwmon_energy || attr != hwmon_energy_input)
 		return -EOPNOTSUPP;
-	ret = smp_call_function_any(&r.a->cpus, ace_read_on_cluster, &r, 1);
-	if (ret)
-		return ret;
+	/* against a CPU of the cluster coming or going */
+	guard(cpus_read_lock)();
+	if (cpumask_intersects(&r.a->cpus, cpu_online_mask)) {
+		ret = smp_call_function_any(&r.a->cpus, ace_read_on_cluster, &r, 1);
+		if (ret)
+			return ret;
+	} else {
+		r.sum = r.a->last;
+	}
 	/* µJ; a long holds 2^63 µJ */
-	*val = div_u64(r.sum, 1000000 / PJ_PER_COUNT);
+	*val = div_u64(r.a->base + r.sum, 1000000 / PJ_PER_COUNT);
 	return 0;
 }
 
@@ -105,12 +149,19 @@ static const struct hwmon_chip_info ace_chip = {
 	.info = ace_info,
 };
 
+static void ace_remove_cpuhp(void *data)
+{
+	struct ace *a = data;
+
+	cpuhp_state_remove_instance_nocalls(ace_cpuhp, &a->node);
+}
+
 static int ace_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct device_node *freq;
 	struct ace *a;
-	int cpu, ncores = 0;
+	int cpu, ret, ncores = 0;
 
 	a = devm_kzalloc(dev, sizeof(*a), GFP_KERNEL);
 	if (!a)
@@ -155,6 +206,13 @@ static int ace_probe(struct platform_device *pdev)
 	if (smp_call_function_any(&a->cpus, ace_enable_on_cluster, a, 1))
 		return dev_err_probe(dev, -ENODEV, "no online CPU in the cluster\n");
 
+	ret = cpuhp_state_add_instance_nocalls(ace_cpuhp, &a->node);
+	if (ret)
+		return dev_err_probe(dev, ret, "no hotplug callbacks\n");
+	ret = devm_add_action_or_reset(dev, ace_remove_cpuhp, a);
+	if (ret)
+		return ret;
+
 	return PTR_ERR_OR_ZERO(devm_hwmon_device_register_with_info(dev, "apple_cpu_energy", a, &ace_chip, NULL));
 }
 
@@ -183,7 +241,28 @@ static struct platform_driver ace_driver = {
 	},
 	.probe = ace_probe,
 };
-module_platform_driver(ace_driver);
+
+static int __init ace_init(void)
+{
+	int ret;
+
+	ace_cpuhp = cpuhp_setup_state_multi(CPUHP_AP_ONLINE_DYN, "hwmon/apple-cpu-energy:online",
+					    ace_cpu_online, ace_cpu_offline);
+	if (ace_cpuhp < 0)
+		return ace_cpuhp;
+	ret = platform_driver_register(&ace_driver);
+	if (ret)
+		cpuhp_remove_multi_state(ace_cpuhp);
+	return ret;
+}
+module_init(ace_init);
+
+static void __exit ace_exit(void)
+{
+	platform_driver_unregister(&ace_driver);
+	cpuhp_remove_multi_state(ace_cpuhp);
+}
+module_exit(ace_exit);
 
 MODULE_DESCRIPTION("Apple M3 CPU cluster energy accumulators");
 MODULE_LICENSE("GPL");
