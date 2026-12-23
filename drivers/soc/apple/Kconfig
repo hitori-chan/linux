@@ -120,6 +120,7 @@ config APPLE_SEP
 config APPLE_PMP
 	tristate "Apple Power Management Processor"
 	depends on ARCH_APPLE || COMPILE_TEST
+	depends on APPLE_DART
 	depends on RUST
 	select APPLE_PMP_REPORT
 	select RUST_APPLE_RTKIT

@@ -318,9 +318,10 @@ EXPORT_SYMBOL(apple_mbox_stop);
  * Turns the receive (I2A) FIFO's enable off, as macOS's AppleA7IOP::stopCPU
  * does before it masks the mailbox's interrupts (AppleASCWrapV6::
  * _enableOutbox(0): the control word read, bit 0 cleared, written back).
- * apple_mbox_start() turns it on again. A mailbox without the enable bit is
- * left as it is. Call it before apple_mbox_stop(). Returns the I2A control
- * word read before the write.
+ * apple_mbox_start() turns it on again on a mailbox that takes the enable,
+ * apple_mbox_recv_enable() on one that was seen with it set. One without the
+ * bit is left as it is. Call it before apple_mbox_stop(). Returns the I2A
+ * control word read before the write.
  */
 u32 apple_mbox_recv_disable(struct apple_mbox *mbox)
 {
@@ -331,6 +332,9 @@ u32 apple_mbox_recv_disable(struct apple_mbox *mbox)
 	ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
 	if (mbox->hw->control_enable)
 		writel_relaxed(ctrl & ~mbox->hw->control_enable,
+			       mbox->regs + mbox->hw->i2a_control);
+	else if (mbox->recv_enabled)
+		writel_relaxed(ctrl & ~APPLE_ASC_MBOX_CONTROL_ENABLE,
 			       mbox->regs + mbox->hw->i2a_control);
 	spin_unlock_irqrestore(&mbox->rx_lock, flags);
 

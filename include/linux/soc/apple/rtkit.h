@@ -180,8 +180,28 @@ bool apple_s2ram_gfx_on(u32 *afr, u32 *gfx);
 bool apple_s2ram_gfx_off(void);
 extern void (*apple_s2ram_mark_fn)(u8 stage);
 void apple_s2ram_mark(u8 stage);
-/* a suspend to RAM took the PMP's power, this one or an earlier: its blocks (PTD, DART, ASC) are not to be touched */
+/*
+ * the PMP went down for a suspend to RAM and does not run again: its blocks (PTD, DART, ASC) are not to be touched. True
+ * from a real sleep's return until its driver has it back (apple_s2ram_pmp_up), in its early resume; else until a reboot
+ */
 bool apple_s2ram_pmp_lost(void);
+/*
+ * apple_pmp's way back, in this order: apple_s2ram_pmp_way(), apple_s2ram_pmp_up's value during a suspend to RAM, else 0;
+ * apple_s2ram_pmp_save() with its CPU stopped; then apple_s2ram_pmp_restore(), apple_pmp_report_ask(),
+ * apple_dart_sleep_back(), its start, apple_pmp_report_online(), apple_s2ram_pmp_end() and apple_pmp_report_back(). What
+ * returns a string returns what ends the way back, or NULL.
+ */
+unsigned int apple_s2ram_pmp_way(void);
+void apple_s2ram_pmp_save(void);
+bool apple_s2ram_pmp_stopped(void);	/* saved in this suspend */
+const char *apple_s2ram_pmp_restore(void);
+void apple_s2ram_pmp_end(const char *why, int err);
+/* drivers/pmdomain/apple/pmp-report.c */
+void apple_pmp_report_ask(bool slept);
+int apple_pmp_report_online(void);
+void apple_pmp_report_back(void);
+/* drivers/iommu/apple-dart.c: @master's locked DART, before its own resume: compared, its TLB flushed; 0 or an error */
+int apple_dart_sleep_back(struct device *master);
 /* b46 67108864: true when the boot CPU's last step sleeps the PMP itself, with @sleep, once the requests are withdrawn */
 bool apple_s2ram_pmp_later(struct apple_rtkit *rtk, int (*sleep)(struct apple_rtkit *rtk));
 /* apple_s2ram_b81 512: true when the boot CPU's last step takes the PMGR's TVMs down itself */

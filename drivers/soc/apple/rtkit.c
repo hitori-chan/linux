@@ -1640,6 +1640,9 @@ EXPORT_SYMBOL_GPL(apple_rtkit_iop_sleep);
 /*
  * apple_rtkit_iop_sleep() with interrupts off, in the boot CPU's last step
  * before a suspend to RAM: the mailbox polled for the ack, 100 ms at most.
+ * Then the mailbox's receive enable goes off, as stopCPU has it before it
+ * waits for the CPU to stand still (AppleA7IOP 0xfffffe0008c26110);
+ * apple_rtkit_mbox_recv() turns it on again before the CPU runs.
  */
 int apple_rtkit_iop_sleep_atomic(struct apple_rtkit *rtk)
 {
@@ -1663,6 +1666,8 @@ int apple_rtkit_iop_sleep_atomic(struct apple_rtkit *rtk)
 		}
 	}
 	WRITE_ONCE(rtk->rx_inline_iop_ack, false);
+	if (!ret)
+		apple_mbox_recv_disable(rtk->mbox);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_iop_sleep_atomic);

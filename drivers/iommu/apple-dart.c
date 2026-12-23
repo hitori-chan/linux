@@ -247,6 +247,7 @@ struct apple_dart {
 	struct iommu_group *sid2group[DART_MAX_STREAMS];
 	struct iommu_device iommu;
 
+	u32 save_error_mask;
 	u32 save_tcr[DART_MAX_STREAMS];
 	u32 save_ttbr[DART_MAX_STREAMS][DART_MAX_TTBR];
 
@@ -1817,33 +1818,87 @@ static __maybe_unused int apple_dart_suspend(struct device *dev)
 			dart->save_ttbr[sid][idx] =
 				readl(dart->regs + DART_TTBR(dart, sid, idx));
 	}
+	if (dart->locked && dart->hw->type == DART_T8110)
+		dart->save_error_mask = readl(dart->regs + DART_T8110_ERROR_MASK);
 	apple_dart_tr_mark(dart, 0x53);
 
 	return 0;
 }
 
-/* a locked DART whose lock came through: its registers should have too */
-static void apple_dart_check_locked(struct apple_dart *dart)
+/*
+ * a locked DART whose lock came through: its registers should have too. As
+ * macOS's SPTM compares a T8110's at a power-up (sptm_t6031_273
+ * 0xfffffff0270e1e28): a TTBR with neither valid, and a TCR's remap field
+ * with no remap, may differ. The count of those that do.
+ */
+static unsigned int apple_dart_check_locked(struct apple_dart *dart)
 {
-	unsigned int sid, idx;
+	unsigned int sid, idx, bad = 0;
 
 	for (sid = 0; sid < dart->num_streams; sid++) {
 		u32 tcr = readl(dart->regs + DART_TCR(dart, sid));
+		u32 tcr_mask = U32_MAX;
+
+		if (dart->hw->type == DART_T8110 &&
+		    !((tcr | dart->save_tcr[sid]) & DART_T8110_TCR_REMAP_ENABLE))
+			tcr_mask = 0xffff007f;
 
 		for (idx = 0; idx < dart->hw->ttbr_count; idx++) {
 			u32 ttbr = readl(dart->regs + DART_TTBR(dart, sid, idx));
 
-			if (ttbr != dart->save_ttbr[sid][idx])
+			if (ttbr != dart->save_ttbr[sid][idx] &&
+			    ((ttbr | dart->save_ttbr[sid][idx]) & dart->hw->ttbr_valid) && ++bad)
 				dev_warn_ratelimited(dart->dev,
 					"locked, but SID %u TTBR[%u] 0x%08x, saved 0x%08x\n",
 					sid, idx, ttbr, dart->save_ttbr[sid][idx]);
 		}
-		if (tcr != dart->save_tcr[sid])
+		if (((tcr ^ dart->save_tcr[sid]) & tcr_mask) && ++bad)
 			dev_warn_ratelimited(dart->dev,
 				"locked, but SID %u TCR 0x%08x, saved 0x%08x\n",
 				sid, tcr, dart->save_tcr[sid]);
 	}
+	return bad;
 }
+
+/*
+ * The PMP's DART after a suspend to RAM, for its driver to call before the
+ * PMP's CPU runs, which is before the devices' resume and so this DART's own.
+ * The AON engine wrote its registers back with the lock (its wake program,
+ * 0x2a144dbc0); what macOS's SPTM does then for a locked one is done here:
+ * the compare, a flush of the whole TLB, and the errors cleared. The error
+ * mask is not among the engine's words: as it was. No runtime PM: the DART
+ * has no domain, and its registers answer while the PMP's words are on.
+ */
+int apple_dart_sleep_back(struct device *master)
+{
+	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(master);
+	struct apple_dart *dart = cfg ? cfg->stream_maps[0].dart : NULL;
+	unsigned long flags;
+	u32 val;
+	int ret;
+
+	if (!dart || !dart->locked || dart->hw->type != DART_T8110)
+		return -ENODEV;
+	if (!apple_dart_is_locked(dart))
+		return -EPERM;
+	if (apple_dart_check_locked(dart))
+		return -EIO;
+
+	spin_lock_irqsave(&dart->lock, flags);
+	writel(FIELD_PREP(DART_T8110_TLB_CMD_OP, DART_T8110_TLB_CMD_OP_FLUSH_ALL),
+	       dart->regs + DART_T8110_TLB_CMD);
+	ret = readl_poll_timeout_atomic(dart->regs + DART_T8110_TLB_CMD, val,
+					!(val & DART_T8110_TLB_CMD_BUSY), 1,
+					DART_STREAM_COMMAND_BUSY_TIMEOUT);
+	spin_unlock_irqrestore(&dart->lock, flags);
+	if (ret)
+		return ret;
+
+	writel(readl(dart->regs + DART_T8110_ERROR), dart->regs + DART_T8110_ERROR);
+	writel(dart->save_error_mask, dart->regs + DART_T8110_ERROR_MASK);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_dart_sleep_back);
 
 static __maybe_unused int apple_dart_resume(struct device *dev)
 {

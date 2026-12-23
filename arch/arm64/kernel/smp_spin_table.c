@@ -966,6 +966,29 @@ static bool apple_s2ram_pmp_gone, apple_s2ram_pcie_gone;
 bool apple_s2ram_pmp_lost(void);
 bool apple_s2ram_pcie_lost(void);
 
+/*
+ * apple_s2ram_pmp_up: how far the PMP is brought back. The AON engine's wake program (0x2a144dbc0) puts its __TEXT, its
+ * vector and its DART back and leaves its word at 0xf000244, its SRAM's at 0xf000300; the rest is the AP's, and each
+ * value does one step more of macOS's order (KC_PMGR_273, RTBuddy_273). A step that fails, and the last one a value
+ * asks for, leaves the PMP down: apple_s2ram_pmp_lost() stays true, and one line says how far it came.
+ *  0  left down
+ *  1  a dry run, no power lost (needs flag 32 and b46 0; pm_test does): __DATA copied once its CPU stands still, the
+ *     warm word in it looked at, the copy put back, its DART compared and flushed, RUN, the firmware's own 0x20
+ *  2  a real sleep: the two power words up, at the place restoreHW has them, and nothing of the block touched
+ *  3  __TEXT compared with a copy of before the sleep: reads alone
+ *  4  the fabric's and DCS's states by hand, the always-on device requests, __DATA back, the DART, RUN, the 0x20, its
+ *     answer to the requests; then apple_s2ram_pmp_lost() is false
+ *  5  the request of every other domain genpd holds on, the GPU's if AFR and GFX are on, and the CPU's floors
+ * With 2 to 5 an entry that came back with the power kept takes 1's way.
+ */
+#define APPLE_S2RAM_PMP_UP_DRY		1
+#define APPLE_S2RAM_PMP_UP_TEXT		3
+#define APPLE_S2RAM_PMP_UP_RUN		4
+#define APPLE_S2RAM_PMP_UP_ALL		5
+static unsigned int apple_s2ram_pmp_up;
+core_param(apple_s2ram_pmp_up, apple_s2ram_pmp_up, uint, 0644);
+static bool apple_s2ram_pmp_powered;	/* both words answered after a real sleep */
+
 /* b46 2: the KeepAlive entries, PMGR window 0 + 0x1DC000 and SOC East + 0x50000 */
 static const u64 apple_s2ram_ka_pa[] = { 0x2929dc000ULL, 0x2922d0000ULL };
 #define APPLE_S2RAM_KA_N	35
@@ -4176,6 +4199,142 @@ static void __iomem *apple_s2ram_pmp_stat;
 static u32 apple_s2ram_pmp_stat_seen[4];
 static bool apple_s2ram_pmp_bad;	/* a withdrawal or the sleep went unanswered */
 
+/*
+ * The PMP's SRAM. macOS copies the segments iBoot flagged, __DATA alone, to DRAM once the CPU is stopped (saveSRAM,
+ * RTBuddy_273 0xfffffe000b7d6604) and back before it runs again (restoreSRAM 0xfffffe000b7d66c8), 32 bits at a time. The
+ * firmware's reset code looks at the warm word (t6031pmp_273 0x1000414): 0xcafe4b0b, which its sleep writes (0x1002338),
+ * starts it on the context in __DATA; 0xbaadf1ac, there while it runs, ends in a loop; anything else is a cold start.
+ */
+#define APPLE_S2RAM_PMP_SRAM_PA		0x290700000ULL
+#define APPLE_S2RAM_PMP_TEXT_SZ		0x58000
+#define APPLE_S2RAM_PMP_DATA_SZ		0xa2000
+#define APPLE_S2RAM_PMP_WARM_OFF	0x2bc18		/* in __DATA */
+#define APPLE_S2RAM_PMP_WARM		0xcafe4b0bU
+static void __iomem *apple_s2ram_pmp_sram;
+static u32 *apple_s2ram_pmp_copy;	/* __TEXT, then __DATA */
+static bool apple_s2ram_pmp_saved;
+static struct {
+	u32 warm, text_bad, text_first, data_bad, copy_us;
+	u32 text_crc[2];
+} apple_s2ram_pmp_facts;
+
+/* The value of apple_s2ram_pmp_up while a suspend to RAM is under way, 0 otherwise */
+unsigned int apple_s2ram_pmp_way(void)
+{
+	return apple_s2ram_entering ? apple_s2ram_pmp_up : 0;
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pmp_way);
+
+/* The words of the SRAM from @from to @to that are not the copy's; the first one's offset in @first */
+static u32 apple_s2ram_pmp_compare(u32 from, u32 to, u32 *first, u32 *crc)
+{
+	u32 o, n = 0;
+
+	for (o = from; o < to; o += 4) {
+		u32 v = readl_relaxed(apple_s2ram_pmp_sram + o);
+
+		if (crc)
+			*crc = crc32_le(*crc, (u8 *)&v, 4);
+		if (v != apple_s2ram_pmp_copy[o / 4] && !n++ && first)
+			*first = o;
+	}
+	return n;
+}
+
+/* The copy, with the PMP's CPU stopped; __TEXT's only where it is compared */
+void apple_s2ram_pmp_save(void)
+{
+	u32 o = apple_s2ram_pmp_way() >= APPLE_S2RAM_PMP_UP_TEXT ? 0 : APPLE_S2RAM_PMP_TEXT_SZ;
+	u64 t = read_sysreg(cntvct_el0);
+
+	if (!apple_s2ram_pmp_way() || !apple_s2ram_pmp_copy || !apple_s2ram_pmp_sram)
+		return;
+	for (; o < APPLE_S2RAM_PMP_TEXT_SZ + APPLE_S2RAM_PMP_DATA_SZ; o += 4)
+		apple_s2ram_pmp_copy[o / 4] = readl_relaxed(apple_s2ram_pmp_sram + o);
+	apple_s2ram_pmp_facts.copy_us = div_u64((read_sysreg(cntvct_el0) - t) * USEC_PER_SEC, read_sysreg(cntfrq_el0));
+	apple_s2ram_pmp_facts.warm = apple_s2ram_pmp_copy[(APPLE_S2RAM_PMP_TEXT_SZ + APPLE_S2RAM_PMP_WARM_OFF) / 4];
+	apple_s2ram_pmp_saved = true;
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pmp_save);
+
+/* This suspend stopped the PMP's CPU, and its SRAM was copied */
+bool apple_s2ram_pmp_stopped(void)
+{
+	return apple_s2ram_pmp_saved;
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pmp_stopped);
+
+/*
+ * The PMP's SRAM made ready for RUN: __TEXT compared after a real sleep, then __DATA written back and read again. Its
+ * CPU stands still. NULL, or what ends the way back here.
+ */
+const char *apple_s2ram_pmp_restore(void)
+{
+	u32 o;
+
+	if (apple_s2ram_slept && !apple_s2ram_pmp_powered)
+		return "its power words did not answer";
+	if (!apple_s2ram_pmp_saved)
+		return "its SRAM was not copied";
+	if (apple_s2ram_pmp_facts.warm != APPLE_S2RAM_PMP_WARM)
+		return "it did not go to sleep for a warm start";
+	if (apple_s2ram_slept) {
+		if (apple_s2ram_pmp_up < APPLE_S2RAM_PMP_UP_TEXT)
+			return "its power words are up, the end asked for";
+		apple_s2ram_pmp_facts.text_crc[0] = crc32_le(~0U, (u8 *)apple_s2ram_pmp_copy, APPLE_S2RAM_PMP_TEXT_SZ);
+		apple_s2ram_pmp_facts.text_crc[1] = ~0U;
+		apple_s2ram_pmp_facts.text_bad = apple_s2ram_pmp_compare(0, APPLE_S2RAM_PMP_TEXT_SZ,
+									 &apple_s2ram_pmp_facts.text_first,
+									 &apple_s2ram_pmp_facts.text_crc[1]);
+		if (apple_s2ram_pmp_facts.text_bad)
+			return "its __TEXT is not the one of before";
+		if (apple_s2ram_pmp_up < APPLE_S2RAM_PMP_UP_RUN)
+			return "its __TEXT is the one of before, the end asked for";
+	}
+	for (o = APPLE_S2RAM_PMP_TEXT_SZ; o < APPLE_S2RAM_PMP_TEXT_SZ + APPLE_S2RAM_PMP_DATA_SZ; o += 4)
+		writel_relaxed(apple_s2ram_pmp_copy[o / 4], apple_s2ram_pmp_sram + o);
+	/* macOS does not read it again: that the SRAM took it is not known yet */
+	apple_s2ram_pmp_facts.data_bad = apple_s2ram_pmp_compare(APPLE_S2RAM_PMP_TEXT_SZ,
+								 APPLE_S2RAM_PMP_TEXT_SZ + APPLE_S2RAM_PMP_DATA_SZ,
+								 NULL, NULL);
+	return apple_s2ram_pmp_facts.data_bad ? "its SRAM did not take __DATA" : NULL;
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pmp_restore);
+
+/* The end of its way back: @why is NULL when its firmware runs again, else what ended it (and @err), the PMP down */
+void apple_s2ram_pmp_end(const char *why, int err)
+{
+	WRITE_ONCE(apple_s2ram_pmp_gone, why);
+	pr_info("apple_s2ram: the PMP %s, apple_s2ram_pmp_up %u: %s (%d); warm word %#x, the copy %u us, __TEXT %u words changed (the first +%#x, CRC %#x, %#x), __DATA %u not taken\n",
+		why ? "stays down" : "is back", apple_s2ram_pmp_up, why ?: "its firmware answers", err,
+		apple_s2ram_pmp_facts.warm, apple_s2ram_pmp_facts.copy_us, apple_s2ram_pmp_facts.text_bad,
+		apple_s2ram_pmp_facts.text_first, apple_s2ram_pmp_facts.text_crc[0], apple_s2ram_pmp_facts.text_crc[1],
+		apple_s2ram_pmp_facts.data_bad);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pmp_end);
+
+/* In ->begin, before anything sleeps: 0, or an error that refuses the entry */
+static int apple_s2ram_pmp_begin(void)
+{
+	const unsigned int need = S2RAM_PMP_SLEEP | S2RAM_PMP_STOP;
+
+	apple_s2ram_pmp_saved = false;
+	apple_s2ram_pmp_powered = false;
+	memset(&apple_s2ram_pmp_facts, 0, sizeof(apple_s2ram_pmp_facts));
+	if (!apple_s2ram_pmp_up)
+		return 0;
+	if (apple_s2ram_pmp_up > APPLE_S2RAM_PMP_UP_ALL || (apple_s2ram & need) != need ||
+	    (apple_s2ram_b46 & S2RAM_B46_PMP_OFF) || !apple_s2ram_pmp_sram || !apple_s2ram_pmpps ||
+	    (apple_s2ram_pmp_up == APPLE_S2RAM_PMP_UP_DRY && (!(apple_s2ram & S2RAM_BOOT_AWAKE) || apple_s2ram_b46))) {
+		pr_err("apple_s2ram: apple_s2ram_pmp_up %u refused with flags %#x and b46 %#x: at most 5, flags 512 and 2097152, no b46 1; 1 needs flag 32 and b46 0\n",
+		       apple_s2ram_pmp_up, apple_s2ram, apple_s2ram_b46);
+		return -EINVAL;
+	}
+	if (!apple_s2ram_pmp_copy)
+		apple_s2ram_pmp_copy = vmalloc(APPLE_S2RAM_PMP_TEXT_SZ + APPLE_S2RAM_PMP_DATA_SZ);
+	return apple_s2ram_pmp_copy ? 0 : -ENOMEM;
+}
+
 bool apple_s2ram_pmp_later(struct apple_rtkit *rtk, int (*sleep)(struct apple_rtkit *rtk))
 {
 	bool take = (apple_s2ram_b46 & S2RAM_B46_PMPLATE) && apple_s2ram_el1_due() && apple_s2ram_ptd &&
@@ -4257,7 +4416,8 @@ static void apple_s2ram_pmp_sleep(void)
 	if (apple_s2ram & S2RAM_PMP_STOP) {
 		v = readl(apple_s2ram_pmp_stat);
 		apple_s2ram_pmp_stat_seen[0] = v;
-		if (!apple_s2ram_b81_on(S2RAM_B81_LEAVE_IDLE)) {
+		/* the copy of its SRAM needs it still, whatever the engine needs */
+		if (!apple_s2ram_b81_on(S2RAM_B81_LEAVE_IDLE) || apple_s2ram_pmp_way()) {
 			/* macOS's bound; bit 1, as the engine needs it, but bit 0 alone lets it go on as macOS would */
 			v = apple_s2ram_poll_ms(apple_s2ram_pmp_stat, APPLE_S2RAM_PMP_STOPPED, APPLE_S2RAM_PMP_STOPPED, 10);
 			if (!(v & (APPLE_S2RAM_PMP_STOPPED | APPLE_S2RAM_PMP_IDLE))) {
@@ -4269,6 +4429,7 @@ static void apple_s2ram_pmp_sleep(void)
 		writel(readl(apple_s2ram_pmp_asc) & ~BIT(4), apple_s2ram_pmp_asc);
 		writel(readl(apple_s2ram_pmp_asc) & ~BIT(5), apple_s2ram_pmp_asc);
 		apple_s2ram_pmp_stat_seen[2] = readl(apple_s2ram_pmp_stat);
+		apple_s2ram_pmp_save();
 	}
 }
 
@@ -5859,6 +6020,12 @@ static int apple_s2ram_begin(suspend_state_t state)
 	if (apple_s2ram_entering && apple_s2ram_sleeps && !apple_s2ram_again())
 		return -EBUSY;
 	WRITE_ONCE(apple_s2ram_ps_hold, false);
+	if (apple_s2ram_entering && !apple_s2ram_sample) {
+		int ret = apple_s2ram_pmp_begin();
+
+		if (ret)
+			return ret;
+	}
 	/* build 70: written, so that its reads go to the memory and not to the zero page's one line */
 	if (apple_s2ram_entering && apple_s2ram_sample && !apple_s2ram_sample_buf) {
 		apple_s2ram_sample_buf = vmalloc(APPLE_S2RAM_SAMPLE_BUF);
@@ -6140,7 +6307,7 @@ static struct { unsigned int raised, late, left; u64 first; u32 firstv; } apple_
 /*
  * Left as the wake has them: words nothing here raises, first and last of each run.
  * - the cores' (iBoot's programs, the start block; never 0x292800000: power.md)
- * - the PMP's and its SRAM's: Linux never powers the PMP on (power.md § rules), its drivers leave it alone instead
+ * - the PMP's and its SRAM's: apple_s2ram_pmp_words_up(), or left as they are and its drivers leave it alone
  * - words outside Aurora's list, no domain of the DT's: PMGR window 0 +0x510-0x530, +0x570-0x590, +0x5d8-0x620
  * - the AOP's and MTP's, which the sleep keeps on (MTP_DMA, +0x2050, is lowered with Aurora's commit's and comes back):
  *   apple_s2ram_nub_back() raises one that did go off
@@ -6312,6 +6479,62 @@ static void apple_s2ram_nub_back(void)
 		pr_err("apple_s2ram: the sleep took %u of the AOP's and MTP's words: raised, their firmware is gone\n", n);
 }
 
+/*
+ * The PMP's word, then its SRAM's, up from where the engine's wake program leaves them, as macOS's restoreHW has them on
+ * the boot core with every other core down and before any driver (KC_PMGR_273 0xfffffe0009bef0f4 +0xdc,
+ * _syncDevicePsStatusV1 0xfffffe0009c08168): the PMP's least auto state 0xf (_setPSAutoMinLevel 0xfffffe0009be3bec), the
+ * target 0xf and its actual state awaited (_setPSLevel 0xfffffe0009be3df0: 8 ms, 10 here), the SRAM's alike. The words
+ * are not written if one reads otherwise, nor the second if the first does not answer; nothing behind them is touched
+ * here. The auto-gating (bit 28), which macOS sets last, stays off, as iBoot leaves it at a boot (0x0f0f00ff, 0x0f0000ff).
+ * They stay up: the block is looked at only from its driver's early resume on.
+ */
+static void apple_s2ram_pmp_words_up(void)
+{
+	static const u32 left[2] = { 0x0f000044, 0x0f000000 }, min[2] = { 0x000f0000, 0 };
+	u32 was[2] = { ~0U, ~0U }, now[2] = { ~0U, ~0U };
+	unsigned int i;
+
+	apple_s2ram_pmp_powered = false;
+	if (apple_s2ram_pmp_up <= APPLE_S2RAM_PMP_UP_DRY || !apple_s2ram_pmpps)
+		return;
+	for (i = 0; i < 2; i++) {
+		void __iomem *r = apple_s2ram_pmpps + i * APPLE_S2RAM_PMS_OFF;
+
+		was[i] = readl(r);
+		if ((was[i] & ~GENMASK(9, 8)) != left[i])
+			break;
+		if (min[i])
+			writel(left[i] | min[i], r);
+		writel(left[i] | min[i] | APPLE_S2RAM_PS_TARGET, r);
+		now[i] = apple_s2ram_poll_ms(r, APPLE_S2RAM_PS_ACTUAL, APPLE_S2RAM_PS_ACTUAL, 10);
+		if ((now[i] & APPLE_S2RAM_PS_ACTUAL) != APPLE_S2RAM_PS_ACTUAL)
+			break;
+	}
+	apple_s2ram_pmp_powered = i == 2;
+	pr_info("apple_s2ram: the PMP's word %#010x, then %#010x, its SRAM's %#010x, then %#010x: %s\n", was[0], now[0],
+		was[1], now[1], i == 2 ? "both on" : "not on, the block stays untouched");
+}
+
+/*
+ * The end of AppleT6031PMGR::restoreHW (KC_PMGR_273 0xfffffe0009fb4808), before its KeepAlive: the fabric's state 4, DCS's
+ * 8, then 10, each waited for (bit 31), as no PMP answers yet. The entry left them at 3 and 6.
+ */
+static void apple_s2ram_perf_back(void)
+{
+	void __iomem *fab = apple_s2ram_mpmgr, *dcs = apple_s2ram_mpmgr + 0x400;
+	u32 was[2] = { readl(fab), readl(dcs) };
+
+	memset(apple_s2ram_perf_seen, 0, sizeof(apple_s2ram_perf_seen));
+	apple_s2ram_perf_set(fab, 4, 0);
+	if (!(apple_s2ram_perf_seen[0] & BIT(31)))
+		apple_s2ram_perf_set(dcs, 8, 1);
+	if (!((apple_s2ram_perf_seen[0] | apple_s2ram_perf_seen[1]) & BIT(31)))
+		apple_s2ram_perf_set(dcs, 10, 2);
+	pr_info("apple_s2ram: the fabric's state %#x, DCS's %#x after the sleep; now %#x, %#x (the waits read %#x %#x %#x)\n",
+		was[0], was[1], readl(fab), readl(dcs), apple_s2ram_perf_seen[0], apple_s2ram_perf_seen[1],
+		apple_s2ram_perf_seen[2]);
+}
+
 static void apple_s2ram_ps_back(void)
 {
 	unsigned int i;
@@ -6323,6 +6546,7 @@ static void apple_s2ram_ps_back(void)
 	apple_s2ram_nub_back();
 	apple_s2ram_phy_sw_back();
 	apple_s2ram_ps_back_words(false);
+	apple_s2ram_pmp_words_up();
 	/* CLU3-5 (the ANE's, the displays'): the target, busy (bit 4) waited clear, then bit 5 with it */
 	for (i = APPLE_S2RAM_CLU_CPU; apple_s2ram_clu && i < ARRAY_SIZE(apple_s2ram_clu_was); i++) {
 		void __iomem *r = apple_s2ram_clu + 4 * i;
@@ -6546,6 +6770,8 @@ static int apple_s2ram_enter(suspend_state_t state)
 		else
 			apple_s2ram_psreq_set = false;
 	}
+	if (!ret && apple_s2ram_pmp_powered && apple_s2ram_pmp_up >= APPLE_S2RAM_PMP_UP_RUN && apple_s2ram_mpmgr)
+		apple_s2ram_perf_back();
 	if (apple_s2ram_ka_set) {
 		apple_s2ram_keepalive(true);
 		pr_info("apple_s2ram: KeepAlive: %u of %u entries read not 0; put back\n", apple_s2ram_ka_nonzero,
@@ -7199,6 +7425,7 @@ static int __init apple_s2ram_init(void)
 	apple_s2ram_left_init();
 	apple_s2ram_pmp_asc = ioremap_np(APPLE_S2RAM_PMP_ASC_PA, 4);
 	apple_s2ram_pmp_stat = ioremap_np(APPLE_S2RAM_PMP_STAT_PA, 4);
+	apple_s2ram_pmp_sram = ioremap_np(APPLE_S2RAM_PMP_SRAM_PA, APPLE_S2RAM_PMP_TEXT_SZ + APPLE_S2RAM_PMP_DATA_SZ);
 	for (cpu = 0; cpu < APPLE_S2RAM_ACCS; cpu++) {
 		apple_s2ram_acc[cpu] = ioremap_np(APPLE_S2RAM_ACC_PA(cpu), 0x8410);
 		apple_s2ram_cpm[cpu] = ioremap_np(APPLE_S2RAM_CPM_PA(cpu), APPLE_S2RAM_CPM_STATUS + 8);

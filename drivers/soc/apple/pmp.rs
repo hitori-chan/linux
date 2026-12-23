@@ -15,6 +15,7 @@ use kernel::{
         Coherent,
         CoherentBox, //
     },
+    error::to_result,
     io::{
         io_project,
         Io,
@@ -429,6 +430,110 @@ impl PmpData {
     }
 }
 
+/// What ended a [`PmpData::warm_start`], for its log line, and the error.
+type Stop = (*const c_char, Error);
+
+impl PmpData {
+    /// The PMP's start on the context its firmware saved at 0x201, as macOS's Wake 610 has it: its
+    /// SRAM put back (`restoreSRAM`, RTBuddy_273 0xfffffe000b7d66c8), then `startCPUWithOptions`
+    /// (AppleA7IOP 0xfffffe0008c25dac): the DART, the mailbox's receive side, RUN; then the
+    /// firmware's own 0x20, with no 0x220, which is for the boot alone. The requests go before
+    /// RUN, as at a boot, and after a real sleep the PMP has to answer them. On an error its CPU is
+    /// stopped and its mailbox quiet.
+    fn warm_start(
+        &self,
+        pdev: &platform::Device<Core<'_>>,
+        slept: bool,
+    ) -> core::result::Result<(), Stop> {
+        // SAFETY: [tr] a breadcrumb (0x48-0x4a: the image, RUN, the answer).
+        unsafe { bindings::apple_s2ram_mark(0x48) };
+        // SAFETY: the PMP's CPU was stopped before the sleep; it touches the SRAM only with its
+        // power on.
+        let why = unsafe { bindings::apple_s2ram_pmp_restore() };
+        if !why.is_null() {
+            return Err((why, ECANCELED));
+        }
+        // SAFETY: the device is bound, its DART's driver is the only other user of the DART, and it
+        // resumes later.
+        to_result(unsafe { bindings::apple_dart_sleep_back(pdev.as_ref().as_raw()) })
+            .map_err(|e| (c"its DART".as_char_ptr(), e))?;
+        // SAFETY: the PTD is in the PMP's power domain, which is on.
+        unsafe { bindings::apple_pmp_report_ask(slept) };
+
+        let rx = {
+            let mut guard = self.rtkit.lock();
+            let mut rtk = guard
+                .as_mut()
+                .as_pin_mut()
+                .ok_or((c"no RTKit".as_char_ptr(), EINVAL))?;
+            rtk.as_mut()
+                .prepare_resume()
+                .map_err(|e| (c"its RTKit does not sleep".as_char_ptr(), e))?;
+            rtk.as_mut().mbox_recv(true);
+            rtk.rx_side()
+        };
+        // SAFETY: [tr] a breadcrumb.
+        unsafe { bindings::apple_s2ram_mark(0x49) };
+        let run = asc_run(pdev, true).map_err(|e| (c"its CPU control".as_char_ptr(), e));
+        let r = run.and_then(|w| {
+            dev_info!(pdev.as_ref(), "s2r: the PMP's CPU runs again: {:x?}\n", w);
+            self.warm_answer(slept)
+        });
+        // SAFETY: [tr] a breadcrumb.
+        unsafe { bindings::apple_s2ram_mark(0x4a) };
+        if r.is_err() {
+            let status = asc_status(pdev);
+            let w = asc_run(pdev, false);
+            dev_err!(
+                pdev.as_ref(),
+                "s2r: the PMP's CPU stopped again: {:x?}, its status {:x?} before\n",
+                w,
+                status
+            );
+            if let Some(rtk) = self.rtkit.lock().as_mut().as_pin_mut() {
+                rtk.mbox_recv(false);
+            }
+            // SAFETY: the RTKit lives as long as this, and its lock is not held.
+            unsafe { rx.stop() };
+        }
+        r
+    }
+
+    /// The firmware's 0x20, looked for with the RTKit's lock dropped in between, as a message of
+    /// its endpoint that comes first is answered under it.
+    fn warm_answer(&self, slept: bool) -> core::result::Result<(), Stop> {
+        let mut hello = None;
+        for _ in 0..PMP_WARM_MS {
+            {
+                let mut guard = self.rtkit.lock();
+                let rtk = guard
+                    .as_mut()
+                    .as_pin_mut()
+                    .ok_or((c"no RTKit".as_char_ptr(), EINVAL))?;
+                hello = rtk
+                    .iop_resumed()
+                    .map_err(|e| (c"its firmware's answer".as_char_ptr(), e))?;
+            }
+            if hello.is_some() {
+                break;
+            }
+            fsleep(Delta::from_millis(1));
+        }
+        let hello = hello.ok_or((c"no 0x20 from its firmware".as_char_ptr(), ETIMEDOUT))?;
+        dev_info!(
+            self.dev,
+            "s2r: the PMP's firmware is on, {} a hello\n",
+            if hello { "after" } else { "without" }
+        );
+        if !slept {
+            return Ok(());
+        }
+        // SAFETY: the PTD's power is on.
+        to_result(unsafe { bindings::apple_pmp_report_online() })
+            .map_err(|e| (c"no answer to the requests".as_char_ptr(), e))
+    }
+}
+
 unsafe impl Send for PmpData {}
 unsafe impl Sync for PmpData {}
 
@@ -519,6 +624,11 @@ const ASC_CPU_CONTROL_OFFSET: usize = 0x44;
 const ASC_CPU_RUN: u32 = 0x10;
 const ASC_CPU_BIT5: u32 = 0x20;
 const S2RAM_PMP_STOP: u32 = 2097152;
+/// apple_s2ram_pmp_up's value that also sends every other domain's request again.
+const PMP_UP_ALL: u32 = 5;
+/// The firmware's own 0x20 after RUN, awaited 1 s; macOS waits up to 20 (`_iopValidateBlocking`, RTBuddy_273
+/// 0xfffffe000b7d2300).
+const PMP_WARM_MS: u32 = 1000;
 
 impl platform::Driver for PmpDriver {
     type IdInfo = ();
@@ -528,8 +638,8 @@ impl platform::Driver for PmpDriver {
 
     /*
      * Suspend to RAM, experimental (SLEEP.md, apple_s2ram flag 512): macOS's PMP driver sleeps
-     * the PMP (SetIOPPower 0x201, its ack) before the SMC's slpa; the wake reloads its text only.
-     * Its CPU's RUN stays set, and nothing restarts it yet.
+     * the PMP (SetIOPPower 0x201, its ack) before the SMC's slpa and stops its CPU; the wake
+     * reloads its text only, and `warm_start()` does the rest where apple_s2ram_pmp_up asks for it.
      */
     const HAS_SLEEP_LATE: bool = true;
 
@@ -590,6 +700,9 @@ impl platform::Driver for PmpDriver {
                 return Err(e);
             }
             let w = asc_run(pdev, false);
+            // SAFETY: its CPU stands still and its power is on: only this driver and the boot
+            // core's last step, which has not begun, stop it.
+            unsafe { bindings::apple_s2ram_pmp_save() };
             dev_info!(
                 pdev.as_ref(),
                 "s2r: the PMP's CPU stopped: {:x?}, its status {:x?} before, {:x?} after\n",
@@ -609,29 +722,51 @@ impl platform::Driver for PmpDriver {
         if unsafe { bindings::apple_s2ram_mem_flags() } & 512 == 0 {
             return Ok(());
         }
+        // SAFETY: plain reads of the kernel's state.
+        let (way, lost, slept, stopped) = unsafe {
+            (
+                bindings::apple_s2ram_pmp_way(),
+                bindings::apple_s2ram_pmp_lost(),
+                bindings::apple_s2ram_power_lost(),
+                bindings::apple_s2ram_pmp_stopped(),
+            )
+        };
+        // apple_s2ram_pmp_up: macOS's way up. Not for a PMP that an entry given up early left
+        // running, nor after a way up that failed with the power kept.
+        if way != 0 && (slept || (stopped && !lost)) {
+            let r = this.0.warm_start(pdev, slept);
+            let (why, err) = match r {
+                Ok(()) => (core::ptr::null(), 0),
+                Err((why, e)) => (why, e.to_errno()),
+            };
+            // SAFETY: `why` is null or a string that stays; it reads it for its line.
+            unsafe { bindings::apple_s2ram_pmp_end(why, err) };
+            if r.is_ok() && slept && way >= PMP_UP_ALL {
+                // SAFETY: the PMP answers requests again, and `apple_s2ram_pmp_lost()` says so.
+                unsafe { bindings::apple_pmp_report_back() };
+            }
+            return Ok(());
+        }
         // Its power domain went down and nothing raises it: an access to its ASC block hangs.
-        // SAFETY: a plain read of the kernel's state.
-        if unsafe { bindings::apple_s2ram_pmp_lost() } {
+        if lost {
             dev_warn!(
                 pdev.as_ref(),
-                "s2r: the PMP lost its power in the sleep: left down until a reboot\n"
+                "s2r: the PMP was lost in a sleep: left down until a reboot\n"
             );
             return Ok(());
         }
-        // SAFETY: a plain read of the kernel's flags.
-        let edge = unsafe { bindings::apple_s2ram_mem_flags() } & 16384 != 0;
         let (r, ctl) = {
             let mut guard = this.0.rtkit.lock();
             let mut rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
             // SAFETY: [tr] a breadcrumb.
             unsafe { bindings::apple_s2ram_mark(0x48) };
+            // on again before RUN and 0x220, as startCPUWithOptions
+            let ctl = rtk.as_mut().mbox_recv(true);
             // SAFETY: a plain read of the kernel's flags.
             if unsafe { bindings::apple_s2ram_mem_flags() } & S2RAM_PMP_STOP != 0 {
                 let w = asc_run(pdev, true);
                 dev_info!(pdev.as_ref(), "s2r: the PMP's CPU run again: {:x?}\n", w);
             }
-            // on again before 0x220, as startCPUWithOptions
-            let ctl = edge.then(|| rtk.as_mut().mbox_recv(true));
             // SAFETY: [tr] a breadcrumb.
             unsafe { bindings::apple_s2ram_mark(0x49) };
             let r = rtk.iop_wake();
