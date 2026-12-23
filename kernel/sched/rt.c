@@ -1500,6 +1500,23 @@ static void yield_task_rt(struct rq *rq)
 
 static int find_lowest_rq(struct task_struct *task);
 
+/* An idle CPU smaller than @cpu that @p fits, @cpu if there is none */
+static int rt_idle_little_cpu(struct task_struct *p, int cpu)
+{
+	unsigned long cap = arch_scale_cpu_capacity(cpu);
+	int i;
+
+	if (!sched_asym_cpucap_active())
+		return cpu;
+
+	for_each_cpu_and(i, p->cpus_ptr, cpu_active_mask) {
+		if (arch_scale_cpu_capacity(i) < cap && available_idle_cpu(i) &&
+		    rt_task_fits_capacity(p, i))
+			return i;
+	}
+	return cpu;
+}
+
 static int
 select_task_rq_rt(struct task_struct *p, int cpu, int flags)
 {
@@ -1564,6 +1581,8 @@ select_task_rq_rt(struct task_struct *p, int cpu, int flags)
 		if (target != -1 &&
 		    p->prio < cpu_rq(target)->rt.highest_prio.curr)
 			cpu = target;
+	} else if (sched_feat(RT_LITTLE)) {
+		cpu = rt_idle_little_cpu(p, cpu);
 	}
 
 out_unlock:
