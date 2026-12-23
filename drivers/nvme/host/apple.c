@@ -262,6 +262,9 @@ struct apple_nvme {
 	/* a suspend to RAM may have taken the ANS's power: what its start needs is put back once */
 	bool restore;
 	u32 sart_power;
+
+	/* the firmware sleeps at 0x201 with its RTKit buffers kept: it is resumed, not booted */
+	bool asleep;
 };
 
 /* A flush's CDW10: order the writes around it, program nothing */
@@ -1239,6 +1242,28 @@ static void apple_nvme_reset_work(struct work_struct *work)
 	}
 
 	/*
+	 * Asleep at 0x201: the firmware resumes from what it saved in DRAM. No
+	 * reset, as macOS (AppleANS2NVMeController::PowerStateAction): what the
+	 * block lost is written back, the mailbox is up, then the CPU runs.
+	 */
+	if (anv->asleep) {
+		anv->asleep = false;
+		ret = apple_rtkit_prepare_resume(anv->rtk);
+		if (ret)
+			goto out;
+		if (anv->restore) {
+			anv->restore = false;
+			apple_nvme_restore(anv);
+		}
+		writel(APPLE_ANS_COPROC_CPU_CONTROL_RUN,
+		       anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+		ret = apple_rtkit_resume(anv->rtk);
+		if (ret > 0)	/* through a hello */
+			ret = 0;
+		goto booted;
+	}
+
+	/*
 	 * Only do the soft-reset if the CPU is not running, which means either we
 	 * or the previous stage shut it down cleanly.
 	 */
@@ -1269,6 +1294,7 @@ static void apple_nvme_reset_work(struct work_struct *work)
 	} else {
 		ret = apple_rtkit_wake(anv->rtk);
 	}
+booted:
 	apple_rtkit_set_ack_timeout(anv->rtk, 0);
 
 	if (ret) {
@@ -1976,7 +2002,7 @@ static int apple_nvme_s2r_sleep(struct apple_nvme *anv)
 {
 	struct resource *res = platform_get_resource_byname(to_platform_device(anv->dev),
 							    IORESOURCE_MEM, "ans");
-	s64 ap_us, iop_us = 0, idle_us = 0;
+	s64 rtk_us, idle_us = 0;
 	u32 notify, status, idle = 0;
 	void __iomem *asc_idle;
 	ktime_t start;
@@ -1996,22 +2022,21 @@ static int apple_nvme_s2r_sleep(struct apple_nvme *anv)
 	notify = readl(anv->mmio_nvme + APPLE_ANS_SLEEP_NOTIFY);
 	anv->sart_power = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
 
+	/*
+	 * With its buffers kept: after the IOP's 0x201 the firmware goes on with
+	 * the syslog's, the IOReport's and the crashlog's it has, and asks for no
+	 * new ones
+	 */
 	start = ktime_get();
-	ret = apple_rtkit_set_ap_asleep(anv->rtk, true);
-	ap_us = ktime_us_delta(ktime_get(), start);
+	ret = apple_rtkit_sleep(anv->rtk);
+	rtk_us = ktime_us_delta(ktime_get(), start);
 	if (!ret) {
-		start = ktime_get();
-		ret = apple_rtkit_iop_sleep(anv->rtk);
-		iop_us = ktime_us_delta(ktime_get(), start);
-	}
-	if (!ret) {
+		anv->asleep = true;
+		anv->restore = true;
 		start = ktime_get();
 		ret = readl_poll_timeout(asc_idle, idle, idle & APPLE_ANS_ASC_IDLE_MASK,
 					 1000, APPLE_ANS_ASC_IDLE_TIMEOUT_US);
 		idle_us = ktime_us_delta(ktime_get(), start);
-	} else {
-		/* an ack is missing: awake again if it still answers */
-		apple_rtkit_set_ap_asleep(anv->rtk, false);
 	}
 	status = readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_STATUS);
 	iounmap(asc_idle);
@@ -2020,19 +2045,10 @@ static int apple_nvme_s2r_sleep(struct apple_nvme *anv)
 	if (!apple_rtkit_is_running(anv->rtk))
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
 
-	/*
-	 * Its buffers go back now, as at the end of apple_rtkit_shutdown(): the
-	 * reset after the sleep would do it before the SART has its power again,
-	 * and the access is an SError then.
-	 */
-	if (!ret)
-		ret = apple_rtkit_reinit(anv->rtk);
-
-	anv->restore = !ret;
 	apple_rtkit_set_ack_timeout(anv->rtk, APPLE_ANS_NAND_OFF_ACK_MS);
 
-	dev_info(anv->dev, "s2r: [tr] the ANS at 0x201: %d; acks: AP %lld us, IOP %lld us; idle %#x after %lld us, CPU_STATUS %#x; sleep notify %#x\n",
-		 ret, ap_us, iop_us, idle, idle_us, status, notify);
+	dev_info(anv->dev, "s2r: [tr] the ANS at 0x201: %d; acks: %lld us; idle %#x after %lld us, CPU_STATUS %#x; sleep notify %#x\n",
+		 ret, rtk_us, idle, idle_us, status, notify);
 	return ret;
 }
 
@@ -2072,6 +2088,8 @@ static int apple_nvme_suspend(struct device *dev)
 		if (pm_suspend_target_state == PM_SUSPEND_MEM) {
 			anv->sart_power = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
 			anv->restore = true;
+			/* the SMC cuts the NAND's supply whatever state the ANS is left in */
+			apple_rtkit_set_ack_timeout(anv->rtk, APPLE_ANS_NAND_OFF_ACK_MS);
 		}
 		ret = apple_rtkit_shutdown(anv->rtk);
 
