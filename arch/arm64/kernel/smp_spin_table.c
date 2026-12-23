@@ -18,6 +18,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/pci.h>
+#include <linux/reboot.h>
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/sort.h>
@@ -907,8 +908,8 @@ static u64 *apple_boot_release;
 
 /*
  * The way back if the boot CPU never returns: the SoC watchdog's reset (WD1, as apple_wdt arms
- * it; its suspend stopped it), armed in ->prepare, before any secondary goes down, and restored in
- * ->finish. Its own resume re-arms it when it was in use. WD1 did not fire once every core was
+ * it; its suspend stopped it), armed in ->prepare, before any secondary goes down, and given back
+ * in ->end (apple_s2ram_wdt_back()). Its own resume takes it when it was in use. WD1 did not fire once every core was
  * down (2026-11-12): macOS turns it off and keeps a deadline word instead, the ADT wdt's reg[2],
  * in seconds of the system counter, which resets the SoC once passed (tools/probe/wdtdl.c reset
  * the awake SoC with it; m1n1 clears it at boot). The DT has no node for it: its address is the
@@ -1807,6 +1808,12 @@ static unsigned int apple_s2ram_wdt_s = 60;
 core_param(apple_s2ram_wdt_s, apple_s2ram_wdt_s, uint, 0644);
 static void __iomem *apple_s2ram_wdt;
 static unsigned long apple_s2ram_wdt_rate;
+
+/* our bite time: odd, as no whole number of seconds is, so that a WD1 its driver or m1n1 has set tells itself apart */
+static u32 apple_s2ram_wdt_bite(void)
+{
+	return min_t(u64, (u64)apple_s2ram_wdt_rate * apple_s2ram_wdt_s, U32_MAX) | 1;	/* 178 s at 24 MHz */
+}
 
 /*
  * [tr] Marks that outlive the SMC's reset (work/scratch/agents/s2r-tracepoint.md): XNU's SoC-debug entries in the
@@ -3377,7 +3384,7 @@ report:
 	for (;;)
 		wfe();
 }
-static u32 apple_s2ram_wdt_saved[2];
+static u32 apple_s2ram_wdt_saved[2], apple_s2ram_wdt_ours;
 static unsigned int apple_s2ram_wfis, apple_s2ram_lost;
 
 static void apple_s2ram_wdt_arm(void)
@@ -3386,25 +3393,39 @@ static void apple_s2ram_wdt_arm(void)
 		return;
 	apple_s2ram_wdt_saved[0] = readl_relaxed(apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
 	apple_s2ram_wdt_saved[1] = readl_relaxed(apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
+	apple_s2ram_wdt_ours = apple_s2ram_wdt_bite();
 	writel_relaxed(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
-	writel_relaxed(min_t(u64, (u64)apple_s2ram_wdt_rate * apple_s2ram_wdt_s, U32_MAX),	/* 178 s at 24 MHz */
-		       apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
+	writel_relaxed(apple_s2ram_wdt_ours, apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
 	writel(APPLE_WDT_CTRL_RESET_EN, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
 }
 
-/* WD1 counting again from 0 with prepare's bite time, its saved state kept for ->end's restore */
+/* WD1 counting again from 0 with prepare's bite time, its saved state kept for apple_s2ram_wdt_back() */
 static void apple_s2ram_wdt_rearm(void)
 {
 	if (!apple_s2ram_wdt)
 		return;
+	apple_s2ram_wdt_ours = apple_s2ram_wdt_bite();
 	writel_relaxed(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
-	writel_relaxed(min_t(u64, (u64)apple_s2ram_wdt_rate * apple_s2ram_wdt_s, U32_MAX),
-		       apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
+	writel_relaxed(apple_s2ram_wdt_ours, apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME);
 	writel(APPLE_WDT_CTRL_RESET_EN, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
 }
-static void apple_s2ram_wdt_restore(void)
+
+/* WD1 with our count still: its driver did not take it */
+static bool apple_s2ram_wdt_held(void)
 {
-	if (!apple_s2ram_wdt)
+	return apple_s2ram_wdt && apple_s2ram_wdt_ours &&
+	       readl(apple_s2ram_wdt + APPLE_WDT_WD1_BITE_TIME) == apple_s2ram_wdt_ours;
+}
+
+/*
+ * Build 93: WD1 back to its driver, after the devices' resume. In use (opened, or left running by the bootloader), its
+ * resume has started it with its own time, and feeds it or has userspace feed it: not touched. Else it is ours still, with
+ * nobody to feed it: as ->prepare found it, off once its driver's suspend had run. Before, it was put back in both cases,
+ * which turned one in use off after every suspend, or left counting after a real sleep, a reset 170 s later.
+ */
+static void apple_s2ram_wdt_back(void)
+{
+	if (!apple_s2ram_wdt_held())
 		return;
 	writel_relaxed(apple_s2ram_wdt_saved[1], apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
 	writel_relaxed(0, apple_s2ram_wdt + APPLE_WDT_WD1_CUR_TIME);
@@ -6205,12 +6226,15 @@ static int apple_s2ram_enter(suspend_state_t state)
 			apple_s2ram_wake_facts |= BIT(2);
 		apple_s2ram_stage_last = false;	/* build 85: or 0x31-0x33 below are not written, and the entry's stage stays */
 		/*
-		 * The last step left WD1 off: on again before anything that can hang. The deadline's word stays 0 from here
+		 * The last step left WD1 off: on again before anything that can hang. The deadline's word is 0 from here
 		 * to the next boot: the SMC compares it with its own seconds, and CNTVCT, which it is made from, may have
-		 * begun again in the sleep, so it would be long past.
+		 * begun again in the sleep, so it would be long past. The last step may have left one (apple_s2ram_wdoff_s),
+		 * which s2r-wake's m1n1 clears in its vector and the package's does not.
 		 */
 		if (!(apple_s2ram_dbg & 1))
 			apple_s2ram_wdt_rearm();
+		if (apple_s2ram_dl && !(apple_s2ram_dbg & 2))
+			writel(0, apple_s2ram_dl);
 		/*
 		 * [tr] a real wake's own marks in the PMU's boot stage, which the next boot reads (b46 524288; no SPMI
 		 * before the power words are back): 0x31 the power words back, 0x32 the pins, 0x33 the AIC, 0x34 the
@@ -6425,17 +6449,53 @@ static bool apple_s2ram_way_kept(void)
  * The ways back stay armed through the devices' resume, to ->end: the SEP takes its DART back and runs the ROM's
  * resume there (flag 8192), after ->finish, and a wait that never ends there would otherwise hang the Mac.
  */
+/*
+ * [tr] build 93: apple_s2ram_end_s=SECONDS after a real sleep's ->end for userspace to write 0 here; else the Mac restarts,
+ * and WD1 stays ours until then if its driver does not have it. A userspace or a disk that is dead would keep the Mac
+ * up and out of reach, with a kernel that goes on feeding WD1. 0: no limit, WD1 back at ->end, as what ships will be.
+ */
+static unsigned int apple_s2ram_end_s = 150;
+
+static void apple_s2ram_end_late(struct work_struct *work)
+{
+	pr_emerg("apple_s2ram: [tr] nobody wrote 0 to apple_s2ram_end_s: restarting\n");
+	apple_s2ram_keep_late = 1;
+	apple_s2ram_keep_log(false);
+	emergency_restart();
+}
+static DECLARE_DELAYED_WORK(apple_s2ram_end_work, apple_s2ram_end_late);
+
+static int apple_s2ram_end_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_uint(val, kp);
+
+	if (ret || apple_s2ram_end_s)
+		return ret;
+	/* the last entry's wake: over; before ->end nothing is given back here */
+	if (cancel_delayed_work_sync(&apple_s2ram_end_work)) {
+		apple_s2ram_wdt_back();
+		pr_info("apple_s2ram: [tr] userspace is back: WD1 is its driver's or off\n");
+	}
+	return 0;
+}
+static const struct kernel_param_ops apple_s2ram_end_ops = { .set = apple_s2ram_end_set, .get = param_get_uint };
+__core_param_cb(apple_s2ram_end_s, &apple_s2ram_end_ops, &apple_s2ram_end_s, 0644);
+
 static void apple_s2ram_ways_off(void)
 {
 	if (!apple_s2ram_ways)
 		return;
 	if (apple_s2ram_dl && !(apple_s2ram_dbg & 2) && !apple_s2ram_way_kept())
 		writel(0, apple_s2ram_dl);
-	/* after a real sleep no deadline is armed: WD1 stays, a full count, or a dead userspace would keep the Mac */
-	if (!(apple_s2ram_dbg & 1) && apple_s2ram_slept)
-		apple_s2ram_wdt_rearm();
-	else if (!(apple_s2ram_dbg & 1))
-		apple_s2ram_wdt_restore();
+	if (apple_s2ram_slept && apple_s2ram_end_s) {
+		if (apple_s2ram_wdt_held())
+			apple_s2ram_wdt_rearm();
+		schedule_delayed_work(&apple_s2ram_end_work, apple_s2ram_end_s * HZ);
+	} else {
+		apple_s2ram_wdt_back();
+	}
+	pr_info("apple_s2ram: WD1 is %s after the resume\n",
+		!apple_s2ram_wdt_held() ? "its driver's or off" : "ours, until apple_s2ram_end_s is 0");
 	apple_s2ram_ways = false;
 }
 
