@@ -219,6 +219,7 @@ int avd_submit_job(struct avd_ctx *ctx)
 	for (i = 0; i < sub->codec; i++)
 		vp += avd->variant->vp_slots[i];
 
+	avd_idle(avd, false);
 	schedule_delayed_work(&ctx->watchdog_work, msecs_to_jiffies(2000));
 	avd->variant->configure_stream(avd, ctx->inst.addr, ctx->fifo_idx, vp);
 	reg = avd->ctrl + avd->variant->vp_slot_offset + vp * 4;
@@ -810,6 +811,15 @@ static int avd_probe(struct platform_device *pdev)
 	avd->ctrl = devm_platform_ioremap_resource_byname(pdev, "ctrl");
 	if (IS_ERR(avd->ctrl))
 		return PTR_ERR(avd->ctrl);
+	/* a device tree without them: no clock gating between the frames */
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "axi2af")) {
+		avd->axi2af = devm_platform_ioremap_resource_byname(pdev, "axi2af");
+		if (IS_ERR(avd->axi2af))
+			return PTR_ERR(avd->axi2af);
+		avd->wrap = devm_platform_ioremap_resource_byname(pdev, "wrap");
+		if (IS_ERR(avd->wrap))
+			return PTR_ERR(avd->wrap);
+	}
 
 	avd->domain = iommu_get_domain_for_dev(avd->dev);
 	if (avd->domain) {
