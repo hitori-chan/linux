@@ -185,8 +185,11 @@ bool apple_s2ram_pmp_later(struct apple_rtkit *rtk, int (*sleep)(struct apple_rt
 bool apple_s2ram_tvm_later(void);
 /* the last suspend to RAM was a real sleep: every block the SoC powers was off */
 bool apple_s2ram_power_lost(void);
-/* the PCIe ports went down for a suspend to RAM: no access to the host's blocks until a reboot */
+/* the PCIe ports went down for a suspend to RAM: no access to the host's blocks until pcie-apple has put them back */
 bool apple_s2ram_pcie_lost(void);
+/* pcie-apple's resume: the root complex's power words on, else an error; then the ports are back */
+int apple_s2ram_pcie_power(void);
+void apple_s2ram_pcie_back(void);
 /* apple_s2ram_b46 4194304: after a real sleep the SEP is left as the wake has it, its block untouched */
 bool apple_s2ram_sep_left(void);
 /* [tr] a mark in the SMC's push buffer only (SOCD, outlives the SMC's reset): step, two values */

@@ -4466,9 +4466,9 @@ static void apple_s2ram_lower_restore(void)
  * AppleT6031PCIe; a capture of 27.2 on the M3 Pro writes the same values). Both ADT bridges carry manual-enable-s2r,
  * and pcie-apple has no suspend: the links stay in L1 with PERST# released and the clocks on. Not done: the root port's
  * command and bus numbers, the DARTs' error masks, INTR2AXI +0x20 and the root complex's PHY park. A port the driver
- * left disabled is skipped. Nothing brings a port back: the radios' resume would reach them through a disabled port
- * with PERST# asserted and the refclk off, so an entry that returns after a port went down keeps the deadline armed
- * and the Mac resets (apple_s2ram_way_kept()).
+ * left disabled is skipped. pcie-apple's resume brings them back. While it has not, the radios' resume would reach them
+ * through a disabled port with PERST# asserted and the refclk off, so an entry that returns after a port went down
+ * then keeps the deadline armed and the Mac resets (apple_s2ram_way_kept()).
  */
 #define APPLE_S2RAM_PCIE_PORTS		2
 #define APPLE_S2RAM_PCIE_PORT_PA(p)	(0x594008000ULL + (p) * 0x1000000ULL)	/* the DT's port0, port1 */
@@ -4529,6 +4529,8 @@ static void apple_s2ram_ps_gpio_on(void)
  * (55:48); the LTSSM after the guard (61:56), still S_L1_IDLE after 5 ms (62); the port taken down (63)
  */
 static u64 apple_s2ram_pcie_seen[APPLE_S2RAM_PCIE_PORTS];
+/* pcie-apple has put the root complex and the ports back since */
+static bool apple_s2ram_pcie_up;
 
 static u64 apple_s2ram_since_100us(u64 t0, bool timed_out)
 {
@@ -5232,6 +5234,7 @@ static int apple_s2ram_down(unsigned long unused)
 		apple_s2ram_pmu_ret = apple_s2ram_spmi_write(0xb, 0x2810, 1);
 	APPLE_S2RAM_STEP(1);
 	/* [tr] marks 0x1a3 and 0x1a4 say 0 when their steps do not run in this entry */
+	WRITE_ONCE(apple_s2ram_pcie_up, false);
 	memset(apple_s2ram_pcie_seen, 0, sizeof(apple_s2ram_pcie_seen));
 	memset(apple_s2ram_pcie_park_seen, 0, sizeof(apple_s2ram_pcie_park_seen));
 	apple_s2ram_tell_bad = false;
@@ -5612,9 +5615,53 @@ EXPORT_SYMBOL_GPL(apple_s2ram_power_lost);
 
 bool apple_s2ram_pcie_lost(void)
 {
-	return apple_s2ram_slept || ((apple_s2ram_pcie_seen[0] | apple_s2ram_pcie_seen[1]) >> 63);
+	return !READ_ONCE(apple_s2ram_pcie_up) &&
+	       (apple_s2ram_slept || ((apple_s2ram_pcie_seen[0] | apple_s2ram_pcie_seen[1]) >> 63));
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pcie_lost);
+
+void apple_s2ram_pcie_back(void)
+{
+	WRITE_ONCE(apple_s2ram_pcie_up, true);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pcie_back);
+
+/*
+ * The first step of the PCIe driver's resume, as macOS's (AppleT6031PCIe::_enableRootComplex, rda AppleT6031PCIe_273
+ * 0xfffffe0009fa9334: the ADT's clock gates 0-6 in this order): each power word on. GE and SYS_GE rest off under Linux
+ * and are raised here; an access to GE's AXI2AF hangs the core without them. APCIE_PHY_SW, gate 7, is only looked at:
+ * apple_s2ram_phy_sw_back() has raised it, or could not. A word under auto-gating comes on by the access.
+ */
+int apple_s2ram_pcie_power(void)
+{
+	static const u32 words[] = {
+		APPLE_S2RAM_AURW_GP, APPLE_S2RAM_AURW_SYS_GP,
+		APPLE_S2RAM_AURW_PS0 | 0x118, APPLE_S2RAM_AURW_PS0 | 0x560, APPLE_S2RAM_AURW_PS0 | 0x570,
+		APPLE_S2RAM_AURW_PS0 | 0x110, APPLE_S2RAM_AURW_PS0 | 0x540,
+		APPLE_S2RAM_AURW_PHY_SW,
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(words); i++) {
+		void __iomem *r = apple_s2ram_aurw_reg(words[i]);
+		u32 v;
+
+		if (!r)
+			return -ENODEV;
+		v = readl(r);
+		if ((v & 0xf) == 0xf && !(v & (BIT(31) | BIT(10))) && ((v & BIT(28)) || (v & 0xf0) == 0xf0))
+			continue;
+		if (words[i] != APPLE_S2RAM_AURW_PHY_SW) {
+			writel((v & ~(BIT(31) | BIT(28) | GENMASK(19, 16) | GENMASK(12, 8))) | 0xf, r);
+			if (apple_s2ram_aurw_wait(r, 0xf))
+				continue;
+		}
+		pr_err("apple_s2ram: PCIe stays off: power word %#x reads %#010x\n", words[i] & 0xffff, readl(r));
+		return -EIO;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pcie_power);
 
 bool apple_s2ram_sep_left(void)
 {
@@ -6443,7 +6490,7 @@ static int apple_s2ram_enter(suspend_state_t state)
 		apple_s2ram_lowered = 0;
 	}
 	if ((apple_s2ram_pcie_seen[0] | apple_s2ram_pcie_seen[1]) >> 63)
-		pr_info("apple_s2ram: b53: the PCIe ports went down (%#llx %#llx; the park %#llx %#llx): not brought back, the deadline stays armed, the Mac resets\n",
+		pr_info("apple_s2ram: b53: the PCIe ports went down (%#llx %#llx; the park %#llx %#llx): the deadline stays armed unless the PCIe driver brings them back\n",
 			apple_s2ram_pcie_seen[0], apple_s2ram_pcie_seen[1], apple_s2ram_pcie_park_seen[0],
 			apple_s2ram_pcie_park_seen[1]);
 	if (!ret)
@@ -6547,7 +6594,7 @@ static int apple_s2ram_enter(suspend_state_t state)
  */
 static bool apple_s2ram_way_kept(void)
 {
-	return apple_s2ram_slept || apple_s2ram_pmp_lowered || ((apple_s2ram_pcie_seen[0] | apple_s2ram_pcie_seen[1]) >> 63);
+	return apple_s2ram_slept || apple_s2ram_pmp_lowered || apple_s2ram_pcie_lost();
 }
 
 /*
