@@ -39,6 +39,7 @@
 
 #define APPLE_ANS_COPROC_CPU_CONTROL	 0x44
 #define APPLE_ANS_COPROC_CPU_CONTROL_RUN BIT(4)
+#define APPLE_ANS_COPROC_CPU_STATUS	 0x48
 
 #define APPLE_ANS_ACQ_DB  0x1004
 #define APPLE_ANS_IOCQ_DB 0x100c
@@ -1965,6 +1966,8 @@ static int apple_nvme_suspend(struct device *dev)
 		ret = apple_rtkit_shutdown(anv->rtk);
 
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+		dev_info(dev, "s2r: [tr] the ANS's CPU_STATUS after its stop: %#x\n",
+			 readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_STATUS));
 	}
 
 	return ret;

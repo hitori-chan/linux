@@ -39,6 +39,10 @@ use kernel::{
         Arc,
         Mutex, //
     },
+    time::{
+        delay::fsleep,
+        Delta, //
+    },
     transmute::{
         AsBytes,
         FromBytes, //
@@ -482,6 +486,35 @@ fn asc_run(pdev: &platform::Device<Core<'_>>, on: bool) -> Result<(u32, u32, u32
     Ok((a, b, asc.read32(ASC_CPU_CONTROL_OFFSET)))
 }
 
+/// The PMP's CPU_STATUS once it stands still, before its RUN goes: right after its ack, and at the end of the wait.
+/// macOS's `stopCPU` (AppleA7IOP 0xfffffe0008c26110) reads it up to ten times more, 1 ms apart, for bit 0 (idle) or 1
+/// (stopped), and panics past that. The always-on engine's sleep program waits for bit 1 alone, so that one is waited
+/// for here; bit 0 by itself passes at the end, as for macOS.
+fn asc_wait_idle(pdev: &platform::Device<Core<'_>>) -> Result<(u32, u32)> {
+    let first = asc_status(pdev)?;
+    let mut v = first;
+    for _ in 0..10 {
+        if v & ASC_CPU_STOPPED != 0 {
+            break;
+        }
+        fsleep(Delta::from_millis(1));
+        v = asc_status(pdev)?;
+    }
+    if v & (ASC_CPU_STOPPED | ASC_CPU_IDLE) == 0 {
+        return Err(ETIMEDOUT);
+    }
+    Ok((first, v))
+}
+
+fn asc_status(pdev: &platform::Device<Core<'_>>) -> Result<u32> {
+    let asc_req = pdev.io_request_by_name(c"asc").ok_or(EINVAL)?;
+    let asc_mmio = asc_req.iomap_sized::<ASC_MMIO_SIZE>()?;
+    Ok(asc_mmio.as_view().relaxed().read32(ASC_CPU_STATUS_OFFSET))
+}
+
+const ASC_CPU_STATUS_OFFSET: usize = 0x48;
+const ASC_CPU_IDLE: u32 = 0x1;
+const ASC_CPU_STOPPED: u32 = 0x2;
 const ASC_CPU_CONTROL_OFFSET: usize = 0x44;
 const ASC_CPU_RUN: u32 = 0x10;
 const ASC_CPU_BIT5: u32 = 0x20;
@@ -536,8 +569,29 @@ impl platform::Driver for PmpDriver {
         );
         // SAFETY: a plain read of the kernel's flags.
         if r.is_ok() && unsafe { bindings::apple_s2ram_mem_flags() } & S2RAM_PMP_STOP != 0 {
+            let idle = asc_wait_idle(pdev);
+            if let Err(e) = idle {
+                dev_err!(
+                    pdev.as_ref(),
+                    "s2r: the PMP does not stand still after its sleep\n"
+                );
+                // A device whose late suspend fails gets no early resume: awake again here.
+                let mut guard = this.0.rtkit.lock();
+                let mut rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
+                if edge {
+                    rtk.as_mut().mbox_recv(true);
+                }
+                let _ = rtk.iop_wake();
+                return Err(e);
+            }
             let w = asc_run(pdev, false);
-            dev_info!(pdev.as_ref(), "s2r: the PMP's CPU stopped: {:x?}\n", w);
+            dev_info!(
+                pdev.as_ref(),
+                "s2r: the PMP's CPU stopped: {:x?}, its status {:x?} before, {:x?} after\n",
+                w,
+                idle,
+                asc_status(pdev)
+            );
         }
         r
     }
