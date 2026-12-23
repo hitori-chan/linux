@@ -881,16 +881,26 @@ static void apple_s2ram_tell_clusters(void)
 	}
 }
 
-/* The other clusters' engines done, waited 20 ms at most: a stuck one keeps the sleep's sequencer from its first wait */
-static void apple_s2ram_told_wait(void)
+/*
+ * Build 78: one cluster at a time, P1 then E, each engine done (20 ms at most) before the next word. An engine first puts
+ * NUB_FABRIC on and waits for it, with no timeout, and ends by leaving it to gate itself: with the words cut together E's
+ * end took it from under P1's first wait (build 77: E 0x1a, P1 0x441). macOS cuts P1 long before a sleep, at runtime; the
+ * boot core's own cluster is past that wait, at bit 10, until its last WFI.
+ */
+static void apple_s2ram_others_off(void)
 {
-	unsigned int own = MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1), k;
-	u64 end = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 50;
+	unsigned int own = MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1), k = APPLE_S2RAM_CLU_CPU;
 
-	for (k = 0; k < APPLE_S2RAM_CLU_CPU; k++) {
-		if (k == own || !(apple_s2ram_clu_mask & BIT(k)))
+	apple_s2ram_tell_clusters();
+	while (k--) {
+		void __iomem *w = apple_s2ram_clu + 4 * k;
+		u64 end = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 50;
+
+		if (k == own || !(apple_s2ram_clu_mask & BIT(k)) || !(readl(w) & APPLE_PMGR_CLU_STATE))
 			continue;
-		while (readl(apple_s2ram_clu + APPLE_S2RAM_CLU_ENG + 4 * k) != APPLE_S2RAM_CLU_ENG_DOWN) {
+		apple_s2ram_clu_saved[k] = readl(w);
+		writel(readl(w) & ~APPLE_PMGR_CLU_STATE, w);
+		while (readl(w + APPLE_S2RAM_CLU_ENG) != APPLE_S2RAM_CLU_ENG_DOWN) {
 			if (read_sysreg(cntvct_el0) > end) {
 				apple_s2ram_tell_bad = true;
 				break;
@@ -899,18 +909,6 @@ static void apple_s2ram_told_wait(void)
 	}
 	apple_s2ram_tell_at = apple_s2ram_eng_place(readl(apple_s2ram_clu + APPLE_S2RAM_CLU_ENG)) << 3 |
 			      apple_s2ram_eng_place(readl(apple_s2ram_clu + APPLE_S2RAM_CLU_ENG + 8));
-}
-
-/* Build 77 (b46 2147483648): E and P1 off before the PMP, the memory cache and the rest, as a cut on the awake Mac */
-static void apple_s2ram_clusters_early(void)
-{
-	unsigned int own = MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1), k;
-
-	apple_s2ram_tell_clusters();
-	for (k = 0; k < APPLE_S2RAM_CLU_CPU; k++)
-		if (k != own && (apple_s2ram_clu_mask & BIT(k)))
-			writel(readl(apple_s2ram_clu + 4 * k) & ~APPLE_PMGR_CLU_STATE, apple_s2ram_clu + 4 * k);
-	apple_s2ram_told_wait();
 }
 
 static void apple_s2ram_clusters_off(void)
@@ -929,8 +927,6 @@ static void apple_s2ram_clusters_off(void)
 		writel(v & ~APPLE_PMGR_CLU_STATE, apple_s2ram_clu + 4 * i);
 	}
 	apple_s2ram_clu_down = true;
-	if (apple_s2ram_b46 & S2RAM_B46_TELL)
-		apple_s2ram_told_wait();
 }
 
 /*
@@ -3538,7 +3534,7 @@ static int apple_s2ram_down(unsigned long unused)
 	apple_s2ram_tell_bad = false;
 	if ((apple_s2ram_b46 & S2RAM_B46_EARLY) && (apple_s2ram_b46 & S2RAM_B46_TELL) && own && apple_s2ram_clu &&
 	    apple_s2ram_el1_due())
-		apple_s2ram_clusters_early();
+		apple_s2ram_others_off();
 	if (apple_s2ram & S2RAM_MACOS_ORDER) {
 		/* b53 1024: the PCIe ports, as macOS's drivers at sleep, before its platform's steps */
 		if ((apple_s2ram_b46 & S2RAM_B46_PCIE) && own && apple_s2ram_pcie_axi2af && apple_s2ram_ps_gpio) {
