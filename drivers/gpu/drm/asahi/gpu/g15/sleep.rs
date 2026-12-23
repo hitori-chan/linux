@@ -192,8 +192,8 @@ impl GpuManager::ver {
 
     /// The late suspend of a suspend to RAM: the firmware put to sleep, its
     /// mailbox off, its CPU stopped with `stop_cpu` and the registers closed.
-    /// Returns whether the CPU is stopped: not for a GPU that had crashed. An
-    /// error refuses the sleep, the GPU running on, or lost once the firmware
+    /// Returns whether the CPU is stopped: for a GPU that had crashed, only if
+    /// an earlier sleep left it so. An error refuses the sleep, the GPU running on, or lost once the firmware
     /// has the 0x201 and does not ack it.
     pub(crate) fn g15_s2r_stop(&self, stop_cpu: &dyn Fn() -> Result<(u32, bool)>) -> Result<bool> {
         let dev = self.dev.as_ref();
@@ -203,13 +203,17 @@ impl GpuManager::ver {
                     self.g15.crash_closed.store(true, Ordering::Relaxed);
                 }
             });
-            dev_info!(dev, "s2r: GPU crashed before the sleep: left as it is\n");
-            return Ok(false);
+            let off = self.g15.cpu_off.load(Ordering::Relaxed);
+            dev_info!(
+                dev,
+                "s2r: GPU crashed before the sleep: left as it is, its CPU stopped: {off}\n"
+            );
+            return Ok(off);
         }
         if self.g15.fw_asleep.load(Ordering::Acquire) {
             // The last sleep's end did not come to it (the device was busy).
             dev_info!(dev, "s2r: GPU still asleep from the last sleep\n");
-            return Ok(true);
+            return Ok(self.g15.cpu_off.load(Ordering::Relaxed));
         }
         self.g15.asleep.store(true, Ordering::SeqCst);
         if self.g15_sleep_quiesce().is_err() {
@@ -247,6 +251,7 @@ impl GpuManager::ver {
         // with the manager, which `self` borrows; no lock is held.
         unsafe { rx.stop() };
         let cpu = stop_cpu();
+        self.g15.cpu_off.store(cpu.is_ok(), Ordering::Relaxed);
         self.g15.fw_asleep.store(true, Ordering::Release);
         self.g15_sleep_regs(|r| {
             r.g15_regs_off();
@@ -270,6 +275,10 @@ impl GpuManager::ver {
         stop_cpu: &dyn Fn() -> Result<(u32, bool)>,
     ) {
         let dev = self.dev.as_ref();
+        if slept {
+            // Its power went: whatever ran does not, until it is started.
+            self.g15.cpu_off.store(true, Ordering::Relaxed);
+        }
         if !self.g15.fw_asleep.load(Ordering::Acquire) {
             // One that had crashed stays so. Its registers open again where
             // its power never went, for the invalidations.
@@ -319,6 +328,7 @@ impl GpuManager::ver {
                     unsafe { rx.stop() };
                 }
                 let cpu = stop_cpu();
+                self.g15.cpu_off.store(cpu.is_ok(), Ordering::Relaxed);
                 dev_err!(
                     dev,
                     "s2r: GPU lost: no wake in {ms} ms after {how}: {e:?}, CPU status and idle {cpu:x?}\n"
@@ -342,6 +352,7 @@ impl GpuManager::ver {
             rtk.as_mut().prepare_resume()?;
             rtk.mbox_recv(true);
         }
+        self.g15.cpu_off.store(false, Ordering::Relaxed);
         start_cpu()?;
         loop {
             let back = {

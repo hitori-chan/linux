@@ -162,6 +162,9 @@ pub(crate) struct G15State {
     fw_asleep: AtomicBool,
     /// `g15_s2r_stop` closed the registers of a GPU that had crashed.
     crash_closed: AtomicBool,
+    /// The firmware's CPU is stopped (`g15_s2r_stop`), or has not run since a
+    /// sleep took its power: the entry may take AFR down.
+    cpu_off: AtomicBool,
     /// The host's own device-control commands stay out of the ring, from a
     /// suspend to RAM's idle to its end (`g15_ctl_send`, the release pass of
     /// `g15_reclaim_dead`). Set under `releasing` and `ctl_next`, so a pass
@@ -506,6 +509,7 @@ impl G15State {
             running: AtomicU32::new(0),
             fw_asleep: AtomicBool::new(false),
             crash_closed: AtomicBool::new(false),
+            cpu_off: AtomicBool::new(false),
             ctl_quiet: AtomicBool::new(false),
             sleep_lock <- new_mutex!((), "g15_sleep_lock"),
             sleep_cv <- kernel::new_condvar!("g15_sleep_cv"),
