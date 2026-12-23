@@ -113,6 +113,15 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
     _idle_release: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
+    /// debugfs `asahi/g15_clock_floor`: the floor of the GPU clock's demand
+    /// in 1/65536 of the top clock (0, the default, none), read and set at
+    /// runtime.
+    _clock_floor: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
+    /// debugfs `asahi/g15_idleoff_us`: the longest the GPU stays on after its
+    /// last job for one the firmware expects (the device tree's
+    /// apple,idleoff-standby-timer from boot, the most it takes; 0: never),
+    /// read and set at runtime.
+    _idleoff: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
     /// debugfs `asahi/g15_cpu_ceiling_khz`: the CPU's ceiling while the GPU
     /// never waits for work (`cpuceil::CEILING_KHZ`, 0 for none), set at
     /// runtime; read, the ceiling, the last window's GPU and busiest capped
@@ -927,6 +936,62 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let clock_floor = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_clock_floor",
+                Ok::<_, Error>(gpu.clone()),
+                &|g: &Arc<dyn gpu::GpuManager>, f| writeln!(f, "{}", g.g15_clock_floor(None)),
+                &|g: &Arc<dyn gpu::GpuManager>, r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 0x10000 {
+                        return Err(EINVAL);
+                    }
+                    g.g15_clock_floor(Some(v));
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
+        let idleoff = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_idleoff_us",
+                Ok::<_, Error>(gpu.clone()),
+                &|g: &Arc<dyn gpu::GpuManager>, f| {
+                    let us = g
+                        .g15_idleoff_standby(None)
+                        .map_err(|_| kernel::fmt::Error)?;
+                    writeln!(f, "{us}")
+                },
+                &|g: &Arc<dyn gpu::GpuManager>, r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    g.g15_idleoff_standby(Some(v))?;
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let cpu_ceiling = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_cpu_ceiling_khz",
@@ -1016,6 +1081,8 @@ impl platform::Driver for AsahiPlatformDriver {
             _xq: xq,
             _in_own: in_own,
             _idle_release: idle_release,
+            _clock_floor: clock_floor,
+            _idleoff: idleoff,
             _cpu_ceiling: cpu_ceiling,
             _cooling: cooling,
             _hwmon: hwmon,

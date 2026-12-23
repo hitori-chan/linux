@@ -397,15 +397,23 @@ pub(crate) struct PBTable {
     /// (T offsets; zero as on 14.8.3, the dead zone's t6034 value not
     /// verified)
     pub(crate) fw_util: [u8; 0x40],
-    /// +0xe8 CLPC's deadline control effort (`setCLPCDeadlineControlEffort`,
-    /// the kext's override first; 0 floors the clock at state 1), +0xec
-    /// `updateDeadlineControllerOverride`'s (was +0xc8, T)
-    pub(crate) deadline_override: [u32; 2],
+    /// +0xe8 CLPC's deadline control effort (`setCLPCDeadlineControlEffort`
+    /// `AGXG15C_273` 0xfffffe0008ba48a4, a plain store, the kext's override
+    /// first): the floor of the clock's demand, in 1/65536 of the top clock,
+    /// which the firmware reads at each power sample (`armfw_g15c_273`
+    /// sub_FFFFFC0000027364); 0 is state 1 (was +0xc8, T)
+    pub(crate) deadline_ce: AtomicU32,
+    /// +0xec `updateDeadlineControllerOverride`'s, a state x 100 in the
+    /// effort's place when nonzero (was +0xcc, T)
+    pub(crate) deadline_override: u32,
     /// +0xf0…+0x7c7 the DPEPPT mirror of HwDataA +0x8bec… (was +0xd0, T)
     pub(crate) dpeppt: [u8; 0x6d8],
-    /// +0x7c8…+0x7ef the idle-off predictor, `chip+0x10690…` (was +0x7a8,
-    /// T)
-    pub(crate) idleoff: [u32; 10],
+    /// +0x7c8 the idle-off predictor's standby timer in µs, `chip+0x10690`
+    /// (was +0x7a8, T); the firmware takes it at a config snapshot
+    pub(crate) idleoff_standby: AtomicU32,
+    /// +0x7cc…+0x7ef the predictor's other words, `chip+0x10694…` (was
+    /// +0x7ac, T)
+    pub(crate) idleoff: [u32; 9],
     /// +0x7f0 1, +0x7f4 `enablePMUEngagement` = `chip+0x690` bit 59 (was
     /// +0x7d0 = [1, 1]; T, the bit's value I: 1 as 14.8.3's word, not
     /// verified)
@@ -1283,9 +1291,11 @@ pb_at!(override_controller, 0x94);
 pb_at!(chip_0x6bc, 0x98);
 pb_at!(zero_0xa0, 0xa0);
 pb_at!(fw_util, 0xa8);
-pb_at!(deadline_override, 0xe8);
+pb_at!(deadline_ce, 0xe8);
+pb_at!(deadline_override, 0xec);
 pb_at!(dpeppt, 0xf0);
-pb_at!(idleoff, 0x7c8);
+pb_at!(idleoff_standby, 0x7c8);
+pb_at!(idleoff, 0x7cc);
 pb_at!(one_0x7f0, 0x7f0);
 pb_at!(chip_0x2198, 0x7f8);
 pb_at!(chip_0x2194, 0x7fc);

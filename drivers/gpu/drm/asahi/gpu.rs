@@ -421,6 +421,12 @@ pub(crate) trait GpuManager: Send + Sync {
     /// `asahi/g15_idle_release_ms`); 0 takes a dropped keep-awake
     /// reference again at once.
     fn g15_idle_release_set(&self, ms: u32) -> Result;
+    /// G15: the floor of the clock's demand in 1/65536 of the top clock
+    /// (debugfs `asahi/g15_clock_floor`), set if given.
+    fn g15_clock_floor(&self, ce: Option<u32>) -> u32;
+    /// G15: the idle-off predictor's standby timer in µs (debugfs
+    /// `asahi/g15_idleoff_us`), set if given.
+    fn g15_idleoff_standby(&self, us: Option<u32>) -> Result<u32>;
     /// Sets the firmware's target for the GPU's power, in mW.
     fn ppm_target(&self, mw: u32);
     /// The GPU's energy since its firmware started, by the firmware's measure, in nJ.
@@ -2099,6 +2105,14 @@ impl GpuManager for GpuManager::ver {
 
     fn g15_idle_release_set(&self, ms: u32) -> Result {
         self.g15_idle_release_set(ms)
+    }
+
+    fn g15_clock_floor(&self, ce: Option<u32>) -> u32 {
+        self.g15_clock_floor(ce)
+    }
+
+    fn g15_idleoff_standby(&self, us: Option<u32>) -> Result<u32> {
+        self.g15_idleoff_standby(us)
     }
 
     fn ppm_target(&self, mw: u32) {

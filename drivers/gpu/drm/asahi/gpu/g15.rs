@@ -1286,6 +1286,59 @@ impl GpuManager::ver {
         Ok(())
     }
 
+    /// The floor of the clock's demand (the power block's CLPC effort, as
+    /// the kext's `setCLPCDeadlineControlEffort` stores it), in 1/65536 of
+    /// the top clock: set to `ce` if given; returns the word. The firmware
+    /// reads it at each power sample, so it takes no command.
+    pub(super) fn g15_clock_floor(&self, ce: Option<u32>) -> u32 {
+        self.initdata.pb_table.with(|raw, _| {
+            let w = &raw.deadline_ce;
+            if let Some(v) = ce {
+                w.store(v, Ordering::Release);
+                crate::mem::dc_civac(core::ptr::from_ref(w).cast(), 4);
+            }
+            w.load(Ordering::Relaxed)
+        })
+    }
+
+    /// The idle-off predictor's standby timer, the longest the GPU stays on
+    /// after its last job for one it expects: set to `us` if given, at most
+    /// the device tree's; returns the word. The firmware takes the power
+    /// block's words at a config snapshot alone, so a store is followed by
+    /// ForceConfigSnapshot, whose next power-up rebuilds the register save
+    /// the coprocessor restores from: a knob, not a thing to do each frame.
+    pub(super) fn g15_idleoff_standby(&self, us: Option<u32>) -> Result<u32> {
+        let word = |us: Option<u32>| {
+            self.initdata.pb_table.with(|raw, _| {
+                let w = &raw.idleoff_standby;
+                if let Some(v) = us {
+                    w.store(v, Ordering::Release);
+                    crate::mem::dc_civac(core::ptr::from_ref(w).cast(), 4);
+                }
+                w.load(Ordering::Relaxed)
+            })
+        };
+        let Some(us) = us else {
+            return Ok(word(None));
+        };
+        if us > self.dyncfg.pwr.idle_off_standby_timer {
+            return Err(EINVAL);
+        }
+        // A stopped or restarting firmware drops new entries.
+        if self.g15_fw_stopped() {
+            return Err(EBUSY);
+        }
+        let old = word(None);
+        word(Some(us));
+        let mut w = [0u32; CTL::ver.words];
+        w[0] = CTL::ver.config_snapshot;
+        if let Err(e) = self.g15_ctl_send(&w) {
+            word(Some(old));
+            return Err(e);
+        }
+        Ok(us)
+    }
+
     /// The idle release, at a poller pass that found nothing pending: once
     /// nothing has been pending for `G15_IDLE_RELEASE_MS`, drops the
     /// keep-awake reference. Returns the jiffies to the pass that ends the
