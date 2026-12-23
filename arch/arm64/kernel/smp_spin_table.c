@@ -29,6 +29,7 @@
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #include <clocksource/arm_arch_timer.h>
 
@@ -2182,20 +2183,22 @@ static void apple_s2ram_wake_put(u16 reg, u8 val)
  * [tr] build 91a: the wake's log and its first fatal exception, in the part of the PMU's SOCD container (0x8b00, 0x1800
  * bytes) that no entry of its table reaches: three at +0x14, a u16 start and a u16 length each, in words. ->prepare reads
  * the table and clears the part, or leaves it alone when an entry comes that far.
- *  0x9800 the exception, 32 bytes, little endian: 0xd1, its kind (1 die(), 2 an SError, 3 a bad stack), the CPU, 0, the u32
+ *  0x9de0 the exception, 32 bytes, little endian: 0xd1, its kind (1 die(), 2 an SError, 3 a bad stack), the CPU, 0, the u32
  *         ESR; the PC less _text, the LR less _text, FAR. And the stage 0x3f.
- *  0x9820 to 0xa2f7 the kernel's log from the entry's last step on, a ring: a 0 follows the last byte written. A line has
+ *  0x9e00 to 0xa2f7 the kernel's log from the entry's last step on, a ring: a 0 follows the last byte written. A line has
  *         its seconds to the millisecond; "apple_s2ram: " is left out.
- * Written at each mark, before each device's callback, and by an oops or a panic once its text is in the log.
+ * Written at each mark, before each device's callback, by an oops or a panic once its text is in the log, and twice a
+ * second for the first two minutes after ->end: a disk that does not come back leaves no other log.
  */
 #define APPLE_S2RAM_KEEP_TABLE	0x8b14
-#define APPLE_S2RAM_KEEP_DIE	0x9800
-#define APPLE_S2RAM_KEEP_LOG	0x9820
+#define APPLE_S2RAM_KEEP_DIE	0x9de0	/* the three entries in use reach 0x9dd4 */
+#define APPLE_S2RAM_KEEP_LOG	0x9e00
 #define APPLE_S2RAM_KEEP_END	0xa2f8
 static bool apple_s2ram_keep;
 static unsigned long apple_s2ram_keep_busy, apple_s2ram_died;
 static u16 apple_s2ram_keep_at;
 static struct kmsg_dump_iter apple_s2ram_keep_iter;
+static unsigned int apple_s2ram_keep_late;	/* half seconds left after ->end */
 
 static void apple_s2ram_keep_prepare(void)
 {
@@ -2237,7 +2240,7 @@ static void apple_s2ram_keep_log(bool force)
 	static char line[256];
 	size_t len;
 
-	if (!apple_s2ram_keep || !apple_s2ram_waking())
+	if (!apple_s2ram_keep || !(apple_s2ram_waking() || READ_ONCE(apple_s2ram_keep_late)))
 		return;
 	if (test_and_set_bit(0, &apple_s2ram_keep_busy) && !force)
 		return;
@@ -2246,6 +2249,9 @@ static void apple_s2ram_keep_log(bool force)
 	while (kmsg_dump_get_line(&apple_s2ram_keep_iter, false, line, sizeof(line), &len)) {
 		size_t i = 0, dot;
 
+		/* userspace's audit and the power states' list would push the rest out */
+		if (strnstr(line, " audit: ", len) || strnstr(line, "[tr] ps ", len))
+			continue;
 		/* "[   12.345678] " to "12.345 " */
 		if (len && line[0] == '[') {
 			for (i = 1; i < len && line[i] == ' '; i++)
@@ -2267,6 +2273,16 @@ static void apple_s2ram_keep_log(bool force)
 	}
 	apple_s2ram_wake_put(apple_s2ram_keep_at, 0);
 	clear_bit(0, &apple_s2ram_keep_busy);
+}
+
+static void apple_s2ram_keep_later(struct work_struct *work);
+static DECLARE_DELAYED_WORK(apple_s2ram_keep_work, apple_s2ram_keep_later);
+
+static void apple_s2ram_keep_later(struct work_struct *work)
+{
+	apple_s2ram_keep_log(false);
+	if (apple_s2ram_keep_late && --apple_s2ram_keep_late)
+		schedule_delayed_work(&apple_s2ram_keep_work, HZ / 2);
 }
 
 static void apple_s2ram_keep_dump(struct kmsg_dumper *dumper, struct kmsg_dump_detail *detail)
@@ -6180,6 +6196,10 @@ static void apple_s2ram_end(void)
 		apple_s2ram_apwd_set = false;
 		pr_info("apple_s2ram: [tr] the SMC's AP watchdog configuration %#x -> %#x back, the engines' word %#x\n",
 			v, readl(apple_s2ram_apwd), readl(apple_s2ram_apwd + APPLE_S2RAM_APWD_MSG));
+	}
+	if (apple_s2ram_slept && apple_s2ram_keep) {
+		apple_s2ram_keep_late = 240;
+		schedule_delayed_work(&apple_s2ram_keep_work, HZ / 2);
 	}
 	apple_s2ram_entering = false;
 }
