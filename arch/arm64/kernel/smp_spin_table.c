@@ -814,7 +814,7 @@ static void __iomem *apple_s2ram_usbaon;
 static void __iomem *apple_s2ram_clu;
 static u32 apple_s2ram_clu_saved[APPLE_S2RAM_CLU_CPU];	/* build 79: each one's word as this entry found it */
 static bool apple_s2ram_clu_down;
-static u8 apple_s2ram_clu_lost;		/* build 79: a bit each cluster found off when put back */
+static u8 apple_s2ram_clu_lost;		/* build 79: a bit each cluster found off, or its engine not done, when put back */
 
 /*
  * Build 76 (b46 1073741824). A cluster's down program (iBoot's 0x36, 0x38, 0x3a) waits, with no timeout, for bit 10 of
@@ -889,6 +889,9 @@ static void apple_s2ram_tell_clusters(void)
  * boot core's own cluster is past that wait, at bit 10, until its last WFI.
  * Build 79: their cores' stop bits (flag 4) first, by this core: they are gone before the late step in which each sets its
  * own, and a core without one runs as soon as its cluster is on again (P1 on r268, by hand: the Mac froze).
+ * After a timeout the next word is cut all the same, beside an engine still at work: that one may end (build 77) or hang on
+ * NUB_FABRIC too, 20 ms at most. Both words read target 0, so no later step touches either block; the entry's last stage
+ * says where the two engines stand (apple_s2ram_tell_at), and the way back judges each cluster by its own engine.
  */
 static void apple_s2ram_others_off(void)
 {
@@ -1144,6 +1147,7 @@ static u64 apple_s2ram_dvfm_old[APPLE_S2RAM_ACCS][2];
 static u64 apple_s2ram_dvfm_after[APPLE_S2RAM_ACCS];
 static u32 apple_s2ram_dvfm_missed;	/* bit 4k + n: cluster k's wait n (0 busy before, 1 busy after, 2 APSC, 3 restore) */
 static bool apple_s2ram_dvfm_set;
+static u8 apple_s2ram_dvfm_have;	/* build 80: a bit each cluster whose two words were saved in this entry */
 
 static void apple_s2ram_dvfm_wait(unsigned int k, unsigned int n, u64 bit)
 {
@@ -1163,6 +1167,7 @@ static void apple_s2ram_dvfm_down(unsigned int k)
 
 	apple_s2ram_dvfm_old[k][0] = v;
 	apple_s2ram_dvfm_old[k][1] = readq(ctl);
+	apple_s2ram_dvfm_have |= BIT(k);
 	if ((v & 0x1f) != apple_s2ram_dvfm_ps[k]) {
 		apple_s2ram_dvfm_wait(k, 0, APPLE_S2RAM_DVFM_BUSY);
 		writeq((readq(cmd) & ~0x1fULL) | apple_s2ram_dvfm_ps[k] | APPLE_S2RAM_DVFM_SET, cmd);
@@ -1184,6 +1189,9 @@ static void apple_s2ram_dvfm_back(unsigned int k)
 {
 	void __iomem *cmd = apple_s2ram_dvfm[k] + APPLE_S2RAM_DVFM_CMD;
 
+	/* build 80: off before quiesceACC's step, it was not saved: nothing of an earlier entry's, or 0, goes back */
+	if (!(apple_s2ram_dvfm_have & BIT(k)))
+		return;
 	writeq((apple_s2ram_dvfm_old[k][0] & ~(APPLE_S2RAM_DVFM_APSC_OFF | APPLE_S2RAM_DVFM_BUSY)) | APPLE_S2RAM_DVFM_SET, cmd);
 	apple_s2ram_dvfm_wait(k, 3, APPLE_S2RAM_DVFM_BUSY);
 	writeq(apple_s2ram_dvfm_old[k][1], apple_s2ram_dvfm[k] + APPLE_S2RAM_DVFM_CTL);
@@ -1471,17 +1479,28 @@ static int apple_s2ram_slc_set(bool on, u32 *seen)
 /*
  * Build 79: one cluster at a time, its engine done before the next word, as on the way down (build 78): each up program
  * too starts by putting NUB_FABRIC on and waiting for it with no timeout, and ends by leaving it to gate itself.
+ * Build 80: an engine still on its way down first ends (20 ms at most; the boot core's own cannot while this core runs).
+ * One that does not has its cluster counted as lost: it may go off at any time, and an IPI does not start a core in reset.
+ * After a timeout, there or on the way up, the next cluster's word is written all the same, with two engines at work. For
+ * the clusters that follow, their engine may then hang as well: apple_s2ram_clu_on() decides for each alone whether its
+ * block is touched, and the line below names each that is not on, whose cores then do not come up.
  */
-static void apple_s2ram_cluster_on(unsigned int k)
+static void apple_s2ram_cluster_on(unsigned int k, bool own)
 {
 	void __iomem *w = apple_s2ram_clu + 4 * k;
-	u64 end = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 10;
-	u32 v = readl(w), was = apple_s2ram_clu_saved[k] & APPLE_PMGR_CLU_STATE;
+	u64 f = read_sysreg(cntfrq_el0), end = read_sysreg(cntvct_el0) + f / 50;
+	u32 v, was = apple_s2ram_clu_saved[k] & APPLE_PMGR_CLU_STATE;
+	u8 at;
 
 	if (!(apple_s2ram_clu_mask & BIT(k)) || !was)
 		return;
-	if (readl(w + APPLE_S2RAM_CLU_ENG) == APPLE_S2RAM_CLU_ENG_DOWN)
+	do {
+		at = apple_s2ram_eng_place(readl(w + APPLE_S2RAM_CLU_ENG));
+	} while (!own && at > 1 && read_sysreg(cntvct_el0) < end);
+	if (!at || (!own && at > 1))
 		apple_s2ram_clu_lost |= BIT(k);
+	end = read_sysreg(cntvct_el0) + f / 10;
+	v = readl(w);
 	if ((v & APPLE_PMGR_CLU_STATE) != was)
 		writel((v & ~APPLE_PMGR_CLU_STATE) | was, w);
 	while (!apple_s2ram_clu_on(k) && read_sysreg(cntvct_el0) < end)
@@ -1501,10 +1520,10 @@ static void apple_s2ram_clusters_on(void)
 
 	if (!apple_s2ram_clu || (!apple_s2ram_clu_down && !apple_s2ram_slept))
 		return;
-	apple_s2ram_cluster_on(own);
+	apple_s2ram_cluster_on(own, true);
 	for (k = 0; k < APPLE_S2RAM_CLU_CPU; k++)
 		if (k != own)
-			apple_s2ram_cluster_on(k);
+			apple_s2ram_cluster_on(k, false);
 	apple_s2ram_clu_down = false;
 }
 /* [tr] bisecting a reset at about +12 s: 1 no WD1 in ->prepare and ->finish, 2 no deadline there */
@@ -3634,6 +3653,7 @@ static int apple_s2ram_down(unsigned long unused)
 	apple_s2ram_clu_lost = 0;
 	memset(apple_s2ram_clu_saved, 0, sizeof(apple_s2ram_clu_saved));
 	apple_s2ram_acc_have = 0;
+	apple_s2ram_dvfm_have = 0;
 	if (own && apple_s2ram_clu)
 		apple_s2ram_clu_save();
 	if ((apple_s2ram_b46 & S2RAM_B46_EARLY) && (apple_s2ram_b46 & S2RAM_B46_TELL) && own && apple_s2ram_clu &&
@@ -4109,6 +4129,13 @@ static int apple_s2ram_begin(suspend_state_t state)
 			apple_s2ram_dry() ? "a practice run" : "a real entry", apple_s2ram_obs,
 			(u32)MPIDR_AFFINITY_LEVEL(cpu_logical_map(apple_s2ram_obs), 1),
 			apple_s2ram_clu_in(apple_s2ram_obs) ? "takes part" : "stays out", apple_s2ram_clu_mask);
+	}
+	/* build 80: E and P1 told to go in the clusters' step, not first, would go before their cores have stop bits */
+	if (apple_s2ram_entering && !apple_s2ram_sample && (apple_s2ram & S2RAM_CLU_OFF) &&
+	    (apple_s2ram_b46 & S2RAM_B46_TELL) && !((apple_s2ram_b46 & S2RAM_B46_EARLY) && apple_s2ram_el1_due())) {
+		pr_err("apple_s2ram: b46 %#x refused with flags %#x: 1073741824 with flag 128 needs 2147483648 and 32768\n",
+		       apple_s2ram_b46, apple_s2ram);
+		return -EINVAL;
 	}
 	if (apple_s2ram_entering && apple_s2ram_b46 && !apple_s2ram_sample) {
 		/* build 46's steps run in macOS's order only, the PMP's after its CPU's stop */
