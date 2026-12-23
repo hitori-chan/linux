@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
-// Touch ID steps 3-5: the xART store, a copy of the `.gl` file in memory. The lab copies the file from the iBoot
-// System Container's xART volume with a read-only open of the partition (tools/re/apfs.py) and the firmware loader
-// hands it to probe; the driver copies it into memory and writes only there: it has no disk, APFS or block-device
-// code. Records are found, read, written and deleted as macOS 14.8.3's gigalocker does (rda AppleSEPManager;
-// 27.0.1's is the same, work/scratch/agents/sep-step5.md):
+// The xART store: the internal disk's `.gl` (disk.rs reads and writes it) as held in memory. Records are found, read,
+// written and deleted as macOS 14.8.3's gigalocker does (rda AppleSEPManager; 27.0.1's is the same,
+// work/scratch/agents/sep-step5.md):
 // - gl_rec_find 0xfffffe0009d12c40: the file is 0x9000-byte slots, as many as fit; a slot's first 0x22 bytes are
 //   its header, and the first slot whose bytes 1-0x11 equal the 17-byte key (a type, 1-4, then a 16-byte UUID,
 //   zero for the root records) holds the record; byte 0 is not compared;
@@ -18,11 +16,14 @@
 //   CRC-32 at 0x16, the revision at 0x1a (one more than the highest so far, which gl_fixup_rev_init
 //   0xfffffe0009d123ec takes from the records at open), the data at 0x22. Then the old slot is deleted;
 // - gl_rec_delete 0xfffffe0009d131dc: the slot's first 0x1000 bytes zeroed (the rest stays).
-// macOS writes each through the file's raw device with IO_SYNC and then flushes the disk's cache
-// (_block_dev_read_write 0xfffffe0009d13b20: VNOP_WRITE, then DKIOCSYNCHRONIZE): the new slot before the old one's
-// delete, which gl_fixup_rev_init resolves after a crash between them by the higher revision.
+// macOS writes each through the file's raw device with IO_SYNC and then has the disk's cache written out to the flash
+// (27.3's _block_dev_read_write 0xfffffe0009df8580: VNOP_WRITE, then DKIOCSYNCHRONIZECACHE): the new slot before the
+// old one's delete, which gl_fixup_rev_init resolves after a crash between them by the higher revision.
+//
+// Ours writes the new slot in two such steps, the first block (HEAD, with the header) last. The drive writes a block
+// whole or not at all, so a write cut short leaves a free slot (its header still zero) or a whole record, and never a
+// bad one: a record whose CRC-32 fails is damage, not a write the SEP had no answer to.
 
-use kernel::firmware::Firmware;
 use kernel::prelude::*;
 
 pub(crate) const SLOT: usize = 0x9000;
@@ -33,6 +34,10 @@ const CRC: usize = 0x16;
 const REV: usize = 0x1a;
 /// gl_rec_delete zeroes this much of a slot.
 pub(crate) const DELETE: usize = 0x1000;
+/// A slot's first block, the header in it: written after the rest of a new record is on the flash. The disk's logical
+/// block (disk.c's ISC_BLOCK), which it writes whole or not at all.
+pub(crate) const HEAD: usize = 0x1000;
+static_assert!(HDR <= HEAD && HEAD <= DELETE);
 /// gl_rec_write's and gl_fixup_rev_init's largest record.
 pub(crate) const DATA_MAX: usize = 0x8000;
 
@@ -116,8 +121,6 @@ pub(crate) struct Fix {
     pub(crate) why: &'static str,
     /// The duplicate's kept slot.
     pub(crate) kept: Option<usize>,
-    /// A record of a type of 1-4 and 1-0x8000 bytes whose CRC-32 alone fails.
-    pub(crate) crc: bool,
 }
 
 fn le32(d: &[u8], off: usize) -> u32 {
@@ -125,16 +128,11 @@ fn le32(d: &[u8], off: usize) -> u32 {
 }
 
 impl Store {
-    /// Copies the loader's `.gl` into memory and lists what gl_fixup_rev_init deletes at open (a used slot of a
+    /// The `.gl`'s bytes copied into memory, and what gl_fixup_rev_init deletes at open listed (a used slot of a
     /// type above 4, of 0 or more than 0x8000 bytes or failing its CRC-32; a free slot with a UUID; the lower
-    /// revision of one key's two slots), as fixes(): a lookup is right only once they are carried out.
-    pub(crate) fn new(fw: &Firmware) -> core::result::Result<Store, &'static str> {
-        Self::from_bytes(fw.data())
-    }
-
-    /// As new(), from bytes: stage 13's disk test checks the disk's `.gl` after its writes as gl_open would.
-    /// The revision is the highest of the slots that pass the checks, duplicates included, as macOS takes it.
-    pub(crate) fn from_bytes(d: &[u8]) -> core::result::Result<Store, &'static str> {
+    /// revision of one key's two slots), as fixes(): a lookup is right only once they are carried out. The revision is
+    /// the highest of the slots that pass the checks, duplicates included, as macOS takes it.
+    pub(crate) fn new(d: &[u8]) -> core::result::Result<Store, &'static str> {
         let n = d.len();
         if n < SLOT {
             return Err("smaller than one 0x9000-byte slot");
@@ -155,7 +153,6 @@ impl Store {
         let mut kept: KVec<usize> = KVec::new();
         for slot in 0..s.slots() {
             let h = s.hdr(slot);
-            let mut crc = false;
             let why = if h[1] == 0 {
                 if h[2..1 + KEY].iter().all(|&b| b == 0) {
                     continue;
@@ -169,7 +166,6 @@ impl Store {
                 if len == 0 || len > DATA_MAX {
                     Some("a record of 0 or more than 0x8000 bytes")
                 } else if crc32(&s.gl[start..start + len]) != le32(h, CRC) {
-                    crc = true;
                     Some("a record whose CRC-32 fails")
                 } else {
                     None
@@ -182,7 +178,6 @@ impl Store {
                             slot,
                             why,
                             kept: None,
-                            crc,
                         },
                         GFP_KERNEL,
                     )
@@ -204,7 +199,6 @@ impl Store {
                             slot,
                             why,
                             kept: Some(o),
-                            crc: false,
                         }
                     } else {
                         kept[i] = slot;
@@ -212,7 +206,6 @@ impl Store {
                             slot: o,
                             why,
                             kept: Some(slot),
-                            crc: false,
                         }
                     };
                     s.fixes.push(f, GFP_KERNEL).map_err(|_| "no memory")?;
@@ -224,6 +217,13 @@ impl Store {
 
     fn hdr(&self, slot: usize) -> &[u8] {
         &self.gl[slot * SLOT..slot * SLOT + HDR]
+    }
+
+    /// A slot's key: bytes 1-0x11.
+    fn key_of(&self, slot: usize) -> Key {
+        let mut k = [0u8; KEY];
+        k.copy_from_slice(&self.hdr(slot)[1..1 + KEY]);
+        k
     }
 
     /// A slot's revision: the u64 at 0x1a.
@@ -238,11 +238,12 @@ impl Store {
         &self.fixes
     }
 
-    /// Whether the deletes are what a crash inside one of our own writes leaves, the only repair the driver makes
-    /// carefully: one slot, either a key's other slot below the one holding the store's highest revision (a
-    /// crash after the new slot's read-back, before the old one's delete), or a record of a type of 1-4 and a good
-    /// length whose CRC-32 fails, one revision past the highest (a crash inside the new slot's write). Anything
-    /// else came from elsewhere, and macOS's gl_open deletes it at its next boot.
+    /// Whether the deletes are what a crash inside one of our own writes leaves, the only repair the driver makes: one
+    /// slot, a key's other one below the one holding the store's highest revision (a crash after the new record was
+    /// written, before the old one's delete). The SEP had no answer to that write yet, and takes the record it wrote.
+    /// A bad record is never ours (HEAD goes last): it may be one the SEP counts on, and deleted, a read of it would be
+    /// answered with nothing or with an older one. That and anything else is left to macOS's gl_open, which deletes it
+    /// at its next boot.
     pub(crate) fn fixes_ours(&self) -> core::result::Result<(), &'static str> {
         let f = match &self.fixes[..] {
             [] => return Ok(()),
@@ -252,7 +253,6 @@ impl Store {
         match f.kept {
             Some(k) if self.rev_of(k) == self.rev && self.rev_of(f.slot) < self.rev => Ok(()),
             Some(_) => Err("a key's two slots, the kept one not the store's newest write"),
-            None if f.crc && self.rev_of(f.slot) == self.rev.wrapping_add(1) => Ok(()),
             None => Err("a slot our own writes never leave"),
         }
     }
@@ -264,7 +264,7 @@ impl Store {
         gl.extend_from_slice(&self.gl, GFP_KERNEL)
             .map_err(|_| "no memory")?;
         gl[f.slot * SLOT..f.slot * SLOT + DELETE].fill(0);
-        let after = Store::from_bytes(&gl)?;
+        let after = Store::new(&gl)?;
         if !after.fixes.is_empty() {
             return Err("the store after the delete still holds what gl_open deletes");
         }
@@ -272,10 +272,7 @@ impl Store {
             return Err("the delete would change the store's highest revision");
         }
         if let Some(k) = f.kept {
-            let key: Key = self.hdr(f.slot)[1..1 + KEY]
-                .try_into()
-                .map_err(|_| "a short key")?;
-            if after.slot_of(&key) != Some(k) {
+            if after.slot_of(&self.key_of(f.slot)) != Some(k) {
                 return Err("the key would not be found in its kept slot after the delete");
             }
         }
@@ -401,7 +398,7 @@ impl Store {
         }
     }
 
-    /// The copy's bytes [off, off + len).
+    /// The store's bytes [off, off + len).
     pub(crate) fn bytes(&self, off: usize, len: usize) -> &[u8] {
         &self.gl[off..off + len]
     }

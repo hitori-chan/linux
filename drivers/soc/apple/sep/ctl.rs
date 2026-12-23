@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // The control endpoint's request in flight. macOS's AppleSEPManager sends each control request with a tag and takes
-// the SEP's ack, op 0x01 with the same tag and the data echoed, as its answer (sep-1.log 1531-1785). The lab sends
-// one at a time, with macOS's tags (proto::STAGE1 and on), so one slot holds the request and its answer; a tagged
+// the SEP's ack, op 0x01 with the same tag and the data echoed, as its answer (sep-1.log 1531-1785). The driver
+// sends one at a time, with macOS's tags (proto's step tables), so one slot holds the request and its answer; a tagged
 // message that answers nothing in flight is logged and dropped, and the first missing answer ends the sequence, so
 // no tag is reused after a lost one.
 

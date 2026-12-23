@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // The key store's endpoint 0x12 (`sks `) as macOS 14.8.3's AppleSEPKeyStore drives it (rda AppleSEPKeyStore;
-// work/scratch/agents/sks.md), cut to what Touch ID step 6 sends: the fixed start-up of
+// work/scratch/agents/sks.md), cut to what Touch ID takes: the fixed start-up of
 // AppleKeyStore::init_sep_endpoint 0xfffffe0009ce6724 and effaceable_init, get_capabilities (0x4d), set_env (0x2a)
 // and null_d_key (0x0a).
 //
@@ -35,11 +35,11 @@ use crate::proto::EP_SKS;
 pub(crate) const CMD_NULL_D_KEY: u8 = 0x0a;
 pub(crate) const CMD_SET_ENV: u8 = 0x2a;
 pub(crate) const CMD_GET_CAPABILITIES: u8 = 0x4d;
-// Stage 7, the identity key bag as macOS 27.2's AppleKeyStore::identity_create, identity_open and identity_load make
+// The identity key bag as macOS 27.2's AppleKeyStore::identity_create, identity_open and identity_load make
 // it and AppleKeyStoreUserClient's session unlock opens it (rda AppleSEPKeyStore_273; 27.0.1's is the same).
 pub(crate) const CMD_CREATE_KEYBAG: u8 = 0x01;
 pub(crate) const CMD_COPY_KEYBAG: u8 = 0x02;
-/// The passcode's change (CHANGE_SECRET): only with the identity armed.
+/// The passcode's change (CHANGE_SECRET).
 pub(crate) const CMD_CHANGE_SECRET: u8 = 0x07;
 pub(crate) const CMD_LOAD_KEYBAG: u8 = 0x03;
 pub(crate) const CMD_UNLOAD_KEYBAG: u8 = 0x05;
@@ -47,7 +47,7 @@ pub(crate) const CMD_COPY_KEYBAG_UUID: u8 = 0x06;
 pub(crate) const CMD_MAKE_SYSTEM_KEYBAG: u8 = 0x0d;
 pub(crate) const CMD_DEVICE_STATE_TRANSITION: u8 = 0x18;
 pub(crate) const CMD_GET_DEVICE_STATE: u8 = 0x19;
-// Stage 10, the enrolment's credential: the bag's secret verified into an ACM context.
+// The enrolment's credential: the bag's secret verified into an ACM context.
 pub(crate) const CMD_VERIFY_SECRET: u8 = 0x21;
 // The FIDO2 authenticator's keys (sep/fido.rs): a secret wrapped to this Mac's key store and unwrapped, and a ref
 // key made, used to sign and to agree a key (docs/hardware/SEP-KEYS.md).
@@ -55,10 +55,6 @@ pub(crate) const CMD_KC_WRAP: u8 = 0x08;
 pub(crate) const CMD_KC_UNWRAP: u8 = 0x45;
 pub(crate) const CMD_PERFORM_OPERATION: u8 = 0x22;
 pub(crate) const REPLY_BIT: u8 = 0x80;
-
-/// Set at probe for stage 7: only then may the identity's eight commands go to endpoint 0x12 (request_allowed).
-pub(crate) static IDENTITY_ARMED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
 
 /// Set at probe with the authenticator on (`apple_sep.fido`): only then may kc_wrap, kc_unwrap and perform_operation
 /// go to endpoint 0x12 (request_allowed).
@@ -148,14 +144,20 @@ static_assert!(
     decode_word(0x0000_0000_ff03_8a12).status == -1 && decode_word(0x0000_0000_ff03_8a12).len == 0
 );
 
-/// What may go to endpoint 0x12 (proto::allowed): a request word of step 6's three commands, and at stage 7 the
-/// identity's eight, nothing else.
+/// What may go to endpoint 0x12 (proto::allowed): a request word of the start-up's three commands, the identity's
+/// nine and the credential's verify_secret, and with the authenticator on (KEYS_ARMED) its three; nothing else.
 pub(crate) fn request_allowed(msg: &Message) -> bool {
     let w = decode_word(msg.msg0);
-    let identity = IDENTITY_ARMED.load(core::sync::atomic::Ordering::Relaxed)
-        && matches!(
+    let keys = KEYS_ARMED.load(core::sync::atomic::Ordering::Relaxed)
+        && matches!(w.cmd, CMD_KC_WRAP | CMD_KC_UNWRAP | CMD_PERFORM_OPERATION);
+    msg.msg1 == 0
+        && msg.msg0 as u8 == EP_SKS
+        && (matches!(
             w.cmd,
-            CMD_CREATE_KEYBAG
+            CMD_GET_CAPABILITIES
+                | CMD_SET_ENV
+                | CMD_NULL_D_KEY
+                | CMD_CREATE_KEYBAG
                 | CMD_COPY_KEYBAG
                 | CMD_LOAD_KEYBAG
                 | CMD_UNLOAD_KEYBAG
@@ -164,17 +166,8 @@ pub(crate) fn request_allowed(msg: &Message) -> bool {
                 | CMD_DEVICE_STATE_TRANSITION
                 | CMD_GET_DEVICE_STATE
                 | CMD_CHANGE_SECRET
-        );
-    let cred = crate::proto::CRED_ARMED.load(core::sync::atomic::Ordering::Relaxed)
-        && w.cmd == CMD_VERIFY_SECRET;
-    let keys = KEYS_ARMED.load(core::sync::atomic::Ordering::Relaxed)
-        && matches!(w.cmd, CMD_KC_WRAP | CMD_KC_UNWRAP | CMD_PERFORM_OPERATION);
-    msg.msg1 == 0
-        && msg.msg0 as u8 == EP_SKS
-        && (matches!(w.cmd, CMD_GET_CAPABILITIES | CMD_SET_ENV | CMD_NULL_D_KEY)
-            || identity
-            || cred
-            || keys)
+                | CMD_VERIFY_SECRET
+        ) || keys)
         && w.status == 0
         && w.flags == 0
         && usize::from(w.len) > BODY_OFF
@@ -203,7 +196,7 @@ pub(crate) fn sha1(d: &[u8]) -> [u8; 20] {
     o
 }
 
-/// FIPS 180's "abc" vectors through both bindings: the probe refuses stage 6 if either fails.
+/// FIPS 180's "abc" vectors through both bindings: the probe does not attach if either fails.
 pub(crate) fn self_test() -> bool {
     const SHA256_ABC: [u8; 32] = [
         0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae, 0x22,
@@ -405,7 +398,7 @@ pub(crate) fn parse_version_only(body: &[u8]) -> bool {
     body.len() == 4 && u32_at(body, 0) == Some(0)
 }
 
-// --- stage 7: the identity key bag (macOS 27.2) ---
+// --- the identity key bag (macOS 27.2) ---
 
 /// The kernel's client word, as step 6's start-up (identity_create passes the user client's; the kernel's own
 /// requests 1).
@@ -487,11 +480,10 @@ pub(crate) fn device_state_unlock(session: i32, secret: &[u8]) -> Result<Body> {
 /// sends it: it loads the wrapped bag, calls verify_password (0xfffffe0009d950d8) with the loaded handle, the secret,
 /// the ACM context and the flags 0x100 (its arguments 0, 1, and the caller's flag, 0x200, unset), then unloads it.
 /// __ipc_verify_secret_v1 (0xfffffe0009dab9ec) and _code_ipc_verify_secret (0xfffffe0009db22e4): word 1, lword client,
-/// word the handle, blob the secret, blob the ACM context's 16-byte handle, lword the flags. The reply: word 1, lword the
-/// action mask handle_device_state_return reads, as the unlock's.
-/// Step 10b's first run (build 19, 2026-11-08) sent that form, the kept bag loaded again, and the SEP answered -1 at
-/// once; the form that passed (build 22) names the session's designated bag (-uid, stage 7's make_system_keybag) with
-/// flags 0. cred_verify tries the forms in turn.
+/// word the handle, blob the secret, blob the ACM context's 16-byte handle, lword the flags. The reply: word 1, lword
+/// the action mask handle_device_state_return reads, as the unlock's. Step 10b's first run (build 19, 2026-11-08) sent
+/// that form, the kept bag loaded again, and the SEP answered -1 at once; the form that passed (build 22) names the
+/// session's designated bag (-uid, the unlock's make_system_keybag) with flags 0. cred_verify tries the forms in turn.
 pub(crate) const VERIFY_FLAGS: u64 = 0x100;
 
 pub(crate) fn verify_secret(

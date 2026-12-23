@@ -31,7 +31,7 @@
 /* apple_sep_bio_info.state */
 #define APPLE_SEP_BIO_READY 1	/* the session unlocked and the sensor calibrated: operations may run */
 #define APPLE_SEP_BIO_OPS 2	/* ENROL, MATCH and the save are open */
-#define APPLE_SEP_BIO_UNLOCKED 4	/* a user's session is unlocked: UNLOCK done, or the lab's identity file */
+#define APPLE_SEP_BIO_UNLOCKED 4	/* a user's session is unlocked (UNLOCK) */
 #define APPLE_SEP_BIO_STOPPED 8		/* the bring-up stopped short: no operation runs this boot */
 
 struct apple_sep_bio_info {
@@ -158,13 +158,15 @@ struct apple_sep_bio_capture {
 #define APPLE_SEP_BIO_SAVE_NEXT _IOWR(APPLE_SEP_BIO_IOC, 0x07, struct apple_sep_bio_blob)
 #define APPLE_SEP_BIO_SAVE_CONFIRM _IO(APPLE_SEP_BIO_IOC, 0x08)
 #define APPLE_SEP_BIO_CANCEL _IO(APPLE_SEP_BIO_IOC, 0x09)
-/* EALREADY after the uid's this boot; ENOSPC with APPLE_SEP_BIO_SESSIONS_MAX sessions unlocked; ENOTTY below the
- * driver's stage 17; EIO when the SEP refused a step (the identity is then spent until a reboot) */
+/*
+ * EALREADY after the uid's this boot; ENOSPC with APPLE_SEP_BIO_SESSIONS_MAX sessions unlocked; EIO when
+ * the SEP refused a step (the identity is then spent until a reboot)
+ */
 #define APPLE_SEP_BIO_UNLOCK _IOWR(APPLE_SEP_BIO_IOC, 0x0a, struct apple_sep_bio_unlock)
 /* blocks until the bring-up has ended, at most timeout_ms (1 to 120000): 0 READY; ENODEV when it stopped; ETIMEDOUT */
 #define APPLE_SEP_BIO_WAIT _IOW(APPLE_SEP_BIO_IOC, 0x0b, __u32)
 /*
- * One identity of a user whose session is unlocked removed (stage 17): then a save of the catacombs only (no lockout record),
+ * One identity of a user whose session is unlocked removed: then a save of the catacombs only (no lockout record),
  * SAVE_NEXT and SAVE_CONFIRM until ENODATA. ENOENT when the SEP refuses it; EBUSY while an operation or a save is open.
  */
 #define APPLE_SEP_BIO_DELETE _IOW(APPLE_SEP_BIO_IOC, 0x0c, struct apple_sep_bio_identity)
