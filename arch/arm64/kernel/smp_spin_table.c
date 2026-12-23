@@ -2249,8 +2249,9 @@ static void apple_s2ram_keep_log(bool force)
 	while (kmsg_dump_get_line(&apple_s2ram_keep_iter, false, line, sizeof(line), &len)) {
 		size_t i = 0, dot;
 
-		/* userspace's audit and the power states' list would push the rest out */
-		if (strnstr(line, " audit: ", len) || strnstr(line, "[tr] ps ", len))
+		/* userspace's audit, the power states' list and what a lost disk brings would push the rest out */
+		if (strnstr(line, " audit: ", len) || strnstr(line, "[tr] ps ", len) || strnstr(line, "EXT4-fs", len) ||
+		    strnstr(line, "systemd", len) || strnstr(line, "I/O error", len) || strnstr(line, "Buffer I/O", len))
 			continue;
 		/* "[   12.345678] " to "12.345 " */
 		if (len && line[0] == '[') {
