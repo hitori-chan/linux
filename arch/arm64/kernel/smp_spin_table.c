@@ -1492,6 +1492,7 @@ static u64 apple_s2ram_spmi_ack_all(void __iomem *b, unsigned int bus)
  * 0 is left alone. Its enables are put back at the wake.
  */
 #define APPLE_S2RAM_SPMIQ_BUSES	10
+#define APPLE_S2RAM_SPMIQ_AOP	8	/* the AOP's from here */
 static const struct { u32 pa, ps; } apple_s2ram_spmiq_bus[APPLE_S2RAM_SPMIQ_BUSES] = {
 	{ 0xa1014000 }, { 0xa1054000 }, { 0xa1188000 },			/* nub-spmi0, nub-spmi1, nub-spmi-a0 */
 	{ 0xa1198000, 0x078 }, { 0xa11a8000, 0x080 },			/* nub-spmi-a1, -a2: their words in pmgr_mini */
@@ -1516,6 +1517,9 @@ static void apple_s2ram_spmi_quiet(void __iomem *mini)
 		apple_s2ram_spmiq_was[i].set = false;
 		if (!b || (apple_s2ram_spmiq_bus[i].ps &&
 			   (!mini || !(readl(mini + apple_s2ram_spmiq_bus[i].ps) & GENMASK(7, 4)))))
+			continue;
+		/* the AOP's two hang from its power words, which b46 2097152 has just taken off: a read would hang */
+		if (i >= APPLE_S2RAM_SPMIQ_AOP && (apple_s2ram_b46 & S2RAM_B46_HALTPS))
 			continue;
 		apple_s2ram_spmiq_was[i].en = readl(b + 0x40);
 		for (j = 0; j < 3; j++)
