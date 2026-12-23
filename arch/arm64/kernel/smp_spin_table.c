@@ -6200,6 +6200,7 @@ static bool apple_s2ram_ways;
 static u32 apple_s2ram_ckg_was[ARRAY_SIZE(apple_s2ram_ckg_sw)];
 static u32 apple_s2ram_nco_was[APPLE_S2RAM_NCO_N][APPLE_S2RAM_NCO_WORDS];
 static bool apple_s2ram_ckg_kept;
+static bool apple_s2ram_ckg_due;	/* the last sleep left some otherwise */
 
 static void apple_s2ram_ckg_look(bool after)
 {
@@ -6229,7 +6230,58 @@ static void apple_s2ram_ckg_look(bool after)
 	if (after)
 		pr_info("apple_s2ram: [tr] %u of %zu clocks read otherwise than before the sleep\n", n, ARRAY_SIZE(apple_s2ram_ckg_sw));
 	apple_s2ram_ckg_kept = !after;
+	apple_s2ram_ckg_due = after && n;
 }
+
+/*
+ * apple_s2ram_ckg_back: the clocks a real sleep left on the crystal put back on the source they had, 1 all but the ANS's,
+ * 2 the ANS's; 0 by default. At the command line, at each real sleep's end; written while the system runs, at once, for the
+ * last sleep. Only a source on PLL0, 1, 2 or 4, on each of which the wake's own program puts other words: not 0x010, 0x014
+ * and 0x134, whose source is the nub's, nor the audio's four (apple_s2ram_mcasw_back()), on the NCOs. A switch that does
+ * not end in 1 ms is taken back, and is the last.
+ */
+#define APPLE_S2RAM_CKG_SRC	GENMASK(27, 24)
+#define APPLE_S2RAM_CKG_ANS	0x058
+static void apple_s2ram_ckg_put(unsigned int which)
+{
+	unsigned int i, n = 0;
+
+	if (!which || !apple_s2ram_ckg_due)
+		return;
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_ckg_sw); i++) {
+		u32 o = apple_s2ram_ckg_sw[i] & ~3, was = apple_s2ram_ckg_was[i], v = readl(apple_s2ram_ckg + o);
+
+		if ((v & APPLE_S2RAM_CKG_SRC) || FIELD_GET(APPLE_S2RAM_CKG_SRC, was) < 5 || o == 0x134 ||
+		    (o >= APPLE_S2RAM_MCASW && o < APPLE_S2RAM_MCASW + 0x10) ||
+		    !(which & (o == APPLE_S2RAM_CKG_ANS ? 2 : 1)))
+			continue;
+		writel(was & ~BIT(30), apple_s2ram_ckg + o);
+		if (apple_s2ram_poll_1ms(apple_s2ram_ckg + o, BIT(30), 0) & BIT(30)) {
+			writel(v & ~BIT(30), apple_s2ram_ckg + o);
+			pr_err("apple_s2ram: clock %#05x: no switch to %#010x\n", o, was);
+			break;
+		}
+		n++;
+	}
+	pr_info("apple_s2ram: %u clocks put back on their PLLs\n", n);
+}
+
+static unsigned int apple_s2ram_ckg_back;
+
+static int apple_s2ram_ckg_back_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_uint(val, kp);
+
+	if (!ret && system_state == SYSTEM_RUNNING)
+		apple_s2ram_ckg_put(apple_s2ram_ckg_back);
+	return ret;
+}
+
+static const struct kernel_param_ops apple_s2ram_ckg_back_ops = {
+	.set = apple_s2ram_ckg_back_set,
+	.get = param_get_uint,
+};
+core_param_cb(apple_s2ram_ckg_back, &apple_s2ram_ckg_back_ops, &apple_s2ram_ckg_back, 0644);
 
 static int apple_s2ram_prepare(void)
 {
@@ -7064,8 +7116,10 @@ static void apple_s2ram_end(void)
 		apple_s2ram_ps_print();
 	if (apple_s2ram_entering && !apple_s2ram_slept)
 		pr_info("apple_s2ram: b96: no real sleep: the drivers resumed without a power loss\n");
-	if (apple_s2ram_slept)
+	if (apple_s2ram_slept) {
 		apple_s2ram_ckg_look(true);
+		apple_s2ram_ckg_put(apple_s2ram_ckg_back);
+	}
 	/* disableWatchdog's order: the deadline, then the configuration (->finish is skipped when a suspend fails) */
 	if (apple_s2ram_apwd_set) {
 		u32 v = readl(apple_s2ram_apwd);
