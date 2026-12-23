@@ -754,7 +754,7 @@ impl GpuManager::ver {
             msg[2] = va as u32;
             msg[3] = (va >> 32) as u32;
             msg[4] = e.stamp;
-            if let Err(err) = self.g15_ctl_send(&msg) {
+            if let Err(err) = self.g15_ctl_answer(&msg) {
                 dev_err!(
                     self.dev.as_ref(),
                     "G15: channel error answer not sent ({err:?})\n"

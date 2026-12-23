@@ -326,4 +326,15 @@ int apple_rtkit_poll(struct apple_rtkit *rtk);
  */
 bool apple_rtkit_has_endpoint(struct apple_rtkit *rtk, u8 ep);
 
+/*
+ * pd-cycle.c: @back runs at the end of each system sleep apple_sleep_end_due() was called in, with every device
+ * resumed and @dev's lock held; apple_pd_cycle() there turns @dev's power domains off and on again
+ */
+struct apple_sleep_end;
+
+struct apple_sleep_end *apple_sleep_end_register(struct device *dev, void (*back)(void *data), void *data);
+void apple_sleep_end_unregister(struct apple_sleep_end *e);
+void apple_sleep_end_due(struct apple_sleep_end *e);
+int apple_pd_cycle(struct device *dev, bool (*off)(void));
+
 #endif /* _LINUX_APPLE_RTKIT_H_ */

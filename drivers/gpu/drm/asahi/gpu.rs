@@ -431,10 +431,19 @@ pub(crate) trait GpuManager: Send + Sync {
     fn g15_busy_any(&self) -> (u64, u64, bool);
     /// Prints the performance counters (debugfs `asahi/perf`).
     fn perf_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
-    /// [tr] Suspend to RAM's rung B3 (apple_s2ram flag 4194304): the firmware slept as macOS's RTBuddy does
-    /// before it stops the CPU (SetIOPPower 0x201, its ack), then the mailbox's receive enable off. The
-    /// control word before that. The GPU is lost until a reboot.
-    fn s2r_stop(&self) -> Result<u32>;
+    /// G15: a suspend to RAM's stop of the firmware, `stop_cpu` stopping the
+    /// coprocessor's CPU. Returns whether it is stopped; an error refuses the
+    /// sleep.
+    fn s2r_stop(&self, stop_cpu: &dyn Fn() -> Result<(u32, bool)>) -> Result<bool>;
+    /// G15: the end of a system sleep in which `s2r_stop` ran: `slept`, it
+    /// took the GPU's power; `reset` checks that power, or cycles it.
+    fn s2r_back(
+        &self,
+        slept: bool,
+        reset: &dyn Fn() -> Result,
+        start_cpu: &dyn Fn() -> Result,
+        stop_cpu: &dyn Fn() -> Result<(u32, bool)>,
+    );
     /// Prints the last retired jobs' times (debugfs `asahi/jobs`).
     fn jobs_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
     /// Prints the hardware counters' session (debugfs `asahi/perfctr`).
@@ -2105,18 +2114,18 @@ impl GpuManager for GpuManager::ver {
         self.g15_perf_show(f)
     }
 
-    fn s2r_stop(&self) -> Result<u32> {
-        // Stopped by an earlier sleep already, or dead: nothing answers.
-        if self.crashed.load(Ordering::Relaxed) {
-            return Err(ENODEV);
-        }
-        let mut guard = self.rtkit.lock();
-        let mut rtk = guard.as_mut().as_pin_mut().ok_or(EIO)?;
-        rtk.as_mut().iop_sleep()?;
-        // Nothing starts this firmware again, and after a real sleep its block has no power: every
-        // later job fails, as after a crash, rather than ring its doorbell.
-        self.crashed.store(true, Ordering::Relaxed);
-        Ok(rtk.mbox_recv(false))
+    fn s2r_stop(&self, stop_cpu: &dyn Fn() -> Result<(u32, bool)>) -> Result<bool> {
+        self.g15_s2r_stop(stop_cpu)
+    }
+
+    fn s2r_back(
+        &self,
+        slept: bool,
+        reset: &dyn Fn() -> Result,
+        start_cpu: &dyn Fn() -> Result,
+        stop_cpu: &dyn Fn() -> Result<(u32, bool)>,
+    ) {
+        self.g15_s2r_back(slept, reset, start_cpu, stop_cpu)
     }
 
     fn jobs_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {

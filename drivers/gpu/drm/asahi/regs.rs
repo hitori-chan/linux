@@ -16,12 +16,14 @@ use kernel::{
         Io,
         IoBase, //
     },
+    new_spinlock,
     platform,
     prelude::*,
     soc::apple::rtkit::ASC_CPU_CONTROL,
     sync::{
         aref::ARef,
-        Arc, //
+        Arc,
+        SpinLock, //
     }, //
 };
 
@@ -171,10 +173,24 @@ struct G15LiveId {
     cs_mask: u32,
 }
 
+/// G15: the registers' gate across a suspend to RAM (`Resources::g15_regs_off`).
+#[derive(Default)]
+struct G15RegsGate {
+    /// From the firmware's sleep to its wake.
+    off: bool,
+    /// The contexts whose TTBA cache invalidation waits for the wake.
+    ttba: u64,
+}
+
 /// Device resources for this GPU instance.
 pub(crate) struct Resources<'drm> {
     dev: ARef<platform::Device>,
     sgx: Arc<IoMem<'drm, SGX_SIZE>>,
+    /// G15: no register access through a suspend to RAM, whose unpowered
+    /// block answers with an SError. The host's teardown invalidates the TTBA
+    /// cache whenever an address space dies (`VmInner::drop`), from whichever
+    /// worker drops it last: those wait for the wake.
+    g15_gate: Pin<KBox<SpinLock<G15RegsGate>>>,
 }
 
 impl Resources<'_> {
@@ -189,7 +205,35 @@ impl Resources<'_> {
             // SAFETY: This device does DMA via the UAT IOMMU.
             dev: pdev.into(),
             sgx: sgx_iomem,
+            g15_gate: KBox::pin_init(
+                new_spinlock!(G15RegsGate::default(), "asahi_g15_regs_gate"),
+                GFP_KERNEL,
+            )?,
         })
+    }
+
+    /// G15: closes the registers for a suspend to RAM, once the firmware's CPU
+    /// is stopped. macOS holds context registration off across its transitions
+    /// instead (`AGXSecureGart::registerContextID`, `AGXG15C_273`
+    /// 0xfffffe0008bf6d94, takes the lock `powerTransitionStart` holds).
+    /// Returns whether they were open.
+    pub(crate) fn g15_regs_off(&self) -> bool {
+        !core::mem::replace(&mut self.g15_gate.lock().off, true)
+    }
+
+    /// G15: opens the registers at the wake, with the domain on again and
+    /// before the firmware's CPU starts, and invalidates the TTBA cache of
+    /// every context whose invalidation waited. Returns their mask.
+    pub(crate) fn g15_regs_on(&self) -> u64 {
+        let mut g = self.g15_gate.lock();
+        let ttba = core::mem::take(&mut g.ttba);
+        for ctx in 0..u64::BITS {
+            if ttba & 1 << ctx != 0 {
+                self.sgx.as_view().write32(ctx << 8, G15_TTBA_INVAL);
+            }
+        }
+        g.off = false;
+        ttba
     }
 
     fn sgx_read64<const OFF: usize>(&self) -> u64 {
@@ -205,7 +249,13 @@ impl Resources<'_> {
     /// changed it, as macOS's `invalidateGPUTTBACache` does after
     /// `AGXLegacyGartG15::registerContextID` takes the context ID from an
     /// address space.
+    /// While the registers are closed (`g15_regs_off`) it waits for the wake.
     pub(crate) fn g15_ttba_inval(&self, ctx: u32) {
+        let mut g = self.g15_gate.lock();
+        if g.off {
+            g.ttba |= 1 << ctx;
+            return;
+        }
         self.sgx.as_view().write32(ctx << 8, G15_TTBA_INVAL);
     }
 
@@ -258,17 +308,31 @@ impl Resources<'_> {
         Ok(())
     }
 
-    /// [tr] Stop the ASC coprocessor CPU as macOS's `_runCPU(false)` (deep-sleep-272.md §1): RUN (bit 4)
-    /// cleared, read again, then bit 5 cleared. The words before, between and after.
-    pub(crate) fn stop_cpu(pdev: &platform::Device<Core<'_>>) -> Result<(u32, u32, u32)> {
+    /// Stops the ASC coprocessor CPU after its RTKit acked a sleep, as macOS's
+    /// `AppleA7IOP::stopCPU` (`KC_AppleA7IOP_273` 0xfffffe0008c26110): the
+    /// core's idle waited for, then RUN (bit 4) cleared and, in a second
+    /// write, bit 5 (`_runCPU(false)`). macOS reads the idle in the mailbox's
+    /// block (+0x8000 bits 1:0) for 10 ms; here it is CPU_STATUS bit 5, which
+    /// reads 0x2d after the sleep's ack (#740). Returns CPU_STATUS and whether
+    /// the core idled; RUN is cleared either way, as a core that acked runs no
+    /// more work.
+    pub(crate) fn stop_cpu(pdev: &platform::Device<Core<'_>>) -> Result<(u32, bool)> {
+        const CPU_STATUS: usize = 0x48;
+        const CPU_STATUS_IDLE: u32 = 1 << 5;
         let asc_req = pdev.io_request_by_name(c_str!("asc")).ok_or(EINVAL)?;
         let asc_mmio = asc_req.iomap_sized::<ASC_CTL_SIZE>()?;
         let asc = asc_mmio.as_view().relaxed();
-        let a = asc.read32(0x44);
-        asc.write32(a & !0x10, 0x44);
-        let b = asc.read32(0x44);
-        asc.write32(b & !0x20, 0x44);
-        Ok((a, b, asc.read32(0x44)))
+        let mut status = asc.read32(CPU_STATUS);
+        for _ in 0..50 {
+            if status & CPU_STATUS_IDLE != 0 {
+                break;
+            }
+            kernel::time::delay::fsleep(kernel::time::Delta::from_millis(1));
+            status = asc.read32(CPU_STATUS);
+        }
+        asc.write32(asc.read32(0x44) & !0x10, 0x44);
+        asc.write32(asc.read32(0x44) & !0x20, 0x44);
+        Ok((status, status & CPU_STATUS_IDLE != 0))
     }
 
     /// The G15 ID from the DT, where it has one (t6034): `apple,id-version`
@@ -511,20 +575,29 @@ impl Resources<'_> {
     pub(crate) fn get_fault_info(&self, cfg: &'static hw::HwConfig) -> Option<FaultInfo> {
         let g14x = cfg.gpu_core as u32 >= hw::GpuCore::G14S as u32;
 
-        let fault_info = if g14x {
-            self.sgx_read64::<FAULT_INFO_G14X>()
-        } else {
-            self.sgx_read64::<FAULT_INFO>()
-        };
+        // The reads under the gate; None while the registers are closed:
+        // the firmware is asleep and latched nothing.
+        let (fault_info, fault_addr) = {
+            let gate = self.g15_gate.lock();
+            if gate.off {
+                return None;
+            }
+            let fault_info = if g14x {
+                self.sgx_read64::<FAULT_INFO_G14X>()
+            } else {
+                self.sgx_read64::<FAULT_INFO>()
+            };
 
-        if fault_info & 1 == 0 {
-            return None;
-        }
+            if fault_info & 1 == 0 {
+                return None;
+            }
 
-        let fault_addr = if g14x {
-            self.sgx_read64::<FAULT_ADDR_G14X>()
-        } else {
-            fault_info >> 30
+            let fault_addr = if g14x {
+                self.sgx_read64::<FAULT_ADDR_G14X>()
+            } else {
+                fault_info >> 30
+            };
+            (fault_info, fault_addr)
         };
 
         let unit_code = ((fault_info >> 9) & 0xff) as u8;

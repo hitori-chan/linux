@@ -157,9 +157,9 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu);
  * 2097152 with 512, the PMP's CPU stopped after its 0x201 ack as macOS's stopCPU (ASC +0x44: RUN off, then
  *      bit 5 off; apple_pmp), RUN set again before the 0x220
  * 4194304 with 131072, the GPU stopped first (rung B3): drm/asahi's late suspend sleeps its firmware (0x201),
- *      turns its mailbox's receive enable off and stops its CPU as macOS's stopCPU; then, after the SEP, quiesceHW's
- *      row 7 (unless mini +0x5D010 bits 19:18 are both set): GPU +0xC220 = 0, AFR (+0x100) to its state 4 and then
- *      0, each waited for; written back if the WFI returns. The GPU is lost until a reboot.
+ *      turns its mailbox off and stops its CPU as macOS's stopCPU; then, after the SEP, quiesceHW's row 7 (unless
+ *      mini +0x5D010 bits 19:18 are both set): GPU +0xC220 = 0, AFR (+0x100) to its state 4 and then 0, each waited
+ *      for; written back if the WFI returns. At the sleep's end drm/asahi starts it again, not with the PMP lost.
  * 8388608 quiesceHW rows 5-6a before the S2R timer (after the SEP with 131072): MPMGR's fabric word
  *      (0x2_9020_c000) bits 3:0 = 4, then DCS's (+0x400) = 8, then the fabric 3 and DCS 6, each waited for bit 31
  *      clear (deep-sleep-272.md §4; the PMP holds 3 and 6 at idle, so they end where they were)
@@ -3905,7 +3905,7 @@ bool apple_s2ram_tvm_later(void)
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_tvm_later);
 
-/* The WFI returned: AFR and +0xC220 as they were, AFR waited for its old state (the GPU stays stopped) */
+/* The WFI returned: AFR and +0xC220 as they were, AFR waited for its old state (drm/asahi starts the GPU again) */
 static void apple_s2ram_row7_restore(void)
 {
 	void __iomem *afr = apple_s2ram_gpupm + APPLE_S2RAM_GPU_AFR;

@@ -848,7 +848,7 @@ impl GpuManager::ver {
             ack[5] = r.slot;
             ack[6] = r.stops as u32;
             ack[7] = (r.stops >> 32) as u32;
-            if let Err(e) = self.g15_ctl_send(&ack) {
+            if let Err(e) = self.g15_ctl_answer(&ack) {
                 dev_err!(
                     self.dev.as_ref(),
                     "G15: parameter buffer {}: grow ack not sent ({e:?})\n",

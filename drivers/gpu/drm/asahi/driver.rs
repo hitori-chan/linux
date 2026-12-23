@@ -137,12 +137,105 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     _ceiling: crate::cpuceil::CpuCeilingStop,
     /// G15's interrupts 0 and 4, freed after the DRM device goes.
     _irqs: Pin<KBox<G15Irqs<'bound>>>,
-    /// [tr] Suspend to RAM's rung B3: the GPU, for its firmware's stop in the late suspend.
-    s2r_gpu: Arc<dyn gpu::GpuManager>,
+    /// The GPU's way through a suspend to RAM.
+    s2r: S2r,
 }
 
-/// [tr] apple_s2ram's flag for rung B3 (arch/arm64/kernel/smp_spin_table.c).
+/// `apple_s2ram`'s flag for the GPU's stop (arch/arm64/kernel/smp_spin_table.c).
 const S2RAM_GPU_STOP: u32 = 4194304;
+
+/// The GPU's start at the end of a suspend to RAM that stopped it
+/// (drivers/soc/apple/pd-cycle.c).
+struct S2r {
+    handle: *mut bindings::apple_sleep_end,
+    ctx: KBox<S2rCtx>,
+}
+
+struct S2rCtx {
+    pdev: *mut bindings::platform_device,
+    gpu: Arc<dyn gpu::GpuManager>,
+}
+
+// SAFETY: the context is only read after the registration, and the C functions
+// may be called from any thread.
+unsafe impl Send for S2r {}
+// SAFETY: as for `Send`.
+unsafe impl Sync for S2r {}
+
+impl S2r {
+    fn new(pdev: &platform::Device<Core<'_>>, gpu: Arc<dyn gpu::GpuManager>) -> Result<Self> {
+        let dev = pdev.as_ref().as_raw();
+        // SAFETY: a platform device's `struct device` is embedded in its
+        // `struct platform_device`.
+        let raw = unsafe { kernel::container_of!(dev, bindings::platform_device, dev) };
+        let ctx = KBox::new(S2rCtx { pdev: raw, gpu }, GFP_KERNEL)?;
+        let data = core::ptr::from_ref::<S2rCtx>(&ctx).cast_mut().cast();
+        // SAFETY: `dev` is bound until this is dropped, and `data` lives in
+        // `ctx`, which outlives the registration.
+        let handle = kernel::error::from_err_ptr(unsafe {
+            bindings::apple_sleep_end_register(dev, Some(Self::back), data)
+        })?;
+        Ok(Self { handle, ctx })
+    }
+
+    /// # Safety
+    ///
+    /// `data` is the registered [`S2rCtx`], and the caller holds the device's
+    /// lock.
+    unsafe extern "C" fn back(data: *mut core::ffi::c_void) {
+        // SAFETY: the context lives until the unregistration.
+        let ctx = unsafe { &*data.cast::<S2rCtx>() };
+        // SAFETY: the device is bound while this is registered, and its lock
+        // is held.
+        let dev = unsafe { &*ctx.pdev.cast::<platform::Device<Core<'_>>>() };
+        // SAFETY: a plain read of the kernel's state.
+        let slept = unsafe { bindings::apple_s2ram_power_lost() };
+        ctx.gpu.s2r_back(
+            slept,
+            &|| Self::reset(dev, slept),
+            &|| regs::Resources::start_cpu(dev),
+            &|| regs::Resources::stop_cpu(dev),
+        );
+        // SAFETY: a flag the boot core's last step reads.
+        unsafe { bindings::apple_s2ram_gpu_stopped(false) };
+    }
+
+    /// The parked firmware's core reset by its power, and the power on.
+    fn reset(dev: &platform::Device<Core<'_>>, slept: bool) -> Result {
+        // The firmware's wake writes the PMP's table, and the domain's
+        // power-on asks the PMP.
+        // SAFETY: a plain read of the kernel's state.
+        if unsafe { bindings::apple_s2ram_pmp_lost() } {
+            dev_err!(dev.as_ref(), "s2r: the PMP is lost: no GPU without it\n");
+            return Err(ENODEV);
+        }
+        if !slept {
+            // SAFETY: the device is bound and has no runtime PM of its own.
+            return kernel::error::to_result(unsafe {
+                bindings::apple_pd_cycle(dev.as_ref().as_raw(), Some(bindings::apple_s2ram_gfx_off))
+            });
+        }
+        let (mut afr, mut gfx) = (0, 0);
+        // SAFETY: reads of the PMGR's words, into two locals.
+        let on = unsafe { bindings::apple_s2ram_gfx_on(&mut afr, &mut gfx) };
+        dev_info!(
+            dev.as_ref(),
+            "s2r: AFR {afr:#x}, GFX {gfx:#x} after the sleep\n"
+        );
+        if on {
+            Ok(())
+        } else {
+            Err(EIO)
+        }
+    }
+}
+
+impl Drop for S2r {
+    fn drop(&mut self) {
+        // SAFETY: registered in `new`, unregistered once.
+        unsafe { bindings::apple_sleep_end_unregister(self.handle) }
+    }
+}
 
 /// Holds a reference to the top-level `GpuManager` object.
 #[pin_data]
@@ -364,34 +457,29 @@ impl platform::Driver for AsahiPlatformDriver {
     const OF_ID_TABLE: Option<of::IdTable<Self::IdInfo>> = Some(&OF_TABLE);
     type Data<'bound> = AsahiPlatformDriverData<'bound>;
 
-    /*
-     * [tr] Suspend to RAM's rung B3 (apple_s2ram flag 4194304, s2r-entry.md): macOS stops the GPU first. The
-     * firmware slept (SetIOPPower 0x201), its mailbox's receive enable off, its CPU stopped as macOS's
-     * stopCPU; the boot core's last step then runs quiesceHW's row 7. Nothing restarts it: the GPU is lost
-     * until a reboot.
-     */
     const HAS_SLEEP_LATE: bool = true;
 
+    /// A suspend to RAM's stop of the GPU, as macOS stops it before the SoC's
+    /// last step, which takes AFR down once this says it is stopped
+    /// (`apple_s2ram`'s flag 4194304). `S2r::back` starts it again. In any
+    /// other sleep the firmware runs on.
     fn suspend_late<'bound>(
         pdev: &'bound platform::Device<Core<'_>>,
         this: Pin<&Self::Data<'bound>>,
     ) -> Result {
-        // SAFETY: a plain read of the kernel's flags.
+        // SAFETY: a plain read of the kernel's flags, 0 but in a suspend to RAM.
         if unsafe { bindings::apple_s2ram_mem_flags() } & S2RAM_GPU_STOP == 0 {
             return Ok(());
         }
-        let r = this.s2r_gpu.s2r_stop();
-        let cpu = r.as_ref().ok().map(|_| regs::Resources::stop_cpu(pdev));
-        if matches!(cpu, Some(Ok(_))) {
-            // SAFETY: a flag the boot core's last step reads.
-            unsafe { bindings::apple_s2ram_gpu_stopped(true) };
-        }
-        dev_info!(
-            pdev.as_ref(),
-            "s2r: the firmware's 0x201: {:x?}, its CPU stopped: {:x?}\n",
-            r,
-            cpu
-        );
+        // SAFETY: registered until `S2r` is dropped.
+        unsafe { bindings::apple_sleep_end_due(this.s2r.handle) };
+        let stopped = this
+            .s2r
+            .ctx
+            .gpu
+            .s2r_stop(&|| regs::Resources::stop_cpu(pdev))?;
+        // SAFETY: a flag the boot core's last step reads.
+        unsafe { bindings::apple_s2ram_gpu_stopped(stopped) };
         Ok(())
     }
 
@@ -897,7 +985,7 @@ impl platform::Driver for AsahiPlatformDriver {
             }
         };
 
-        let s2r_gpu = gpu.clone();
+        let s2r = S2r::new(pdev, gpu.clone())?;
         let data = try_pin_init!(AsahiDrmRegistrationData { gpu, resources });
 
         // SAFETY: `reg` is stored in `AsahiPlatformDriverData` and dropped when the driver is
@@ -926,7 +1014,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _poller: stop,
             _ceiling: ceiling_stop,
             _irqs: irqs,
-            s2r_gpu,
+            s2r,
         };
 
         Ok(driver)
