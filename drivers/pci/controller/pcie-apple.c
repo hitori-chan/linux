@@ -1144,6 +1144,31 @@ static void apple_pcie_disable_device(struct pci_host_bridge *bridge, struct pci
 	mutex_unlock(&port->pcie->lock);
 }
 
+/* [tr] the words of a set that do not read as the table has them, the first of them */
+static void apple_pcie_set_look(struct apple_pcie *pcie, const char *when, const char *name, struct apple_pcie_set *set)
+{
+	struct apple_tunable *t = set->tunable;
+	u32 off = 0, reads = 0, want = 0;
+	unsigned int n = 0;
+
+	for (size_t i = 0; i < t->sz; i++) {
+		u32 v = readl(set->regs + t->values[i].offset);
+
+		if ((v & t->values[i].mask) == t->values[i].value)
+			continue;
+		if (!n++) {
+			off = t->values[i].offset;
+			reads = v & t->values[i].mask;
+			want = t->values[i].value;
+		}
+	}
+	if (n)
+		dev_info(pcie->dev, "[tr] %s: %s: %u of %zu words differ, first +%#x: %#x, table %#x\n", when, name, n,
+			 t->sz, off, reads, want);
+	else
+		dev_info(pcie->dev, "[tr] %s: %s: all %zu words as the table\n", when, name, t->sz);
+}
+
 static void apple_pcie_unmap(void *regs)
 {
 	iounmap(regs);
@@ -1254,6 +1279,19 @@ static void apple_pcie_restore_init(struct apple_pcie *pcie, struct pci_config_w
 		}
 	}
 	pcie->can_restore = true;
+
+	/* [tr] not AXI2AF GE's: its domain is off, a read would hang */
+	for (int i = 0; i < RC_NUM_SETS; i++)
+		if (i != RC_SET_AXI2AF_GE)
+			apple_pcie_set_look(pcie, "probe", apple_pcie_rc_sets[i].prop, &pcie->sets[i]);
+	list_for_each_entry(port, &pcie->ports, entry) {
+		for (int i = 0; i < PORT_NUM_SETS; i++)
+			apple_pcie_set_look(pcie, port->idx ? "probe, port 1" : "probe, port 0",
+					    apple_pcie_port_sets[i], &port->sets[i]);
+		dev_info(pcie->dev, "[tr] probe: port %d: 0x890 %#x, LNKCAP %#x, LNKCAP2 %#x, LNKCTL2 %#x, 0x710 %#x, 0x80c %#x\n",
+			 port->idx, readl(port->rc + RC_GEN3_RELATED), port->lnkcap, port->lnkcap2, port->lnkctl2,
+			 port->link_ctl, port->width_speed);
+	}
 }
 
 static int apple_pcie_init(struct pci_config_window *cfg)
@@ -1433,8 +1471,9 @@ static int apple_pcie_wait(struct apple_pcie *pcie, void __iomem *reg, u32 mask,
 	return ret;
 }
 
-static void apple_pcie_tune(struct apple_pcie_set *set)
+static void apple_pcie_tune(struct apple_pcie *pcie, const char *name, struct apple_pcie_set *set)
 {
+	apple_pcie_set_look(pcie, "resume", name, set);	/* [tr] */
 	apple_tunable_apply(set->regs, set->tunable);
 }
 
@@ -1454,10 +1493,10 @@ static int apple_pcie_restore_rc(struct apple_pcie *pcie)
 	if (ret)
 		return ret;
 
-	apple_pcie_tune(&pcie->sets[RC_SET_AXI2AF_GE]);
-	apple_pcie_tune(&pcie->sets[RC_SET_AXI2AF_GP]);
-	apple_pcie_tune(&pcie->sets[RC_SET_CIO3PLL]);
-	apple_pcie_tune(&pcie->sets[RC_SET_CLKGEN]);
+	apple_pcie_tune(pcie, apple_pcie_rc_sets[RC_SET_AXI2AF_GE].prop, &pcie->sets[RC_SET_AXI2AF_GE]);
+	apple_pcie_tune(pcie, apple_pcie_rc_sets[RC_SET_AXI2AF_GP].prop, &pcie->sets[RC_SET_AXI2AF_GP]);
+	apple_pcie_tune(pcie, apple_pcie_rc_sets[RC_SET_CIO3PLL].prop, &pcie->sets[RC_SET_CIO3PLL]);
+	apple_pcie_tune(pcie, apple_pcie_rc_sets[RC_SET_CLKGEN].prop, &pcie->sets[RC_SET_CLKGEN]);
 	apple_pcie_rmw(clkgen + CLKGEN_CFG, 0, CLKGEN_CFG_EN);
 	apple_pcie_rmw(clkgen + CLKGEN_CTL, CLKGEN_CTL_MODE, FIELD_PREP(CLKGEN_CTL_MODE, 1));
 	ret = apple_pcie_wait(pcie, clkgen + CLKGEN_CTL, CLKGEN_CTL_BUSY, 0, "clock generator busy");
@@ -1465,9 +1504,9 @@ static int apple_pcie_restore_rc(struct apple_pcie *pcie)
 		return ret;
 	apple_pcie_rmw(clkgen + CLKGEN_CTL, 0, CLKGEN_CTL_RUN);
 
-	apple_pcie_tune(&pcie->sets[RC_SET_COMMON]);
+	apple_pcie_tune(pcie, apple_pcie_rc_sets[RC_SET_COMMON].prop, &pcie->sets[RC_SET_COMMON]);
 	writel(0, pcie->base + CORE_T6031_LANE_CFG);	/* the ADT's lane-cfg */
-	apple_pcie_tune(&pcie->sets[RC_SET_PHY]);
+	apple_pcie_tune(pcie, apple_pcie_rc_sets[RC_SET_PHY].prop, &pcie->sets[RC_SET_PHY]);
 	ret = apple_pcie_wait(pcie, phy + PHY_COMMON, PHY_COMMON_REFPLL_GOOD, PHY_COMMON_REFPLL_GOOD,
 			      "no reference PLL");
 	if (ret)
@@ -1488,8 +1527,8 @@ static int apple_pcie_restore_rc(struct apple_pcie *pcie)
 	readl(phy + PHY_CTL);
 	udelay(1);
 	apple_pcie_rmw(phy + PHY_CTL2, 0, PHY_CTL2_IP_CFG);
-	apple_pcie_tune(&pcie->sets[RC_SET_PHY_PLL]);
-	apple_pcie_tune(&pcie->sets[RC_SET_PHY_AUSPMA]);
+	apple_pcie_tune(pcie, apple_pcie_rc_sets[RC_SET_PHY_PLL].prop, &pcie->sets[RC_SET_PHY_PLL]);
+	apple_pcie_tune(pcie, apple_pcie_rc_sets[RC_SET_PHY_AUSPMA].prop, &pcie->sets[RC_SET_PHY_AUSPMA]);
 	apple_pcie_rmw(phy + PHY_CTL2, 0, PHY_CTL2_IP_RUN);
 	ret = apple_pcie_wait(pcie, phy + PHY_STAT, PHY_STAT_PCLK_GOOD, PHY_STAT_PCLK_GOOD, "no PHY clock");
 	if (ret)
@@ -1514,11 +1553,11 @@ static int apple_pcie_restore_root_port(struct apple_pcie_port *port)
 		return ret;
 
 	apple_pcie_rmw(rc + RC_MISC_CTL1, 0, RC_DBI_RO_WR_EN);
-	apple_pcie_tune(&port->sets[PORT_SET_RC]);
+	apple_pcie_tune(port->pcie, apple_pcie_port_sets[PORT_SET_RC], &port->sets[PORT_SET_RC]);
 	apple_pcie_rmw(rc + RC_GEN3_RELATED, RC_RATE_SHADOW_SEL, 0);
-	apple_pcie_tune(&port->sets[PORT_SET_RC_GEN3]);
+	apple_pcie_tune(port->pcie, apple_pcie_port_sets[PORT_SET_RC_GEN3], &port->sets[PORT_SET_RC_GEN3]);
 	apple_pcie_rmw(rc + RC_GEN3_RELATED, RC_RATE_SHADOW_SEL, FIELD_PREP(RC_RATE_SHADOW_SEL, 1));
-	apple_pcie_tune(&port->sets[PORT_SET_RC_GEN4]);
+	apple_pcie_tune(port->pcie, apple_pcie_port_sets[PORT_SET_RC_GEN4], &port->sets[PORT_SET_RC_GEN4]);
 
 	apple_pcie_rmw(rc + RC_LNKCAP, PCI_EXP_LNKCAP_SLS | PCI_EXP_LNKCAP_MLW,
 		       port->lnkcap & (PCI_EXP_LNKCAP_SLS | PCI_EXP_LNKCAP_MLW));
@@ -1579,7 +1618,7 @@ static int apple_pcie_restore_port(struct apple_pcie_port *port)
 
 	apple_pcie_rmw(axi2af, AXI2AF_BRIDGE_DYN_EN, 0);
 	apple_pcie_reset_port(port);
-	apple_pcie_tune(&port->sets[PORT_SET_CONFIG]);
+	apple_pcie_tune(port->pcie, apple_pcie_port_sets[PORT_SET_CONFIG], &port->sets[PORT_SET_CONFIG]);
 	apple_pcie_rmw(port->base + PORT_APPCLK, 0, PORT_APPCLK_EN);
 	apple_pcie_rmw(port->base + PORT_T602X_PERST, 0, PORT_PERST_OFF);
 	ret = apple_pcie_wait(pcie, port->base + PORT_STATUS, PORT_STATUS_READY, PORT_STATUS_READY,
@@ -1628,11 +1667,14 @@ static int apple_pcie_resume_noirq(struct device *dev)
 		return 0;
 	}
 
+	apple_s2ram_socd(0x1b0, 0, 0);	/* [tr] */
 	ret = apple_pcie_restore_rc(pcie);
+	apple_s2ram_socd(0x1b1, (u32)ret, 0);	/* [tr] */
 	list_for_each_entry(port, &pcie->ports, entry) {
 		if (ret)
 			break;
 		ret = apple_pcie_restore_port(port);
+		apple_s2ram_socd(0x1b2, port->idx, (u32)ret);	/* [tr] */
 	}
 	if (ret) {
 		dev_err(dev, "resume: the ports stay off: %pe\n", ERR_PTR(ret));
@@ -1660,6 +1702,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 			dev_info(dev, "resume: %pOF link up\n", port->np);
 	}
 
+	apple_s2ram_socd(0x1b3, 0, 0);	/* [tr] */
 	apple_s2ram_pcie_back();
 	list_for_each_entry(port, &pcie->ports, entry) {
 		bool dropped;
