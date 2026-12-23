@@ -6,6 +6,50 @@
 
 use super::*;
 
+/// The page reserves of a job's register list as Metal asks for them, for a
+/// simdgroup of this many pages (debugfs `asahi/g15_uma_reserve`, read at
+/// each job's build), or the kext's defaults (0).
+pub(crate) static G15_UMA_RESERVE: AtomicU32 = AtomicU32::new(0);
+/// The jobs built with Metal's reserves so far (read with the switch).
+pub(crate) static G15_UMA_RESERVED: AtomicU32 = AtomicU32::new(0);
+
+/// The pages of Metal's largest threadgroup (1024 threads, no stack), which
+/// every compute pass of it asks for.
+pub(super) const G15_UMA_CL_PAGES: u64 = 190;
+
+/// A job's two reserve words: a USC's (`0xA598` CL, `0xA5A0` TA, `0xA5A8`
+/// 3D: the minimum in bits 15:0, the reload in 31:16, the maximum in 47:32)
+/// and an MGPU's (`0xD410`, `0xD418`, `0xD428`: the minimum in 15:0, the
+/// maximum in 53:32). The kext writes 0x20, 0x40, 0x60 and 0x100, 0x300 for
+/// a command without a request, and Metal's request always has one, sized
+/// from the pages `pages` of its largest simdgroup or threadgroup
+/// (`SpillInfoGen3::checkSpillParamsForCompute`, `AGXMetalG15X_M1_273`
+/// 0x24de13238; `getSpillParamsForVertex` 0x24de13cb4;
+/// `checkSpillParamsForFragment` 0x24de130c4).
+pub(super) fn g15_uma_reserve(pages: Option<u64>) -> (u64, u64) {
+    let Some(p) = pages else {
+        return (0x60_0040_0020, ((0x60 * 8) << 32) | (0x20 * 8));
+    };
+    let max = (p - 1).min(0x60);
+    let reload = max.min(0x41) - 1;
+    let min = if max >= 0x22 { 0x20 } else { reload - 1 };
+    (
+        max << 32 | reload << 16 | min,
+        (reload + p) << 32 | (reload + p - 1).min(0x20 * 8),
+    )
+}
+
+/// The pages a render stage's or a compute job's reserves are sized from
+/// under `G15_UMA_RESERVE`: none for a job with ray-unit state.
+pub(super) fn g15_uma_reserve_pages(compute: bool, ray_query: bool) -> Option<u64> {
+    let p = G15_UMA_RESERVE.load(Ordering::Relaxed);
+    if p == 0 || ray_query {
+        return None;
+    }
+    G15_UMA_RESERVED.fetch_add(1, Ordering::Relaxed);
+    Some(if compute { G15_UMA_CL_PAGES } else { p.into() })
+}
+
 /// A UMA page pool. The GPU's page manager (gUPM) backs a launch's dynamic
 /// on-chip storage with its pages. Every job registers its pool at the
 /// pool's descriptor-table slot: its data master's, or its queue's render

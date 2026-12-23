@@ -84,6 +84,8 @@ impl GpuManager::ver {
         // The ISP's pointers: the client's (a user VA is valid in the GPU's
         // 43-bit view as is), otherwise the pass's zeroed arrays.
         let or = |v: u64, a: &fw::types::GpuArray<u8>| if v != 0 { v } else { gva(a) };
+        let (uma_usc, uma_mgpu) =
+            g15_uma_reserve(g15_uma_reserve_pages(false, cmd.rq_3d.is_some()));
         let mut entries: [(u32, u64); 79] = [
             (0x1739, 1), // inline
             (0x10009, utile_config),
@@ -162,8 +164,8 @@ impl GpuManager::ver {
             (0x1A0F9, 8),
             (0x1C838, u64::from(pb.id)),
             (0x1CA28, slot_elem), // the PM's: 40-bit
-            (0xA5A9, 0x60_0040_0020),
-            (0xD429, ((0x60 * 8) << 32) | (0x20 * 8)),
+            (0xA5A9, uma_usc),
+            (0xD429, uma_mgpu),
         ];
         if let Some(rq) = &cmd.rq_3d {
             rq.apply(G15RqStage::D3, &mut entries);
