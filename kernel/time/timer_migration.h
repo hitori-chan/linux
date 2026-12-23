@@ -93,6 +93,9 @@ struct tmigr_group {
 /**
  * struct tmigr_cpu - timer migration per CPU group
  * @lock:		Lock protecting the tmigr_cpu group information
+ * @hier:		The hierarchy the CPU was added to. A CPU's capacity can
+ *			change after that (cpufreq normalizes it), so it does
+ *			not find the hierarchy again.
  * @available:		Indicates whether the CPU is available for handling
  *			global timers. In the deactivate path it is required to
  *			know whether the migrator in the top level group is to
@@ -117,6 +120,7 @@ struct tmigr_group {
  */
 struct tmigr_cpu {
 	raw_spinlock_t		lock;
+	struct tmigr_hierarchy	*hier;
 	bool			available;
 	bool			idle;
 	bool			remote;
