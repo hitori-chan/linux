@@ -1468,6 +1468,18 @@ static long tmigr_trigger_active(void *unused)
 	return 0;
 }
 
+/*
+ * tmigr_capacity: a hierarchy for each CPU capacity, so that a big CPU does not
+ * wake for a little one's timers. Off by default: it cost power elsewhere.
+ */
+static bool tmigr_by_capacity __ro_after_init;
+
+static int __init tmigr_setup_capacity(char *str)
+{
+	return kstrtobool(str, &tmigr_by_capacity);
+}
+early_param("tmigr_capacity", tmigr_setup_capacity);
+
 static unsigned int tmigr_get_capacity(int cpu)
 {
 	/*
@@ -1477,7 +1489,7 @@ static unsigned int tmigr_get_capacity(int cpu)
 	 * timekeeper must then belong to the same hierarchy as all the nohz_full
 	 * CPUs. Simply turn off capacity awareness when nohz_full is running.
 	 */
-	if (tick_nohz_full_enabled() || !IS_ENABLED(CONFIG_BROKEN))
+	if (tick_nohz_full_enabled() || !tmigr_by_capacity)
 		return SCHED_CAPACITY_SCALE;
 	else
 		return arch_scale_cpu_capacity(cpu);
@@ -1520,7 +1532,7 @@ static int tmigr_clear_cpu_available(unsigned int cpu)
 	}
 
 	if (firstexp != KTIME_MAX) {
-		struct tmigr_hierarchy *hier = __tmigr_get_hierarchy(cpu);
+		struct tmigr_hierarchy *hier = tmc->hier;
 
 		if (WARN_ON_ONCE(!hier))
 			return -EINVAL;
@@ -2016,7 +2028,7 @@ static long connect_old_root_work(void *arg)
 	struct tmigr_hierarchy *hier;
 	int cpu = smp_processor_id();
 
-	hier = __tmigr_get_hierarchy(cpu);
+	hier = this_cpu_ptr(&tmigr_cpu)->hier;
 	if (WARN_ON_ONCE(!hier))
 		return -EINVAL;
 
@@ -2035,6 +2047,7 @@ static int tmigr_add_cpu(unsigned int cpu)
 	hier = tmigr_get_hierarchy(cpu);
 	if (IS_ERR(hier))
 		return PTR_ERR(hier);
+	per_cpu_ptr(&tmigr_cpu, cpu)->hier = hier;
 
 	old_root = hier->root;
 
