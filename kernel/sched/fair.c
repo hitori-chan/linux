@@ -9915,7 +9915,8 @@ static int eas_idle_little_cpu(struct task_struct *p, struct sched_domain *sd, i
 	int cpu;
 
 	for_each_cpu_and(cpu, sched_domain_span(sd), p->cpus_ptr) {
-		if (arch_scale_cpu_capacity(cpu) < cap && available_idle_cpu(cpu))
+		if (cpu_active(cpu) && arch_scale_cpu_capacity(cpu) < cap &&
+		    available_idle_cpu(cpu))
 			return cpu;
 	}
 	return prev_cpu;
