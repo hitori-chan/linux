@@ -252,6 +252,9 @@ struct avd_dev {
 	void __iomem *code;
 	void __iomem *mbox;
 	void __iomem *ctrl;
+	/* the bridge to the fabric and the wrapper: t6031 and t6034 only */
+	void __iomem *axi2af;
+	void __iomem *wrap;
 
 	struct iommu_domain *domain;
 	struct iommu_domain *empty_domain;
@@ -383,6 +386,7 @@ static inline struct avd_ctx *file_to_ctx(struct file *filp)
 /* hw stuff */
 int avd_boot(struct avd_dev *avd);
 void avd_shutdown(struct avd_dev *avd);
+void avd_idle(struct avd_dev *avd, bool idle);
 
 void avd_status(struct avd_dev *avd, u32 vp);
 

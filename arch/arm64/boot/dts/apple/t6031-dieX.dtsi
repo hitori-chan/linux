@@ -370,8 +370,11 @@
 		      <0x2 0xcd080000 0x0 0x12000>,
 		      <0x2 0xcd092000 0x0 0x12000>,
 		      <0x2 0xcd0a4000 0x0 0x4000>,
-		      <0x2 0xcd100000 0x0 0x10000>;
-		reg-names = "piodma", "code", "sram", "mbox", "ctrl";
+		      <0x2 0xcd100000 0x0 0x10000>,
+		      <0x2 0xcc000000 0x0 0x4000>,
+		      <0x2 0xcd400000 0x0 0x4000>;
+		reg-names = "piodma", "code", "sram", "mbox", "ctrl",
+			    "axi2af", "wrap";
 		interrupt-parent = <&aic>;
 		interrupts = <AIC_IRQ DIE_NO 1185 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ DIE_NO 1186 IRQ_TYPE_LEVEL_HIGH>,
