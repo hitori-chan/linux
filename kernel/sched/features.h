@@ -156,3 +156,11 @@ SCHED_FEAT(EAS_IDLE, true)
  */
 SCHED_FEAT(GROUP_REC, true)
 SCHED_FEAT(GROUP_LEVEL, true)
+
+/*
+ * A task that would stay on a big core takes an idle little one it fits: a
+ * waking real-time task (RT_LITTLE), and one too small for the energy model to
+ * tell its CPUs apart (EAS_SMALL).
+ */
+SCHED_FEAT(RT_LITTLE, false)
+SCHED_FEAT(EAS_SMALL, false)

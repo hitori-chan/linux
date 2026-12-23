@@ -9908,6 +9908,19 @@ compute_energy(struct energy_env *eenv, struct perf_domain *pd,
 	return energy;
 }
 
+/* An idle CPU of @sd smaller than @prev_cpu, @prev_cpu if there is none */
+static int eas_idle_little_cpu(struct task_struct *p, struct sched_domain *sd, int prev_cpu)
+{
+	unsigned long cap = arch_scale_cpu_capacity(prev_cpu);
+	int cpu;
+
+	for_each_cpu_and(cpu, sched_domain_span(sd), p->cpus_ptr) {
+		if (arch_scale_cpu_capacity(cpu) < cap && available_idle_cpu(cpu))
+			return cpu;
+	}
+	return prev_cpu;
+}
+
 /*
  * find_energy_efficient_cpu(): Find most energy-efficient target CPU for the
  * waking task. find_energy_efficient_cpu() looks for the CPU with maximum
@@ -9981,7 +9994,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
 
 	sync_entity_load_avg(&p->se);
 	if (!task_util_est(p) && p_util_min == 0)
-		return target;
+		return sched_feat(EAS_SMALL) ? eas_idle_little_cpu(p, sd, prev_cpu) : target;
 
 	eenv_task_busy_time(&eenv, p, prev_cpu);
 
