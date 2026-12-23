@@ -8,6 +8,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/cpumask.h>
+#include <linux/crc32.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/iopoll.h>
@@ -353,6 +354,24 @@ core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 #define S2RAM_B81_ALL		GENMASK(10, 0)
 static unsigned int apple_s2ram_b81 = S2RAM_B81_ALL;
 core_param(apple_s2ram_b81, apple_s2ram_b81, uint, 0644);
+/*
+ * [tr] An observer in the down program of a cluster's engine, which runs on after the boot core's last WFI: iBoot's
+ * program copied with marks added, its directory slot pointed at the copy (apple_s2ram_eobs_install()). A mark is a
+ * byte of the PMU, 0xa2ff, written by the engine itself; the boot core writes 0x60 there as its last step starts.
+ * One engine runs E's, P0's and P1's programs, one at a time, P1's last in macOS's order (V, from m1n1: 0xa2ff 0 while
+ * E's waited, 0x6b after all three): a wait of ours in E's or P0's for something P1's does would never end.
+ *   1  P1's program, a mark after each wait: 0x61 NUB_FABRIC on, 0x62 its cores down (bit 10), 0x63 to 0x65 bits 5, 8
+ *      and 8 of its word, 0x66 0x290038810, 0x67 to 0x6a the clock's four, 0x6b its end
+ *   2  1, then the AON engine's program: 0xb1 begun, 0x82 AON +0x44 bit 2 set, 0x83 its bit 3 clear, 0x85 its step 0x10
+ *   3  the marks of 2 alone, after ANE0's program: another engine, the CPU clusters' programs as iBoot left them
+ * 1 and 2 need b81 1: with E and P1 off before the S2R timer, 2 would hold the engine that P0's program needs. 3 needs
+ * ANE0 on at the entry, else its program does not run.
+ */
+#define S2RAM_EOBS_P1		1
+#define S2RAM_EOBS_P1_AON	2
+#define S2RAM_EOBS_ANE_AON	3
+static unsigned int apple_s2ram_eobs;
+core_param(apple_s2ram_eobs, apple_s2ram_eobs, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
 static void __iomem *apple_cpu_start;
 static u32 apple_cpu_start_bit[NR_CPUS];
@@ -976,14 +995,13 @@ static void apple_s2ram_tell_clusters(void)
 }
 
 /*
- * Build 78: one cluster at a time, P1 then E, each engine done (20 ms at most) before the next word. An engine first puts
- * NUB_FABRIC on and waits for it, with no timeout, and ends by leaving it to gate itself: with the words cut together E's
- * end took it from under P1's first wait (build 77: E 0x1a, P1 0x441). macOS cuts P1 long before a sleep, at runtime; the
- * boot core's own cluster is past that wait, at bit 10, until its last WFI.
+ * Build 78: one cluster at a time, P1 then E, each program done (20 ms at most) before the next word: one engine runs
+ * the three clusters' programs, one at a time, and one that waits holds it (build 77, the words cut together: E 0x1a,
+ * P1 0x441, its program not begun). macOS cuts P1 long before a sleep, at runtime.
  * Build 79: their cores' stop bits (flag 4) first, by this core: they are gone before the late step in which each sets its
  * own, and a core without one runs as soon as its cluster is on again (P1 on r268, by hand: the Mac froze).
- * After a timeout the next word is cut all the same, beside an engine still at work: that one may end (build 77) or hang on
- * NUB_FABRIC too, 20 ms at most. Both words read target 0, so no later step touches either block; the entry's last stage
+ * After a timeout the next word is cut all the same, its program behind one still at work, 20 ms at most. Both words
+ * read target 0, so no later step touches either block; the entry's last stage
  * says where the two engines stand (apple_s2ram_tell_at), and the way back judges each cluster by its own engine.
  */
 static void apple_s2ram_others_off(void)
@@ -1449,9 +1467,8 @@ static bool apple_s2ram_order_cores(u8 clusters)
 
 /*
  * b81 1: E's cores held, its ACC quiesced, its word cut; the other cores held, then the same for P1, 0.92 ms after E.
- * An engine first puts NUB_FABRIC on and waits for it, with no timeout, and leaves it to gate itself at its end: with the
- * words cut back to back E's end took it from under P1's wait (build 77: E 0x1a, P1 0x441). Here neither can end before
- * its cores go, so both are past that wait, at bit 10 (place 2), and so is P0's by the timer's write.
+ * E's program holds the clusters' one engine at bit 10 (place 2) until its cores go, after the timer; P1's and P0's
+ * words are cut behind it and wait their turn (place 2 too), then all three run, P1's last (apple_s2ram_eobs).
  * The boot core is P0's, as on every M3 Max. Nothing returns: a core or an engine that is not where it should be is only
  * reported, in the entry's last stage.
  */
@@ -2003,6 +2020,205 @@ static void apple_s2ram_stage(u8 stage)
 	apple_s2ram_spmi_write(0xb, 0xf801, stage);
 	if (apple_s2ram_b46 & S2RAM_B46_SPMIACK)
 		apple_s2ram_spmi_ack_all(apple_s2ram_spmi, 0);
+}
+
+/*
+ * [tr] apple_s2ram_eobs. The engines' programs are in an SRAM of the always-on domain, readable and writable while its
+ * power word is on (it rests on auto, off): a directory for each engine, 8 bytes a slot, the program's address >> 4. A
+ * program is a list of words: a write of n registers of one 1 KiB page (address >> 4 & ~0x3f | (n - 1) << 2 | 1, the
+ * registers' numbers a byte each, the values), a poll (address >> 4 & ~0x3f | 2, the interval and the number, mask,
+ * value), a delay (24 MHz ticks << 6 | 4), 0 the end. The copy goes to 0x61a00-0x62000, the free end of the part that
+ * takes writes.
+ */
+#define APPLE_S2RAM_CE_RAM_PA	0x2a1400000ULL
+#define APPLE_S2RAM_CE_RAM_SZ	0x62000
+#define APPLE_S2RAM_CE_RAM_BUS	0xa1400000U
+#define APPLE_S2RAM_CE_PS_PA	0x2a0280120ULL
+#define APPLE_S2RAM_CE_DIR	0x11f4		/* CLU + this + 8 x the engine: its directory's address >> 8 */
+#define APPLE_S2RAM_CE_FREE	0x61a00
+#define APPLE_S2RAM_CE_MAX	((APPLE_S2RAM_CE_RAM_SZ - APPLE_S2RAM_CE_FREE) / 4)
+#define APPLE_S2RAM_CE_SPMI	0x2a101409U	/* 3 words written on nub-spmi0's page */
+#define APPLE_S2RAM_CE_AON	0x2a02d002U	/* a poll on the AON engine's */
+#define APPLE_S2RAM_EOBS_REG	0xa2ffU
+static void __iomem *apple_s2ram_ce_ram, *apple_s2ram_ce_ps;
+static u32 apple_s2ram_ce_slot, apple_s2ram_ce_was;	/* the slot changed (its offset, 0 none) and its word before */
+
+/* iBoot 27.3's down programs, without their end: the directory, the slot, the words and their CRC-32 */
+static const struct apple_s2ram_ce {
+	u8 dir, slot, n;
+	u32 crc;
+} apple_s2ram_ces[] = {
+	{ 2, 5, 0x58, 0x086c2ed1 },	/* P1's, 0x3a */
+	{ 3, 1, 0x4b, 0x34dde40f },	/* ANE0's, 0x40 */
+};
+
+static unsigned int apple_s2ram_ce_mark(u32 *o, unsigned int n, u8 b)
+{
+	o[n++] = APPLE_S2RAM_CE_SPMI;
+	o[n++] = 0x00010129;		/* +0xa4 the FIFO flushed, +4 the command, +4 the byte */
+	o[n++] = 1;
+	o[n++] = APPLE_S2RAM_EOBS_REG << 16 | 0xbb30;
+	o[n++] = b;
+	o[n++] = (20 * 24) << 6 | 4;
+	return n;
+}
+
+static unsigned int apple_s2ram_ce_poll(u32 *o, unsigned int n, u32 off, u32 mask, u32 val)
+{
+	o[n++] = APPLE_S2RAM_CE_AON;
+	o[n++] = 0x0100ff00 | off >> 2;		/* no timeout */
+	o[n++] = mask;
+	o[n++] = val;
+	return n;
+}
+
+/* W's N words with the marks of OBS into O (APPLE_S2RAM_CE_MAX words): how many, the end included; 0 one not known */
+static unsigned int apple_s2ram_ce_build(const u32 *w, unsigned int n, unsigned int obs, u32 *o)
+{
+	unsigned int i, k, m = 0;
+	u8 b = 0x61;
+
+	for (i = 0; i < n; i += k) {
+		u32 h = w[i];
+		bool poll = false;
+
+		if (h < 0x10000000) {
+			if (h == 0xc)		/* a copy: in none of these */
+				return 0;
+			k = 1;
+		} else if ((h & 3) == 1) {
+			unsigned int r = (h >> 2 & 0xf) + 1;
+
+			k = 1 + DIV_ROUND_UP(r, 4) + r;
+		} else if ((h & 3) == 2) {
+			k = 4;
+			poll = true;
+		} else {
+			return 0;
+		}
+		if (i + k > n || m + k + 64 > APPLE_S2RAM_CE_MAX)
+			return 0;
+		memcpy(o + m, w + i, k * 4);
+		m += k;
+		if (poll && obs != S2RAM_EOBS_ANE_AON)
+			m = apple_s2ram_ce_mark(o, m, b++);
+	}
+	if (obs != S2RAM_EOBS_ANE_AON)
+		m = apple_s2ram_ce_mark(o, m, b);
+	if (obs != S2RAM_EOBS_P1) {
+		m = apple_s2ram_ce_poll(o, m, 0x114, 0x1ff, 0);
+		m = apple_s2ram_ce_mark(o, m, 0xb1);
+		m = apple_s2ram_ce_poll(o, m, 0x44, BIT(2), BIT(2));
+		m = apple_s2ram_ce_mark(o, m, 0x82);
+		m = apple_s2ram_ce_poll(o, m, 0x44, BIT(3), 0);
+		m = apple_s2ram_ce_mark(o, m, 0x83);
+		m = apple_s2ram_ce_poll(o, m, 0x120, 0xff, 0x10);
+		m = apple_s2ram_ce_mark(o, m, 0x85);
+	}
+	o[m++] = 0;
+	return m;
+}
+
+static bool apple_s2ram_ce_power(bool on)
+{
+	u32 v = readl(apple_s2ram_ce_ps);
+
+	if (!on) {
+		writel(v | BIT(28), apple_s2ram_ce_ps);
+		return true;
+	}
+	writel((v & ~BIT(28)) | 0xf, apple_s2ram_ce_ps);
+	return !readl_poll_timeout(apple_s2ram_ce_ps, v, FIELD_GET(GENMASK(7, 4), v) == 0xf, 10, 10000);
+}
+
+/* ->end: iBoot's program back in its slot, the copy cleared; a reset reloads the SRAM by itself */
+static void apple_s2ram_eobs_remove(void)
+{
+	unsigned int i;
+
+	if (!apple_s2ram_ce_slot)
+		return;
+	if (!apple_s2ram_ce_power(true)) {
+		pr_err("apple_s2ram: [tr] eobs: the engines' SRAM does not come on: the observer stays in its slot\n");
+		return;
+	}
+	writel(apple_s2ram_ce_was, apple_s2ram_ce_ram + apple_s2ram_ce_slot);
+	readl(apple_s2ram_ce_ram + apple_s2ram_ce_slot);
+	for (i = APPLE_S2RAM_CE_FREE; i < APPLE_S2RAM_CE_RAM_SZ; i += 4)
+		writel(0, apple_s2ram_ce_ram + i);
+	apple_s2ram_ce_slot = 0;
+	apple_s2ram_ce_power(false);
+}
+
+/* ->begin: nothing is written unless the directory, the program and the free part are as in every boot read */
+static int apple_s2ram_eobs_install(void)
+{
+	const struct apple_s2ram_ce *c = &apple_s2ram_ces[apple_s2ram_eobs == S2RAM_EOBS_ANE_AON];
+	void __iomem *ram = apple_s2ram_ce_ram;
+	const char *why = NULL;
+	u32 *w, *o, d, at, i, n = 0;
+
+	if (apple_s2ram_ce_slot)	/* one that ->end could not take out */
+		return -EBUSY;
+	if (!ram || !apple_s2ram_ce_ps || !apple_s2ram_clu || !apple_s2ram_spmi)
+		return -ENODEV;
+	if (apple_s2ram_eobs == S2RAM_EOBS_ANE_AON && !(readl(apple_s2ram_clu + 0xc) & APPLE_PMGR_CLU_STATE)) {
+		pr_err("apple_s2ram: [tr] eobs 3 refused: ANE0 is off (%#x), its program would not run\n",
+		       readl(apple_s2ram_clu + 0xc));
+		return -EINVAL;
+	}
+	w = kcalloc(2 * APPLE_S2RAM_CE_MAX, sizeof(*w), GFP_KERNEL);
+	if (!w)
+		return -ENOMEM;
+	o = w + APPLE_S2RAM_CE_MAX;
+	if (!apple_s2ram_ce_power(true)) {
+		kfree(w);
+		return -EIO;
+	}
+	d = (readl(apple_s2ram_clu + APPLE_S2RAM_CE_DIR + 8 * c->dir) << 8) - APPLE_S2RAM_CE_RAM_BUS;
+	if (d != 0x4b000 + 0x100 * c->dir) {
+		why = "the directory is elsewhere";
+		goto out;
+	}
+	at = (readl(ram + d + 8 * c->slot) << 4) - APPLE_S2RAM_CE_RAM_BUS;
+	if (at <= d || at > 0x61000) {
+		why = "the program is elsewhere";
+		goto out;
+	}
+	for (i = 0; i < c->n; i++)
+		w[i] = readl(ram + at + 4 * i);
+	if (readl(ram + at + 4 * i) || (crc32_le(~0, (u8 *)w, 4 * c->n) ^ ~0U) != c->crc) {
+		why = "another program";
+		goto out;
+	}
+	for (i = APPLE_S2RAM_CE_FREE; i < APPLE_S2RAM_CE_RAM_SZ && !why; i += 4)
+		if (readl(ram + i))
+			why = "its place is not free";
+	if (why)
+		goto out;
+	n = apple_s2ram_ce_build(w, c->n, apple_s2ram_eobs, o);
+	if (!n) {
+		why = "a word it does not know";
+		goto out;
+	}
+	for (i = 0; i < n; i++)
+		writel(o[i], ram + APPLE_S2RAM_CE_FREE + 4 * i);
+	for (i = 0; i < n; i++)
+		if (readl(ram + APPLE_S2RAM_CE_FREE + 4 * i) != o[i])
+			why = "the copy does not read back";
+	if (why)	/* the slot is untouched: nothing runs the copy */
+		goto out;
+	apple_s2ram_ce_slot = d + 8 * c->slot;
+	apple_s2ram_ce_was = readl(ram + apple_s2ram_ce_slot);
+	writel((APPLE_S2RAM_CE_RAM_BUS + APPLE_S2RAM_CE_FREE) >> 4 | 0x20000000, ram + apple_s2ram_ce_slot);
+	pr_info("apple_s2ram: [tr] eobs %u: %u words in slot %u of engine %u, %#x -> %#x\n", apple_s2ram_eobs, n,
+		c->slot, c->dir, apple_s2ram_ce_was, readl(ram + apple_s2ram_ce_slot));
+out:
+	apple_s2ram_ce_power(false);
+	kfree(w);
+	if (why)
+		pr_err("apple_s2ram: [tr] eobs %u refused: %s\n", apple_s2ram_eobs, why);
+	return why ? -EINVAL : 0;
 }
 
 /*
@@ -3962,6 +4178,11 @@ static int apple_s2ram_down(unsigned long unused)
 	apple_s2ram_stage_last = false;
 	if (own)
 		apple_s2ram_stage(0x43);
+	if (apple_s2ram_ce_slot) {	/* [tr] no program has begun: what an earlier entry left is not this one's */
+		apple_s2ram_spmi_write(0xb, APPLE_S2RAM_EOBS_REG, 0x60);
+		if (apple_s2ram_b46 & S2RAM_B46_SPMIACK)
+			apple_s2ram_spmi_ack_all(apple_s2ram_spmi, 0);
+	}
 	/* The way back: m1n1's reset path jumps here with the MMU off (none from the package's m1n1: a cold boot) */
 	if (apple_boot_release) {
 		*apple_boot_release = __pa_symbol(cpu_resume);
@@ -4170,6 +4391,9 @@ static int apple_s2ram_down(unsigned long unused)
 			apple_s2ram_stage(apple_s2ram_clu_stage());
 			apple_s2ram_stage_last = true;
 		}
+		/* [tr] nub-spmi0 is the engine's from here: its first mark may follow the timer */
+		if (apple_s2ram_ce_slot)
+			apple_s2ram_stage_last = true;
 		if ((apple_s2ram_b46 & S2RAM_B46_SPMIQ) && own && apple_s2ram_el1_due() &&
 		    !apple_s2ram_b81_on(S2RAM_B81_SPMI))
 			apple_s2ram_spmi_quiet(apple_s2ram_aurw_base[2]);
@@ -4496,6 +4720,7 @@ static int apple_s2ram_begin(suspend_state_t state)
 	if (!apple_s2ram_sample && apple_s2ram_order()) {
 		const unsigned int need = S2RAM_SEC_DEEP | S2RAM_SEC_MASK | S2RAM_SEC_LATE | S2RAM_CLU_OFF | S2RAM_S2RT |
 					  S2RAM_MACOS_ORDER;
+		unsigned int cpu, seen = 0;
 
 		if ((apple_s2ram & need) != need || (apple_s2ram & S2RAM_OBSERVER) || !apple_cpu_start ||
 		    !apple_s2ram_clu || !apple_s2ram_s2rt || apple_s2ram_clu_mask != 7) {
@@ -4503,6 +4728,27 @@ static int apple_s2ram_begin(suspend_state_t state)
 			       apple_s2ram_b81, apple_s2ram, need);
 			return -EINVAL;
 		}
+		/* a cluster with no core awake has nobody to raise bit 10, and its program would hold the engine */
+		for_each_online_cpu(cpu)
+			seen |= BIT(MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1));
+		if (seen != 7 || num_online_cpus() != num_possible_cpus()) {
+			pr_err("apple_s2ram: b81 %#x refused: 1 needs every core online, in all three clusters (%u of %u, clusters %#x)\n",
+			       apple_s2ram_b81, num_online_cpus(), num_possible_cpus(), seen);
+			return -EINVAL;
+		}
+	}
+	if (apple_s2ram_entering && !apple_s2ram_sample && apple_s2ram_eobs) {
+		int ret = -EINVAL;
+
+		if (apple_s2ram_eobs > S2RAM_EOBS_ANE_AON || (apple_s2ram & S2RAM_OBSERVER) ||
+		    !(apple_s2ram_b46 & S2RAM_B46_LAST) || !apple_s2ram_el1_due() ||
+		    (apple_s2ram_eobs != S2RAM_EOBS_ANE_AON && !apple_s2ram_order()))
+			pr_err("apple_s2ram: [tr] eobs %u refused: a real entry with b46 536870912, 1 and 2 with b81 1 (%#x)\n",
+			       apple_s2ram_eobs, apple_s2ram_b81);
+		else
+			ret = apple_s2ram_eobs_install();
+		if (ret)
+			return ret;
 	}
 	if (apple_s2ram_entering && apple_s2ram_b46 && !apple_s2ram_sample) {
 		/* build 46's steps run in macOS's order only, the PMP's after its CPU's stop */
@@ -5155,6 +5401,7 @@ static void apple_s2ram_finish(void)
 
 static void apple_s2ram_end(void)
 {
+	apple_s2ram_eobs_remove();
 	WRITE_ONCE(apple_s2ram_ps_hold, false);
 	apple_s2ram_socd_vals(0x185);
 	apple_s2ram_ways_off();
@@ -5591,6 +5838,8 @@ static int __init apple_s2ram_init(void)
 		pr_info("apple_s2ram: [tr] the observer CPU %u: MPIDR %#llx\n", apple_s2ram_obs,
 			cpu_logical_map(apple_s2ram_obs));
 	apple_s2ram_clu = ioremap_np(APPLE_S2RAM_CLU_PA, APPLE_S2RAM_CLU_ENG + 0x40);
+	apple_s2ram_ce_ram = ioremap_np(APPLE_S2RAM_CE_RAM_PA, APPLE_S2RAM_CE_RAM_SZ);
+	apple_s2ram_ce_ps = ioremap_np(APPLE_S2RAM_CE_PS_PA, 4);
 	apple_s2ram_disp_ret = ioremap_np(APPLE_S2RAM_DISP_RET_PA, 0x28);
 	apple_s2ram_wake = ioremap_np(APPLE_S2RAM_WAKE_PA, 0x54);
 	apple_s2ram_soce = ioremap_np(APPLE_S2RAM_SOCE_PA, APPLE_S2RAM_SEP_PS + 4);
