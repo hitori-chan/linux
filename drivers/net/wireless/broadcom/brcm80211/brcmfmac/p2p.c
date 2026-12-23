@@ -851,10 +851,11 @@ static s32 brcmf_p2p_run_escan(struct brcmf_cfg80211_info *cfg,
 					   IEEE80211_CHAN_NO_IR))
 				continue;
 
-			chanspecs[i] = channel_to_chanspec(&p2p->cfg->d11inf,
-							   chan);
+			chanspecs[num_nodfs] =
+				channel_to_chanspec(&p2p->cfg->d11inf, chan);
 			brcmf_dbg(INFO, "%d: chan=%d, channel spec=%x\n",
-				  num_nodfs, chan->hw_value, chanspecs[i]);
+				  num_nodfs, chan->hw_value,
+				  chanspecs[num_nodfs]);
 			num_nodfs++;
 		}
 		err = brcmf_p2p_escan(p2p, num_nodfs, chanspecs, search_state,
@@ -888,6 +889,9 @@ static s32 brcmf_p2p_find_listen_channel(const u8 *ie, u32 ie_len)
 				    channel_ie, sizeof(channel_ie));
 	if (err < 0)
 		return err;
+	/* the attribute's own length: a short one leaves the rest unwritten */
+	if (err < (s32)sizeof(channel_ie))
+		return -EINVAL;
 
 	/* listen channel subel length format:     */
 	/* 3(country) + 1(op. class) + 1(chan num) */
@@ -1272,11 +1276,11 @@ bool brcmf_p2p_scan_finding_common_channel(struct brcmf_cfg80211_info *cfg,
 	err = cfg80211_get_p2p_attr(ie, le32_to_cpu(bi->ie_length),
 				    IEEE80211_P2P_ATTR_DEVICE_INFO,
 				    p2p_dev_addr, sizeof(p2p_dev_addr));
-	if (err < 0)
+	if (err < ETH_ALEN)
 		err = cfg80211_get_p2p_attr(ie, le32_to_cpu(bi->ie_length),
 					    IEEE80211_P2P_ATTR_DEVICE_ID,
 					    p2p_dev_addr, sizeof(p2p_dev_addr));
-	if ((err >= 0) &&
+	if ((err >= ETH_ALEN) &&
 	    (ether_addr_equal(p2p_dev_addr, afx_hdl->tx_dst_addr))) {
 		if (!bi->ctl_ch) {
 			ch.chspec = le16_to_cpu(bi->chanspec);
