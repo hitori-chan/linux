@@ -391,16 +391,18 @@ core_param(apple_s2ram_b81, apple_s2ram_b81, uint, 0644);
  *      ANE_SYS passed; 0xd1 the twelve PLLs not busy (to +0x1400); 0xc3 = AON +0x38 bit 0 (+0x1464): 0x408eb0800, the
  *      GPU's switch, which nothing of ours reads, passed (+0x143c). The observer's end: +0x1480 starts the memory
  *      controllers' programs, on this engine maybe.
- *  32 * set, added to that: looks at the switches themselves (bit 30), in the program's order, between 0xc4 and 0xd0, its
+ *  32 * set, added to that: looks at the switches themselves (source 0, bit 30 clear), in the program's order, between 0xc4 and 0xd0, its
  *      end then; for an entry that stopped at 0xc4. A mark, 0xe0 on, says that the words up to it are not busy, so the
  *      stuck one is among the next:
  *      1 (50) the likely ones: 0xe0 298 and 010, 0xe1 014, 0xe2 04c, 0xe3 054, 0xe4 0a8 (a display's), 0xe5 1f8, 0xe6 108,
  *        0xe7 118 11c, 0xe8 120 (MCA2's), 0xe9 124, 0xea 134, 0xeb 1e8, 0xec 1ec, 0xed 1f0 1f4, 0xee 294, 0xef 280 (the
  *        panel's), 0xf0 284 288 28c 290
- *      2 to 5 (82, 114, 146, 178) the other 111, 28 a set in apple_s2ram_ckg_sw[]'s order, a mark for each three
+ *      2 to 5 (82, 114, 146, 178) the other 111, 28 a set in apple_s2ram_ckg_sw[]'s order, a mark for each three; then 0xf8
+ *        ANE_SYS on (+0x1264): with no 0xd0 after it all 134 passed, and the program stopped on the ANE's 0x3c9868004 or 804
  *      Two PMU bytes then say of the 134 as the boot core reads them last before the timer, not of the clusters. 0xa2fe: the
  *      place in apple_s2ram_ckg_sw[] of the first already busy, 0xff none, 0xfe not read. The last stage: 0x60 | 16 more
- *      than one busy | the low four bits of 0x290038280, the panel's (2 awake with the panel on, 0xc as the engine sets it).
+ *      than one busy | 8 row 7 ran | 4 the GPU's AFR not off after it | 2 the panel's switch 0x290038280 not yet as the
+ *      engine sets it (0xa000000c; 0xa0000002 awake with the panel on).
  */
 #define S2RAM_EOBS_P1		1
 #define S2RAM_EOBS_P1_AON	2
@@ -2177,9 +2179,14 @@ static unsigned int apple_s2ram_ce_looks(u32 *o, unsigned int m, unsigned int se
 				continue;
 			mark = !(n % 28 % 3);	/* the 28th too */
 		}
-		m = apple_s2ram_ce_poll(o, m, APPLE_S2RAM_CE_CKG + (w & ~3), BIT(30), 0, false);
+		/* the source too, 0 in all that the program writes: a word it has not written yet reads not busy */
+		m = apple_s2ram_ce_poll(o, m, APPLE_S2RAM_CE_CKG + (w & ~3), 0x4f000000, 0, false);
 		if (mark)
 			m = apple_s2ram_ce_mark(o, m, b++);
+	}
+	if (set > 1) {
+		m = apple_s2ram_ce_poll(o, m, APPLE_S2RAM_CE_PS0 + 0x520, GENMASK(7, 4), GENMASK(7, 4), false);
+		m = apple_s2ram_ce_mark(o, m, 0xf8);
 	}
 	return m;
 }
@@ -4094,7 +4101,11 @@ static u8 apple_s2ram_clu_stage(void)
 		apple_s2ram_spmi_write(0xb, APPLE_S2RAM_EOBS_REG - 1, first);
 		if (apple_s2ram_b46 & S2RAM_B46_SPMIACK)
 			apple_s2ram_spmi_ack_all(apple_s2ram_spmi, 0);
-		return 0x60 | more | (apple_s2ram_ckg ? readl(apple_s2ram_ckg + 0x280) & 0xf : 0);
+		if (apple_s2ram_row7_set)	/* AFR as row 7 last read it: no read here */
+			more |= BIT(3) | (apple_s2ram_row7_seen[5] & GENMASK(7, 4) ? BIT(2) : 0);
+		if (apple_s2ram_ckg && (readl(apple_s2ram_ckg + 0x280) & 0xf) != 0xc)
+			more |= BIT(1);
+		return 0x60 | more;
 	}
 	for (i = 0; apple_s2ram_clu && i < 3; i++)
 		if (readl(apple_s2ram_clu + 4 * (3 + i)) & APPLE_PMGR_CLU_BUSY)
