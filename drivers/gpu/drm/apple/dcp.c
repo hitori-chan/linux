@@ -1887,12 +1887,25 @@ static int dcp_platform_resume_early(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
+	if (!READ_ONCE(dcp->asleep) || pm_runtime_status_suspended(dev))
+		return 0;
+#ifdef DCP_S2R
 	/*
-	 * Stopped by the suspend to RAM, not by its runtime PM, which would not
-	 * wake it: commits are refused, not sent to it.
+	 * Its power went after its stop, as it does after a runtime sleep: it is
+	 * left to its next use, whose dcp_runtime_resume() wakes it.
 	 */
-	if (READ_ONCE(dcp->asleep) && !pm_runtime_status_suspended(dev))
-		dcp->crashed = true;
+	if (apple_s2ram_power_lost()) {
+		WRITE_ONCE(dcp->domain_off, true);
+		pm_runtime_put_noidle(dcp->pipe_dart);
+		pm_runtime_set_suspended(dev);
+		return 0;
+	}
+#endif
+	/*
+	 * The entry gave up with the domain on: RUN alone does not restart the
+	 * parked CPU, so commits are refused, not sent to it.
+	 */
+	dcp->crashed = true;
 	return 0;
 }
 
@@ -1931,6 +1944,8 @@ static int dcp_platform_resume(struct device *dev)
 		dcp->sys_asleep = false;
 		return 0;
 	}
+	if (READ_ONCE(dcp->asleep))
+		return 0;
 
 	if (dcp->hdmi_hpd_irq)
 		enable_irq(dcp->hdmi_hpd_irq);

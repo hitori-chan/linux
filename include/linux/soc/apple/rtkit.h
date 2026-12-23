@@ -183,6 +183,8 @@ bool apple_s2ram_pmp_lost(void);
 bool apple_s2ram_pmp_later(struct apple_rtkit *rtk, int (*sleep)(struct apple_rtkit *rtk));
 /* apple_s2ram_b81 512: true when the boot CPU's last step takes the PMGR's TVMs down itself */
 bool apple_s2ram_tvm_later(void);
+/* the last suspend to RAM was a real sleep: every block the SoC powers was off */
+bool apple_s2ram_power_lost(void);
 /* the PCIe ports went down for a suspend to RAM: no access to the host's blocks until a reboot */
 bool apple_s2ram_pcie_lost(void);
 /* apple_s2ram_b46 4194304: after a real sleep the SEP is left as the wake has it, its block untouched */

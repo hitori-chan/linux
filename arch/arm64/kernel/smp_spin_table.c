@@ -5603,6 +5603,13 @@ bool apple_s2ram_pmp_lost(void)
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pmp_lost);
 
+/* the SoC slept: every block it powers was off */
+bool apple_s2ram_power_lost(void)
+{
+	return apple_s2ram_slept;
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_power_lost);
+
 bool apple_s2ram_pcie_lost(void)
 {
 	return apple_s2ram_slept || ((apple_s2ram_pcie_seen[0] | apple_s2ram_pcie_seen[1]) >> 63);
