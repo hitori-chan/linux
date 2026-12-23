@@ -6188,8 +6188,50 @@ static int apple_s2ram_begin(suspend_state_t state)
 static bool apple_s2ram_ways;
 
 /* The ways back, before any secondary goes down */
+/*
+ * [tr] ClkGen's words that program 0x20 puts on the crystal, and the audio oscillators' dividers, before a suspend to RAM
+ * and at its end: after a real sleep, those that read otherwise. The wake's programs write 54 of the 134 back and no
+ * divider (read in their code); nothing is written here. Bit 30 is a switch under way, bit 8 a clock with no user.
+ */
+#define APPLE_S2RAM_NCO_N	4
+#define APPLE_S2RAM_NCO_WORDS	5	/* control, divider, two increments, the accumulator's start */
+static u32 apple_s2ram_ckg_was[ARRAY_SIZE(apple_s2ram_ckg_sw)];
+static u32 apple_s2ram_nco_was[APPLE_S2RAM_NCO_N][APPLE_S2RAM_NCO_WORDS];
+static bool apple_s2ram_ckg_kept;
+
+static void apple_s2ram_ckg_look(bool after)
+{
+	unsigned int i, k, n = 0;
+
+	if (!apple_s2ram_ckg || !apple_s2ram_nco || (after && !apple_s2ram_ckg_kept))
+		return;
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_ckg_sw); i++) {
+		u32 o = apple_s2ram_ckg_sw[i] & ~3, v = readl(apple_s2ram_ckg + o);
+
+		if (!after)
+			apple_s2ram_ckg_was[i] = v;
+		else if ((v ^ apple_s2ram_ckg_was[i]) & ~(BIT(30) | BIT(8)) && ++n)
+			pr_info("apple_s2ram: [tr] clock %#05x: %#010x, now %#010x\n", o, apple_s2ram_ckg_was[i], v);
+	}
+	for (i = 0; i < APPLE_S2RAM_NCO_N; i++) {
+		for (k = 0; k < APPLE_S2RAM_NCO_WORDS; k++) {
+			u32 v = readl(apple_s2ram_nco + i * 0x4000 + 4 * k);
+
+			if (!after)
+				apple_s2ram_nco_was[i][k] = v;
+			else if (v != apple_s2ram_nco_was[i][k])
+				pr_info("apple_s2ram: [tr] oscillator %u +%#x: %#010x, now %#010x\n", i, 4 * k,
+					apple_s2ram_nco_was[i][k], v);
+		}
+	}
+	if (after)
+		pr_info("apple_s2ram: [tr] %u of %zu clocks read otherwise than before the sleep\n", n, ARRAY_SIZE(apple_s2ram_ckg_sw));
+	apple_s2ram_ckg_kept = !after;
+}
+
 static int apple_s2ram_prepare(void)
 {
+	apple_s2ram_ckg_look(false);
 	cpumask_clear(&apple_cpus_late_deep);
 	apple_s2ram_release = false;
 	apple_s2ram_nlooks = 0;
@@ -7020,6 +7062,8 @@ static void apple_s2ram_end(void)
 		apple_s2ram_ps_print();
 	if (apple_s2ram_entering && !apple_s2ram_slept)
 		pr_info("apple_s2ram: b96: no real sleep: the drivers resumed without a power loss\n");
+	if (apple_s2ram_slept)
+		apple_s2ram_ckg_look(true);
 	/* disableWatchdog's order: the deadline, then the configuration (->finish is skipped when a suspend fails) */
 	if (apple_s2ram_apwd_set) {
 		u32 v = readl(apple_s2ram_apwd);
@@ -7459,7 +7503,7 @@ static int __init apple_s2ram_init(void)
 	apple_s2ram_disp_ret = ioremap_np(APPLE_S2RAM_DISP_RET_PA, 0x28);
 	apple_s2ram_wake = ioremap_np(APPLE_S2RAM_WAKE_PA, 0x54);
 	apple_s2ram_soce = ioremap_np(APPLE_S2RAM_SOCE_PA, APPLE_S2RAM_SEP_PS + 4);
-	apple_s2ram_ckg = ioremap_np(APPLE_S2RAM_CKG_PA, APPLE_S2RAM_MCASW + 0x10);
+	apple_s2ram_ckg = ioremap_np(APPLE_S2RAM_CKG_PA, 0x29c);
 	apple_s2ram_nco = ioremap_np(APPLE_S2RAM_NCO_PA, 0x10000);
 	apple_s2ram_mini5d = ioremap_np(APPLE_S2RAM_MINI_5D010_PA, 4);
 	apple_s2ram_gpupm = ioremap_np(APPLE_S2RAM_GPU_PM_PA, APPLE_S2RAM_GPU_C220 + 4);
