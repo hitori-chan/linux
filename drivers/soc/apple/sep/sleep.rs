@@ -233,6 +233,7 @@ mod rpm_ffi {
 /// What waits for a ROM reply returns: the reply, or the ROM's panic.
 enum Rom {
     Reply(proto::Word),
+    Active,
     Panic,
 }
 
@@ -737,8 +738,12 @@ impl SepData {
             }
             _ => (v, None),
         };
-        // [tr] flag 32768 touches the block whatever ps_sep reads: build 40's path, the access to an auto-gated SEP.
-        let touch = flags & S2RAM_SEP_TOUCH != 0;
+        // After a real sleep the engines have cut and raised the SEP's partition, and an auto-gated word is what an idle
+        // SEP reads on any day: an access powers it (#1045). macOS looks at no word there. [tr] flag 32768: the same
+        // after an entry that came back.
+        // SAFETY: a plain read of the kernel's state.
+        let slept = unsafe { bindings::apple_s2ram_power_lost() };
+        let touch = flags & S2RAM_SEP_TOUCH != 0 || (slept && v.is_some_and(ps_enabled));
         if !v.is_some_and(ps_reachable) && !touch {
             // SAFETY: [tr] a breadcrumb.
             unsafe { bindings::apple_s2ram_mark(0x57) };
@@ -792,7 +797,7 @@ impl SepData {
         unsafe { bindings::apple_s2ram_mark(0x5d) };
         this.capture_armed.store(false, Relaxed);
         this.cancels_off();
-        dev_info!(this.dev, "[sep2] s2r: the ROM resumed the SEP from RAM in {} ms\n", start.elapsed().as_millis());
+        dev_info!(this.dev, "[sep2] s2r: the SEP resumed in {} ms\n", start.elapsed().as_millis());
         if this.wait_for(OS_ACTIVE_MS, |st| st.os_active.then_some(())).is_some() {
             if this.sep_power.compare_exchange(PWR_WAIT_ACTIVE, PWR_AWAKE, CR, CR).is_ok() {
                 dev_info!(this.dev, "[sep2] s2r: the SEP is active again after {} ms: the endpoints open\n", start.elapsed().as_millis());
@@ -817,6 +822,9 @@ impl SepData {
     /// 6. op 0x6C, "SEP resumed from RAM" (no ack panics macOS: "ROM failed to ack Resume").
     /// After a "deep idle" sleep (IOPMSystemSleepType 7, `_getSleepMode` 0xfffffe0009db2290) macOS sends the timebase
     /// alone instead (`wakeSEPFast` 0xfffffe0009db7d20); which of the two an s2idle wants is not known.
+    ///
+    /// #1045: after a real sleep the sepOS is back by itself, its op 0x0d 6 ms after the first access, and the ROM answers
+    /// nothing: that op ends the resume. Its timebase is as it was, as Linux reads the counter with no offset.
     fn rom_resume(&self) -> core::result::Result<(), &'static str> {
         {
             let mut st = self.state.lock();
@@ -826,6 +834,9 @@ impl SepData {
             st.os_active = false;
         }
         let s = self.rom_call(proto::ROM_STATUS, proto::ROM_STATUS_REPLY, ROM_STATUS_MS, "the ROM's status", false)?;
+        if self.state.lock().os_active {
+            return Ok(());
+        }
         if s.data as u16 != proto::ROM_READY_TZ0 {
             return Err("the ROM's status before BootTz0 is not 1");
         }
@@ -850,7 +861,15 @@ impl SepData {
         let sent = self.send_power(proto::rom_request(op), what).is_ok()
             && (!timebase || self.send_power(Message { msg0: proto::TIMEBASE_WORD, msg1: 0 }, "the timebase").is_ok());
         let got = if sent {
-            self.wait_for(ms, |st| if st.rom_panic { Some(Rom::Panic) } else { st.rom_reply.take().map(Rom::Reply) })
+            self.wait_for(ms, |st| {
+                if st.rom_panic {
+                    Some(Rom::Panic)
+                } else if st.os_active && op == proto::ROM_STATUS {
+                    Some(Rom::Active)
+                } else {
+                    st.rom_reply.take().map(Rom::Reply)
+                }
+            })
         } else {
             None
         };
@@ -870,6 +889,10 @@ impl SepData {
                     gone
                 );
                 Ok(w)
+            }
+            Some(Rom::Active) => {
+                dev_info!(self.dev, "[sep2] s2r: {} (op {:#04x}): the SEP's OS is active already, after {} ms\n", what, op, gone);
+                Ok(proto::Word::new(proto::EP_BOOT, 0, proto::ROM_STATUS_REPLY, 0, 0))
             }
             Some(Rom::Panic) => {
                 dev_err!(self.dev, "[sep2] s2r: {} (op {:#04x}): the ROM panicked after {} ms\n", what, op, gone);
