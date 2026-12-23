@@ -5100,7 +5100,9 @@ static void apple_s2ram_aurw_pcie(bool parked)
 		u32 v;
 
 		APPLE_S2RAM_SUB(0x302);
-		apple_s2ram_pcie_rmw(apple_s2ram_pcie_axi2af, APPLE_S2RAM_PCIE_AXI2AF_DYN, 0);
+		/* lost to an earlier sleep: the clock generator, which that wake started, and nothing else of the block */
+		if (!READ_ONCE(apple_s2ram_pcie_gone))
+			apple_s2ram_pcie_rmw(apple_s2ram_pcie_axi2af, APPLE_S2RAM_PCIE_AXI2AF_DYN, 0);
 		writel(readl(c) & ~APPLE_S2RAM_GPCLK_RUN, c);
 		writel(readl(c) | APPLE_S2RAM_GPCLK_OFF, c);
 		v = apple_s2ram_poll_1ms(c, APPLE_S2RAM_GPCLK_BUSY, APPLE_S2RAM_GPCLK_BUSY);
