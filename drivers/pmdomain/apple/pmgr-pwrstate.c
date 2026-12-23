@@ -268,8 +268,27 @@ static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 	return apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE, true);
 }
 
+#ifdef CONFIG_ARM64
+/* arch/arm64/kernel/smp_spin_table.c: a suspend to RAM lowers these itself, after PCIe's PHY and clocks */
+extern bool apple_s2ram_ps_hold;
+
+static bool apple_pmgr_ps_held(struct generic_pm_domain *genpd)
+{
+	static const char * const held[] = { "ans", "apcie_st", "apcie_sys_st", "apcie_sys_st1" };
+
+	return READ_ONCE(apple_s2ram_ps_hold) && match_string(held, ARRAY_SIZE(held), genpd->name) >= 0;
+}
+#else
+static bool apple_pmgr_ps_held(struct generic_pm_domain *genpd)
+{
+	return false;
+}
+#endif
+
 static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 {
+	if (apple_pmgr_ps_held(genpd))
+		return 0;
 	return apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false);
 }
 
