@@ -3,6 +3,9 @@
 obj-$(CONFIG_APPLE_MAILBOX) += apple-mailbox.o
 apple-mailbox-y = mailbox.o
 
+obj-$(CONFIG_APPLE_CPU_CLUSTER) += apple_cpu_cluster.o
+apple_cpu_cluster-y = cpu-cluster.o
+
 obj-$(CONFIG_APPLE_MCC) += apple-mcc.o
 apple-mcc-y = mcc.o
 
