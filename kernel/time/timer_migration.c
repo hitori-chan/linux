@@ -2026,13 +2026,13 @@ static long connect_old_root_work(void *arg)
 {
 	struct tmigr_group *old_root = arg;
 	struct tmigr_hierarchy *hier;
-	int cpu = smp_processor_id();
 
 	hier = this_cpu_ptr(&tmigr_cpu)->hier;
 	if (WARN_ON_ONCE(!hier))
 		return -EINVAL;
 
-	return tmigr_connect_old_root(hier, cpu, old_root, true);
+	/* This CPU is in the hierarchy already: it is not the target */
+	return tmigr_connect_old_root(hier, -1, old_root, true);
 }
 
 static int tmigr_add_cpu(unsigned int cpu)
