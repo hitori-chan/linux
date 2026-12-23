@@ -339,6 +339,9 @@ core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
  * 2048 (not in the default) left out: the other ~60 PS words of b65 131072 and b50-52. macOS does not write them, but at
  *      its commit they read off (0x200, 0x300), where Linux leaves some at 0x244.
  * 4096 (not in the default) left out: the wait for the PMP to stand still before its RUN goes (build 83).
+ * 16384 (not in the default) build 87: APCIE_GE and SYS_GE on before PHY_SW is touched. In the ADT PHY_SW's parents are
+ *      SYS_GP and SYS_GE; macOS has both at F as PHY_SW goes down (0x2ff, 0x1f0003ff, a guest's trace), Linux never turns
+ *      them on (0x200, 0x0f000300). The values and the order are the engines' wake program's (0x2a140af60).
  */
 #define S2RAM_B81_ORDER		BIT(0)
 #define S2RAM_B81_SIO		BIT(1)
@@ -353,6 +356,7 @@ core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 #define S2RAM_B81_LEAVE		BIT(10)
 #define S2RAM_B81_LEAVE_PS	BIT(11)
 #define S2RAM_B81_LEAVE_IDLE	BIT(12)
+#define S2RAM_B81_GE_ON		BIT(14)
 #define S2RAM_B81_ALL		GENMASK(10, 0)
 static unsigned int apple_s2ram_b81 = S2RAM_B81_ALL;
 core_param(apple_s2ram_b81, apple_s2ram_b81, uint, 0644);
@@ -392,7 +396,7 @@ core_param(apple_s2ram_b81, apple_s2ram_b81, uint, 0644);
  *      2 port 0 and 4 port 1 returned early (APPCLK off); the park's wait for the PHY's bit 3 (8) and bit 2 (16) timed out;
  *      32 busy before our first write to it (0x0f00000f, before the ports go down); 64 at F after 0x0400004f; 128 busy
  *      after 0x04000340 and its waits, the clock generator still on. The last stage: 0x60 | 1 busy before the timer |
- *      2 busy before 0x0400004f, the ports and the PHY down | 4 the actual state not 0 after 0x04000340 | 8 the clock
+ *      2 busy before 0x0400004f, the ports and the PHY down | 4 SYS_GE at F then (build 87) | 8 the clock
  *      generator was not stopped | 16 another of PCIe's nine words busy or not at 0 before the timer.
  */
 #define S2RAM_EOBS_P1		1
@@ -3666,9 +3670,11 @@ static void __iomem *apple_s2ram_ps_gpio;
 /* [tr] the word before and after, for the heartbeat */
 static u64 apple_s2ram_ps_gpio_seen;
 
-/* b75: GP, SYS_GP and PHY_SW held on, auto-PM off, while the ports go down */
+/* b75: GP, SYS_GP and PHY_SW held on, auto-PM off, while the ports go down; GE and SYS_GE with b81 16384 alone */
 static const u32 apple_s2ram_by_hand[][2] = {
-	{ (0U << 16) | 0x108, 0x0000000f }, { (0U << 16) | 0x158, 0x0f0000ff }, { (0U << 16) | 0x580, 0x0f00000f },
+	{ (0U << 16) | 0x108, 0x0000000f }, { (0U << 16) | 0x158, 0x0f0000ff },
+	{ (0U << 16) | 0x110, 0x0000024f }, { (0U << 16) | 0x540, 0x0f00030f },
+	{ (0U << 16) | 0x580, 0x0f00000f },
 };
 
 static void apple_s2ram_ps_gpio_on(void)
@@ -4071,12 +4077,14 @@ static void apple_s2ram_aurw_pcie(bool parked)
 {
 	u64 seen = apple_s2ram_aurw_seen[0];
 	void __iomem *gp = apple_s2ram_aurw_reg(APPLE_S2RAM_AURW_GP);
+	void __iomem *sys_ge = apple_s2ram_aurw_reg(APPLE_S2RAM_AURW_PS0 | 0x540);
 	int r;
 
 	APPLE_S2RAM_SUB(0x301);
-	apple_s2ram_pcie_early |= apple_s2ram_phy_sw_busy() ? BIT(9) : 0;
+	apple_s2ram_pcie_early |= (apple_s2ram_phy_sw_busy() ? BIT(9) : 0) |
+				  (sys_ge && (readl(sys_ge) & GENMASK(7, 4)) == GENMASK(7, 4) ? BIT(10) : 0);
 	r = apple_s2ram_aurw_set_off(APPLE_S2RAM_AURW_PHY_SW, 0x0400004f, 0x04000340);
-	apple_s2ram_pcie_early |= (apple_s2ram_phy_sw_busy() ? BIT(7) : 0) | (r < 0 ? BIT(10) : 0);
+	apple_s2ram_pcie_early |= apple_s2ram_phy_sw_busy() ? BIT(7) : 0;
 	seen |= (u64)(r > 0) << 24 | (u64)(r < 0) << 28;
 	/* the clock generator only while its domain is up: a read of it unpowered could stall the core */
 	if (parked && apple_s2ram_gpclk && gp && ((readl(gp) >> 4) & 0xf) == 0xf) {
@@ -4133,6 +4141,9 @@ static void apple_s2ram_pcie_ports(bool last)
 	for (i = 0; last && i < ARRAY_SIZE(apple_s2ram_by_hand); i++) {
 		void __iomem *w = apple_s2ram_aurw_reg(apple_s2ram_by_hand[i][0]);
 
+		if ((apple_s2ram_by_hand[i][0] == (APPLE_S2RAM_AURW_PS0 | 0x110) ||
+		     apple_s2ram_by_hand[i][0] == (APPLE_S2RAM_AURW_PS0 | 0x540)) && !apple_s2ram_b81_on(S2RAM_B81_GE_ON))
+			continue;
 		if (w) {
 			writel(apple_s2ram_by_hand[i][1], w);
 			apple_s2ram_aurw_wait(w, 0xf);
@@ -5246,7 +5257,7 @@ static void apple_s2ram_ps_back_words(bool clustered)
 }
 
 /*
- * Build 85: APCIE_PHY_SW, the PHY of the SSD's links too (inferred), always on for Linux's genpd, which cannot know what a
+ * Build 85: APCIE_PHY_SW (not the SSD's PHYs: the ANS parks its own), always on for Linux's genpd, which cannot know what a
  * real sleep left: the last of the engines' wake programs (0x2a140af60) raises PCIe's words, sets the ANS up and lowers
  * them all again, PHY_SW to clock-gated (0xf000244, +0xbf4). So its own way up is taken once more, +0xac4 to +0xbc8 less
  * its writes to the ANS: each word awaited (5 ms here, no limit there), the root complex's clock generator between
@@ -5277,7 +5288,7 @@ static void apple_s2ram_phy_sw_back(void)
 		r = apple_s2ram_aurw_reg(apple_s2ram_phy_sw_up[i][0]);
 		writel(apple_s2ram_phy_sw_up[i][1], r);
 		if (!apple_s2ram_aurw_wait(r, 0xf)) {
-			pr_err("apple_s2ram: APCIE_PHY_SW not raised: word %#x reads %#010x; the SSD may not come back\n",
+			pr_err("apple_s2ram: APCIE_PHY_SW not raised: word %#x reads %#010x\n",
 			       apple_s2ram_phy_sw_up[i][0], readl(r));
 			return;
 		}
