@@ -357,6 +357,9 @@ core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
  *      is not at F within its limit. Nothing of the ANE behind the word is touched. (8192, 32768 and 65536: arms that are out.)
  * 262144 (not in the default) [tr] build 91: after a real sleep no other core is started: the boot core goes on alone.
  * 524288 (not in the default) [tr] build 91: there only the other cores of the boot core's cluster are.
+ * 2097152 (not in the default) build 93: the memory controllers' error enables off just before the memory cache, as macOS
+ *      (AppleH15PlatformErrorHandler, Quiesce 89000), and as they were again on the way back. What errh.c did by hand
+ *      before the first entries that slept (#1037, #1038), with the masks as macOS has them.
  * 1048576 (not in the default) [tr] build 92: no core's idle is a WFI from the other cores' start to ->end: idle polls.
  */
 #define S2RAM_B81_ORDER		BIT(0)
@@ -377,6 +380,7 @@ core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 #define S2RAM_B81_ALONE		BIT(18)
 #define S2RAM_B81_OWN		BIT(19)
 #define S2RAM_B81_POLL		BIT(20)
+#define S2RAM_B81_ERR		BIT(21)
 #define S2RAM_B81_ALL		(GENMASK(10, 0) | S2RAM_B81_GE_ON)
 static unsigned int apple_s2ram_b81 = S2RAM_B81_ALL;
 core_param(apple_s2ram_b81, apple_s2ram_b81, uint, 0644);
@@ -1704,6 +1708,99 @@ static void __init apple_s2ram_psw_init(void)
 			}
 	}
 	sort(apple_s2ram_psw, apple_s2ram_npsw, sizeof(*apple_s2ram_psw), apple_s2ram_psw_cmp, NULL);
+}
+
+/*
+ * b81 2097152: the memory controllers' and the DCS's error enables. Words, masks and order: AppleH15MCD_273,
+ * AppleH15PlatformErrorHandler::callPlatformFunction 0xfffffe000973444c: _amccEnableErrors 0xfffffe0009733b10,
+ * amccEnableEFLErrors 0xfffffe0009736568 and writePoisonEnable 0xfffffe000973645c (all controllers each), then
+ * _dcsEnableErrors 0xfffffe0009733c58. A mask is what the driver clears: its table's set and clear halves, and bits 8
+ * and 9 for the tables without planes (_amccGenerateEnableMaskforInputTable 0xfffffe0009735c00). A mask of all ones is
+ * a word macOS writes 0. The IOAs' words are left out (one that is missing does not answer), and every status word.
+ * On the way back macOS sets the same bits (Active); here each word is put back as it was.
+ */
+#define APPLE_S2RAM_ERR_SZ	0x840000
+#define APPLE_S2RAM_ERR_WORDS	93	/* a controller: 8 + 24, 4, 1, 2 * (15 + 13) */
+static void __iomem *apple_s2ram_err[APPLE_S2RAM_AMCCS];
+static u32 apple_s2ram_err_was[APPLE_S2RAM_AMCCS * APPLE_S2RAM_ERR_WORDS];
+static unsigned int apple_s2ram_err_n, apple_s2ram_err_live, apple_s2ram_err_bad, apple_s2ram_err_back;
+static bool apple_s2ram_err_set;
+
+static void apple_s2ram_err_one(unsigned int n, u32 off, u32 mask, bool on)
+{
+	void __iomem *w = apple_s2ram_err[n] + off;
+	u32 *was;
+
+	if (apple_s2ram_err_n >= ARRAY_SIZE(apple_s2ram_err_was))
+		return;
+	was = &apple_s2ram_err_was[apple_s2ram_err_n++];
+	if (on) {
+		if (readl(w) != *was) {
+			writel(*was, w);
+			apple_s2ram_err_back++;
+		}
+		return;
+	}
+	*was = readl(w);
+	apple_s2ram_err_live += !!(*was & mask);
+	writel(*was & ~mask, w);
+	apple_s2ram_err_bad += !!(readl(w) & mask);
+}
+
+static void apple_s2ram_errs(bool on)
+{
+	static const u32 np[] = { 0x1ffff, 0x3f7f, 0xf030f, 0x3ff }, pl[] = { 0xf7bffdff, 0x7f00, 0x10001 };
+	/* mcu: the second channel's word is 4 further; spll: the first channel's alone */
+	static const struct { u32 off, mask; bool mcu, spll; } dcs[] = {
+		{ 0x2007a0, 0x6c0000, true }, { 0x260010, 0x1111, false, true }, { 0x20db10, ~0U }, { 0x20db14, ~0U },
+		{ 0x20db18, ~0U }, { 0x20db1c, ~0U }, { 0x20db20, ~0U }, { 0x20db28, 0xff }, { 0x20db2c, 0xff },
+		{ 0x20db00, 1 }, { 0x218080, 1 }, { 0x220080, 1 }, { 0x260088, 1, false, true }, { 0x20db24, ~0U },
+		{ 0x200044, 1 },
+	};
+	unsigned int n, p, i, c;
+
+	apple_s2ram_err_n = 0;
+	if (!on)
+		apple_s2ram_err_live = apple_s2ram_err_bad = apple_s2ram_err_back = 0;
+	for (n = 0; n < APPLE_S2RAM_AMCCS; n++) {
+		for (i = 0; i < ARRAY_SIZE(np); i++) {
+			apple_s2ram_err_one(n, 0x155000 + 8 * i, np[i], on);
+			apple_s2ram_err_one(n, 0x156000 + 8 * i, ~0U, on);
+		}
+		for (p = 0; p < 4; p++)
+			for (i = 0; i < ARRAY_SIZE(pl); i++) {
+				apple_s2ram_err_one(n, 0x40000 * p + 0x21000 + 8 * i, pl[i], on);
+				apple_s2ram_err_one(n, 0x40000 * p + 0x22000 + 8 * i, ~0U, on);
+			}
+	}
+	for (n = 0; n < APPLE_S2RAM_AMCCS; n++) {
+		apple_s2ram_err_one(n, 0x155008, 0x380, on);
+		apple_s2ram_err_one(n, 0x156008, ~0U, on);
+		apple_s2ram_err_one(n, 0x155020, ~0U, on);
+		apple_s2ram_err_one(n, 0x156020, ~0U, on);
+	}
+	for (n = 0; n < APPLE_S2RAM_AMCCS; n++)
+		apple_s2ram_err_one(n, 0x100344, ~0U, on);
+	for (n = 0; n < APPLE_S2RAM_AMCCS; n++)
+		for (c = 0; c < 4; c++)
+			for (i = 0; i < ARRAY_SIZE(dcs); i++)
+				if (!(c & 1) || !dcs[i].spll)
+					apple_s2ram_err_one(n, 0x400000 * (c >> 1) + 0x200000 * (c & 1) + dcs[i].off +
+							    (dcs[i].mcu ? 4 * (c & 1) : 0), dcs[i].mask, on);
+	apple_s2ram_err_set = !on;
+}
+
+static int apple_s2ram_err_map(void)
+{
+	unsigned int n;
+
+	for (n = 0; n < APPLE_S2RAM_AMCCS; n++) {
+		if (!apple_s2ram_err[n])
+			apple_s2ram_err[n] = ioremap_np(APPLE_S2RAM_AMCC_PA + n * 0x2000000ULL, APPLE_S2RAM_ERR_SZ);
+		if (!apple_s2ram_err[n])
+			return -ENOMEM;
+	}
+	return 0;
 }
 
 static u32 apple_s2ram_slc_seen[2];	/* plane 0 of AMCC 0's ways word after the off and after the on */
@@ -5230,7 +5327,9 @@ static int apple_s2ram_down(unsigned long unused)
 				apple_s2ram_aurw_pcie(rc_down);
 			apple_s2ram_wd0_off();
 		}
-		/* Quiesce 89000: the memory cache */
+		/* Quiesce 89000: the memory controllers' errors, the memory cache */
+		if (own && apple_s2ram_b81_on(S2RAM_B81_ERR) && apple_s2ram_err[APPLE_S2RAM_AMCCS - 1])
+			apple_s2ram_errs(false);
 		apple_s2ram_slc_ret = 1;
 		if ((apple_s2ram & S2RAM_SLC_OFF) && apple_s2ram_amcc[APPLE_S2RAM_AMCCS - 1]) {
 			apple_s2ram_slc_ret = apple_s2ram_slc_set(false, &apple_s2ram_slc_seen[0]);
@@ -5747,6 +5846,10 @@ static int apple_s2ram_begin(suspend_state_t state)
 			return -ENOMEM;
 		}
 		apple_s2ram_pwrgate_enable();
+	}
+	if (apple_s2ram_entering && apple_s2ram_b81_on(S2RAM_B81_ERR) && apple_s2ram_err_map()) {
+		pr_err("apple_s2ram: b81 2097152 refused: the memory controllers are not mapped\n");
+		return -ENOMEM;
 	}
 	if (apple_s2ram_entering) {
 		int ret = apple_aic_s2r_alloc();
@@ -6388,6 +6491,11 @@ static int apple_s2ram_enter(suspend_state_t state)
 	} else if (apple_s2ram_slc_ret < 0) {
 		pr_info("apple_s2ram: the memory cache did not go off (ways %#x), on again (ways %#x)\n",
 			apple_s2ram_slc_seen[0], apple_s2ram_slc_seen[1]);
+	}
+	if (apple_s2ram_err_set) {
+		apple_s2ram_errs(true);
+		pr_info("apple_s2ram: b93: the memory controllers' error enables: %u words, %u with some on, %u not cleared; %u put back\n",
+			apple_s2ram_err_n, apple_s2ram_err_live, apple_s2ram_err_bad, apple_s2ram_err_back);
 	}
 	if (!ret)
 		apple_s2ram_stage(0x36);
