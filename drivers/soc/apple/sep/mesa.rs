@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Stage 9: the Touch ID sensor (Mesa, type 3, ID 0x3352, `AppleSandDollar`) through sensor.c's shim, which
+//! The Touch ID sensor (Mesa, type 3, ID 0x3352, `AppleSandDollar`) through sensor.c's shim, which
 //! holds the SPI device and the power switch and refuses any frame whose type, declared length and transfer length
 //! are not one of the bring-up's (work/scratch/agents/sep-step9.md, sep-step9-relay.md).
 //!
@@ -55,7 +55,7 @@ pub(crate) const T_SERIAL: u8 = 0x70;
 pub(crate) const T_SHARE: u8 = 0x72;
 pub(crate) const T_SEQUENCE: u8 = 0x73;
 pub(crate) const T_ENCRYPTED: u8 = 0x55;
-/// Stage 11: StartCapture and Idle (BS272 `_handleCMD` cases 6 and 1), 7-byte transfers.
+/// StartCapture and Idle (BS272 `_handleCMD` cases 6 and 1), 7-byte transfers.
 pub(crate) const T_START_CAPTURE: u8 = 0x40;
 pub(crate) const T_IDLE: u8 = 0x30;
 /// Between touches (BS272 AppleMesa, touchid-lift.md §1): PauseCapture (`_handleCMD` case 0xA) with the finger still
@@ -314,13 +314,13 @@ pub(crate) fn patch(p: &[u8]) -> Result {
     check(unsafe { ffi::apple_mesa_lab_patch(p.as_ptr(), p.len()) })
 }
 
-/// Stage 11: the capture's frames and the image read armed (true) or disarmed in the shim.
+/// The capture's frames and the image read armed (true) or disarmed in the shim.
 pub(crate) fn capture_arm(on: bool) -> Result {
     // SAFETY: an integer argument; the shim takes its lock.
     check(unsafe { ffi::apple_mesa_lab_capture_arm(i32::from(on)) })
 }
 
-/// Stage 11: the image's read, `n` 0x7200 or 0x4800, once an event showed state 7 with that much ready.
+/// The image's read, `n` 0x7200 or 0x4800, once an event showed state 7 with that much ready.
 pub(crate) fn read_image(n: usize) -> Result<KVec<u8>> {
     let mut v = KVec::from_elem(0u8, n, GFP_KERNEL)?;
     // SAFETY: `v` is valid for `n` bytes; the shim checks `n` and copies under its lock.

@@ -4,7 +4,7 @@
 // AppleSEPXART::_handle_sep_driven_msg reads and answers them (rda AppleSEPManager 0xfffffe0009d203d0; 27.0.1's
 // 0xfffffe0009d89c64 and 27.3's 0xfffffe0009de0a5c answer ops 0-7, 0x0e and 0x13 the same). macOS holds every request
 // until gl_initialize has opened the .gl file (the handler sleeps on its ready flag at +0xC0 before it reads the
-// operation); the lab holds them until its copy is open.
+// operation); the driver holds them until the bring-up opens the service (sep.rs's open_xart).
 //
 // A request's word: byte 0 the endpoint, byte 1 a tag, byte 2 the operation, bytes 3-4 the length of what the SEP put
 // in xarm's in buffer, byte 5 bit 0 the SEP's records rather than the user's, bytes 6-7 a write's CRC-16. The answer
@@ -26,10 +26,9 @@ pub(crate) const OP_GET_OS_UUID: u8 = 0x13;
 pub(crate) const OP_NAMES_APP: u8 = 0x1d;
 const OP_NAMES_LAST: u8 = 0x1f;
 
-/// The statuses the lab answers with: done, no OS UUID (op 0x13 without one), an unknown operation.
+/// The statuses the driver answers with beside gl_rec_write's (xart.rs): done, no OS UUID (op 0x13 without one).
 pub(crate) const STATUS_OK: u8 = 0x00;
 pub(crate) const STATUS_NO_UUID: u8 = 0x02;
-pub(crate) const STATUS_UNKNOWN_OP: u8 = 0x16;
 
 /// One request, its word kept for the answer.
 #[derive(Clone, Copy)]
@@ -106,11 +105,6 @@ static_assert!(answered(0x0073_6269_6f1d_0013, 0x16, 0, None) == 0x0073_6200_001
 static_assert!(answered(0x0000_0000_1007_0913, 0, 0, None) == 0x0000_0000_0000_0913);
 static_assert!(answered(0x93b4_0103_5301_1513, 0, 0, None) == 0x93b4_0100_0000_1513);
 static_assert!(answered(0x2a06_0100_5006_1613, 0, 0, None) == 0x2a06_0100_0000_1613);
-
-/// The requests that change the store (sep.rs's xarm_reply decides by stage what becomes of them).
-pub(crate) const fn is_write(op: u8) -> bool {
-    matches!(op, OP_ROOT_WRITE | OP_SESSION_WRITE | OP_SESSION_DELETE)
-}
 
 /// Ops 0x1d-0x1f: the SEP naming an app; 14.8.3 answered 0x1d with 0x16, 27.2 answers none of them.
 pub(crate) const fn is_naming(op: u8) -> bool {

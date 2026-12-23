@@ -2,118 +2,38 @@
 // Copyright (C) The Asahi Linux Contributors
 #![recursion_limit = "2048"]
 
-//! Apple SEP: Touch ID on the M3 Max (t6034): the daily flow, and the lab's stages behind a node property.
+//! Apple SEP: Touch ID on the M3 Max (t6034), with a FIDO2 authenticator, a hwrng and sealing on the SEP's keys.
 //!
 //! Asahi's sep.rs (the platform driver, the mailbox, the DMA buffers) with macOS's warm path in place of its cold
-//! boot: iBoot boots the sepOS before m1n1, and macOS's AppleSEPManager then only registers its shared memory and
-//! enables the apps, which each stage below follows in macOS's order (docs/hardware/TOUCHID.md, SEP-PROTOCOLS.md).
+//! boot: iBoot boots the sepOS before m1n1 (`/chosen/sepfw-load-at-boot`), and macOS's AppleSEPManager then only
+//! registers its shared memory and enables the apps, which the bring-up follows in macOS's order
+//! (docs/hardware/TOUCHID.md, SEP-PROTOCOLS.md). The DT has the SEP's DART, mailbox and this node (`apple,t6031-sep`),
+//! which m1n1 fills through the `sep` alias (the boot manifests, the sepfw region, the OS UUID, protected-data-access,
+//! cpx-encryption-mode).
 //!
-//! iBoot boots the sepOS (`/chosen/sepfw-load-at-boot`). The DT has the SEP's DART, mailbox and this node
-//! (`apple,t6031-sep`), which m1n1 fills through the `sep` alias (the boot manifests, the sepfw region, the OS UUID,
-//! protected-data-access, cpx-encryption-mode); without `apple,sep2-stage` the driver runs the daily flow, stage 17's.
-//! The lab module `sep-on.ko` enables the nodes, or adds them on a DT without them, with the stage:
-//! - 0: register the shared memory (endpoint 0xFE), log the discovery, send nothing more (step 1);
-//! - 1: then enable `hdcp` and `xarm` and ask the security mode, as macOS does (proto::STAGE1);
-//! - 2: then enable `stac` (proto::STAGE2);
-//! - 3: macOS's next messages in its order: `hdcp`'s interface count and launches between the two enables,
-//!   `stac`'s power-on after them, then the xART service opens on the `.gl` copy the firmware loader hands probe
-//!   (`apple-sep-xart.gl`, read-only, sep/xart.rs): the held op 0x0e is answered with protected-data-access, op
-//!   0x13 with the OS UUID (both node properties from sep-on.ko; the UUID is never logged), the root reads (op 0)
-//!   with their records, an app's name (op 0x1d) with status 0x16, as macOS. The service stops at the first
-//!   session read (op 0x05), a write or an op 14.8.3 did not make before it: that request and all after it are
-//!   held, not answered.
-//! - 4: then the session reads (op 0x05, a locker each): the UUID from xarm's out buffer, the record (type 4, the
-//!   SEP's, or 3) at 0 of its in buffer, or status 0 with nothing, as macOS's case 5. The service stops at the
-//!   first write (op 0x06 or 0x07) or an op 14.8.3 did not make.
-//! - 5: then the writes, into the `.gl` copy in memory and never to a disk (sep/xart.rs): a root record (op
-//!   0x01), a locker (op 0x06) and a locker's delete (op 0x07), each answered as macOS's cases 1, 6 and 7. The
-//!   service stops at the first request that is neither a served read nor a served write, and at a write macOS
-//!   would panic on or refuse (a CRC-16 that fails, a length outside its range, an empty record, no free slot).
-//!   A served root or locker write would leave the disk behind the SEP after a reboot: below stage 7 op 0x01 and
-//!   op 0x06 stop the service, and so does a delete that finds its record.
-//! - 6: then the key store (sep/sks.rs): once the discovery names `sks ` at endpoint 0x12 (sizes 0x02010201, as
-//!   14.8.3's), its two 0x8000-byte buffers are registered in macOS's order (proto::STAGE6) and the key store's
-//!   fixed start-up goes out, one request at a time, each waiting up to 6 s for its reply: get_capabilities with a
-//!   v1 header (status 0, 0x5c bytes; the header version becomes min(2, the SEP's)), set_env {1,
-//!   cpx-encryption-mode, 4, 0x400 zeros} (status 0, 0x58 bytes) and null_d_key (status -1, as on macOS with
-//!   no-effaceable-storage). Anything else, a timeout or the xART service stopping ends it. The key store's own
-//!   messages are logged, never answered; xART requests are served as at stage 5.
-//! - 7: then Linux's identity key bag, kept by the host (27.2's SEP keeps none with options 0), in 27.2's dialect
-//!   (sep/sks.rs): with no kept bag, create (v5), copy_keybag_uuid, copy_keybag (the wrapped bag, shown at debugfs
-//!   `apple-sep/identity.kb` for the run to keep), unload; then load the wrapped bag, make_system_keybag (v1) for the
-//!   session of the identity file's uid, unload, and device_state_transition to unlocked, one request at a time,
-//!   each ending the step on another answer. The UUID, the secret and the uid come from `apple-sep-identity.bin`,
-//!   a kept bag from `apple-sep-identity.kb`, through the firmware loader; the UUID and the secret are never
-//!   logged. An xART root or locker write is logged (op, owner, length, CRC-16, whether its key holds a
-//!   record) and held, never answered: an answer would let the SEP count a write no disk has
-//!   (TOUCHID.md), so the request that caused it times out and the step ends there.
-//! - 8: then, with the session unlocked, `scrd` (0x0a) and `sbio` (0x08) are enabled as 14.8.3 enables them
-//!   (proto::STAGE8, 0x4000 each way) and SBIO's queries that need no sensor go out over the generic transfer, one
-//!   single-packet transaction at a time, each waiting up to 10 s as macOS's: 0x73 {8} (27.2's communication init;
-//!   any other answer ends the step), then 0x7c, 0x40, 0x6b, 0x79, 0x7a (its count only), 0x38 v2, 0x39, 0x33 for
-//!   -1, 501 and the uid (each ID only compared with the `.gl` copy's lockers), 0x2b, 0x2e, 0x36, 0x63 and 0x1f,
-//!   their statuses and replies logged; last, `scrd`'s INITIALIZE in 27.2's framing (request 4, 0x24 bytes), up to
-//!   5 s, and the session's state again. SBIO's own messages are logged, never answered. No sensor op (0x80, 0x17
-//!   and on), no context (0x2d), no catacomb load or save, no 0x48.
-//! - 9: then the sensor's bring-up through SBIO, relayed over `sensor.c` (run_mesa), the sensor off after.
-//! - 10: then the credential an enrolment's BEGIN_ENROL carries (Touch ID step 10b), as 27.2 makes it: an ACM context
-//!   in `scrd` (ContextCreateWithTracking for the identity file's uid, ExternalizeContext), the kept bag's secret
-//!   verified into it by the key store (load the wrapped bag, verify_secret v1, unload: AppleKeyStore::identity_verify),
-//!   the policy "TouchIdEnrollment" checked in it, then the context deleted. Any status but 0 ends it, the context
-//!   deleted; no enrolment is begun. xART writes are held as at stage 7.
-//! - 11: as 10, and between stage 9's bring-up and its power-off one capture with the sensor alone (Touch ID step 10a):
-//!   StartCapture, the status polled for up to 120 s while a finger is placed, one image read and its slices checked,
-//!   Idle. Nothing goes to the SEP for it; the image is never logged, kept or relayed.
-//! - 12: as 9, then the sensor's factory calibration loaded (0x5B with the FDR record `apple-sep-calibration.bin`,
-//!   0x63) and the bring-up run again, as macOS runs both (mesa_calibrate); then between the bring-up and the
-//!   power-off an enrolment cancelled before its save (Touch ID step 10c, run_enrol): the system context (0x2d −1), the components' states (0x6b), the user's context (0x2d, 0x2b),
-//!   the credential of stage 10 kept open, BEGIN_ENROL 0x03, then per image a capture as stage 11's, relayed as
-//!   27.2 relays it (0x23, 0x06, 0x65 in two packets, 0x07, 0x08 for an image the SEP takes, 0x22) until 0x08's
-//!   done flag or the first refusal; then the cancel 0x05 and the credential closed. No save (0x6c, 0x37, 0x70);
-//!   an xART write request is held as at stage 7 and ends the step. The images are zeroed after their relay.
-//! - 13: as 12, with the SEP's xART writes carried to the `.gl` on the disk as macOS 27.2 carries them (Touch ID
-//!   step 10d): the file's extents on the iBoot System Container from the firmware loader (`apple-sep-xart.ext`),
-//!   the partition opened read and write and the whole file on it checked against the copy before attaching
-//!   (sep/disk.rs, disk.c); a root or locker write, or a delete that finds its record, then goes to a fresh slot in the
-//!   copy and on the disk, the old slot cleared after, each synced and read back from the disk, before status 0
-//!   (write_through). A complete enrolment is saved instead of cancelled (enrol_save): per component its sealed
-//!   catacomb (0x6c) handed to the host at debugfs `apple-sep/save.bin`, confirmed (0x37) once the host answers at
-//!   `save.ack` that it holds it on its disk; then the lockout record (0x70) to the host. With sep-on.ko's
-//!   disk_test=1, only the disk path runs, on a loop copy of the partition, and the SEP is never messaged: refused on
-//!   extents the driver's scan found and on any partition whose disk is not a loop device.
-//! - 14: as 13 after a reboot, with a match in place of the enrolment (Touch ID step 10e, run_match): the records
-//!   stage 13 saved, from the firmware loader (`apple-sep-saved.bin`), loaded back verbatim (0x6d per catacomb not
-//!   active by 0x6b, the master's first, then 0x71), then an unlock match (per touch 0x23, 0x06 with the match's flags and user, 0x65,
-//!   0x07, 0x09 for a usable image, 0x22) until 0x09 names a user or 5 touches; then the save-pending components and
-//!   the lockout record saved as at stage 13.
-//! - 15: as 13 up to the calibration and the bring-up run again, the sensor off, then Touch ID's operations open to
-//!   userspace at `/dev/apple-sep-bio` (bio.rs, include/uapi/linux/apple-sep-bio.h): the info, a sealed record
-//!   loaded back (0x6d, 0x71) and a user's identities (0x6e), one at a time; the SEP's xART writes go to the `.gl`
-//!   as at stage 13.
-//! - 16: as 15, with an enrolment and a match open there too (bio.rs): each powers the sensor and runs the bring-up
-//!   again (mesa_pass), opens the credential, and takes one touch per CAPTURE as stage 13's and 14's take them; its
-//!   END powers the sensor off and leaves the save to userspace, a record per SAVE_NEXT, each confirmed (0x37) only
-//!   once userspace says it holds it.
-//! - 17 (absent): Touch ID's daily flow: as 16 with no identity at probe. The bring-up runs the key store's start-up but not
-//!   stage 7's identity, and SBIO's 0x33 skips the user; the identity (its UUID, secret and uid, and the kept bag or
-//!   none) comes later from userspace through UNLOCK on `/dev/apple-sep-bio`, which runs stage 7's sequence then and
-//!   hands a new bag back; ENROL and MATCH wait for it. The `.gl` from the disk through disk.c's `xart` parameter or
-//!   the loader's copy as before.
+//! The probe has everything it needs before it sends anything, or it does not attach: the xART store, the `.gl` of the
+//! internal disk's iBoot System Container, found and read whole (disk.rs, apfs.rs, xart.rs), then held against the
+//! disk once more as the partition is opened for writing; the sensor's factory calibration beside it; the node's
+//! properties. There is no other source of the store, no parameter and no file that names one: an old copy shown to the
+//! SEP makes it build its records anew, and macOS's key store does not take those (TOUCHID.md). Then, one request at a
+//! time, the first answer that is not macOS's ending it:
+//! - the shared memory's registration (endpoint 0xFE), once a boot, and the discovery;
+//! - `hdcp`'s and `xarm`'s enables and the security mode, `hdcp`'s interfaces launched, `stac`'s enable and power-on;
+//! - the xART service (xarm.rs), held as macOS holds it until its gigalocker is open: the root records and the lockers
+//!   from the store in memory, each write and delete carried to the disk as macOS carries it, synced and read back,
+//!   before its answer (write_through). A record that is bad, a root record that is missing, or a write the disk did
+//!   not take stops the service: that request and every one after it are held, never answered;
+//! - the key store (sks.rs): its start-up, and with the authenticator on, the kept bag (`apple-sep-identity.kb`);
+//! - `scrd` and `sbio`: SBIO's queries that need no sensor, `scrd`'s INITIALIZE;
+//! - the sensor's bring-up through SBIO, relayed over sensor.c, its calibration, the bring-up again, the sensor off;
+//! - `/dev/apple-sep-bio` ready (bio.rs, include/uapi/linux/apple-sep-bio.h): a user's session unlocked with their
+//!   identity, then enrolments and matches.
 //!
-//! Every message sent and received is logged with the prefix `[sep2]`. What may be sent is fixed by
-//! proto::allowed, checked in `SepData::send`, the only way to the mailbox: the registration once per boot,
-//! and the control endpoint's out-of-line size and address ops for those three apps and the security-mode
-//! request; at stage 3 also hdcp's two ops, stac's power-on and the xART replies. Below stage 3 no message answers
-//! the SEP: the xART service's requests (endpoint 0x13) are logged and held, as macOS holds them until its
-//! gigalocker is open. A root or locker write is refused at every stage (logged, never serviced, never answered),
-//! and so is a locker delete that finds its record; one that finds none is answered from stage 5. At stage 6 also
-//! sks's size and address ops and the key store's three start-up requests, at stage 7 the identity's eight commands, at stage 8 scrd's and sbio's enables, stage 8's
-//! SBIO queries and scrd's INITIALIZE, at stage 12 the enrolment's ops, at stage 13 the save's; with the FIDO2
-//! authenticator on (`apple_sep.fido`, stage 17), the key store's kc_wrap, kc_unwrap and perform_operation. The module has no APFS
-//! code; its block-device access is disk.c's (stage 13), its sensor access sensor.c's; it sends no boot, reset or
-//! power message.
+//! What may be sent is fixed by proto::allowed, checked in `SepData::send`, the only way to the mailbox. The SEP's own
+//! messages are logged, never answered, but for the xART service's requests. The block-device access is disk.c's, the
+//! sensor access sensor.c's; no boot or reset message is sent, and SLEEP only at shutdown.
 
-/// The lab's logging (`apple_sep.verbose=1`): every message, SBIO transaction, key store reply and the sensor's
+/// The detailed logging (`apple_sep.verbose=1`): every message, SBIO transaction, key store reply and the sensor's
 /// status. Without it the driver logs that /dev/apple-sep-bio is ready, one line per operation and the errors. No
 /// identity bytes (its UUID, its secret, the key store's images) at either level.
 static VERBOSE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
@@ -148,7 +68,6 @@ mod xart;
 use core::fmt::Write as _;
 use kernel::{
     bindings,
-    debugfs,
     device,
     dma,
     dma::Device as _,
@@ -174,8 +93,7 @@ use kernel::{
         Arc,
         CondVar,
         CondVarTimeoutResult,
-        Mutex,
-        SetOnce, //
+        Mutex, //
     },
     time,
     types::ForeignOwnable,
@@ -191,53 +109,31 @@ use kernel::{
 use proto::{App, Data, Step};
 use shmem::ShMem;
 
-/// The node property sep-on.ko sets from its `stage` parameter for the lab's stages.
-const STAGE_PROP: &CStr = c"apple,sep2-stage";
-const STAGE_MAX: u32 = 17;
-/// Without the property: Touch ID's daily flow, stage 17's.
-const STAGE_DAILY: u32 = 17;
-/// The daily flow: how long the bring-up waits for the sensor's driver to bind (the SPI controller's and the
+/// How long the bring-up waits for the sensor's driver to bind (the SPI controller's and the
 /// sensor's modules load from udev beside this one).
 const SENSOR_WAIT_MS: u32 = 30_000;
 
-/// Stage 3 without disk.c's `xart` parameter: the `.gl` copy, by the firmware loader (the run sets its path to a tmpfs
-/// directory).
-const XART_FW: &CStr = c"apple-sep-xart.gl";
-/// Stage 7: the identity, 52 bytes: its UUID (16), its secret (32) and the uid whose session it unlocks (u32 LE).
-const IDENTITY_FW: &CStr = c"apple-sep-identity.bin";
-/// Stage 7: the wrapped identity bag a previous run's copy_keybag returned (absent: the run creates one).
+/// The user's wrapped identity bag, which holds no secret, by the firmware loader (the initramfs's copy): the
+/// authenticator starts on it before the root is open (keys_early).
 const IDENTITY_BAG_FW: &CStr = c"apple-sep-identity.kb";
-/// Stage 13 without the `xart` parameter: the `.gl` file's extents on the iBoot System Container (sep/disk.rs).
-const XART_EXT_FW: &CStr = c"apple-sep-xart.ext";
-/// Stage 14: the records stage 13's save handed to the host (Saved).
-const SAVED_FW: &CStr = c"apple-sep-saved.bin";
-/// Stage 12 on: the sensor's factory calibration (calibration_inputs).
-const CALIBRATION_FW: &CStr = c"apple-sep-calibration.bin";
-/// Stage 14: the touches one match may take.
-const MATCH_IMAGES: u32 = 5;
-/// Stage 13 with sep-on.ko's disk_test=1: the disk path run on the partition the extents name, which must be a loop
-/// copy of the iBoot System Container (disk_inputs and disk_test check it), the SEP never messaged, then not
-/// attaching. It takes the loader's `.gl` and extents alone, never the internal disk's (the xart parameter, the scan).
-const DISK_TEST_PROP: &CStr = c"apple,sep2-disk-test";
-/// sep-on.ko's stage-3 properties: the OS UUID's 16 bytes (absent: none) and protected-data-access.
+/// The node's properties, m1n1's: the OS UUID's 16 bytes (absent: none) and protected-data-access.
 const OS_UUID_PROP: &CStr = c"apple,os-uuid";
 const PDA_PROP: &CStr = c"apple,protected-data-access";
-/// Stage 6: sep-on.ko's copy of the ADT's /defaults/cpx-encryption-mode (0 when the ADT lacks it, as set_env reads
-/// it), which set_env sends.
+/// m1n1's copy of the ADT's /defaults/cpx-encryption-mode (0 when the ADT lacks it, as set_env reads it), which set_env
+/// sends.
 const CPX_PROP: &CStr = c"apple,cpx-encryption-mode";
-/// Without the property (a sep-on.ko older than stage 6): the value in 27.3's ADT for this Mac
+/// Without the property: the value in 27.3's ADT for this Mac
 /// (its IPSW's DeviceTree.j514map).
 const CPX_DEFAULT: u32 = 2;
-/// Stage 6: how long after the xART service opens the discovery may take to name `sks ` (step 5 saw it within its
-/// 15 s watch, after the xART reads).
+/// How long after the xART service opens the discovery may take to name `sks ` (after the xART reads).
 const SKS_ANNOUNCE_MS: u32 = 15_000;
 /// hdcp's and stac's replies, as the control endpoint's.
 const APP_TIMEOUT_MS: u32 = 2000;
-/// Stage 8: an SBIO transaction's wait (AppleSEPGenericTransfer::transact, 10 s) and scrd's (sendSEPCommand, 5 s).
+/// An SBIO transaction's wait (AppleSEPGenericTransfer::transact, 10 s) and scrd's (sendSEPCommand, 5 s).
 const SBIO_TIMEOUT_MS: u32 = 10_000;
 const SCRD_TIMEOUT_MS: u32 = 5000;
-/// Stage 11: how long the capture waits for a finger (time for a person told to touch it) and how often it reads the
-/// status (the interrupt is not wired).
+/// The longest window a capture may wait for a finger, and how often it reads the status without the sensor's
+/// interrupt.
 const CAPTURE_MS: u32 = 120_000;
 const CAPTURE_POLL_MS: u32 = 10;
 /// With the sensor's interrupt, the longest wait between status reads: AppleMesa's capture watchdog
@@ -247,15 +143,6 @@ const CAPTURE_WATCHDOG_MS: u32 = 500;
 /// (macOS's `systemWillShutdown` waits 15 s for it).
 const SHUTDOWN_QUIET_MS: u32 = 5000;
 const SLEEP_REPLY_MS: u32 = 15000;
-/// Stage 12: the images an enrolment may take (the SEP says when it is complete, and macOS has no count; 10c and
-/// 10d completed at the 7th touch), the window for each (macOS's enrolment times out; 60 s here), and the pause after each for the finger
-/// to lift and come back (each image its own touch: the touch's first, as after a finger detect).
-const ENROL_IMAGES: u32 = 20;
-const ENROL_CAPTURE_MS: u32 = 60_000;
-const ENROL_LIFT_MS: u32 = 1_500;
-/// Stage 13: how long the host has to keep a saved record and acknowledge it, and how often that is looked for.
-const SAVE_ACK_MS: u32 = 30_000;
-const SAVE_POLL_MS: u32 = 100;
 /// 0x08's done flag without an error: the enrolment is complete.
 const ENROL_COMPLETE: &str = "the enrolment complete (0x08's done flag)";
 /// capture_image's answer to a cancel (bio.rs).
@@ -265,15 +152,12 @@ const CAPTURE_NO_IMAGE: &str = "no image within the window";
 /// capture_image's and wait_lift's answer to a signal in the caller's system call, the freezer's at a suspend among
 /// them: the sensor stays as it was, and the call restarts (bio.rs: -ERESTARTSYS).
 const CAPTURE_INTERRUPTED: &str = "a signal pending in the capture's system call";
-/// save_components' answer when every record went to the host.
-const ENROL_SAVED: &str =
-    "the enrolment saved: the catacombs kept and confirmed, the lockout record kept";
 /// xART requests held before the service opens (macOS: one, op 0x0e) or after it stops.
 const HELD_MAX: usize = 16;
-/// The users whose lock state is kept (one session a boot; the master and the lab's 501 beside it).
+/// The users whose lock state is kept (the sessions', the master's and the owner's, 501).
 const LOCKS_MAX: usize = 8;
 
-/// The SEP DART's window (the ADT's vm-base and vm-size, sep-on.c's `iommus`): every buffer handed to the SEP
+/// The SEP DART's window (the ADT's vm-base and vm-size, the node's `iommus`): every buffer handed to the SEP
 /// must lie in it, and its address >> 12 must fit the message's 32-bit data.
 const WINDOW_BASE: u64 = 0x100_0000_4000;
 const WINDOW_END: u64 = WINDOW_BASE + 0x3ff0_0000;
@@ -351,25 +235,25 @@ struct State {
     /// The endpoint (hdcp's, stac's) whose next message the bring-up waits for, and that message.
     app_wait: Option<u8>,
     app_reply: Option<Message>,
-    /// Stage 3: the xART service answers requests (`SepData::serve_xarm`) from when the bring-up opens it until
+    /// The xART service answers requests (`SepData::serve_xarm`) from when the bring-up opens it until
     /// it stops; before and after, they are held here.
     serving: bool,
     stopped: Option<&'static str>,
     held: [Option<Message>; HELD_MAX],
     n_held: usize,
     held_lost: u32,
-    /// Stage 6: the key store's request in flight (its command and sequence number), its reply, and the counts.
+    /// The key store's request in flight (its command and sequence number), its reply, and the counts.
     sks_wait: Option<(u8, u8)>,
     sks_reply: Option<Message>,
     sks: SksCounts,
-    /// Stage 8's SBIO and scrd traffic.
+    /// SBIO's and scrd's traffic.
     sbio: SbioCounts,
-    /// Stage 17: each user's last lock state from the SEP's request 1 (proto::SEP_REQ_LOCK_STATE), {uid, state}.
+    /// Each user's last lock state from the SEP's request 1 (proto::SEP_REQ_LOCK_STATE), {uid, state}.
     locks: [(u32, u16); LOCKS_MAX],
     n_locks: usize,
 }
 
-/// Stage 8's traffic, for the summary.
+/// SBIO's and scrd's traffic, for the summary.
 #[derive(Clone, Copy, Default)]
 struct SbioCounts {
     sent: u32,
@@ -380,18 +264,13 @@ struct SbioCounts {
     sep_msgs: u32,
     outcome: Option<&'static str>,
     scrd: Option<&'static str>,
-    /// Stage 9: how the sensor's part ended.
+    /// How the sensor's part ended.
     mesa: Option<&'static str>,
-    /// Stage 10: the last scrd request ID (INITIALIZE's is 1) and how the credential ended.
+    /// The last scrd request ID (INITIALIZE's is 1).
     scrd_id: u32,
-    cred: Option<&'static str>,
-    /// Stage 11: how the capture ended.
-    capture: Option<&'static str>,
-    /// Stage 12: how the enrolment ended.
-    enrol: Option<&'static str>,
 }
 
-/// Stage 6's key store traffic, for the summary.
+/// The key store's traffic, for the summary.
 #[derive(Clone, Copy)]
 struct SksCounts {
     sent: u32,
@@ -407,7 +286,7 @@ struct SksCounts {
     outcome: Option<&'static str>,
     /// The negotiated header version, once the start-up has it.
     version: u32,
-    /// Stage 7: how the identity's sequence ended; None before it began.
+    /// How the first identity's sequence ended; None before it began.
     identity: Option<&'static str>,
     /// The sequence number the key store's next request takes.
     next_seq: u8,
@@ -448,7 +327,7 @@ impl State {
     }
 }
 
-/// What came of one relayed image (stage 12): go on (the image used for the enrolment or not), or stop, and why.
+/// What came of one relayed image: go on (the image used for the enrolment or not), or stop, and why.
 enum Relay {
     /// The image used for the enrolment, the progress (0-255), the assessment's feedback.
     Next(bool, u8, u32),
@@ -487,8 +366,7 @@ fn app_index(app: App) -> Option<usize> {
 
 /// The apps the discovery must show before the first enable.
 const ALL_APPS: [App; 3] = [App::Hdcp, App::Xarm, App::Stac];
-/// Every app with buffers: those, sks (stage 6), which the discovery names only after the xART reads, and scrd and
-/// sbio (stage 8).
+/// Every app with buffers: those, sks, which the discovery names only after the xART reads, and scrd and sbio.
 const BUF_APPS: [App; 6] = [
     App::Hdcp,
     App::Xarm,
@@ -533,84 +411,46 @@ fn machine_is_t6034() -> bool {
     unsafe { bindings::of_machine_compatible_match(compats.as_ptr()) }
 }
 
-/// Stage 13's input: the `.gl` file's extents, those stage 3 read the file through (the `xart` parameter's or found), else
-/// apple-sep-xart.ext checked against the copy's size; the partition opened read and write (disk.c checks it is the
-/// 500 MB "iBootSystemContainer"), and the whole file on it compared with the copy, so the extents are right and
-/// nothing changed it since the copy was taken; then what gl_fixup_rev_init deletes at every open, when it is what a
-/// crash inside one of our own writes leaves (Store::fixes_ours), deleted through, as macOS's gl_open would before it
-/// serves the SEP. The disk test (`copy_test`) takes only a loop copy, checked before anything is written. Anything else
-/// and the driver does not attach: nothing is sent.
-fn disk_inputs(
+/// The store opened on the disk for the SEP's writes: the partition read and write (disk.c checks again that it is the
+/// internal disk's iBoot System Container) and the whole `.gl` on it read once more, from the disk, and compared with
+/// what xart_inputs read, so that the store the SEP is served is the one its writes go to and no read of it went wrong;
+/// then what gl_fixup_rev_init deletes at every open, when it is what a crash inside one of our own writes leaves
+/// (Store::fixes_ours), deleted through, as macOS's gl_open would before it serves the SEP. Anything else and the
+/// driver does not attach: nothing is sent.
+fn xart_live(
     dev: &device::Device<device::Core<'_>>,
     store: &mut xart::Store,
-    param: Option<disk::Extents>,
-    copy_test: bool,
-) -> Result<disk::Extents> {
-    let ext = match param {
-        Some(ext) => ext,
-        None => {
-            let fw = Firmware::request(XART_EXT_FW, dev).inspect_err(|e| {
-                dev_err!(dev, "[sep2] stage 13: no apple-sep-xart.ext from the firmware loader ({:?}): not attaching\n", e);
-            })?;
-            disk::Extents::new(&fw, store.size()).map_err(|why| {
-                dev_err!(
-                    dev,
-                    "[sep2] stage 13: the extents file: {}: not attaching\n",
-                    why
-                );
-                EINVAL
-            })?
-        }
-    };
-    // The disk test writes on its own: its extents name the lab's loop copy, never the internal disk's container,
-    // checked before the partition is opened for writing (the scan's extents; a partition other than the internal
-    // iBoot System Container, which must be found) and after (a loop device's).
-    if copy_test && ext.scanned() {
+    ext: disk::Extents,
+) -> Result<disk::Live> {
+    let on = ext.dev();
+    let live = disk::Live::open(ext).inspect_err(|e| {
         dev_err!(
             dev,
-            "[sep2] disk test: the extents are the scan's, on the internal disk: not attaching\n"
+            "[sep2] xART: the partition {:?} did not open read and write ({:?}): not attaching\n",
+            on,
+            e
         );
-        return Err(EINVAL);
-    }
-    if copy_test && !matches!(disk::find(), Ok(d) if d != ext.dev()) {
-        dev_err!(dev, "[sep2] disk test: the extents name {:?}, not a copy beside the internal disk's iBoot System Container: not attaching\n", ext.dev());
-        return Err(EINVAL);
-    }
-    disk::open(&ext, true).inspect_err(|e| {
-        dev_err!(dev, "[sep2] stage 13: the partition {:?} did not open read and write ({:?}): not attaching\n", ext.dev(), e);
     })?;
-    if copy_test && !matches!(disk::is_loop(), Ok(true)) {
-        disk::close();
-        dev_err!(
-            dev,
-            "[sep2] disk test: the partition {:?} is not on a loop device: not attaching\n",
-            ext.dev()
-        );
-        return Err(EINVAL);
-    }
-    match disk::holds(&ext, 0, store.bytes(0, store.size())) {
+    match live.holds(0, store.bytes(0, store.size())) {
         Ok(true) => {}
         Ok(false) => {
-            disk::close();
             dev_err!(
                 dev,
-                "[sep2] stage 13: the .gl on the disk differs from the copy: not attaching\n"
+                "[sep2] xART: the .gl on the disk is not the one read before: not attaching\n"
             );
             return Err(EINVAL);
         }
         Err(why) => {
-            disk::close();
             dev_err!(
                 dev,
-                "[sep2] stage 13: the .gl's read through the extents: {}: not attaching\n",
+                "[sep2] xART: the .gl's second read: {}: not attaching\n",
                 why
             );
-            return Err(EINVAL);
+            return Err(EIO);
         }
     }
     if let Err(why) = store.fixes_ours() {
-        disk::close();
-        dev_err!(dev, "[sep2] stage 13: the .gl holds what gl_fixup_rev_init deletes, but {}: not attaching (macOS's next boot repairs it)\n", why);
+        dev_err!(dev, "[sep2] xART: the .gl holds what gl_fixup_rev_init deletes, but {}: not attaching (macOS's next boot repairs it)\n", why);
         return Err(EINVAL);
     }
     let mut fixed = 0;
@@ -622,39 +462,37 @@ fn disk_inputs(
         let rev = store.rev_of(slot);
         let (ty, len) = store.kind_of(slot);
         if let Err(e) = store.delete_checked(&store.fixes()[fixed]) {
-            disk::close();
-            dev_err!(dev, "[sep2] stage 13: slot {} (type {}, {:#x} bytes, revision {:#x}): {}: nothing deleted, not attaching\n", slot, ty, len, rev, e);
+            dev_err!(dev, "[sep2] xART: slot {} (type {}, {:#x} bytes, revision {:#x}): {}: nothing deleted, not attaching\n", slot, ty, len, rev, e);
             return Err(EINVAL);
         }
-        dev_warn!(dev, "[sep2] stage 13: deleting slot {} (type {}, {:#x} bytes, revision {:#x}; the store's {:#x}): {}\n", slot, ty, len, rev, store.rev(), why);
-        if let Err(e) = delete_through(store, &ext, slot) {
-            disk::close();
+        dev_warn!(dev, "[sep2] xART: deleting slot {} (type {}, {:#x} bytes, revision {:#x}; the store's {:#x}): {}\n", slot, ty, len, rev, store.rev(), why);
+        if let Err(e) = delete_through(store, &live, slot) {
             dev_err!(
                 dev,
-                "[sep2] stage 13: slot {}'s delete, as gl_fixup_rev_init's: {}: not attaching\n",
+                "[sep2] xART: slot {}'s delete, as gl_fixup_rev_init's: {}: not attaching\n",
                 slot,
                 e
             );
-            return Err(EINVAL);
+            return Err(EIO);
         }
         match kept {
             Some(k) => dev_warn!(
                 dev,
-                "[sep2] stage 13: slot {} deleted, synced and read back: {} (revision {:#x}; slot {}'s {:#x} kept), as gl_fixup_rev_init does\n",
+                "[sep2] xART: slot {} deleted, synced and read back: {} (revision {:#x}; slot {}'s {:#x} kept), as gl_fixup_rev_init does\n",
                 slot, why, rev, k, store.rev_of(k)
             ),
-            None => dev_warn!(dev, "[sep2] stage 13: slot {} deleted, synced and read back: {}, as gl_fixup_rev_init does\n", slot, why),
+            None => dev_warn!(dev, "[sep2] xART: slot {} deleted, synced and read back: {}, as gl_fixup_rev_init does\n", slot, why),
         }
         fixed += 1;
     }
     store.fixed();
     vinfo!(
         dev,
-        "[sep2] stage 13: the .gl's {} extents on {:?} hold the copy; xART writes go to the disk\n",
-        ext.count(),
-        ext.dev()
+        "[sep2] xART: the .gl's {} extents on {:?} hold what was read; the SEP's writes go to the disk\n",
+        live.ext.count(),
+        on
     );
-    Ok(ext)
+    Ok(live)
 }
 
 /// biometrickitd's save list (BiometricSupport `-[BiometricKitXPCServer getCatacombSaveListForComponents:list:]`
@@ -675,107 +513,23 @@ fn save_order(comps: &[(i32, u32)]) -> Result<KVec<i32>> {
     Ok(v)
 }
 
-/// Stage 14's input: the records stage 13 handed to the host, as sep-step10e.sh packs them from its files: "SAVD",
-/// u32 the count, then per record {u32 the kind (1 a catacomb, 2 the lockout record), i32 the component, u32 the
-/// length, the bytes}: the catacombs in their save order (the master's first), the lockout record last. Each
-/// catacomb's header must name its component at 8, as 0x6c's check did.
-struct Saved {
-    recs: KVec<(u32, i32, KVVec<u8>)>,
-}
-
-fn saved_inputs(dev: &device::Device<device::Core<'_>>) -> Result<Saved> {
-    let fw = Firmware::request(SAVED_FW, dev).inspect_err(|e| {
-        dev_err!(dev, "[sep2] stage 14: no apple-sep-saved.bin from the firmware loader ({:?}): not attaching\n", e);
-    })?;
-    let d = fw.data();
-    let le = |at: usize| u32::from_le_bytes([d[at], d[at + 1], d[at + 2], d[at + 3]]);
-    let bad = |why: &str| {
+/// The sensor's factory calibration, the Hardware volume's FDR record `FSCl-<serial>` as macOS's FactoryData cache
+/// holds it, beside the `.gl` in the iBoot System Container (docs/hardware/TOUCHID.md): a DER sequence {"comb",
+/// {"fdrd", the IMG4: FSCl's IM4P and its manifest}, {"secb", ...}}, 0xfff8 bytes here. Only its shape is checked: the
+/// SEP checks its signature and the sensor's serial number in it (setCalibrationData's 0x12e and 0x12f). It is
+/// per-device factory data, never logged, nor its file's name (the serial).
+fn calibration_input(
+    dev: &device::Device<device::Core<'_>>,
+    found: core::result::Result<KVVec<u8>, &'static str>,
+) -> Result<KVVec<u8>> {
+    let v = found.map_err(|why| {
         dev_err!(
             dev,
-            "[sep2] stage 14: the saved records: {}: not attaching\n",
+            "[sep2] mesa: the calibration beside the .gl: {}: not attaching\n",
             why
         );
         EINVAL
-    };
-    if d.len() < 8 || &d[..4] != b"SAVD" {
-        return Err(bad("not a saved-records file"));
-    }
-    let (n, mut at) = (le(4) as usize, 8);
-    let mut recs = KVec::new();
-    for i in 0..n {
-        if at + 12 > d.len() {
-            return Err(bad("cut short"));
-        }
-        let (kind, who, len) = (le(at), le(at + 4) as i32, le(at + 8) as usize);
-        at += 12;
-        if len == 0 || len > proto::SAVE_MAX || at + len > d.len() {
-            return Err(bad("a record's length"));
-        }
-        let rec = &d[at..at + len];
-        at += len;
-        let last = i + 1 == n;
-        match kind {
-            1 if !last
-                && len > proto::CATACOMB_HEADER
-                && i32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]]) == who => {}
-            2 if last => {}
-            _ => return Err(bad("a record's kind, place or header")),
-        }
-        let mut v = KVVec::new();
-        v.extend_from_slice(rec, GFP_KERNEL)?;
-        let (what, shown) = if kind == 1 {
-            ("the catacomb of component", who)
-        } else {
-            ("the lockout record", 0)
-        };
-        let h = sks::sha256(rec);
-        vinfo!(
-            dev,
-            "[sep2] stage 14: {} {}, {:#x} bytes, sha256 {}\n",
-            what,
-            shown,
-            len,
-            Hex(&h[..8])
-        );
-        recs.push((kind, who, v), GFP_KERNEL)?;
-    }
-    if at != d.len() || n < 2 {
-        return Err(bad(
-            "trailing bytes, or fewer than a catacomb and the lockout record",
-        ));
-    }
-    Ok(Saved { recs })
-}
-
-/// Stage 12's input: the sensor's factory calibration, the Hardware volume's FDR record `FSCl-<serial>` as macOS's
-/// FactoryData cache holds it (docs/hardware/TOUCHID.md, the iBoot System Container): a DER sequence {"comb",
-/// {"fdrd", the IMG4: FSCl's IM4P and its manifest}, {"secb", ...}}, 0xfff8 bytes here. Stage 3's read of it beside the
-/// found `.gl` when it has one, else the lab's copy by the firmware loader. Only its shape is checked: the SEP checks
-/// its signature and the sensor's serial number in it (setCalibrationData's 0x12e and 0x12f). It is per-device factory
-/// data, never logged, nor its file's name (the serial).
-fn calibration_inputs(
-    dev: &device::Device<device::Core<'_>>,
-    found: Option<core::result::Result<KVVec<u8>, &'static str>>,
-) -> Result<KVVec<u8>> {
-    let (v, from) = match found {
-        Some(Ok(v)) => (v, "the disk's"),
-        Some(Err(why)) => {
-            dev_err!(
-                dev,
-                "[sep2] stage 12: the calibration beside the found .gl: {}: not attaching\n",
-                why
-            );
-            return Err(EINVAL);
-        }
-        None => {
-            let fw = Firmware::request(CALIBRATION_FW, dev).inspect_err(|e| {
-                dev_err!(dev, "[sep2] stage 12: no apple-sep-calibration.bin from the firmware loader ({:?}): not attaching\n", e);
-            })?;
-            let mut v = KVVec::new();
-            v.extend_from_slice(fw.data(), GFP_KERNEL)?;
-            (v, "the loader's")
-        }
-    };
+    })?;
     let d = &v[..];
     // 30 82 hi lo: a sequence whose two-byte length covers the file, then 16 04 "comb"
     if d.len() < 10
@@ -784,21 +538,32 @@ fn calibration_inputs(
         || usize::from(u16::from_be_bytes([d[2], d[3]])) + 4 != d.len()
         || &d[4..10] != b"\x16\x04comb"
     {
-        dev_err!(dev, "[sep2] stage 12: {} calibration ({:#x} bytes) is not one FDR \"comb\" record: not attaching\n", from, d.len());
+        dev_err!(dev, "[sep2] mesa: the calibration ({:#x} bytes) is not one FDR \"comb\" record: not attaching\n", d.len());
         return Err(EINVAL);
     }
-    vinfo!(dev, "[sep2] stage 12: the sensor's calibration, {}, an FDR record of {:#x} bytes (not logged)\n", from, v.len());
+    vinfo!(
+        dev,
+        "[sep2] mesa: the sensor's calibration, an FDR record of {:#x} bytes (not logged)\n",
+        v.len()
+    );
     Ok(v)
 }
 
-/// Stage 13: gl_rec_write carried to the disk as macOS carries it: the plan; the disk checked to hold the copy's
-/// bytes where the write goes (the new slot whole, the old slot's first 0x1000 bytes); the copy written in memory;
-/// then the new slot whole and the old slot's cleared start written through, each synced and read back. A refusal
-/// of gl_rec_write's changes nothing and is returned for its status. Err: the disk did not hold the copy, or a write or
-/// its read-back failed; the copy may then be ahead of the disk, and the caller stops the service.
+/// gl_rec_write carried to the disk: the plan; the disk checked to hold the store's bytes where the write goes (the new
+/// slot whole, the old slot's first 0x1000 bytes); the store in memory written; then in this order, each on the flash
+/// (Live::write) and read back before the next, the new slot but its first block, that block with the header, and the
+/// old slot's cleared start. macOS writes the new slot in one step; with its header last, a power cut at any point
+/// leaves the key as it was before (its old record, or none) or the new record whole:
+/// - before the header is on the flash: the old record, or none. The SEP had no answer, so none is true;
+/// - after it: the new record, the old one's slot deleted at the next open if its clear was cut (Store::fixes_ours);
+/// - after the answer: the new record, as all three steps are on the flash then.
+///
+/// A refusal of gl_rec_write's changes nothing and is returned for its status. Err: the disk did not hold the store, or
+/// a write, its flush or its read-back failed; the store in memory may then be ahead of the disk, and the caller stops
+/// the service.
 fn write_through(
     store: &mut xart::Store,
-    ext: &disk::Extents,
+    live: &disk::Live,
     k: &xart::Key,
     data: &[u8],
 ) -> core::result::Result<xart::Write, &'static str> {
@@ -807,16 +572,12 @@ fn write_through(
         Err((status, why)) => return Ok(xart::Write::Refused { status, why }),
     };
     let at = slot * xart::SLOT;
-    if !disk::holds(ext, at, store.bytes(at, xart::SLOT))? {
-        return Err("the disk's new slot differs from the copy's: nothing written");
+    if !live.holds(at, store.bytes(at, xart::SLOT))? {
+        return Err("the disk's new slot is not as the store has it: nothing written");
     }
     if let Some(o) = old {
-        if !disk::holds(
-            ext,
-            o * xart::SLOT,
-            store.bytes(o * xart::SLOT, xart::DELETE),
-        )? {
-            return Err("the disk's old slot differs from the copy's: nothing written");
+        if !live.holds(o * xart::SLOT, store.bytes(o * xart::SLOT, xart::DELETE))? {
+            return Err("the disk's old slot is not as the store has it: nothing written");
         }
     }
     let w = store.write(k, data);
@@ -826,251 +587,66 @@ fn write_through(
         } if s == slot && o == old => {}
         _ => {
             return Err(
-                "the copy's write went elsewhere than its plan: nothing written to the disk",
+                "the write in memory went elsewhere than its plan: nothing written to the disk",
             )
         }
     }
-    disk::write(ext, at, store.bytes(at, xart::SLOT))?;
+    live.write(
+        at + xart::HEAD,
+        store.bytes(at + xart::HEAD, xart::SLOT - xart::HEAD),
+    )?;
+    live.write(at, store.bytes(at, xart::HEAD))?;
     if let Some(o) = old {
-        disk::write(
-            ext,
-            o * xart::SLOT,
-            store.bytes(o * xart::SLOT, xart::DELETE),
-        )?;
+        live.write(o * xart::SLOT, store.bytes(o * xart::SLOT, xart::DELETE))?;
     }
     Ok(w)
 }
 
-/// Stage 13: gl_rec_delete carried to the disk: the slot's first 0x1000 bytes checked, cleared in the copy, written
-/// through, synced and read back.
+/// gl_rec_delete carried to the disk: the slot's first 0x1000 bytes checked, cleared in memory, written to the flash
+/// and read back. One block, so a power cut leaves the record whole or gone.
 fn delete_through(
     store: &mut xart::Store,
-    ext: &disk::Extents,
+    live: &disk::Live,
     slot: usize,
 ) -> core::result::Result<(), &'static str> {
     let at = slot * xart::SLOT;
-    if !disk::holds(ext, at, store.bytes(at, xart::DELETE))? {
-        return Err("the disk's slot differs from the copy's: nothing deleted");
+    if !live.holds(at, store.bytes(at, xart::DELETE))? {
+        return Err("the disk's slot is not as the store has it: nothing deleted");
     }
     store.delete(slot);
-    disk::write(ext, at, store.bytes(at, xart::DELETE))
+    live.write(at, store.bytes(at, xart::DELETE))
 }
 
-/// Stage 13's disk test, on a loop copy of the iBoot System Container: each root record written again with its own
-/// bytes (a fresh slot, the old one cleared, the revision one up, as the SEP's own writes would go), then the whole
-/// file read back from the disk, compared with the copy and parsed as gl_open would. The SEP is never messaged.
-/// These writes are the driver's own, with no request of the SEP behind them, which the real store must never take:
-/// before any of them the test is refused on extents the driver's scan found (the internal disk's container) and on a
-/// partition whose disk is not a loop device (the lab's `xart` parameter or apple-sep-xart.ext naming the real one).
-fn disk_test(
+/// The store's and the calibration's reads: the internal disk's iBoot System Container (disk.c), its `.gl` and the
+/// calibration found in it and read whole, the partition read-only meanwhile (disk::scan); both root records checked as
+/// gl_rec_read checks them. No container, more than one, a read that failed or came short, a `.gl` that does not parse,
+/// a root record missing or bad: the driver does not attach, and nothing is sent.
+fn xart_inputs(
     dev: &device::Device<device::Core<'_>>,
-    store: &mut xart::Store,
-    ext: &disk::Extents,
-) -> core::result::Result<(), &'static str> {
-    if ext.scanned() {
-        return Err(
-            "the extents are the scan's, on the internal disk: the test runs on a loop copy only",
-        );
-    }
-    match disk::is_loop() {
-        Ok(true) => {}
-        Ok(false) => {
-            return Err(
-                "the partition's disk is not a loop device: the test runs on a loop copy only",
-            )
-        }
-        Err(_) => return Err("no partition open"),
-    }
-    let rev0 = store.rev();
-    for (ty, name) in [(xart::TYPE_ROOT_USER, "user"), (xart::TYPE_ROOT_SEP, "SEP")] {
-        let k = xart::root_key(ty);
-        let mut data = KVec::new();
-        match store.find(&k, xart::ROOT_MAX) {
-            xart::Lookup::Found(rec) => data
-                .extend_from_slice(rec.data, GFP_KERNEL)
-                .map_err(|_| "no memory")?,
-            _ => return Err("a root record missing or bad in the copy"),
-        }
-        match write_through(store, ext, &k, &data)? {
-            xart::Write::Done { slot, old, rev, .. } => vinfo!(
-                dev,
-                "[sep2] disk test: the {} root record, {:#x} bytes, written to slot {} (from {:?}), revision {:#x}, synced and read back\n",
-                name, data.len(), slot, old, rev
-            ),
-            xart::Write::Refused { status, why } => {
-                dev_err!(dev, "[sep2] disk test: the {} root record refused, status {}: {}\n", name, status, why);
-                return Err("a refusal");
-            }
-        }
-    }
-    let size = store.size();
-    if !disk::holds(ext, 0, store.bytes(0, size))? {
-        return Err("the disk's .gl differs from the copy after the writes");
-    }
-    let mut back = KVVec::from_elem(0u8, size, GFP_KERNEL).map_err(|_| "no memory")?;
-    disk::read(ext, 0, &mut back)?;
-    let again = xart::Store::from_bytes(&back)?;
-    if !again.fixes().is_empty() {
-        return Err("the disk's .gl holds what gl_fixup_rev_init would delete");
-    }
-    if again.rev() != rev0 + 2 || again.used() != store.used() {
-        return Err("the disk's .gl parses with another revision or count");
-    }
-    vinfo!(dev, "[sep2] disk test: the disk's .gl equals the copy and parses as gl_open wants it: {} used, revision {:#x} (from {:#x})\n", again.used(), again.rev(), rev0);
-    Ok(())
-}
-
-/// Stage 3's `.gl` without the lab's copy: the partition the `xart` parameter names opened read-only (disk.c checks
-/// it is the 500 MB "iBootSystemContainer"), its APFS container checked against the parameter's UUID, the file read
-/// through the extents and closed again.
-fn xart_from_disk(
-    dev: &device::Device<device::Core<'_>>,
-    ext: &disk::Extents,
-    uuid: &[u8; 16],
-) -> Result<xart::Store> {
-    disk::open(ext, false).inspect_err(|e| {
-        dev_err!(
-            dev,
-            "[sep2] stage 3: the partition {:?} did not open ({:?}): not attaching\n",
-            ext.dev(),
-            e
-        );
+) -> Result<(xart::Store, disk::Extents, KVVec<u8>)> {
+    let (major, minor) = disk::find().inspect_err(|e| {
+        dev_err!(dev, "[sep2] xART: no one iBoot System Container on the internal disk ({:?}): not attaching\n", e);
     })?;
-    let r = (|| -> core::result::Result<xart::Store, &'static str> {
-        disk::container_is(uuid)?;
-        let mut gl = KVVec::from_elem(0u8, ext.size(), GFP_KERNEL).map_err(|_| "no memory")?;
-        disk::read(ext, 0, &mut gl)?;
-        xart::Store::from_bytes(&gl)
-    })();
-    disk::close();
-    r.map_err(|why| {
-        dev_err!(dev, "[sep2] stage 3: the .gl on {:?} through the xart parameter's {} extents: {}: not attaching\n", ext.dev(), ext.count(), why);
-        EINVAL
-    })
-}
-
-/// Stage 3's `.gl` and stage 12's calibration from the iBoot System Container, found by the driver (disk.c among the
-/// block devices, apfs.rs in its APFS container): the `.gl` read through the extents found, the partition read-only.
-/// None when no disk holds the partition (the loader's copies then); Err when one does and the files are not read.
-#[allow(clippy::type_complexity)]
-fn xart_from_scan(
-    dev: &device::Device<device::Core<'_>>,
-) -> Result<
-    Option<(
-        xart::Store,
-        disk::Extents,
-        core::result::Result<KVVec<u8>, &'static str>,
-    )>,
-> {
-    let (major, minor) = match disk::find() {
-        Ok(d) => d,
-        Err(e) => {
-            vinfo!(
-                dev,
-                "[sep2] stage 3: no iBoot System Container found ({:?}): the loader's copies\n",
-                e
-            );
-            return Ok(None);
-        }
-    };
     let found = disk::scan(major, minor).map_err(|why| {
         dev_err!(
             dev,
-            "[sep2] stage 3: the iBoot System Container on ({}, {}): {}: not attaching\n",
+            "[sep2] xART: the iBoot System Container on ({}, {}): {}: not attaching\n",
             major,
             minor,
             why
         );
         EINVAL
     })?;
-    let r = (|| -> core::result::Result<xart::Store, &'static str> {
-        let mut gl = KVVec::from_elem(0u8, found.gl.size(), GFP_KERNEL).map_err(|_| "no memory")?;
-        disk::read(&found.gl, 0, &mut gl)?;
-        xart::Store::from_bytes(&gl)
-    })();
-    disk::close();
-    let store = r.map_err(|why| {
-        dev_err!(
-            dev,
-            "[sep2] stage 3: the .gl found on ({}, {}) through {} extents: {}: not attaching\n",
-            major,
-            minor,
-            found.gl.count(),
-            why
-        );
+    let store = xart::Store::new(&found.gl).map_err(|why| {
+        dev_err!(dev, "[sep2] xART: the .gl: {}: not attaching\n", why);
         EINVAL
     })?;
     vinfo!(
         dev,
-        "[sep2] stage 3: the .gl found on ({}, {}): {} extents, read-only\n",
+        "[sep2] xART: the .gl on ({}, {}), {} extents, {:#x} bytes, {} slots, {} used, revision {:#x}, {} for gl_fixup_rev_init to delete\n",
         major,
         minor,
-        found.gl.count()
-    );
-    Ok(Some((store, found.gl, found.calibration)))
-}
-
-/// Stage 3's inputs: the `.gl` (from the disk through the `xart` parameter's extents, else found on the disk by the
-/// driver, else the lab's copy by the firmware loader), both root records checked as gl_rec_read checks them, the OS
-/// UUID and protected-data-access; with the found `.gl`, the calibration read beside it for stage 12. The extents
-/// read through stage 13 then takes. The disk test (`copy_test`) takes the loader's copy alone. Anything missing or
-/// wrong and the driver does not attach: nothing is sent.
-#[allow(clippy::type_complexity)]
-fn xart_inputs(
-    dev: &device::Device<device::Core<'_>>,
-    copy_test: bool,
-) -> Result<(
-    Option<xart::Store>,
-    Option<[u8; 16]>,
-    u8,
-    Option<disk::Extents>,
-    Option<core::result::Result<KVVec<u8>, &'static str>>,
-)> {
-    let param = disk::Extents::from_param().map_err(|why| {
-        dev_err!(dev, "[sep2] stage 3: {}: not attaching\n", why);
-        EINVAL
-    })?;
-    // The disk test writes: it takes the loader's copies alone, never the internal disk's file.
-    if copy_test && param.is_some() {
-        dev_err!(
-            dev,
-            "[sep2] disk test: the xart parameter names the internal disk's .gl: not attaching\n"
-        );
-        return Err(EINVAL);
-    }
-    let (store, ext, from, calibration) = match param {
-        Some((ext, uuid)) => (
-            xart_from_disk(dev, &ext, &uuid)?,
-            Some(ext),
-            "the disk's",
-            None,
-        ),
-        None => match if copy_test {
-            None
-        } else {
-            xart_from_scan(dev)?
-        } {
-            Some((store, ext, cal)) => (store, Some(ext), "the disk's, found", Some(cal)),
-            None => {
-                let fw = Firmware::request(XART_FW, dev).inspect_err(|e| {
-                    dev_err!(dev, "[sep2] stage 3: no apple-sep-xart.gl from the firmware loader ({:?}): not attaching\n", e);
-                })?;
-                let store = xart::Store::new(&fw).map_err(|why| {
-                    dev_err!(
-                        dev,
-                        "[sep2] stage 3: the .gl copy holds {}: not attaching\n",
-                        why
-                    );
-                    EINVAL
-                })?;
-                (store, None, "the loader's", None)
-            }
-        },
-    };
-    vinfo!(
-        dev,
-        "[sep2] stage 3: the .gl, {} copy, {:#x} bytes, {} slots, {} used, revision {:#x}, {} for gl_fixup_rev_init to delete; in memory only\n",
-        from,
+        found.ext.count(),
         store.size(),
         store.slots(),
         store.used(),
@@ -1081,39 +657,50 @@ fn xart_inputs(
         match f.kept {
             Some(k) => dev_warn!(
                 dev,
-                "[sep2] stage 3: slot {}: {} (slot {} kept); stage 13 deletes it as gl_open does\n",
+                "[sep2] xART: slot {}: {} (slot {} kept)\n",
                 f.slot,
                 f.why,
                 k
             ),
-            None => dev_warn!(
-                dev,
-                "[sep2] stage 3: slot {}: {}; stage 13 deletes it as gl_open does\n",
-                f.slot,
-                f.why
-            ),
+            None => dev_warn!(dev, "[sep2] xART: slot {}: {}\n", f.slot, f.why),
         }
     }
     for (ty, name) in [(xart::TYPE_ROOT_SEP, "SEP"), (xart::TYPE_ROOT_USER, "user")] {
         match store.find(&xart::root_key(ty), xart::ROOT_MAX) {
             xart::Lookup::Found(r) => vinfo!(
                 dev,
-                "[sep2] stage 3: the {} root record in slot {}, {:#x} bytes, its CRC-32 good, CRC-16 {:#06x}\n",
+                "[sep2] xART: the {} root record in slot {}, {:#x} bytes, its CRC-32 good, CRC-16 {:#06x}\n",
                 name,
                 r.slot,
                 r.data.len(),
                 xart::crc16(r.data)
             ),
             xart::Lookup::Absent => {
-                dev_err!(dev, "[sep2] stage 3: the copy holds no {} root record: not attaching\n", name);
+                dev_err!(
+                    dev,
+                    "[sep2] xART: the .gl holds no {} root record: not attaching\n",
+                    name
+                );
                 return Err(ENOENT);
             }
             xart::Lookup::Bad { slot, why } => {
-                dev_err!(dev, "[sep2] stage 3: the {} root record in slot {}: {}: not attaching\n", name, slot, why);
+                dev_err!(
+                    dev,
+                    "[sep2] xART: the {} root record in slot {}: {}: not attaching\n",
+                    name,
+                    slot,
+                    why
+                );
                 return Err(EINVAL);
             }
         }
     }
+    let calibration = calibration_input(dev, found.calibration)?;
+    Ok((store, found.ext, calibration))
+}
+
+/// The node's inputs for the xART service: the OS UUID (absent: none) and protected-data-access.
+fn node_inputs(dev: &device::Device<device::Core<'_>>) -> Result<(Option<[u8; 16]>, u8)> {
     let node = dev.fwnode().ok_or(ENODEV)?;
     let os_uuid = match node.property_count_elem::<u8>(OS_UUID_PROP) {
         Ok(16) => {
@@ -1127,7 +714,7 @@ fn xart_inputs(
         Ok(n) => {
             dev_err!(
                 dev,
-                "[sep2] stage 3: apple,os-uuid is {} bytes, not 16: not attaching\n",
+                "[sep2] xART: apple,os-uuid is {} bytes, not 16: not attaching\n",
                 n
             );
             return Err(EINVAL);
@@ -1137,7 +724,7 @@ fn xart_inputs(
     let pda = u8::from(node.property_read::<u32>(PDA_PROP).optional().unwrap_or(1) != 0);
     vinfo!(
         dev,
-        "[sep2] stage 3: {}, protected-data-access {}\n",
+        "[sep2] xART: {}, protected-data-access {}\n",
         if os_uuid.is_some() {
             "an OS UUID (not logged)"
         } else {
@@ -1145,14 +732,14 @@ fn xart_inputs(
         },
         pda
     );
-    Ok((Some(store), os_uuid, pda, ext, calibration))
+    Ok((os_uuid, pda))
 }
 
-/// Stage 6's inputs: the SHA bindings checked, set_env's cpx-encryption-mode. A failed check and the driver does
+/// The key store's inputs: the SHA bindings checked, set_env's cpx-encryption-mode. A failed check and the driver does
 /// not attach: nothing is sent.
 fn sks_inputs(dev: &device::Device<device::Core<'_>>) -> Result<u32> {
     if !sks::self_test() {
-        dev_err!(dev, "[sep2] stage 6: lib/crypto's SHA-256 or SHA-1 fails FIPS 180's \"abc\" vector: not attaching\n");
+        dev_err!(dev, "[sep2] keystore: lib/crypto's SHA-256 or SHA-1 fails FIPS 180's \"abc\" vector: not attaching\n");
         return Err(EINVAL);
     }
     let node = dev.fwnode().ok_or(ENODEV)?;
@@ -1160,7 +747,7 @@ fn sks_inputs(dev: &device::Device<device::Core<'_>>) -> Result<u32> {
         Some(m) => {
             vinfo!(
                 dev,
-                "[sep2] stage 6: cpx-encryption-mode {} (the node's, from the ADT's /defaults)\n",
+                "[sep2] keystore: cpx-encryption-mode {} (the node's, from the ADT's /defaults)\n",
                 m
             );
             m
@@ -1168,7 +755,7 @@ fn sks_inputs(dev: &device::Device<device::Core<'_>>) -> Result<u32> {
         None => {
             vinfo!(
                 dev,
-                "[sep2] stage 6: no apple,cpx-encryption-mode: the 27.0.1 ADT's {}\n",
+                "[sep2] keystore: no apple,cpx-encryption-mode: the 27.0.1 ADT's {}\n",
                 CPX_DEFAULT
             );
             CPX_DEFAULT
@@ -1184,13 +771,13 @@ struct SessionRun {
     uuid: Option<[u8; 16]>,
 }
 
-/// Stage 7's identity: the key bag's UUID, its secret, and the uid whose session handle (-uid) it is designated
+/// An identity (UNLOCK's): the key bag's UUID, its secret, and the uid whose session handle (-uid) it is designated
 /// for (evaluate_session_keybag_handle: a uid of 10 or more).
 struct Identity {
     uuid: [u8; 16],
     secret: [u8; 32],
     uid: u32,
-    /// The wrapped bag a previous run kept, if any.
+    /// The wrapped bag userspace kept, if any.
     bag: Option<KVec<u8>>,
 }
 
@@ -1200,7 +787,7 @@ impl Drop for Identity {
     }
 }
 
-/// A user's session in the SEP, unlocked this boot: stage 7's identity at the bring-up, or each UNLOCK's.
+/// A user's session in the SEP, unlocked this boot (UNLOCK).
 struct Session {
     uid: u32,
     /// The secret the SEP's session holds: the identity's, or a CHANGE_SECRET's new one.
@@ -1245,72 +832,6 @@ pub(crate) enum SecretError {
     Partial,
 }
 
-/// Stage 7's input: `apple-sep-identity.bin`, made once on the Linux root and kept, so a later run names the same
-/// identity. Its UUID and secret are never logged.
-fn identity_inputs(dev: &device::Device<device::Core<'_>>) -> Result<Identity> {
-    let fw = match Firmware::request(IDENTITY_FW, dev) {
-        Ok(fw) => fw,
-        Err(e) => {
-            dev_err!(dev, "[sep2] stage 7: no apple-sep-identity.bin from the firmware loader ({:?}): not attaching\n", e);
-            return Err(e);
-        }
-    };
-    let d = fw.data();
-    if d.len() != 52 {
-        dev_err!(
-            dev,
-            "[sep2] stage 7: the identity file is {} bytes, not 52: not attaching\n",
-            d.len()
-        );
-        return Err(EINVAL);
-    }
-    let mut id = Identity {
-        uuid: [0; 16],
-        secret: [0; 32],
-        uid: u32::from_le_bytes([d[48], d[49], d[50], d[51]]),
-        bag: None,
-    };
-    id.uuid.copy_from_slice(&d[..16]);
-    id.secret.copy_from_slice(&d[16..48]);
-    if id.uid < 10 || id.uid > i32::MAX as u32 || id.uuid == [0; 16] || id.secret == [0; 32] {
-        dev_err!(dev, "[sep2] stage 7: the identity file holds uid {} (10 or more wanted), or a zero UUID or secret: not attaching\n", id.uid);
-        return Err(EINVAL);
-    }
-    vinfo!(dev, "[sep2] stage 7: the identity file, for uid {} (session handle -{}); its UUID and secret are not logged\n", id.uid, id.uid);
-    if let Ok(fw) = Firmware::request_nowarn(IDENTITY_BAG_FW, dev) {
-        let b = fw.data();
-        if b.is_empty() || b.len() > sks::BUF_LEN / 2 {
-            dev_err!(
-                dev,
-                "[sep2] stage 7: the kept bag is {} bytes: not attaching\n",
-                b.len()
-            );
-            return Err(EINVAL);
-        }
-        let mut v = KVec::with_capacity(b.len(), GFP_KERNEL)?;
-        v.extend_from_slice(b, GFP_KERNEL)?;
-        vinfo!(
-            dev,
-            "[sep2] stage 7: a kept bag, {:#x} bytes, sha256 {}\n",
-            v.len(),
-            Hex(&sks::sha256(&v)[..8])
-        );
-        id.bag = Some(v);
-    } else {
-        vinfo!(
-            dev,
-            "[sep2] stage 7: no kept bag: the run creates the identity\n"
-        );
-    }
-    Ok(id)
-}
-
-/// debugfs `apple-sep/identity.kb`.
-type BagFile = Pin<KBox<debugfs::File<Mutex<KVec<u8>>>>>;
-/// Stage 13: debugfs `apple-sep/save.bin`, the record the host is to keep, and `apple-sep/save.ack`, its answer.
-type SaveFile = Pin<KBox<debugfs::File<Mutex<KVVec<u8>>>>>;
-type AckFile = Pin<KBox<debugfs::File<Atomic<u64>>>>;
-
 /// fido_work's requests, decided under SepData's `fido_req` with the channel in flight (`fido_busy`).
 #[derive(Default)]
 struct FidoReq {
@@ -1325,14 +846,11 @@ struct FidoReq {
 #[pin_data]
 struct SepData {
     dev: ARef<device::Device>,
-    stage: u32,
     shmem_iova: u64,
     ool_iova: [(u64, u64); 6],
-    /// Stage 6: set_env's cpx-encryption-mode.
+    /// set_env's cpx-encryption-mode.
     cpx_mode: u32,
-    /// Stage 7: the identity, from the identity file at probe.
-    identity: SetOnce<Identity>,
-    /// The users' sessions unlocked this boot, in their order: stage 7's identity's, UNLOCK's (bio.rs).
+    /// The users' sessions unlocked this boot, in their order (UNLOCK, bio.rs).
     #[pin]
     sessions: Mutex<KVec<Session>>,
     /// The authenticator's user, 0 before it is known: the uid whose identity's bag is the kept bag its keys are on
@@ -1341,18 +859,8 @@ struct SepData {
     /// The kept bag's UUID, read at the bring-up when the authenticator starts on it.
     #[pin]
     fido_uuid: Mutex<Option<[u8; 16]>>,
-    /// Stage 14: the records stage 13 saved.
-    saved: Option<Saved>,
-    /// Stage 12: the sensor's factory calibration.
-    calibration: Option<KVVec<u8>>,
-    /// Stage 13: the `.gl` file's extents, the partition open read and write (sep/disk.rs).
-    disk: Option<disk::Extents>,
-    /// Stage 7: debugfs `apple-sep/identity.kb`, the wrapped bag copy_keybag returned, for the run to keep.
-    bag_file: Option<BagFile>,
-    /// Stage 13: debugfs `apple-sep/save.bin` and `save.ack` (hand_to_host).
-    save_file: Option<SaveFile>,
-    ack_file: Option<AckFile>,
-    _debugfs: Option<debugfs::Dir>,
+    /// The sensor's factory calibration.
+    calibration: KVVec<u8>,
 
     #[pin]
     mbox: Mutex<Option<Mailbox<SepData>>>,
@@ -1363,30 +871,31 @@ struct SepData {
     #[pin]
     wq: CondVar,
 
-    /// Stage 3: the OS UUID and protected-data-access.
+    /// The xART service's OS UUID and protected-data-access.
     os_uuid: Option<[u8; 16]>,
     pda: u8,
-    /// Stage 3: the `.gl` copy in memory, which stage 5 writes. Its lock makes one xART reply at a time, in the
-    /// order the requests came, and is taken before `state` and `bufs`.
+    /// The xART store in memory, as read from the disk at probe and written with it since. Its lock makes one xART
+    /// reply at a time, in the order the requests came, and is taken before `state` and `bufs`.
     #[pin]
-    xart: Mutex<Option<xart::Store>>,
+    xart: Mutex<xart::Store>,
+    /// The `.gl` on the disk, its partition open read and write, where the SEP's writes go (write_through).
+    disk: disk::Live,
 
     rx: inbox::Inbox,
     rx_dropped_logged: Atomic<u32>,
     tx_count: Atomic<u32>,
     xarm_held: Atomic<u32>,
-    xarm_refused: Atomic<u32>,
-    /// Stage 13: the xART writes and deletes carried to the disk.
+    /// The xART writes and deletes carried to the disk.
     xarm_written: Atomic<u32>,
     xarm_served: Atomic<u32>,
     shm_given: Atomic<bool>,
     closing: Atomic<bool>,
 
-    /// Stage 15: operations may run (bio.rs): set once the bring-up is done.
+    /// Operations may run (bio.rs): set once the bring-up is done.
     bio_ready: Atomic<bool>,
-    /// Stage 15: the bring-up stopped short of the service; no operation runs this boot.
+    /// The bring-up stopped short of the service; no operation runs this boot.
     bio_stopped: Atomic<bool>,
-    /// Stage 15: one operation at a time, and what it left open (an enrolment or a match, a save).
+    /// One operation at a time, and what it left open (an enrolment or a match, a save).
     #[pin]
     bio_op: Mutex<bio::OpState>,
     /// One key store request at a time (sks_call), whoever sends it: the bring-up, bio.rs, the authenticator.
@@ -1413,7 +922,7 @@ struct SepData {
     fido_req: Mutex<FidoReq>,
     fido_busy: core::sync::atomic::AtomicU32,
     fido_cancel: core::sync::atomic::AtomicBool,
-    /// Stage 15: a cancel asked for the operation in flight (bio.rs), checked by the capture's wait.
+    /// A cancel asked for the operation in flight (bio.rs), checked by the capture's wait.
     bio_cancel: Atomic<bool>,
     /// A match the driver ran itself (bio::verify) left the SEP a newer lockout record than userspace keeps: SAVE_NEXT
     /// opens its save. Read and written under `bio_op`.
@@ -1428,7 +937,7 @@ struct SepData {
     pub(crate) catacomb_dirty: Atomic<bool>,
     /// The last capture window ended with no finger and the sensor still armed: the next capture goes on from it.
     capture_armed: Atomic<bool>,
-    /// Stage 15: `/dev/apple-sep-bio`, from probe until remove().
+    /// `/dev/apple-sep-bio`, from probe until remove().
     #[pin]
     service: Mutex<Option<Pin<KBox<bio::Service>>>>,
 
@@ -1453,93 +962,14 @@ unsafe impl Send for SepData {}
 unsafe impl Sync for SepData {}
 
 impl SepData {
-    fn new(pdev: &platform::Device<device::Core<'_>>, stage: u32) -> Result<Arc<SepData>> {
+    fn new(pdev: &platform::Device<device::Core<'_>>) -> Result<Arc<SepData>> {
         let dev: &device::Device<device::Core<'_>> = pdev.as_ref();
 
-        let copy_test = dev
-            .fwnode()
-            .is_some_and(|n| n.property_present(DISK_TEST_PROP));
-        if copy_test && stage != 13 {
-            dev_err!(
-                dev,
-                "[sep2] apple,sep2-disk-test is stage 13's alone: not attaching\n"
-            );
-            return Err(EINVAL);
-        }
-        let (mut store, os_uuid, pda, param_ext, found_cal) = if stage >= 3 {
-            xart_inputs(dev, copy_test)?
-        } else {
-            (None, None, 1, None, None)
-        };
-        let cpx_mode = if stage >= 6 { sks_inputs(dev)? } else { 0 };
-        let identity = if (7..=16).contains(&stage) {
-            Some(identity_inputs(dev)?)
-        } else {
-            None
-        };
-        let disk = if stage >= 13 {
-            Some(disk_inputs(
-                dev,
-                store.as_mut().ok_or(EINVAL)?,
-                param_ext,
-                copy_test,
-            )?)
-        } else {
-            None
-        };
-        if store.as_ref().is_some_and(|s| !s.fixes().is_empty()) {
-            dev_err!(dev, "[sep2] stage {}: the .gl holds what gl_fixup_rev_init deletes, which only stage 13 carries out: not attaching\n", stage);
-            return Err(EINVAL);
-        }
-        let saved = if stage == 14 {
-            Some(saved_inputs(dev)?)
-        } else {
-            None
-        };
-        if let (Some(ext), true) = (&disk, copy_test) {
-            let r = disk_test(dev, store.as_mut().ok_or(EINVAL)?, ext);
-            disk::close();
-            match r {
-                Ok(()) => vinfo!(
-                    dev,
-                    "[sep2] disk test: passed; the SEP was never messaged: not attaching\n"
-                ),
-                Err(why) => dev_err!(
-                    dev,
-                    "[sep2] disk test: FAILED: {}; the SEP was never messaged: not attaching\n",
-                    why
-                ),
-            }
-            return Err(ENODEV);
-        }
-        let calibration = if stage >= 12 {
-            Some(calibration_inputs(dev, found_cal)?)
-        } else {
-            None
-        };
-        let (debugfs, bag_file) = if stage >= 7 {
-            let d = debugfs::Dir::new(c"apple-sep");
-            let f = KBox::pin_init(
-                d.read_binary_file(c"identity.kb", new_mutex!(KVec::new())),
-                GFP_KERNEL,
-            )?;
-            (Some(d), Some(f))
-        } else {
-            (None, None)
-        };
-        let (save_file, ack_file) = match (&debugfs, stage >= 13) {
-            (Some(d), true) => (
-                Some(KBox::pin_init(
-                    d.read_binary_file(c"save.bin", new_mutex!(KVVec::new())),
-                    GFP_KERNEL,
-                )?),
-                Some(KBox::pin_init(
-                    d.write_only_file(c"save.ack", Atomic::new(0u64)),
-                    GFP_KERNEL,
-                )?),
-            ),
-            _ => (None, None),
-        };
+        let (mut store, ext, calibration) = xart_inputs(dev)?;
+        let (os_uuid, pda) = node_inputs(dev)?;
+        let cpx_mode = sks_inputs(dev)?;
+        // the last input: from here the partition is open for the SEP's writes, until the SepData goes
+        let disk = xart_live(dev, &mut store, ext)?;
 
         let built = shmem::build(pdev)?;
         let shmem_iova = built.buf.dma_address();
@@ -1556,17 +986,9 @@ impl SepData {
             built.ipis_len
         );
 
-        // Only the apps the stage enables get buffers.
         let mut ool: [Option<OolPair>; 6] = [None, None, None, None, None, None];
         let mut ool_iova = [(0u64, 0u64); 6];
         for app in BUF_APPS {
-            if stage < 1
-                || (app == App::Stac && stage < 2)
-                || (app == App::Sks && stage < 6)
-                || (matches!(app, App::Scrd | App::Sbio) && stage < 8)
-            {
-                continue;
-            }
             let i = app_index(app).ok_or(EINVAL)?;
             let size = app.ool_size();
             let inbound = dma::Coherent::<u8>::zeroed_slice(dev, size, GFP_KERNEL)?;
@@ -1588,25 +1010,14 @@ impl SepData {
             ool[i] = Some(OolPair { inbound, outbound });
         }
 
-        let identity_once = SetOnce::new();
-        if let Some(id) = identity {
-            identity_once.populate(id);
-        }
         Arc::pin_init(
             try_pin_init!(SepData {
                 dev: ARef::<device::Device>::from(pdev.as_ref()),
-                stage,
                 shmem_iova,
                 ool_iova,
                 cpx_mode,
-                identity: identity_once,
                 disk,
-                saved,
                 calibration,
-                bag_file,
-                save_file,
-                ack_file,
-                _debugfs: debugfs,
                 os_uuid,
                 pda,
                 xart <- new_mutex!(store),
@@ -1647,7 +1058,6 @@ impl SepData {
                 rx_dropped_logged: Atomic::new(0),
                 tx_count: Atomic::new(0),
                 xarm_held: Atomic::new(0),
-                xarm_refused: Atomic::new(0),
                 xarm_written: Atomic::new(0),
                 xarm_served: Atomic::new(0),
                 shm_given: Atomic::new(false),
@@ -1684,7 +1094,7 @@ impl SepData {
         )
     }
 
-    /// The only way to the mailbox: refuses anything outside step 2's allowlist.
+    /// The only way to the mailbox: refuses anything outside proto::allowed's list.
     fn send(&self, msg: Message, what: &str) -> Result {
         if !proto::allowed(&msg) {
             dev_err!(
@@ -1824,21 +1234,6 @@ impl SepData {
             },
             proto::EP_XARM => {
                 let r = xarm::Req::of(&msg);
-                if xarm::is_write(r.op()) && self.stage < 5 {
-                    self.xarm_refused
-                        .store(self.xarm_refused.load(Relaxed) + 1, Relaxed);
-                    dev_warn!(
-                        self.dev,
-                        "[sep2] xART: REFUSED the SEP's write request (tag {:#04x} op {:#04x}, {}, length {:#x}): no write path here; not serviced, not answered\n",
-                        r.tag(),
-                        r.op(),
-                        xarm::op_name(r.op()),
-                        r.len()
-                    );
-                    if st.serving && st.stopped.is_none() {
-                        st.stopped = Some("a write request");
-                    }
-                }
                 let serve = st.serving && st.stopped.is_none();
                 if !serve {
                     st.hold(msg);
@@ -1942,7 +1337,7 @@ impl SepData {
         }
     }
 
-    // --- stage 3 ---
+    // --- hdcp, stac, the xART service ---
 
     /// Sends `msg` to an app's endpoint and waits for that endpoint's next message.
     fn app_request(&self, msg: Message, what: &str) -> Option<Message> {
@@ -2092,7 +1487,10 @@ impl SepData {
         Ok(())
     }
 
-    /// A root read (op 0): byte 0 and the zero UUID, then the record, as _handle_sep_driven_msg lays them out.
+    /// A root read (op 0): byte 0 and the zero UUID, then the record, as _handle_sep_driven_msg lays them out. The
+    /// store holds both root records from the probe on (xart_inputs), and a write replaces one, so there is always one
+    /// to answer with; without it, or with a bad one, the service stops. macOS answers a missing one status 0 with
+    /// nothing, on which the SEP makes its records anew: never here.
     fn root_read(
         &self,
         store: &xart::Store,
@@ -2107,7 +1505,7 @@ impl SepData {
         };
         let rec = match store.find(&xart::root_key(ty), xart::ROOT_MAX) {
             xart::Lookup::Found(rec) => rec,
-            xart::Lookup::Absent => return Err("a root read the copy holds no record for"),
+            xart::Lookup::Absent => return Err("a root read the store holds no record for"),
             xart::Lookup::Bad { why, .. } => return Err(why),
         };
         let len = u16::try_from(xart::ROOT_PREFIX + rec.data.len()).map_err(|_| "too long")?;
@@ -2191,7 +1589,7 @@ impl SepData {
         }
     }
 
-    // --- stage 5: the writes, into the copy in memory ---
+    // --- the SEP's writes ---
 
     /// A write's byte 5: bit 0 the owner, the SEP's records or the user's. macOS reads only that bit
     /// (_handle_sep_driven_msg, AppleSEPManager_273 0xfffffe0009de0a5c: the key type `(byte5 & 1) + 1` or `+ 3`), so
@@ -2209,62 +1607,7 @@ impl SepData {
         r.owner() & 1 != 0
     }
 
-    /// Stage 7: a root write (op 1) or a locker write (op 6) is logged and held, never answered. An answer would let
-    /// the SEP count a write that no disk has, its anti-replay state then ahead of the `.gl` macOS reads
-    /// (TOUCHID.md). The log: the op, the owner, the length, the CRC-16's check (the record at 0 of xarm's out
-    /// buffer, a locker's after its UUID; _handle_sep_driven_msg's cases 1 and 6) and whether the key holds a record;
-    /// never the bytes or the UUID.
-    fn write_held(&self, store: &xart::Store, r: &xarm::Req) -> &'static str {
-        let sep = self.write_owner(r);
-        let root = r.op() == xarm::OP_ROOT_WRITE;
-        let len = usize::from(r.len());
-        let seen = self.with_xarm_out(len.min(xart::DATA_MAX), |o| {
-            let key = if root {
-                Some(xart::root_key(if sep {
-                    xart::TYPE_ROOT_SEP
-                } else {
-                    xart::TYPE_ROOT_USER
-                }))
-            } else if o.len() >= 16 {
-                let mut u = [0u8; 16];
-                u.copy_from_slice(&o[..16]);
-                Some(xart::session_key(
-                    if sep {
-                        xart::TYPE_SESSION_SEP
-                    } else {
-                        xart::TYPE_SESSION_USER
-                    },
-                    &u,
-                ))
-            } else {
-                None
-            };
-            (
-                xart::crc16(o) == r.crc16(),
-                key.and_then(|k| store.slot_of(&k)),
-            )
-        });
-        let what = if root { "a root record" } else { "a locker" };
-        let who = if sep { "SEP" } else { "user" };
-        match seen {
-            Ok((crc_ok, Some(slot))) => vinfo!(
-                self.dev,
-                "[sep2] xART: op {:#04x}, {} of the {}'s: {:#x} bytes, CRC-16 {:#06x} {}, its key's record in slot {}: held, never answered\n",
-                r.op(), what, who, len, r.crc16(), if crc_ok { "good" } else { "BAD" }, slot
-            ),
-            Ok((crc_ok, None)) => vinfo!(
-                self.dev,
-                "[sep2] xART: op {:#04x}, {} of the {}'s: {:#x} bytes, CRC-16 {:#06x} {}, a new key: held, never answered\n",
-                r.op(), what, who, len, r.crc16(), if crc_ok { "good" } else { "BAD" }
-            ),
-            Err(why) => vinfo!(self.dev, "[sep2] xART: op {:#04x}, {} of the {}'s, {:#x} bytes ({}): held, never answered\n", r.op(), what, who, len, why),
-        }
-        self.xarm_refused
-            .store(self.xarm_refused.load(Relaxed) + 1, Relaxed);
-        "an xART write: held, never answered (no write path to the disk)"
-    }
-
-    /// Stage 13: a root write (op 1) or a locker write (op 6) served as macOS 27.2 serves it (_handle_sep_driven_msg's
+    /// A root write (op 1) or a locker write (op 6) served as macOS 27.2 serves it (_handle_sep_driven_msg's
     /// cases 1 and 6, then gl_rec_write): the length checked as macOS checks it (a root record under 0x7ff0 bytes, a
     /// locker's UUID and 0-0x7ff0 bytes), the CRC-16 of the bytes against the request's (macOS panics on a mismatch:
     /// here the service stops), then write_through(), and status 0, or gl_rec_write's refusal's status with nothing
@@ -2275,7 +1618,6 @@ impl SepData {
         msg: &Message,
         r: &xarm::Req,
     ) -> core::result::Result<Message, &'static str> {
-        let ext = self.disk.as_ref().ok_or("no extents")?;
         let sep = self.write_owner(r);
         let root = r.op() == xarm::OP_ROOT_WRITE;
         let len = usize::from(r.len());
@@ -2305,7 +1647,7 @@ impl SepData {
         };
         let what = if root { "a root record" } else { "a locker" };
         let who = if sep { "SEP" } else { "user" };
-        match write_through(store, ext, &key, &data)? {
+        match write_through(store, &self.disk, &key, &data)? {
             xart::Write::Done {
                 slot,
                 old,
@@ -2322,7 +1664,7 @@ impl SepData {
                 Ok(xarm::Req::of(msg).answer(xarm::STATUS_OK, 0, None))
             }
             xart::Write::Refused { status, why } => {
-                vinfo!(self.dev, "[sep2] xART: op {:#04x}, {} of the {}'s, {:#x} bytes: refused as gl_rec_write refuses it ({}): status {}\n", r.op(), what, who, data.len(), why, status);
+                dev_warn!(self.dev, "[sep2] xART: op {:#04x}, {} of the {}'s, {:#x} bytes: refused as gl_rec_write refuses it ({}): status {}\n", r.op(), what, who, data.len(), why, status);
                 Ok(xarm::Req::of(msg).answer(status, 0, None))
             }
         }
@@ -2355,15 +1697,10 @@ impl SepData {
                 who,
                 who
             ),
-            Some(slot) if self.stage >= 13 => {
-                delete_through(store, self.disk.as_ref().ok_or("no extents")?, slot)?;
+            Some(slot) => {
+                delete_through(store, &self.disk, slot)?;
                 vinfo!(self.dev, "[sep2] xART: op 0x07, the {} locker in slot {} deleted, on the disk, synced and read back: status 0\n", who, slot);
                 self.xarm_written.store(self.xarm_written.load(Relaxed) + 1, Relaxed);
-            }
-            // The disk would keep a found record, behind the SEP after a reboot: not served before a disk write path.
-            Some(slot) => {
-                vinfo!(self.dev, "[sep2] xART: op 0x07 finds a {} locker in slot {}: not served\n", who, slot);
-                return Err("a delete that finds its record: the step ends here");
             }
         }
         Ok(xarm::Req::of(msg).answer(xarm::STATUS_OK, 0, None))
@@ -2372,23 +1709,13 @@ impl SepData {
     /// One request's reply, as macOS 14.8.3 makes it, or the reason the service stops.
     fn xarm_reply(
         &self,
-        store: &mut Option<xart::Store>,
+        store: &mut xart::Store,
         msg: &Message,
     ) -> core::result::Result<Message, &'static str> {
         let r = xarm::Req::of(msg);
         match r.op() {
-            // A served write would leave the disk behind the SEP's anti-replay state after a reboot (step 5's
-            // report): op 1 and op 6 are never answered; at stage 7 they are logged first.
-            xarm::OP_ROOT_WRITE | xarm::OP_SESSION_WRITE if self.stage >= 13 => {
-                self.write_served(store.as_mut().ok_or("no .gl copy")?, msg, &r)
-            }
-            xarm::OP_ROOT_WRITE | xarm::OP_SESSION_WRITE if self.stage >= 7 => {
-                Err(self.write_held(store.as_ref().ok_or("no .gl copy")?, &r))
-            }
-            xarm::OP_SESSION_DELETE if self.stage >= 5 => {
-                self.session_delete(store.as_mut().ok_or("no .gl copy")?, msg, &r)
-            }
-            _ if xarm::is_write(r.op()) => Err("a state-changing write: the step ends here"),
+            xarm::OP_ROOT_WRITE | xarm::OP_SESSION_WRITE => self.write_served(store, msg, &r),
+            xarm::OP_SESSION_DELETE => self.session_delete(store, msg, &r),
             xarm::OP_QUERY_PROTECTED if r.len() == 0 => {
                 Ok(xarm::Req::of(msg).answer(xarm::STATUS_OK, 0, Some(self.pda)))
             }
@@ -2399,24 +1726,14 @@ impl SepData {
                 }
                 None => Ok(xarm::Req::of(msg).answer(xarm::STATUS_NO_UUID, 0, None)),
             },
-            xarm::OP_ROOT_READ if r.len() == 0 => {
-                self.root_read(store.as_ref().ok_or("no .gl copy")?, msg, &r)
-            }
-            o if xarm::is_naming(o) => {
-                Ok(xarm::Req::of(msg).answer(xarm::STATUS_UNKNOWN_OP, 0, None))
-            }
-            xarm::OP_SESSION_READ if self.stage >= 4 && r.len() == 0x10 => {
-                self.session_read(store.as_ref().ok_or("no .gl copy")?, msg, &r)
-            }
-            xarm::OP_SESSION_READ if self.stage >= 4 => {
-                Err("a session read whose length is not 0x10")
-            }
-            xarm::OP_SESSION_READ => Err("the first session read: step 3 ends here"),
-            _ => Err("a request this stage serves neither as a read nor as a write"),
+            xarm::OP_ROOT_READ if r.len() == 0 => self.root_read(store, msg, &r),
+            xarm::OP_SESSION_READ if r.len() == 0x10 => self.session_read(store, msg, &r),
+            xarm::OP_SESSION_READ => Err("a session read whose length is not 0x10"),
+            _ => Err("a request the driver serves neither as a read nor as a write"),
         }
     }
 
-    /// Stage 7: the ops macOS 27.3's xART service has and 14.8.3's lacks (rda AppleSEPManager_273,
+    /// The ops macOS 27.3's xART service has and 14.8.3's lacks (rda AppleSEPManager_273,
     /// AppleSEPXART::_handle_sep_driven_msg 0xfffffe0009de0a5c), as 27.3 handles them. 0x1d (register_disable, a 4CC
     /// in bytes 3-6), 0x1e (log_disable_begin) and 0x1f (log_disable_acknowledge) go to its XARTDisableLog and are
     /// never answered; 0x21 (the SEP's secure storage analytics: a version byte and a u32 at 0 of xarm's out buffer,
@@ -2464,7 +1781,7 @@ impl SepData {
                     self.xarm_served
                         .store(self.xarm_served.load(Relaxed) + 1, Relaxed);
                 } else {
-                    self.state.lock().stopped = Some("a reply's send failed");
+                    self.xart_stop("a reply's send failed");
                 }
                 true
             }
@@ -2472,7 +1789,21 @@ impl SepData {
         }
     }
 
-    fn serve_one(&self, store: &mut Option<xart::Store>, msg: Message) {
+    /// The xART service ended for this boot, at its first failure: the request it could not carry out and every one
+    /// after it are held, as an answer that is not true may cost the SEP its records. The key store, SBIO and the
+    /// credential manager are asked nothing more then (`stopped`). Logged once, whatever `verbose` says.
+    fn xart_stop(&self, why: &'static str) {
+        {
+            let mut st = self.state.lock();
+            if st.stopped.is_some() {
+                return;
+            }
+            st.stopped = Some(why);
+        }
+        dev_err!(self.dev, "[sep2] xART: {}: the SEP's records are no longer served: Touch ID and the SEP's keys are off until a reboot\n", why);
+    }
+
+    fn serve_one(&self, store: &mut xart::Store, msg: Message) {
         {
             let mut st = self.state.lock();
             if st.stopped.is_some() {
@@ -2483,7 +1814,7 @@ impl SepData {
                 return;
             }
         }
-        if self.stage >= 7 && self.serve_27(&msg) {
+        if self.serve_27(&msg) {
             return;
         }
         match self.xarm_reply(store, &msg) {
@@ -2493,17 +1824,14 @@ impl SepData {
                     self.xarm_served
                         .store(self.xarm_served.load(Relaxed) + 1, Relaxed);
                 } else {
-                    self.state.lock().stopped = Some("a reply's send failed");
+                    self.xart_stop("a reply's send failed");
                 }
             }
             Err(why) => {
-                let mut st = self.state.lock();
-                st.stopped = Some(why);
-                st.hold(msg);
-                drop(st);
+                self.xart_stop(why);
+                self.state.lock().hold(msg);
                 self.xarm_held
                     .store(self.xarm_held.load(Relaxed) + 1, Relaxed);
-                vinfo!(self.dev, "[sep2] xART: the service stops at {:#018x}: {}; it and every request after it are held\n", msg.msg0, why);
             }
         }
     }
@@ -2513,7 +1841,7 @@ impl SepData {
         self.serve_one(&mut store, msg);
     }
 
-    /// Opens the xART service on the `.gl` copy: what was held is answered in order, then each request as it comes.
+    /// Opens the xART service: what was held is answered in order, then each request as it comes.
     fn open_xart(&self) {
         let mut store = self.xart.lock();
         let mut held = [None; HELD_MAX];
@@ -2527,7 +1855,7 @@ impl SepData {
         };
         vinfo!(
             self.dev,
-            "[sep2] xART: the service opens on the .gl copy, {} requests held before\n",
+            "[sep2] xART: the service opens, {} requests held before\n",
             n
         );
         for m in held[..n].iter().flatten() {
@@ -2535,7 +1863,7 @@ impl SepData {
         }
     }
 
-    // --- stage 6: the key store ---
+    // --- the key store ---
 
     /// Waits for the discovery to name endpoint 0x12 (its 4CC and its sizes); false if it does not within
     /// SKS_ANNOUNCE_MS, if the xART service stops first, or if the driver is going away.
@@ -2895,7 +2223,7 @@ impl SepData {
         true
     }
 
-    /// Stage 6: sks's enable once the discovery names it, then the key store's start-up.
+    /// sks's enable once the discovery names it, then the key store's start-up.
     fn run_sks(&self) -> bool {
         if !self.wait_sks_announced() {
             return self.sks_end("sks was never named, so never enabled");
@@ -2903,25 +2231,19 @@ impl SepData {
         if !self.check_apps(&[App::Sks]) {
             return self.sks_end("sks is not as on 14.8.3, so not enabled");
         }
-        if !self.run_steps("sks", &proto::STAGE6) {
+        if !self.run_steps("sks", &proto::STEPS_SKS) {
             return self.sks_end("sks's enable stopped");
         }
-        if !self.sks_startup() {
-            return false;
-        }
-        self.stage < 7 || self.stage >= 17 || self.run_identity()
+        self.sks_startup()
     }
 
-    /// Stage 17's UNLOCK (bio.rs): `id`'s session unlocked by stage 7's sequence and kept, at most SESSIONS_MAX a
-    /// boot; the authenticator's user named and the authenticator started on their session when no kept bag started it.
-    /// Ok with the new wrapped bag when the identity came without one (the SEP made it), else None; Err with why.
+    /// UNLOCK (bio.rs): `id`'s session unlocked (run_session) and kept, at most SESSIONS_MAX a boot; the
+    /// authenticator's user named and the authenticator started on their session when no kept bag started it. Ok with
+    /// the new wrapped bag when the identity came without one (the SEP made it), else None; Err with why.
     pub(crate) fn unlock(
         &self,
         id: Identity,
     ) -> core::result::Result<Option<KVec<u8>>, &'static str> {
-        if self.stage < 17 {
-            return Err("UNLOCK is stage 17's");
-        }
         let first = {
             let s = self.sessions.lock();
             if s.iter().any(|s| s.uid == id.uid) {
@@ -3408,12 +2730,6 @@ impl SepData {
             Hex(&sks::sha256(&bag)[..8])
         );
         self.session_update(uid, None, Some(&bag));
-        if let Some(f) = self.bag_file.as_ref() {
-            let mut c = KVec::new();
-            if c.extend_from_slice(&bag, GFP_KERNEL).is_ok() {
-                *f.lock() = c;
-            }
-        }
         Ok(bag)
     }
 
@@ -3608,7 +2924,7 @@ impl SepData {
         s
     }
 
-    /// Stage 17 with the authenticator on: the kept bag (`apple-sep-identity.kb`, the identity's, which holds no
+    /// With the authenticator on: the kept bag (`apple-sep-identity.kb`, the identity's, which holds no
     /// secret) loaded with no secret at the bring-up's key store start-up, as the initramfs loads it before the root
     /// is open, and the authenticator started on it: its keys are in class dku, which the loaded bag opens, and they
     /// open on the user's session too. The handle stays loaded through the identity's unlock after (build 66).
@@ -3817,27 +3133,12 @@ impl SepData {
         true
     }
 
-    /// Stage 7: Linux's identity key bag, kept by the host: with no kept bag, created (v5) and copied out wrapped
-    /// (copy_keybag_uuid, copy_keybag, unload), then loaded from the wrapped bag, designated for
-    /// the session (make_system_keybag v1, unload; identity_load's tail) and unlocked (device_state_transition, as
-    /// AKSIdentityUnlockSession unlocks it). One request at a time; any other answer, or an xART write held on the way,
-    /// ends it.
-    fn run_identity(&self) -> bool {
-        let Some(id) = self.identity.as_ref() else {
-            return self.identity_end("no identity file");
-        };
-        let Some(run) = self.run_session(id, true) else {
-            return false;
-        };
-        if let Err(why) = self.session_add(id, run.made.as_deref()) {
-            return self.identity_end(why);
-        }
-        true
-    }
-
-    /// run_identity's sequence for `id`'s session: what it gave, or None when it stopped (logged). `first`, the boot's first session: numbered from 4, after the
-    /// key store's start-up, the new bag also in the bag file and the ending recorded; else numbered after the
-    /// requests before it.
+    /// A user's identity key bag, kept by the host: with no kept bag, created (v5) and copied out wrapped
+    /// (copy_keybag_uuid, copy_keybag, unload), then loaded from the wrapped bag, designated for the session
+    /// (make_system_keybag v1, unload; identity_load's tail) and unlocked (device_state_transition, as
+    /// AKSIdentityUnlockSession unlocks it). One request at a time; any other answer ends it. What it gave, or None
+    /// when it stopped (logged). `first`, the boot's first session: numbered from 4, after the key store's start-up,
+    /// and the ending recorded; else numbered after the requests before it.
     fn run_session(&self, id: &Identity, first: bool) -> Option<SessionRun> {
         let end = |why: &'static str| -> Option<SessionRun> {
             if first {
@@ -3939,12 +3240,6 @@ impl SepData {
                     v.len(),
                     Hex(&sks::sha256(&v)[..8])
                 );
-                if let Some(f) = self.bag_file.as_ref().filter(|_| first) {
-                    let mut c = KVec::new();
-                    if c.extend_from_slice(&v, GFP_KERNEL).is_ok() {
-                        *f.lock() = c;
-                    }
-                }
                 let Some((_, img)) = self.identity_call(
                     "7.4 unload",
                     sks::CMD_UNLOAD_KEYBAG,
@@ -4063,9 +3358,9 @@ impl SepData {
         Some(SessionRun { made, uuid })
     }
 
-    // --- stage 8: scrd and sbio ---
+    // --- scrd and sbio ---
 
-    /// Records how stage 8 ended; false, for the caller to return.
+    /// Records how SBIO's part ended; false, for the caller to return.
     fn sbio_end(&self, why: &'static str) -> bool {
         dev_err!(
             self.dev,
@@ -4349,18 +3644,15 @@ impl SepData {
         ok
     }
 
-    /// Stage 8, after the session's unlock: scrd's and sbio's enables, SBIO's queries that need no sensor, scrd's
-    /// INITIALIZE, then the session's state again. A query's refusal is logged and the next one goes; no reply,
-    /// or 0x73 refused, ends it.
+    /// scrd's and sbio's enables, SBIO's queries that need no sensor, scrd's INITIALIZE. A query's refusal is logged
+    /// and the next one goes; no reply, or 0x73 refused, ends it.
     fn run_sbio(&self) -> bool {
         if !self.check_apps(&[App::Scrd, App::Sbio]) {
             return self.sbio_end("scrd or sbio is not as on 14.8.3, so not enabled");
         }
-        if !self.run_steps("scrd, sbio", &proto::STAGE8) {
+        if !self.run_steps("scrd, sbio", &proto::STEPS_SCRD_SBIO) {
             return self.sbio_end("the enables stopped");
         }
-        // stage 17: no identity at the bring-up, so no user's queries (0x38, the user's 0x33)
-        let uid = self.identity.as_ref().map(|id| id.uid as i32);
         let Some(r) = self.sbio_query(0x73, &proto::SBIO_GENERATION.to_le_bytes(), true) else {
             return self.sbio_end("0x73 was not answered in one packet");
         };
@@ -4393,20 +3685,11 @@ impl SepData {
                 );
             }
         }
-        // 0x38 v2: {uid, 1 (built-in), 16 zeros}
-        if let Some(uid) = uid {
-            let mut v2 = [0u8; 24];
-            v2[..4].copy_from_slice(&uid.to_le_bytes());
-            v2[4..8].copy_from_slice(&1u32.to_le_bytes());
-            if self.sbio_query(0x38, &v2, true).is_none() {
-                return self.sbio_end("0x38 was not answered in one packet");
-            }
-        }
         if self.sbio_query(0x39, &[], true).is_none() {
             return self.sbio_end("0x39 was not answered in one packet");
         }
-        // 0x33: each catacomb's ID, compared with the .gl copy's lockers, never logged
-        for who in [Some(-1i32), Some(501), uid].into_iter().flatten() {
+        // 0x33: each catacomb's ID, compared with the store's lockers, never logged
+        for who in [-1i32, 501] {
             let Some(r) = self.sbio_query(0x33, &who.to_le_bytes(), false) else {
                 return self.sbio_end("0x33 was not answered in one packet");
             };
@@ -4414,17 +3697,15 @@ impl SepData {
                 continue;
             };
             let store = self.xart.lock();
-            let found = store.as_ref().and_then(|s| {
-                [xart::TYPE_SESSION_USER, xart::TYPE_SESSION_SEP]
-                    .into_iter()
-                    .find(|&ty| s.slot_of(&xart::session_key(ty, &id)).is_some())
-            });
+            let found = [xart::TYPE_SESSION_USER, xart::TYPE_SESSION_SEP]
+                .into_iter()
+                .find(|&ty| store.slot_of(&xart::session_key(ty, &id)).is_some());
             drop(store);
             let zero = id.iter().all(|&c| c == 0);
             match found {
                 Some(ty) => vinfo!(
                     self.dev,
-                    "[sep2] sbio: uid {}'s catacomb ID is a locker's in the .gl copy (type {})\n",
+                    "[sep2] sbio: uid {}'s catacomb ID is a locker's in the store (type {})\n",
                     who,
                     ty
                 ),
@@ -4436,14 +3717,6 @@ impl SepData {
                 ),
             }
         }
-        for (op, uid) in uid
-            .into_iter()
-            .flat_map(|u| [0x2b, 0x2e, 0x36].map(|op| (op, u)))
-        {
-            if self.sbio_query(op, &uid.to_le_bytes(), true).is_none() {
-                return self.sbio_end("a per-uid query was not answered in one packet");
-            }
-        }
         for op in [0x63, 0x1f] {
             if self.sbio_query(op, &[], true).is_none() {
                 return self
@@ -4452,34 +3725,12 @@ impl SepData {
         }
         let scrd = self.scrd_initialize();
         let taken = if scrd { "taken" } else { "not taken" };
-        if let Some(uid) = uid {
-            let seq = self.state.lock().sks.next_seq;
-            let sls = self.state_probe("8 the session's state", -uid, seq);
-            vinfo!(
-                self.dev,
-                "[sep2] sbio: done; scrd INITIALIZE {}; the session's lock state {:?}\n",
-                taken,
-                sls
-            );
-        } else {
-            vinfo!(
-                self.dev,
-                "[sep2] sbio: done; scrd INITIALIZE {}; no session yet\n",
-                taken
-            );
-        }
+        vinfo!(self.dev, "[sep2] sbio: done; scrd INITIALIZE {}\n", taken);
         self.state.lock().sbio.outcome = Some("the queries answered");
         true
     }
 
-    // --- stage 10: the enrolment's credential ---
-
-    /// Records how stage 10 ended; false, for the caller to return.
-    fn cred_end(&self, why: &'static str) -> bool {
-        dev_err!(self.dev, "[sep2] credential: {}; the step ends\n", why);
-        self.state.lock().sbio.cred = Some(why);
-        false
-    }
+    // --- the enrolment's credential ---
 
     /// One ACM command on scrd in 27.2's framing (proto::scrd_cred_request), waiting up to 5 s as sendSEPCommand: the
     /// reply's status and the command's output after the response head, or None (logged) for no reply, or one that
@@ -4518,7 +3769,7 @@ impl SepData {
             let Some(n) = n else {
                 dev_err!(
                     self.dev,
-                    "[sep2] credential: {}: not a stage-10 request\n",
+                    "[sep2] credential: {}: not one of the credential's requests\n",
                     what
                 );
                 return None;
@@ -4583,10 +3834,9 @@ impl SepData {
     }
 
     /// The kept bag's secret verified into the context `acm` by the key store's verify_secret v1 (0x21). The forms in
-    /// turn, until one is answered status 0 (a refused one changes nothing the run can see; an xART write it asked
-    /// for would be held and end the step): the session's designated bag (-uid, as stage 7 designates it) with flags
-    /// 0, then 0x100; then 27.2's identity_verify form, the wrapped bag loaded again, its handle, flags 0x100, then 0,
-    /// unloaded after. The action mask, or why not.
+    /// turn, until one is answered status 0 (a refused one changes nothing the driver can see): the session's
+    /// designated bag (-uid, as run_session designates it) with flags 0, then 0x100; then 27.2's identity_verify form,
+    /// the wrapped bag loaded again, its handle, flags 0x100, then 0, unloaded after. The action mask, or why not.
     fn cred_verify(
         &self,
         bag: &[u8],
@@ -4790,49 +4040,7 @@ impl SepData {
         deleted
     }
 
-    /// Stage 10, after stage 9: the credential opened (cred_open) and closed, the session's state last. No
-    /// enrolment is begun.
-    fn run_credential(&self) -> bool {
-        let uid = match self.identity.as_ref() {
-            Some(id) => id.uid,
-            None => return self.cred_end("no identity file"),
-        };
-        match self.cred_open(uid) {
-            Ok(acm) => {
-                if self.cred_close(&acm, uid) {
-                    self.state.lock().sbio.cred = Some("TouchIdEnrollment satisfied");
-                    true
-                } else {
-                    self.cred_end(
-                        "TouchIdEnrollment satisfied, the context's delete not answered status 0",
-                    )
-                }
-            }
-            Err(why) => self.cred_end(why),
-        }
-    }
-
-    // --- stage 11: the capture alone ---
-
-    /// Stage 11 (Touch ID step 10a), after the bring-up and before the power goes off, nothing to the SEP: one capture
-    /// (capture_once), then Idle and the status. The shim's capture frames are armed only meanwhile.
-    fn run_capture(&self) -> &'static str {
-        if mesa::capture_arm(true).is_err() {
-            return "the capture's frames could not be armed";
-        }
-        let how = self.capture_once();
-        self.sensor_idle("stage 11's end");
-        let _ = mesa::capture_arm(false);
-        how
-    }
-
-    /// Stage 11's capture: one image (capture_image), checked (capture_check), never relayed (no SBIO 0x65).
-    fn capture_once(&self) -> &'static str {
-        match self.capture_image(CAPTURE_MS) {
-            Ok((img, ready, at)) => self.capture_check(img, ready, at),
-            Err(why) => why,
-        }
-    }
+    // --- the capture ---
 
     /// StartCapture (80 40, from idle, as `_handleCMD` case 6), then the status every 10 ms for up to `window` ms
     /// while a finger is placed: each change of state or of bytes 8, 10 and 11 logged with the time since the window
@@ -4980,27 +4188,9 @@ impl SepData {
         c
     }
 
-    /// Stage 11's checks (image_check_log), the image zeroed after them, never kept.
-    fn capture_check(&self, mut img: KVec<u8>, ready: u32, at: u32) -> &'static str {
-        let c = self.image_check_log(&img, ready, at, true);
-        img.fill(0);
-        drop(img);
-        match mesa::status() {
-            Ok(s) => self.mesa_log("after the read", &s),
-            Err(_) => return "no status after the image read",
-        }
-        if c.crcs_ok == mesa::IMAGE_SLICES {
-            "one image read, its 12 slices' CRCs good (macOS's rule)"
-        } else if c.whole_crc_ok {
-            "one image read, one CRC over the whole read good, the slices' not"
-        } else {
-            "one image read, neither CRC rule holds"
-        }
-    }
+    // --- the enrolment's and the match's SBIO side ---
 
-    // --- stage 12: an enrolment, cancelled before its save ---
-
-    /// One stage-12 SBIO op whose reply must be status 0; its data, or None (logged).
+    /// One SBIO op whose reply must be status 0; its data, or None (logged).
     fn enrol_sbio(&self, op: u8, data: &[u8], show: bool) -> Option<KVVec<u8>> {
         let r = self.sbio_query(op, data, show)?;
         if r.status != 0 {
@@ -5013,297 +4203,6 @@ impl SepData {
             return None;
         }
         Some(r.data)
-    }
-
-    /// Stage 12 (Touch ID step 10c), after the bring-up and before the power goes off: an enrolment as 27.2 runs one,
-    /// cancelled before any save; the SEP's xART writes held as at stage 7, so a write request ends it.
-    /// 1. the contexts (enrol_contexts);
-    /// 2. the credential (cred_open), kept open;
-    /// 3. BEGIN_ENROL 0x03 and the images (enrol_images);
-    /// 4. the cancel 0x05 once BEGIN_ENROL took (commandCancel in mode 3), Idle, the credential closed.
-    fn run_enrol(&self) -> &'static str {
-        let uid = match self.identity.as_ref() {
-            Some(id) => id.uid,
-            None => return "no identity file",
-        };
-        // stage 13 saves the enrolment: the owner's catacomb first
-        if let Err(why) = self.enrol_contexts(uid, self.stage == 13) {
-            return why;
-        }
-        let acm = match self.cred_open(uid) {
-            Ok(a) => a,
-            Err(why) => return why,
-        };
-        if mesa::capture_arm(true).is_err() {
-            self.cred_close(&acm, uid);
-            return "the capture's frames could not be armed";
-        }
-        let (mut how, begun) = self.enrol_images(uid, &acm);
-        if how == ENROL_COMPLETE && self.stage >= 13 {
-            how = self.enrol_save(uid);
-        } else if begun {
-            let cancelled = self.enrol_sbio(proto::SBIO_CANCEL, &[], true).is_some();
-            vinfo!(
-                self.dev,
-                "[sep2] enrol: the cancel {}\n",
-                if cancelled {
-                    "answered status 0"
-                } else {
-                    "NOT answered status 0"
-                }
-            );
-            if how == ENROL_COMPLETE {
-                how = "the enrolment complete (0x08's done flag), cancelled before its save";
-            } else if self.stage == 13 && cancelled {
-                // a lab check needing no finger: the cancel leaves the user's component save-pending (stage 16,
-                // build 41), so the fresh context's save path runs as after a completed enrolment, for a reload
-                let saved = self.save_components(uid, false);
-                vinfo!(
-                    self.dev,
-                    "[sep2] enrol: the cancelled enrolment's save: {}\n",
-                    saved
-                );
-            }
-        }
-        self.sensor_idle("stage 13's end");
-        let _ = mesa::capture_arm(false);
-        self.cred_close(&acm, uid);
-        how
-    }
-
-    /// Stage 13 (Touch ID step 10d): the save after a complete enrolment, as biometrickitd drives it
-    /// (performSpecificCommandGated cases 0x3c, 0x3d, 0x3f, 0x4a; its list: BiometricSupport
-    /// `-[BiometricKitXPCServer getCatacombSaveListForComponents:list:]`): 0x6b's save-pending components but the
-    /// master, in 0x6b's order, then the master (−1) last. Each gets 0x6c with its selector, the record's user at 8
-    /// checked, the record handed to the host (hand_to_host), and once the host holds it on its disk, 0x37 with the
-    /// same selector. Then the lockout record (0x70) to the host. The SEP's xART writes meanwhile go to the disk
-    /// (write_served). Any refusal ends it. How it ended.
-    ///
-    /// 10d saved the master first and every active component: after a reboot the users' catacombs were refused as
-    /// corrupted (0x6d 0x8002) and the master's taken, as a master kept before the users' saves would be.
-    fn enrol_save(&self, uid: u32) -> &'static str {
-        self.save_components(uid, true)
-    }
-
-    /// enrol_save's body. After an enrolment (`after_enrol`) the user's component must be save-pending. The components
-    /// go in save_order: the save-pending ones, the master last.
-    fn save_components(&self, uid: u32, after_enrol: bool) -> &'static str {
-        if after_enrol {
-            self.identities("after the enrolment");
-        }
-        let Some(comps) = self.components("before the save") else {
-            return "0x6b before the save was not answered status 0";
-        };
-        let user = uid as i32;
-        let pending = proto::COMPONENT_ACTIVE | proto::COMPONENT_SAVE_PENDING;
-        if after_enrol
-            && !comps
-                .iter()
-                .any(|&(w, st)| w == user && st & pending == pending)
-        {
-            return "the user's component is not active and save-pending after the enrolment";
-        }
-        let Ok(order) = save_order(&comps) else {
-            return "no memory";
-        };
-        for &(who, st) in comps.iter().filter(|c| !order.contains(&c.0)) {
-            vinfo!(
-                self.dev,
-                "[sep2] save: component {} (state {:#x}): not saved\n",
-                who,
-                st
-            );
-        }
-        for &who in order.iter() {
-            if let Err(why) = self.save_one(who) {
-                return why;
-            }
-        }
-        let Some(r) = self.sbio_transact(proto::SBIO_LOCKOUT_SAVE, &[], true, proto::SAVE_MAX)
-        else {
-            return "0x70 was not answered";
-        };
-        if r.status != 0 || r.data.is_empty() {
-            dev_err!(
-                self.dev,
-                "[sep2] save: 0x70: status {:#x}, {:#x} bytes\n",
-                r.status,
-                r.data.len()
-            );
-            return "0x70 was not answered status 0 with a record";
-        }
-        if !self.hand_to_host(2, 0, &r.data) {
-            return "the host did not keep the lockout record";
-        }
-        ENROL_SAVED
-    }
-
-    /// One component's catacomb saved: 0x6c with its selector, the record's user at 8 checked, the record handed to the
-    /// host (hand_to_host), then 0x37 with the same selector.
-    fn save_one(&self, who: i32) -> core::result::Result<(), &'static str> {
-        let sel = proto::save_selector(who);
-        let r = self
-            .sbio_transact(proto::SBIO_SAVE_PREPARE, &sel, true, proto::SAVE_MAX)
-            .ok_or("0x6c was not answered")?;
-        if r.status != 0 {
-            dev_err!(
-                self.dev,
-                "[sep2] save: 0x6c for component {}: status {:#x}\n",
-                who,
-                r.status
-            );
-            return Err("0x6c was not answered status 0");
-        }
-        let named = r
-            .data
-            .get(8..12)
-            .map(|b| i32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        if named != Some(who) {
-            dev_err!(
-                self.dev,
-                "[sep2] save: 0x6c for component {}: {:#x} bytes naming {:?} at 8\n",
-                who,
-                r.data.len(),
-                named
-            );
-            return Err("0x6c's record names another user at 8");
-        }
-        if !self.hand_to_host(1, who, &r.data) {
-            return Err("the host did not keep the catacomb");
-        }
-        self.enrol_sbio(proto::SBIO_SAVE_CONFIRM, &sel, true)
-            .ok_or("0x37 was not answered status 0")?;
-        vinfo!(
-            self.dev,
-            "[sep2] save: component {}: its catacomb kept by the host and confirmed (0x37)\n",
-            who
-        );
-        Ok(())
-    }
-
-    /// Stage 13: one record for the host to keep, at debugfs `apple-sep/save.bin`: a 16-byte header {"SAVE", u32
-    /// the kind (1 a catacomb, 2 the lockout record), i32 the component (0 for the lockout record), u32 the length},
-    /// then the record. The host writes it to its disk, syncs it, reads it back and answers at `save.ack` with the
-    /// first 8 bytes of its SHA-256 as a decimal u64. True if that answer came within SAVE_ACK_MS and matches; the
-    /// record is taken out of save.bin either way.
-    fn hand_to_host(&self, kind: u32, who: i32, rec: &[u8]) -> bool {
-        let (Some(f), Some(a)) = (self.save_file.as_ref(), self.ack_file.as_ref()) else {
-            return false;
-        };
-        let h = sks::sha256(rec);
-        let want = u64::from_be_bytes([h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]]);
-        let mut v = KVVec::new();
-        let made = v.reserve(16 + rec.len(), GFP_KERNEL).is_ok()
-            && v.extend_from_slice(b"SAVE", GFP_KERNEL).is_ok()
-            && v.extend_from_slice(&kind.to_le_bytes(), GFP_KERNEL).is_ok()
-            && v.extend_from_slice(&who.to_le_bytes(), GFP_KERNEL).is_ok()
-            && v.extend_from_slice(&(rec.len() as u32).to_le_bytes(), GFP_KERNEL)
-                .is_ok()
-            && v.extend_from_slice(rec, GFP_KERNEL).is_ok();
-        if !made {
-            return false;
-        }
-        a.store(0, Relaxed);
-        *f.lock() = v;
-        let what = if kind == 1 {
-            "a catacomb"
-        } else {
-            "the lockout record"
-        };
-        vinfo!(
-            self.dev,
-            "[sep2] save: {} (component {}), {:#x} bytes, sha256 {}: handed to the host\n",
-            what,
-            who,
-            rec.len(),
-            Hex(&h[..8])
-        );
-        let mut waited = 0;
-        let ok = loop {
-            let got = a.load(Relaxed);
-            if got == want {
-                break true;
-            }
-            if got != 0 {
-                dev_err!(
-                    self.dev,
-                    "[sep2] save: the host's answer {:#018x} is not the record's {:#018x}\n",
-                    got,
-                    want
-                );
-                break false;
-            }
-            if waited >= SAVE_ACK_MS || !self.nap(SAVE_POLL_MS) {
-                dev_err!(
-                    self.dev,
-                    "[sep2] save: no answer from the host in {} ms\n",
-                    waited
-                );
-                break false;
-            }
-            waited += SAVE_POLL_MS;
-        };
-        *f.lock() = KVVec::new();
-        if ok {
-            vinfo!(
-                self.dev,
-                "[sep2] save: {} kept by the host ({} ms)\n",
-                what,
-                waited
-            );
-        }
-        ok
-    }
-
-    /// BEGIN_ENROL with the open credential, then up to ENROL_IMAGES images, each a touch of its own (one capture,
-    /// Idle, ENROL_LIFT_MS for the finger to lift and come back): the image read (exactly 0x7200 bytes, the
-    /// SEP's capture buffer for the sensor type 3), then 0x23, 0x06, 0x65 (the image, in two packets), 0x07; 0x08
-    /// when 0x07 says the image is usable for the enrolment; 0x22. Ends at 0x08's done flag, an enrolment error
-    /// without a placement, or any refusal. How it ended, and whether BEGIN_ENROL took.
-    fn enrol_images(&self, uid: u32, acm: &[u8; proto::ACM_HANDLE_LEN]) -> (&'static str, bool) {
-        if self
-            .enrol_sbio(proto::SBIO_BEGIN_ENROL, &proto::begin_enrol(uid, acm), true)
-            .is_none()
-        {
-            return ("BEGIN_ENROL was not answered status 0", false);
-        }
-        vinfo!(
-            self.dev,
-            "[sep2] enrol: BEGIN_ENROL took; up to {} images, a finger on the sensor for each\n",
-            ENROL_IMAGES
-        );
-        let mut used = 0u32;
-        for i in 0..ENROL_IMAGES {
-            let (mut img, ready, at) = match self.capture_image(ENROL_CAPTURE_MS) {
-                Ok(v) => v,
-                Err(why) => return (why, true),
-            };
-            let ticks = mesa::ticks();
-            self.image_check_log(&img, ready, at, i == 0);
-            let step = self.enrol_relay(i, &img, ticks);
-            img.fill(0);
-            drop(img);
-            match step {
-                Relay::Next(took, _, _) => used += u32::from(took),
-                Relay::Done(how) => {
-                    vinfo!(self.dev, "[sep2] enrol: {} images, {} used\n", i + 1, used);
-                    return (how, true);
-                }
-            }
-            if mesa::command(mesa::T_IDLE).is_err() {
-                return ("Idle after an image was not sent", true);
-            }
-            if !self.nap(ENROL_LIFT_MS) {
-                return ("the driver is going away", true);
-            }
-        }
-        vinfo!(
-            self.dev,
-            "[sep2] enrol: {} images, {} used\n",
-            ENROL_IMAGES,
-            used
-        );
-        ("the image limit reached before the done flag", true)
     }
 
     /// 0x6b's components and their states, each logged with `when`.
@@ -5325,138 +4224,8 @@ impl SepData {
         Some(v)
     }
 
-    /// Stage 14: one saved catacomb back to the SEP, by its component's state (0x6b read before it): an active
-    /// component is not loaded; any other, or an unlisted one, gets 0x6d with the record. Status 0 takes; 0x8002 or
-    /// 0x101 takes if 0x6b then shows the component active. Whether it took.
-    fn load_catacomb(&self, who: i32, rec: &[u8]) -> bool {
-        let Some(before) = self.components("before its load") else {
-            return false;
-        };
-        let st = before.iter().find(|c| c.0 == who).map(|c| c.1);
-        if st.is_some_and(|st| st & proto::COMPONENT_ACTIVE != 0) {
-            vinfo!(self.dev, "[sep2] match: component {} already active (state {:#x}): its catacomb not loaded\n", who, st.unwrap_or(0));
-            return true;
-        }
-        let status = match self.sbio_transact(proto::SBIO_LOAD_CATACOMB, rec, true, 0) {
-            Some(r) => r.status,
-            None => {
-                dev_err!(
-                    self.dev,
-                    "[sep2] match: 0x6d for component {} was not answered\n",
-                    who
-                );
-                return false;
-            }
-        };
-        vinfo!(
-            self.dev,
-            "[sep2] match: 0x6d for component {} (state {:?}, {:#x} bytes): status {:#x}\n",
-            who,
-            st,
-            rec.len(),
-            status
-        );
-        if status == 0 {
-            return true;
-        }
-        if proto::load_refused(status) {
-            dev_err!(self.dev, "[sep2] match: component {}'s catacomb refused as corrupted ({:#x}, biometrickitd's 0x10D)\n", who, status);
-            return false;
-        }
-        if !proto::LOAD_RECHECK.contains(&status) {
-            return false;
-        }
-        let after = self.components("after its load's status");
-        let now = after
-            .as_ref()
-            .and_then(|v| v.iter().find(|c| c.0 == who).map(|c| c.1));
-        now.is_some_and(|st| st & proto::COMPONENT_ACTIVE != 0)
-    }
-
-    /// Stage 14 (Touch ID step 10e), after a reboot: the records stage 13 saved loaded back (performSpecificCommandGated
-    /// cases 0x40 and 0x4b) between the calibration and the second bring-up (run_mesa): each catacomb by its
-    /// component's state (load_catacomb, the master's first; the master's and the user's must take, another
-    /// component's may not), then the lockout record through 0x71 (a refusal logged and passed), then the identities
-    /// the SEP lists (0x7a, and the user's, 0x6e).
-    fn match_load(&self) -> core::result::Result<(), &'static str> {
-        let (Some(saved), Some(id)) = (self.saved.as_ref(), self.identity.as_ref()) else {
-            return Err("no saved records or identity");
-        };
-        let uid = id.uid;
-        for (kind, who, rec) in saved.recs.iter() {
-            if *kind == 1 {
-                if self.load_catacomb(*who, rec) {
-                    continue;
-                }
-                if *who == proto::USER_SYSTEM || *who == uid as i32 {
-                    return Err("the master's or the user's saved catacomb did not take (0x6d)");
-                }
-                // another component (501): the match is the user's, so it goes on
-                vinfo!(
-                    self.dev,
-                    "[sep2] match: component {}'s catacomb did not take; going on\n",
-                    who
-                );
-                continue;
-            }
-            match self.sbio_transact(proto::SBIO_LOAD_LOCKOUT, rec, true, 0) {
-                Some(r) if r.status == 0 => vinfo!(
-                    self.dev,
-                    "[sep2] match: the lockout record ({:#x} bytes) loaded\n",
-                    rec.len()
-                ),
-                // builds 30-32: 0xffffffff, after the user's catacomb took; the match goes on without it (what the SEP
-                // then counts is not known), and the save after the match keeps a new record
-                Some(r) => dev_err!(
-                    self.dev,
-                    "[sep2] match: the lockout record refused (0x71: status {:#x}); going on\n",
-                    r.status
-                ),
-                None => return Err("the lockout record's load was not answered"),
-            }
-        }
-        self.identities("after the load");
-        Ok(())
-    }
-
-    /// 0x7a's identity records and, once the load's ops may go out (stage 14), 0x6e's list of the identity's user's,
-    /// logged with `when`: each one's count and uids (the UUIDs never logged).
+    /// 0x7a's identity records, logged with `when`: each one's count and uids (the UUIDs never logged).
     fn identities(&self, when: &str) {
-        let uid = self.identity.as_ref().map(|id| id.uid);
-        if let (Some(uid), true) = (
-            uid,
-            proto::LOAD_ARMED.load(core::sync::atomic::Ordering::Relaxed),
-        ) {
-            match self.sbio_query(proto::SBIO_IDENTITIES_LIST, &uid.to_le_bytes(), false) {
-                Some(r) if r.status == 0 => {
-                    let n = r.data.len() / proto::IDENTITY_LIST_REC;
-                    vinfo!(
-                        self.dev,
-                        "[sep2] match: {}: uid {} has {} identities (0x6e, {:#x} bytes)\n",
-                        when,
-                        uid,
-                        n,
-                        r.data.len()
-                    );
-                    for rec in r.data.chunks_exact(proto::IDENTITY_LIST_REC) {
-                        let u = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
-                        vinfo!(
-                            self.dev,
-                            "[sep2] match: {}: 0x6e lists an identity of uid {}\n",
-                            when,
-                            u
-                        );
-                    }
-                }
-                Some(r) => vinfo!(
-                    self.dev,
-                    "[sep2] match: {}: 0x6e status {:#x}\n",
-                    when,
-                    r.status
-                ),
-                None => vinfo!(self.dev, "[sep2] match: {}: 0x6e not answered\n", when),
-            }
-        }
         match self.sbio_query(0x7a, &[], false) {
             Some(r) if r.status == 0 => {
                 vinfo!(
@@ -5485,153 +4254,14 @@ impl SepData {
         }
     }
 
-    /// Stage 14's match, after the second bring-up: the identities and the components' states logged (0x7a, 0x6b; the
-    /// user's must be active), then, the enrolment's credential open (cred_open), one unlock match as
-    /// commandStartMatch and asyncCaptureHandler run it (no SBIO at its start; flags 1 and the user in each 0x06):
-    /// per touch 0x23, 0x06, 0x65, 0x07, and 0x09 for an image usable for a match, until 0x09 names a user or
-    /// MATCH_IMAGES touches; 0x22 after each. A refused 0x09 opens the credential again for the next touch, a second
-    /// selects the enrolment's contexts (enrol_contexts). Then the save after the match: each save-pending component
-    /// (0x6c, the host, 0x37) and the lockout record (0x70) to the host; the credential closed. How it ended.
-    fn run_match(&self) -> &'static str {
-        let Some(id) = self.identity.as_ref() else {
-            return "no identity";
-        };
-        let uid = id.uid;
-        self.identities("after the second bring-up");
-        let Some(states) = self.components("after the load") else {
-            return "0x6b after the load was not answered status 0";
-        };
-        if !states
-            .iter()
-            .any(|&(w, st)| w == uid as i32 && st & proto::COMPONENT_ACTIVE != 0)
-        {
-            return "the user's component is not active after the load";
-        }
-        // build 31, without it: 0x09 answered status 1 on an image usable for a match
-        let mut acm = match self.cred_open(uid) {
-            Ok(a) => a,
-            Err(why) => return why,
-        };
-        if mesa::capture_arm(true).is_err() {
-            self.cred_close(&acm, uid);
-            return "the capture's frames could not be armed";
-        }
-        let mut how = "no match in 5 touches";
-        let mut matched = false;
-        let mut rung = 0;
-        for i in 0..MATCH_IMAGES {
-            let (mut img, ready, at) = match self.capture_image(ENROL_CAPTURE_MS) {
-                Ok(v) => v,
-                Err(why) => {
-                    how = why;
-                    break;
-                }
-            };
-            let ticks = mesa::ticks();
-            self.image_check_log(&img, ready, at, i == 0);
-            let init = proto::image_init_match(0, ticks, proto::MATCH_UNLOCK, uid);
-            let head = self.relay_head(&img, &init);
-            img.fill(0);
-            drop(img);
-            let a = match head {
-                Ok(a) => a,
-                Err(why) => {
-                    how = why;
-                    break;
-                }
-            };
-            vinfo!(
-                self.dev,
-                "[sep2] match: image {}: error {}, for a match {}, assessment {}, feedback {}\n",
-                i,
-                a.err,
-                a.for_match,
-                a.assessment,
-                a.feedback
-            );
-            if a.for_match != 0 {
-                match self
-                    .enrol_sbio(proto::SBIO_MATCH_RESULT, &[], false)
-                    .map(|v| proto::parse_match(&v))
-                {
-                    // build 32: status 1 with the credential opened before the touches, 0x16 after the contexts;
-                    // a refusal reopens the credential for the next touch, a second selects the contexts
-                    None if rung == 0 => {
-                        rung = 1;
-                        self.cred_close(&acm, uid);
-                        acm = match self.cred_open(uid) {
-                            Ok(a) => a,
-                            Err(why) => {
-                                how = why;
-                                break;
-                            }
-                        };
-                        vinfo!(self.dev, "[sep2] match: 0x09 refused; the credential opened again, the next touch\n");
-                    }
-                    None if rung == 1 => {
-                        rung = 2;
-                        if let Err(why) = self.enrol_contexts(uid, false) {
-                            how = why;
-                            break;
-                        }
-                        vinfo!(self.dev, "[sep2] match: 0x09 refused again; the contexts selected as for the enrolment, the next touch\n");
-                    }
-                    None => how = "0x09 was not answered status 0",
-                    Some(None) => how = "0x09's reply is not 0xca2 bytes",
-                    Some(Some(m)) => {
-                        let user = m.user as i32;
-                        vinfo!(
-                            self.dev,
-                            "[sep2] match: image {}: 0x09 names user {} (retry {})\n",
-                            i,
-                            user,
-                            m.retry
-                        );
-                        if m.user != u32::MAX {
-                            matched = true;
-                            how = if user == uid as i32 {
-                                "matched: 0x09 named the enrolled user"
-                            } else {
-                                "0x09 named another user"
-                            };
-                        }
-                    }
-                }
-            }
-            if self.enrol_sbio(proto::SBIO_BG_OPS, &[], false).is_none() {
-                how = "0x22 was not answered status 0";
-                break;
-            }
-            if matched || how.starts_with("0x09") {
-                break;
-            }
-            if mesa::command(mesa::T_IDLE).is_err() || !self.nap(ENROL_LIFT_MS) {
-                how = "Idle after an image was not sent, or the driver is going away";
-                break;
-            }
-        }
-        self.sensor_idle("stage 14's end");
-        let _ = mesa::capture_arm(false);
-        let saved = self.save_components(uid, false);
-        vinfo!(self.dev, "[sep2] match: the save after it: {}\n", saved);
-        self.cred_close(&acm, uid);
-        how
-    }
-
-    /// The contexts an enrolment needs before BEGIN_ENROL (run_enrol, bio.rs), as biometrickitd's startEnrollOperation:
+    /// The contexts an enrolment needs before BEGIN_ENROL (bio.rs), as biometrickitd's startEnrollOperation:
     /// and loadCatacombForComponent: decide them (rda BiometricSupport 27.2 0x238a2229c, 0x238a2c490; touchid-lift.md
     /// §3): 0x2d (NoCatacomb), the kext's own 0x2b after it, only for a component with nothing loaded. The master (−1):
     /// 0x2d unless 0x6b shows it active, and it must be active after. The user: active (their kept catacomb loaded)
     /// takes BEGIN_ENROL as it is, so the enrolment adds a finger; known to the SEP but not loaded is refused (LOAD
-    /// it first: a fresh context would start it anew); unknown gets 0x2d and 0x2b, the path the lab's first enrolments
-    /// took (macOS sends nothing there: BEGIN_ENROL creates it). With `export_owner` (stage 13's lab run), the owner's
-    /// catacomb (501, active in a fresh system context, not save-pending: 0x3 in 10d) is saved between the two as any
-    /// other (save_one); biometrickitd's rule never saves it there (save_order).
-    fn enrol_contexts(
-        &self,
-        uid: u32,
-        export_owner: bool,
-    ) -> core::result::Result<(), &'static str> {
+    /// it first: a fresh context would start it anew); unknown gets 0x2d and 0x2b, as the first enrolments here did
+    /// (macOS sends nothing there: BEGIN_ENROL creates it).
+    fn enrol_contexts(&self, uid: u32) -> core::result::Result<(), &'static str> {
         let user = uid as i32;
         let Some(mut states) = self.components("before the enrolment") else {
             return Err("0x6b before the enrolment was not answered status 0");
@@ -5655,19 +4285,6 @@ impl SepData {
                 .is_some_and(|st| st & proto::COMPONENT_ACTIVE != 0)
             {
                 return Err("the master component is not active after the system context");
-            }
-        }
-        if export_owner {
-            match state(&states, proto::USER_OWNER) {
-                Some(st) if st & proto::COMPONENT_ACTIVE != 0 => {
-                    vinfo!(self.dev, "[sep2] enrol: the owner's catacomb (state {:#x}) saved in the fresh context\n", st);
-                    self.save_one(proto::USER_OWNER)?;
-                }
-                st => vinfo!(
-                    self.dev,
-                    "[sep2] enrol: the owner's component is not active ({:?}): not saved\n",
-                    st
-                ),
             }
         }
         match state(&states, user) {
@@ -5695,7 +4312,7 @@ impl SepData {
         Ok(())
     }
 
-    /// Stage 17: the SEP's last lock state for `uid` (its request 1), if it sent one.
+    /// The SEP's last lock state for `uid` (its request 1), if it sent one.
     pub(crate) fn lock_state(&self, uid: u32) -> Option<u16> {
         let st = self.state.lock();
         st.locks[..st.n_locks]
@@ -5951,9 +4568,9 @@ impl SepData {
         }
     }
 
-    // --- stage 9: the sensor ---
+    // --- the sensor ---
 
-    /// Records how stage 9 ended, with the sensor's power off; false, for the caller to return.
+    /// Records how the sensor's bring-up ended, with the sensor's power off; false, for the caller to return.
     fn mesa_end(&self, why: &'static str) -> bool {
         let off = mesa::power(false).is_ok();
         dev_err!(
@@ -6123,7 +4740,7 @@ impl SepData {
         true
     }
 
-    /// Stage 9 after stage 8: the sensor's bring-up as 27.2's AppleMesaSEPDriver runs it (resetSensorAndLoadPatch
+    /// The sensor's bring-up as 27.2's AppleMesaSEPDriver runs it (resetSensorAndLoadPatch
     /// 0xfffffe0009aee164; work/scratch/agents/sep-step9-relay.md sec. 1), each SBIO op's answer relayed to the sensor
     /// in that op's frame and the sensor's answer back, stopping at the first surprise with the power off:
     /// 1. the power cycle and its reset event; the sensor's ID 0x3352, provisioned (0x20); SBIO 0x80 {the ID};
@@ -6137,12 +4754,9 @@ impl SepData {
     ///    checked, SBIO 0x32 {the payload} (18 bytes);
     /// 8. SBIO 0x01 and 0x1F.
     ///
-    /// From stage 12 the calibration follows (mesa_calibrate), then the same steps again, as macOS runs them after it.
+    /// Then the calibration (mesa_calibrate) and the same steps again, as macOS runs them after it.
     fn run_mesa(&self) -> bool {
         if !mesa::present() {
-            if self.stage < STAGE_DAILY {
-                return self.mesa_end("no sensor bound (spi2-on.ko power=1 first)");
-            }
             vinfo!(
                 self.dev,
                 "[sep2] mesa: no sensor bound yet: waiting up to {} ms for its driver\n",
@@ -6155,48 +4769,10 @@ impl SepData {
             }
             vinfo!(self.dev, "[sep2] mesa: the sensor bound\n");
         }
-        if !self.mesa_pass(false) {
+        if !self.mesa_pass(false) || !self.mesa_calibrate() || !self.mesa_pass(true) {
             return false;
         }
-        let mut loaded = Ok(());
-        if self.stage >= 12 {
-            if !self.mesa_calibrate() {
-                return false;
-            }
-            // build 32: loaded after the second bring-up, the records took but 0x09 refused every usable image
-            if self.stage == 14 {
-                loaded = self.match_load();
-            }
-            if !self.mesa_pass(true) {
-                return false;
-            }
-            vinfo!(self.dev, "[sep2] mesa: the bring-up run again on the calibration, as resetSensorAndLoadPatch(4) runs it\n");
-        }
-        if self.stage == 11 {
-            let how = self.run_capture();
-            vinfo!(self.dev, "[sep2] capture: {}\n", how);
-            self.state.lock().sbio.capture = Some(how);
-        }
-        if (12..=13).contains(&self.stage) {
-            let mut how = self.run_enrol();
-            vinfo!(self.dev, "[sep2] enrol: {}\n", how);
-            // build 34: the records loaded after a reboot listed no identity; a match in the saving boot tells
-            // whether the match or the reload loses it
-            if self.stage == 13 && how == ENROL_SAVED {
-                self.identities("after the save");
-                how = self.run_match();
-                vinfo!(self.dev, "[sep2] match: in the saving boot: {}\n", how);
-            }
-            self.state.lock().sbio.enrol = Some(how);
-        }
-        if self.stage == 14 {
-            let how = match loaded {
-                Ok(()) => self.run_match(),
-                Err(why) => why,
-            };
-            vinfo!(self.dev, "[sep2] match: {}\n", how);
-            self.state.lock().sbio.enrol = Some(how);
-        }
+        vinfo!(self.dev, "[sep2] mesa: the bring-up run again on the calibration, as resetSensorAndLoadPatch(4) runs it\n");
         let off = mesa::power(false).is_ok();
         vinfo!(
             self.dev,
@@ -6208,7 +4784,7 @@ impl SepData {
         true
     }
 
-    /// Stage 12 on, after the first bring-up: the factory calibration as biometrickitd starts it (performSpecificCommandGated
+    /// After the first bring-up, the factory calibration as biometrickitd starts it (performSpecificCommandGated
     /// case 0x20 → setCalibrationData 0xfffffe0009aea85c, the source FDR): SBIO 0x5B {u32 3, the record}, in packets,
     /// then 0x63's 0x1c-byte info. The SEP refuses every image from an uncalibrated sensor: 0x65 answered status 1
     /// (2026-11-08, build 26). macOS then resets the sensor and loads the patch again (resetSensorAndLoadPatch(4, 0)
@@ -6216,14 +4792,13 @@ impl SepData {
     /// is not 4 or 5), and sends the Mac's serial number as 0x48 only when it has 12 characters
     /// (sendDeviceSerialNumberToSbio 0xfffffe0009aee8cc): this Mac's has 10, so it is skipped as macOS skips it.
     fn mesa_calibrate(&self) -> bool {
-        let Some(cal) = self.calibration.as_ref() else {
-            return self.mesa_end("no calibration input");
-        };
         let mut req = KVVec::new();
         if req
             .extend_from_slice(&proto::CALIBRATION_FDR.to_le_bytes(), GFP_KERNEL)
             .is_err()
-            || req.extend_from_slice(cal, GFP_KERNEL).is_err()
+            || req
+                .extend_from_slice(&self.calibration, GFP_KERNEL)
+                .is_err()
         {
             return self.mesa_end("no memory for the calibration's request");
         }
@@ -6543,7 +5118,7 @@ impl SepData {
         ok
     }
 
-    /// A step's data: its constant, or its app's buffer address >> 12 (none if the stage gave it no buffer).
+    /// A step's data: its constant, or its app's buffer address >> 12 (none without a buffer).
     fn step_data(&self, s: &Step) -> Option<u32> {
         let iova = match s.data {
             Data::Const(v) => return Some(v),
@@ -6763,12 +5338,32 @@ impl SepData {
         true
     }
 
+    /// The bring-up in macOS's order; false where it stopped (logged).
+    fn bring_apps_up(&self) -> bool {
+        if !self.check_apps(&ALL_APPS) {
+            dev_err!(
+                self.dev,
+                "[sep2] the discovery differs from macOS's: nothing more is sent\n"
+            );
+            return false;
+        }
+        if !self.run_steps("hdcp, xarm, security mode", &proto::STEPS_HDCP_XARM)
+            || !self.run_hdcp()
+            || !self.run_steps("stac", &proto::STEPS_STAC)
+            || !self.run_stac_power()
+        {
+            return false;
+        }
+        self.open_xart();
+        if !self.run_sks() {
+            return false;
+        }
+        self.keys_early();
+        self.run_sbio() && self.run_mesa()
+    }
+
     fn bringup(&self) {
-        vinfo!(
-            self.dev,
-            "[sep2] stage {}: waiting for the discovery\n",
-            self.stage
-        );
+        vinfo!(self.dev, "[sep2] the bring-up: waiting for the discovery\n");
         if !self.wait_discovery() {
             dev_err!(
                 self.dev,
@@ -6783,78 +5378,23 @@ impl SepData {
         }
         self.log_discovery();
 
-        let ok = 'seq: {
-            if self.stage == 0 {
-                vinfo!(
-                    self.dev,
-                    "[sep2] stage 0: step 1 only, nothing more is sent\n"
-                );
-                break 'seq true;
-            }
-            let apps: &[App] = if self.stage >= 2 {
-                &ALL_APPS
-            } else {
-                &ALL_APPS[..2]
-            };
-            if !self.check_apps(apps) {
-                dev_err!(
-                    self.dev,
-                    "[sep2] the discovery differs from macOS's: nothing more is sent\n"
-                );
-                break 'seq false;
-            }
-            if !self.run_steps("hdcp, xarm, security mode", &proto::STAGE1) {
-                break 'seq false;
-            }
-            if self.stage >= 3 && !self.run_hdcp() {
-                break 'seq false;
-            }
-            if self.stage >= 2 && !self.run_steps("stac", &proto::STAGE2) {
-                break 'seq false;
-            }
-            if self.stage >= 3 {
-                if !self.run_stac_power() {
-                    break 'seq false;
-                }
-                self.open_xart();
-            }
-            if self.stage >= 6 && !self.run_sks() {
-                break 'seq false;
-            }
-            if self.stage >= 17 {
-                self.keys_early();
-            }
-            if self.stage >= 8 && !self.run_sbio() {
-                break 'seq false;
-            }
-            if self.stage >= 9 && !self.run_mesa() {
-                break 'seq false;
-            }
-            if (10..=11).contains(&self.stage) && !self.run_credential() {
-                break 'seq false;
-            }
-            if self.stage >= 15 {
-                self.bio_settle(true);
-                dev_info!(self.dev, "[sep2] bio: /dev/apple-sep-bio is ready\n");
-                self.rng_start();
-                self.seal_start();
-            }
-            true
-        };
-        if !ok {
-            self.bio_settle(false);
+        let ok = self.bring_apps_up();
+        self.bio_settle(ok);
+        if ok {
+            dev_info!(self.dev, "[sep2] bio: /dev/apple-sep-bio is ready\n");
+            self.rng_start();
+            self.seal_start();
+        } else {
             // SAFETY: no argument; sealing's callers stop waiting for a bring-up that stopped.
             unsafe { seal_ffi::apple_sep_seal_unregister() };
             dev_err!(
                 self.dev,
-                "[sep2] stage {} STOPPED; Touch ID is not available this boot\n",
-                self.stage
+                "[sep2] the bring-up STOPPED; Touch ID is not available this boot\n"
             );
         }
         vinfo!(
             self.dev,
-            "[sep2] stage {} {}; watching for {} ms\n",
-            self.stage,
+            "[sep2] the bring-up {}; watching for {} ms\n",
             if ok { "done" } else { "STOPPED" },
             WATCH_MS
         );
@@ -6863,12 +5403,9 @@ impl SepData {
         }
     }
 
-    /// Stage 15: the bring-up's end for bio.rs's WAIT, ready or stopped. Set under `state`'s lock, which WAIT holds
-    /// from its check until it sleeps, so its wake is not lost.
+    /// The bring-up's end for bio.rs's WAIT, ready or stopped. Set under `state`'s lock, which WAIT holds from its
+    /// check until it sleeps, so its wake is not lost.
     fn bio_settle(&self, ready: bool) {
-        if self.stage < 15 {
-            return;
-        }
         let st = self.state.lock();
         if ready {
             self.bio_ready.store(true, Relaxed);
@@ -6883,23 +5420,23 @@ impl SepData {
         let rx = self.rx_total();
         vinfo!(
             self.dev,
-            "[sep2] summary: {} sent, {} received ({} dropped), {} xART requests held, {} xART writes refused, {} written to the disk\n",
+            "[sep2] summary: {} sent, {} received ({} dropped), {} xART requests held, {} written to the disk\n",
             self.tx_count.load(Relaxed),
             rx,
             self.rx.lost(),
             self.xarm_held.load(Relaxed),
-            self.xarm_refused.load(Relaxed),
             self.xarm_written.load(Relaxed)
         );
-        if self.stage >= 3 {
-            if let Some(s) = self.xart.lock().as_ref() {
-                vinfo!(
-                    self.dev,
-                    "[sep2] xART: the .gl copy in memory, never written, holds {} records, revision {:#x}\n",
-                    s.used(),
-                    s.rev()
-                );
-            }
+        {
+            let x = self.xart.lock();
+            vinfo!(
+                self.dev,
+                "[sep2] xART: the store holds {} records, revision {:#x}\n",
+                x.used(),
+                x.rev()
+            );
+        }
+        let (k, b) = {
             let st = self.state.lock();
             vinfo!(
                 self.dev,
@@ -6916,67 +5453,39 @@ impl SepData {
             if let Some(why) = st.stopped {
                 vinfo!(self.dev, "[sep2] xART: it stopped at {}\n", why);
             }
-        }
-        if self.stage >= 6 {
-            let k = self.state.lock().sks;
-            vinfo!(
-                self.dev,
-                "[sep2] keystore: {} requests sent, {} replies (digests: {} good, {} bad), {} stray replies, {} of the SEP's own messages (not answered); the start-up: {}\n",
-                k.sent,
-                k.replies,
-                k.digest_good,
-                k.digest_bad,
-                k.stray,
-                k.sep_msgs,
-                k.outcome.unwrap_or("never began")
-            );
-            if self.stage >= 7 {
-                vinfo!(
-                    self.dev,
-                    "[sep2] identity: {}\n",
-                    k.identity.unwrap_or("never began")
-                );
-            }
-            if self.stage >= 8 {
-                let b = self.state.lock().sbio;
-                vinfo!(
-                    self.dev,
-                    "[sep2] sbio: {} transactions, {} replies ({} refused), {} of the SEP's own messages (not answered); {}; scrd: {}\n",
-                    b.sent,
-                    b.replies,
-                    b.refused,
-                    b.sep_msgs,
-                    b.outcome.unwrap_or("never began"),
-                    b.scrd.unwrap_or("never sent")
-                );
-            }
-            if self.stage >= 9 {
-                let m = self.state.lock().sbio.mesa;
-                vinfo!(self.dev, "[sep2] mesa: {}\n", m.unwrap_or("never began"));
-            }
-            if self.stage >= 10 {
-                let c = self.state.lock().sbio.cred;
-                vinfo!(
-                    self.dev,
-                    "[sep2] credential: {}\n",
-                    c.unwrap_or("never began")
-                );
-            }
-            if self.stage == 11 {
-                let c = self.state.lock().sbio.capture;
-                vinfo!(self.dev, "[sep2] capture: {}\n", c.unwrap_or("never began"));
-            }
-            if (12..=14).contains(&self.stage) {
-                let c = self.state.lock().sbio.enrol;
-                let what = if self.stage == 14 { "match" } else { "enrol" };
-                vinfo!(
-                    self.dev,
-                    "[sep2] {}: {}\n",
-                    what,
-                    c.unwrap_or("never began")
-                );
-            }
-        }
+            (st.sks, st.sbio)
+        };
+        vinfo!(
+            self.dev,
+            "[sep2] keystore: {} requests sent, {} replies (digests: {} good, {} bad), {} stray replies, {} of the SEP's own messages (not answered); the start-up: {}\n",
+            k.sent,
+            k.replies,
+            k.digest_good,
+            k.digest_bad,
+            k.stray,
+            k.sep_msgs,
+            k.outcome.unwrap_or("never began")
+        );
+        vinfo!(
+            self.dev,
+            "[sep2] identity: {}\n",
+            k.identity.unwrap_or("none unlocked yet")
+        );
+        vinfo!(
+            self.dev,
+            "[sep2] sbio: {} transactions, {} replies ({} refused), {} of the SEP's own messages (not answered); {}; scrd: {}\n",
+            b.sent,
+            b.replies,
+            b.refused,
+            b.sep_msgs,
+            b.outcome.unwrap_or("never began"),
+            b.scrd.unwrap_or("never sent")
+        );
+        vinfo!(
+            self.dev,
+            "[sep2] mesa: {}\n",
+            b.mesa.unwrap_or("never began")
+        );
         let b = self.bufs.lock();
         for app in BUF_APPS {
             let Some(i) = app_index(app) else { continue };
@@ -7096,7 +5605,7 @@ impl SepData {
                     core::mem::forget(p);
                 }
             }
-            dev_warn!(self.dev, "[sep2] unbound after the registration: its buffers stay allocated; do not remove the SEP DART (sep-on.ko) before a reboot\n");
+            dev_warn!(self.dev, "[sep2] unbound after the registration: its buffers stay allocated; do not remove the SEP DART before a reboot\n");
         }
     }
 }
@@ -7176,7 +5685,7 @@ impl platform::Driver for SepDriver {
         if !machine_is_t6034() {
             dev_err!(
                 dev,
-                "[sep2] not a t6034: this lab driver is for the M3 Max's warm SEP only\n"
+                "[sep2] not a t6034: this driver is for the M3 Max's warm SEP only\n"
             );
             return Err(ENODEV);
         }
@@ -7184,84 +5693,36 @@ impl platform::Driver for SepDriver {
             dev_err!(dev, "[sep2] the registration was already sent this boot (one-shot per reset): reboot to attach again; not probing\n");
             return Err(EBUSY);
         }
-        let stage = dev
-            .fwnode()
-            .ok_or(ENODEV)?
-            .property_read::<u32>(STAGE_PROP)
-            .optional();
-        let daily = stage.is_none();
-        if daily && module_parameters::attach.value() == 0 {
-            dev_info!(
-                dev,
-                "[sep2] attach=0: Touch ID's node left unbound for a lab stage\n"
-            );
-            return Err(ENODEV);
-        }
-        let stage = stage.unwrap_or(STAGE_DAILY);
-        if daily {
-            vinfo!(
-                dev,
-                "[sep2] no apple,sep2-stage: Touch ID's daily flow (stage {})\n",
-                STAGE_DAILY
-            );
-        }
-        if stage > STAGE_MAX {
-            dev_err!(dev, "[sep2] stage {} is not 0-{}\n", stage, STAGE_MAX);
-            return Err(EINVAL);
-        }
-        // Stage 3's `.gl` is on the internal disk, which may come up after this probe (the node enabled at boot)
-        if stage >= 3 && disk::Extents::from_param().is_ok_and(|p| p.is_none()) {
-            if let Err(e) = disk::wait(dev) {
-                if e == EPROBE_DEFER {
-                    vinfo!(dev, "[sep2] the iBoot System Container is not up yet: attaching when it comes\n");
-                }
-                return Err(e);
+        // the store is on the internal disk, which may come up after this probe
+        disk::wait(dev).inspect_err(|e| {
+            if *e == EPROBE_DEFER {
+                vinfo!(
+                    dev,
+                    "[sep2] the iBoot System Container is not up yet: attaching when it comes\n"
+                );
             }
-        }
+        })?;
 
         // The SEP DART's window starts above 4 GiB (0x100_0000_4000).
         // SAFETY: probe has not allocated DMA memory for this device yet.
         unsafe { pdev.dma_set_mask_and_coherent(dma::DmaMask::new::<42>())? };
 
-        let data = SepData::new(pdev, stage)?;
-        if stage >= 7 {
-            sks::IDENTITY_ARMED.store(true, core::sync::atomic::Ordering::Relaxed);
-        }
-        if stage >= 17 && module_parameters::fido.value() != 0 {
+        let data = SepData::new(pdev)?;
+        if module_parameters::fido.value() != 0 {
             sks::KEYS_ARMED.store(true, core::sync::atomic::Ordering::Relaxed);
         }
-        if stage >= 8 {
-            proto::SBIO_ARMED.store(true, core::sync::atomic::Ordering::Relaxed);
-        }
-        if stage >= 9 {
-            proto::SBIO9_ARMED.store(true, core::sync::atomic::Ordering::Relaxed);
-        }
-        if stage >= 10 {
-            proto::CRED_ARMED.store(true, core::sync::atomic::Ordering::Relaxed);
-        }
-        if stage >= 12 {
-            proto::ENROL_ARMED.store(true, core::sync::atomic::Ordering::Relaxed);
-        }
-        if stage >= 14 {
-            proto::LOAD_ARMED.store(true, core::sync::atomic::Ordering::Relaxed);
-        }
-        if stage >= 13 {
-            proto::SAVE_ARMED.store(true, core::sync::atomic::Ordering::Relaxed);
-        }
         *data.mbox.lock() = Some(Mailbox::new_byname(dev, c"mbox", data.clone())?);
-        // Stage 15: the node from probe, so a client started before the bring-up ends finds it and WAITs (bio.rs)
-        if stage >= 15 {
-            match bio::Service::new(data.clone()) {
-                Ok(svc) => *data.service.lock() = Some(svc),
-                Err(e) => {
-                    *data.mbox.lock() = None;
-                    dev_err!(
-                        dev,
-                        "[sep2] bio: /dev/apple-sep-bio not registered ({:?}); not probing\n",
-                        e
-                    );
-                    return Err(e);
-                }
+        // the node from probe, so a client started before the bring-up ends finds it and WAITs (bio.rs)
+        match bio::Service::new(data.clone()) {
+            Ok(svc) => *data.service.lock() = Some(svc),
+            Err(e) => {
+                *data.mbox.lock() = None;
+                dev_err!(
+                    dev,
+                    "[sep2] bio: /dev/apple-sep-bio not registered ({:?}); not probing\n",
+                    e
+                );
+                return Err(e);
             }
         }
 
@@ -7283,21 +5744,18 @@ impl platform::Driver for SepDriver {
 impl Drop for SepDriver {
     fn drop(&mut self) {
         self.0.remove();
-        if self.0.stage >= 13 {
-            disk::close();
-        }
     }
 }
 
 module_platform_driver! {
     type: SepDriver,
     name: "apple_sep",
-    description: "Apple SEP: Touch ID lab driver (warm attach, enables, xART service, key store, SBIO, the sensor, enrolment, match) and /dev/apple-sep-bio",
+    description: "Apple SEP: Touch ID (/dev/apple-sep-bio), the FIDO2 authenticator, the hwrng and sealing",
     license: "GPL",
     params: {
         verbose: u32 {
             default: 0,
-            description: "The lab's logging: every message, SBIO transaction and the sensor's status (1)",
+            description: "Detailed logging: every message, SBIO transaction and the sensor's status (1)",
         },
         fido_bind: u32 {
             default: 1,
@@ -7306,10 +5764,6 @@ module_platform_driver! {
         token_lifetime: u32 {
             default: 172800,
             description: "Touch ID's matches (fprintd's, the authenticator's user verification) need the user's password accepted since the boot, and again after this many seconds with neither a password nor a match, as macOS's 48 h (0: no such rule)",
-        },
-        attach: u32 {
-            default: 1,
-            description: "Touch ID's attach at boot (1, the default); 0 leaves a node without apple,sep2-stage unbound, so that a lab module gives it a stage and binds it in a boot with no registration sent (the disk test on a copy)",
         },
         lab_tests: u32 {
             default: 0,
@@ -7597,7 +6051,9 @@ impl fido::Keys for SepData {
         match bio::presence(self, 30_000, &mut || self.fido_keepalive()) {
             bio::Presence::Touch => Ok(()),
             bio::Presence::Timeout => Err(fido::ERR_USER_ACTION_TIMEOUT),
-            bio::Presence::Cancelled | bio::Presence::Interrupted => Err(fido::ERR_KEEPALIVE_CANCEL),
+            bio::Presence::Cancelled | bio::Presence::Interrupted => {
+                Err(fido::ERR_KEEPALIVE_CANCEL)
+            }
             bio::Presence::Failed => Err(fido::ERR_OPERATION_DENIED),
         }
     }

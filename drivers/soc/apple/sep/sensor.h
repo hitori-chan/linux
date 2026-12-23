@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* The Touch ID sensor's SPI side for sep.rs's stage 9 (sensor.c); sep/mesa.rs declares the same. */
+/* The Touch ID sensor's SPI side for sep.rs (sensor.c); sep/mesa.rs declares the same. */
 #ifndef _APPLE_SEP_SENSOR_H
 #define _APPLE_SEP_SENSOR_H
 

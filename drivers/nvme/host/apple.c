@@ -27,6 +27,7 @@
 #include <linux/once.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/soc/apple/nvme.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/sart.h>
 #include <linux/suspend.h>
@@ -1609,6 +1610,31 @@ static void apple_nvme_flush_work(struct work_struct *work)
 		kblockd_mod_delayed_work_on(WORK_CPU_UNBOUND, &anv->flush_dwork,
 					    HZ);
 }
+
+#if IS_BUILTIN(CONFIG_NVME_APPLE)
+/*
+ * What was written to @bdev before the call is on the flash when this returns
+ * 0. A flush through the block layer may be a barrier, which keeps the order
+ * but may lose the last second in a power cut: this is for a writer whose data
+ * must be safe before it says so to someone a crash does not take back.
+ * The SEP driver's xART store, built in.
+ */
+int apple_nvme_flush(struct block_device *bdev)
+{
+	struct request_queue *q = bdev_get_queue(bdev);
+	struct nvme_command c = { };
+	struct nvme_ns *ns;
+	int err;
+
+	if (q->mq_ops != &apple_nvme_mq_ops)
+		return -EINVAL;
+	ns = q->queuedata;
+	c.common.opcode = nvme_cmd_flush;
+	c.common.nsid = cpu_to_le32(ns->head->ns_id);
+	err = nvme_submit_sync_cmd(q, &c, NULL, 0);
+	return err > 0 ? -EIO : err;
+}
+#endif
 
 static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 {

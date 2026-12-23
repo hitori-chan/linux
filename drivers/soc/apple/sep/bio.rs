@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! Stages 15 and 16: Touch ID's interface for userspace, `/dev/apple-sep-bio` (include/uapi/linux/apple-sep-bio.h).
+//! Touch ID's interface for userspace, `/dev/apple-sep-bio` (include/uapi/linux/apple-sep-bio.h).
 //!
-//! After the bring-up (the session unlocked, the sensor calibrated and off), each ioctl runs under
-//! `SepData::bio_op`, one at a time, for one opener: the info, a sealed record loaded back (0x6d, 0x71, as
-//! biometrickitd's `loadCatacombForComponent:` and `loadBioLockoutRecord`), a user's identities (0x6e, as its
-//! `syncTemplateListForUser:`). From stage 16 also an enrolment or a match: begun (the sensor brought up again as
-//! after the calibration, the contexts, the credential), one touch per CAPTURE (stage 13's and 14's relays), ended
-//! (the sensor off), then saved by userspace in biometrickitd's order (save_order), each catacomb confirmed (0x37)
-//! only once userspace says it holds it. CANCEL takes no lock: it sets `SepData::bio_cancel`, which the capture's
-//! waits read. At stage 17 no session is unlocked at the bring-up: UNLOCK gives a user's identity, once a boot for each
-//! user (SESSIONS_MAX), and runs stage 7's sequence on it (`SepData::unlock`), handing back the bag the SEP makes when
-//! none was given. ENROL, MATCH, REARM, CHANGE_SECRET and DELETE act for a user whose session is unlocked; FIDO2's user
-//! verification for the authenticator's user (`SepData::auth_uid`) only.
+//! After the bring-up (the sensor calibrated and off, no session unlocked), each ioctl runs under `SepData::bio_op`,
+//! one at a time, for one opener. UNLOCK gives a user's identity, once a boot for each user (SESSIONS_MAX), and runs
+//! the key bag's sequence on it (`SepData::unlock`), handing back the bag the SEP makes when none was given. The
+//! others: the info, a sealed record loaded back (0x6d, 0x71, as biometrickitd's `loadCatacombForComponent:` and
+//! `loadBioLockoutRecord`), a user's identities (0x6e, as its `syncTemplateListForUser:`), and an enrolment or a match:
+//! begun (the sensor brought up again as after the calibration, the contexts, the credential), one touch per CAPTURE,
+//! ended (the sensor off), then saved by userspace in biometrickitd's order (save_order), each catacomb confirmed
+//! (0x37) only once userspace says it holds it. CANCEL takes no lock: it sets `SepData::bio_cancel`, which the
+//! capture's waits read. ENROL, MATCH, REARM, CHANGE_SECRET and DELETE act for a user whose session is unlocked;
+//! FIDO2's user verification for the authenticator's user (`SepData::auth_uid`) only.
 
 use crate::{mesa, proto, Relay, SepData};
 use kernel::{
@@ -59,7 +58,7 @@ const UNLOCK_LEN: usize = 64;
 const SECRET_LEN: usize = 80;
 /// SESSIONS (interface 8): {u32 n, u32 uid[SESSIONS_MAX]}.
 const SESSIONS_LEN: usize = 4 + 4 * crate::SESSIONS_MAX;
-/// The largest wrapped bag: identity_inputs' bound.
+/// The largest wrapped bag.
 const BAG_MAX: usize = crate::sks::BUF_LEN / 2;
 
 const IOC: u32 = 0xB9;
@@ -233,11 +232,6 @@ fn ready(data: &SepData) -> bool {
     data.bio_ready.load(Relaxed) && !data.closing.load(Relaxed)
 }
 
-/// Enrolments, matches and saves are open (stage 16).
-fn ops_open(data: &SepData) -> bool {
-    data.stage >= 16 && ready(data)
-}
-
 /// The bring-up stopped short of the service, or the driver is going away: no operation runs.
 fn stopped(data: &SepData) -> bool {
     data.bio_stopped.load(Relaxed) || data.closing.load(Relaxed)
@@ -275,14 +269,15 @@ fn wait(data: &SepData, user: UserPtr) -> Result<isize> {
 fn info(data: &SepData, user: UserPtr) -> Result<isize> {
     let mut b = [0u8; INFO_LEN];
     put32(&mut b, 0, VERSION);
-    let state = (if ready(data) { STATE_READY } else { 0 })
-        | (if ops_open(data) { STATE_OPS } else { 0 })
-        | (if data.session_uids().1 > 0 {
-            STATE_UNLOCKED
-        } else {
-            0
-        })
-        | (if stopped(data) { STATE_STOPPED } else { 0 });
+    let state = (if ready(data) {
+        STATE_READY | STATE_OPS
+    } else {
+        0
+    }) | (if data.session_uids().1 > 0 {
+        STATE_UNLOCKED
+    } else {
+        0
+    }) | (if stopped(data) { STATE_STOPPED } else { 0 });
     put32(&mut b, 4, state);
     put32(&mut b, 8, u32::from(mesa::SENSOR_ID));
     UserSlice::new(user, INFO_LEN).writer().write_slice(&b)?;
@@ -322,7 +317,7 @@ fn load(data: &SepData, user: UserPtr) -> Result<isize> {
         return Err(EBUSY);
     }
     let status = match kind {
-        // the header names its component at 8, as 0x6c's check and the lab's saved records
+        // the header names its component at 8, as 0x6c's check
         KIND_CATACOMB if le32(&rec, 8) as i32 == who => {
             // only a component the SEP does not show active, as loadCatacombForComponent: does
             let states = data.components("before a load").ok_or(EIO)?;
@@ -358,7 +353,7 @@ fn load(data: &SepData, user: UserPtr) -> Result<isize> {
             }
             a.status
         }
-        // builds 30-32 of the lab: 0xffffffff after the user's catacomb took; not an error here
+        // builds 30-32: 0xffffffff after the user's catacomb took; not an error here
         KIND_LOCKOUT => {
             data.sbio_transact(proto::SBIO_LOAD_LOCKOUT, &rec, true, 0)
                 .ok_or(EIO)?
@@ -420,11 +415,11 @@ fn list(data: &SepData, user: UserPtr) -> Result<isize> {
     Ok(0)
 }
 
-/// UNLOCK (stage 17): {u32 uid, u32 bag_len, the UUID (16), the secret (32), u64 bag}, once a boot for each user:
+/// UNLOCK: {u32 uid, u32 bag_len, the UUID (16), the secret (32), u64 bag}, once a boot for each user:
 /// EALREADY when the uid's session is unlocked, ENOSPC with SESSIONS_MAX others. A bag_len of 0
 /// asks the SEP to make the bag (identity_create), written back to `bag`, a BAG_MAX buffer, with its length in
-/// bag_len; otherwise the kept bag of bag_len bytes is loaded. The identity is checked as identity_inputs checks the
-/// identity file; the secret is not logged, and the copy on the stack is cleared.
+/// bag_len; otherwise the kept bag of bag_len bytes is loaded. The uid is 10 or more (evaluate_session_keybag_handle),
+/// the UUID and the secret not zero; the secret is not logged, and the copy on the stack is cleared.
 fn unlock(data: &SepData, user: UserPtr) -> Result<isize> {
     let (mut r, mut w) = UserSlice::new(user, UNLOCK_LEN).reader_writer();
     let mut b = [0u8; UNLOCK_LEN];
@@ -454,9 +449,6 @@ fn unlock(data: &SepData, user: UserPtr) -> Result<isize> {
         id.bag = Some(v);
     }
     let st = data.bio_op.lock();
-    if data.stage < 17 {
-        return Err(ENOTTY);
-    }
     if !ready(data) {
         return Err(EAGAIN);
     }
@@ -567,7 +559,7 @@ fn presence_op(data: &SepData, user: UserPtr) -> Result<isize> {
     }
     {
         let st = data.bio_op.lock();
-        if !ops_open(data) {
+        if !ready(data) {
             return Err(EAGAIN);
         }
         if st.op.is_some() || st.save.is_some() {
@@ -634,7 +626,7 @@ fn begin(data: &SepData, user: UserPtr, kind: Kind) -> Result<isize> {
         return Err(EINVAL);
     }
     let mut st = data.bio_op.lock();
-    if !ops_open(data) {
+    if !ready(data) {
         return Err(EAGAIN);
     }
     if st.op.is_some() || st.save.is_some() {
@@ -693,7 +685,7 @@ fn prepare(
     uid: u32,
 ) -> core::result::Result<Option<[u8; proto::ACM_HANDLE_LEN]>, (Error, &'static str)> {
     match kind {
-        Kind::Enrol => data.enrol_contexts(uid, false).map_err(|why| (EIO, why))?,
+        Kind::Enrol => data.enrol_contexts(uid).map_err(|why| (EIO, why))?,
         Kind::Match => {
             let states = data
                 .components("before a match")
@@ -757,7 +749,7 @@ fn capture(data: &SepData, user: UserPtr) -> Result<isize> {
     }
     let o = {
         let mut st = data.bio_op.lock();
-        if !ops_open(data) {
+        if !ready(data) {
             return Err(EAGAIN);
         }
         match st.op.as_mut() {
@@ -780,8 +772,8 @@ fn capture(data: &SepData, user: UserPtr) -> Result<isize> {
 }
 
 /// One touch: a match refused while the SEP reports the user locked out; the lift after the last image
-/// (SepData::wait_lift); the capture (capture_image); the image relayed as stage 13 (enrol_relay) or stage 14
-/// (match_relay) relay it, and zeroed.
+/// (SepData::wait_lift); the capture (capture_image); the image relayed for the enrolment
+/// (enrol_relay) or the match (match_relay), and zeroed.
 fn touch(data: &SepData, op: &mut Op, window: u32) -> Result<Outcome> {
     let mut o = Outcome::default();
     if op.kind == Kind::Match && locked_out(data, op.uid) {
@@ -998,7 +990,7 @@ fn token_gone(data: &SepData, uid: u32) -> bool {
     false
 }
 
-/// A match's image as stage 14's run_match relays it: 0x23, 0x06 with the match's flags and user, 0x65, 0x07; 0x09
+/// A match's image relayed: 0x23, 0x06 with the match's flags and user, 0x65, 0x07; 0x09
 /// for an image usable for a match; 0x22 after. Whether the result ends the match.
 fn match_relay(data: &SepData, op: &Op, i: u32, img: &[u8], ticks: u64, o: &mut Outcome) -> bool {
     // a match for a credential (verify with an ACM context): the context on every image
@@ -1105,7 +1097,7 @@ fn match_relay(data: &SepData, op: &Op, i: u32, img: &[u8], ticks: u64, o: &mut 
 /// save open, the service not ready or the sensor's error.
 pub(crate) fn presence(data: &SepData, window: u32, tick: &mut dyn FnMut() -> bool) -> Presence {
     let st = data.bio_op.lock();
-    if !ops_open(data) || st.op.is_some() || st.save.is_some() {
+    if !ready(data) || st.op.is_some() || st.save.is_some() {
         return Presence::Failed;
     }
     data.bio_cancel.store(false, Relaxed);
@@ -1207,7 +1199,7 @@ pub(crate) fn verify(
         return Verify::Unavailable;
     };
     let st = data.bio_op.lock();
-    if !ops_open(data) || st.op.is_some() || st.save.is_some() {
+    if !ready(data) || st.op.is_some() || st.save.is_some() {
         return Verify::Failed;
     }
     if locked_out(data, uid) || token_gone(data, uid) {
@@ -1364,7 +1356,7 @@ pub(crate) fn verify(
 /// Whether verify() could run now: the authenticator's user's session unlocked, operations open. The user's
 /// component is checked by verify() itself (a request to the SEP).
 pub(crate) fn verify_ready(data: &SepData) -> bool {
-    data.auth_uid().is_some() && ops_open(data)
+    data.auth_uid().is_some() && ready(data)
 }
 
 /// The fingers verify() takes before it answers NoMatch: under the SEP's five to its lockout.
@@ -1530,7 +1522,7 @@ fn save_next(data: &SepData, user: UserPtr) -> Result<isize> {
     r.read_slice(&mut b)?;
     let (room, ptr) = (le32(&b, 8) as usize, le64(&b, 16));
     let mut st = data.bio_op.lock();
-    if !ops_open(data) {
+    if !ready(data) {
         return Err(EAGAIN);
     }
     if st.save.is_none() && st.op.is_none() && data.lockout_dirty.load(Relaxed) {
@@ -1630,7 +1622,7 @@ fn save_next(data: &SepData, user: UserPtr) -> Result<isize> {
 /// 0x3F); the lockout record has no confirm and ends the save, the credential closed.
 fn save_confirm(data: &SepData) -> Result<isize> {
     let mut st = data.bio_op.lock();
-    if !ops_open(data) {
+    if !ready(data) {
         return Err(EAGAIN);
     }
     let s = st.save.as_mut().ok_or(EINVAL)?;
@@ -1662,10 +1654,10 @@ fn save_confirm(data: &SepData) -> Result<isize> {
     Ok(0)
 }
 
-/// DELETE (stage 17): {u32 uid, the identity's UUID}, an identity of a user whose session is unlocked removed (0x57, RemoveTemplate, no
-/// credential), then a save of the save-pending catacombs without the lockout record, as biometrickitd's
-/// removeIdentity saves (saveCatacomb; touchid-lift.md §2): SAVE_NEXT and SAVE_CONFIRM as after END, until ENODATA.
-/// ENOENT when the SEP refuses the removal (the status logged).
+/// DELETE: {u32 uid, the identity's UUID}, an identity of a user whose session is unlocked removed (0x57,
+/// RemoveTemplate, no credential), then a save of the save-pending catacombs without the lockout record, as
+/// biometrickitd's removeIdentity saves (saveCatacomb; touchid-lift.md §2): SAVE_NEXT and SAVE_CONFIRM as after END,
+/// until ENODATA. ENOENT when the SEP refuses the removal (the status logged).
 fn delete(data: &SepData, user: UserPtr) -> Result<isize> {
     let mut b = [0u8; DELETE_LEN];
     UserSlice::new(user, DELETE_LEN)
@@ -1676,10 +1668,7 @@ fn delete(data: &SepData, user: UserPtr) -> Result<isize> {
         return Err(EINVAL);
     }
     let mut st = data.bio_op.lock();
-    if data.stage < 17 {
-        return Err(ENOTTY);
-    }
-    if !ops_open(data) {
+    if !ready(data) {
         return Err(EAGAIN);
     }
     if st.op.is_some() || st.save.is_some() {

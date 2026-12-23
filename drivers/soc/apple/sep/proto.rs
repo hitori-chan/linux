@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 //
 // The SEP's mailbox words as macOS 14.8.3's and 27.2's AppleSEPManager send and read them (rda AppleSEPManager,
-// AppleSEPManager_273; work/scratch/trace14/sep-1.log), the lab's step tables in macOS's order, and the one list of
-// what the lab may send (allowed).
+// AppleSEPManager_273; work/scratch/trace14/sep-1.log), the bring-up's step tables in macOS's order, and the one list
+// of what the driver may send (allowed).
 
 use kernel::prelude::*;
 use kernel::soc::apple::mailbox::Message;
@@ -270,7 +270,7 @@ const fn step(tag: u8, op: u8, app: App, data: Data, line: u32) -> Step {
 
 /// macOS 14.8.3's first enables after the warm registration (sep-1.log 1531-1608), in its order and with its
 /// tags: hdcp's and xarm's in sizes, the security mode, the in addresses, the out sizes, the out addresses.
-pub(crate) const STAGE1: [Step; 9] = [
+pub(crate) const STEPS_HDCP_XARM: [Step; 9] = [
     step(0x08, OP_OOL_IN_SIZE, App::Hdcp, Data::Const(0x4000), 1531),
     step(0x07, OP_OOL_IN_SIZE, App::Xarm, Data::Const(0x8000), 1540),
     step(0x06, OP_SECMODE, App::None, Data::Const(0), 1549),
@@ -282,9 +282,8 @@ pub(crate) const STAGE1: [Step; 9] = [
     step(0x08, OP_OOL_OUT_ADDR, App::Hdcp, Data::OutAddr, 1604),
 ];
 
-/// stac's enable (sep-1.log 1750-1781). macOS sends it after hdcp's own ops 0x27 and 0x28 on endpoint 0x0e,
-/// which step 2 does not send.
-pub(crate) const STAGE2: [Step; 4] = [
+/// stac's enable (sep-1.log 1750-1781), after hdcp's own ops 0x27 and 0x28 on endpoint 0x0e.
+pub(crate) const STEPS_STAC: [Step; 4] = [
     step(0x08, OP_OOL_IN_SIZE, App::Stac, Data::Const(0x8000), 1750),
     step(0x08, OP_OOL_IN_ADDR, App::Stac, Data::InAddr, 1759),
     step(0x08, OP_OOL_OUT_SIZE, App::Stac, Data::Const(0x8000), 1768),
@@ -293,17 +292,17 @@ pub(crate) const STAGE2: [Step; 4] = [
 
 /// sks's enable (sep-1.log 2143-2175), once the discovery names it (2125, 2129): the in size and address, then
 /// the out size and address, as stac's and unlike hdcp's and xarm's interleaved pair, each with macOS's tag 0x08.
-pub(crate) const STAGE6: [Step; 4] = [
+pub(crate) const STEPS_SKS: [Step; 4] = [
     step(0x08, OP_OOL_IN_SIZE, App::Sks, Data::Const(0x8000), 2143),
     step(0x08, OP_OOL_IN_ADDR, App::Sks, Data::InAddr, 2157),
     step(0x08, OP_OOL_OUT_SIZE, App::Sks, Data::Const(0x8000), 2166),
     step(0x08, OP_OOL_OUT_ADDR, App::Sks, Data::OutAddr, 2175),
 ];
 
-/// scrd's and sbio's enables (sep-1.log 1897-1924 and 1952-1979, 0x4000 each way, macOS's tag 0x08), stage 8.
-/// macOS sends scrd's INITIALIZE and one more command between the two (1934, 1943); stage 8 leaves scrd's
-/// INITIALIZE for last.
-pub(crate) const STAGE8: [Step; 8] = [
+/// scrd's and sbio's enables (sep-1.log 1897-1924 and 1952-1979, 0x4000 each way, macOS's tag 0x08).
+/// macOS sends scrd's INITIALIZE and one more command between the two (1934, 1943); the bring-up leaves scrd's
+/// INITIALIZE for after SBIO's queries.
+pub(crate) const STEPS_SCRD_SBIO: [Step; 8] = [
     step(0x08, OP_OOL_IN_SIZE, App::Scrd, Data::Const(0x4000), 1897),
     step(0x08, OP_OOL_IN_ADDR, App::Scrd, Data::InAddr, 1906),
     step(0x08, OP_OOL_OUT_SIZE, App::Scrd, Data::Const(0x4000), 1915),
@@ -360,7 +359,7 @@ pub(crate) const GT_FLAGS_REFUSED: u32 = 0x26;
 /// 0x73's value on 27.2 (14.8.3 sent 3): likely the host's protocol generation (inferred).
 pub(crate) const SBIO_GENERATION: u32 = 8;
 
-/// Stage 8's SBIO ops, by 27.3's names (enumSBIOCommandToString 0xfffffe0009b013f0), for the log.
+/// The SBIO ops, by 27.3's names (enumSBIOCommandToString 0xfffffe0009b013f0), for the log.
 pub(crate) const fn sbio_name(op: u8) -> &'static str {
     match op {
         0x73 => "sbio 0x73, the communication init",
@@ -377,12 +376,9 @@ pub(crate) const fn sbio_name(op: u8) -> &'static str {
         0x79 => "sbio 0x79, GetCatacombGroupState",
         0x7a => "sbio 0x7a, GetIdentityRecords",
         0x6e => "sbio 0x6e, GetIdentitiesList",
-        0x38 => "sbio 0x38, the free identity count (v2)",
         0x39 => "sbio 0x39, the system protected config",
         0x33 => "sbio 0x33, a catacomb's ID",
         0x2b => "sbio 0x2b, the protected config",
-        0x2e => "sbio 0x2e, the templates' validity",
-        0x36 => "sbio 0x36, a catacomb's hash",
         0x5b => "sbio 0x5b, LoadCalibrationData",
         0x19 => "sbio 0x19, the sensor's reset",
         0x63 => "sbio 0x63, GetCalibrationDataInfo",
@@ -410,20 +406,19 @@ pub(crate) const fn sbio_name(op: u8) -> &'static str {
         0x08 => "sbio 0x08, the enrolment's info",
         0x22 => "sbio 0x22, EnableBgOpsUpdate",
         0x05 => "sbio 0x05, the cancel",
-        _ => "sbio, an op stages 8 to 14 do not send",
+        _ => "sbio, an op the driver does not send",
     }
 }
 
-/// Stage 8's SBIO queries, none of which needs the sensor (work/scratch/agents/sep-step8.md, sec. 3 and 6), and the
-/// communication init 0x73 27.3 sends first (AppleMesaSEPDriver::initSbioCommunication 0xfffffe0009b001d0, data 8).
-pub(crate) const SBIO_STAGE8: [u8; 14] = [
-    0x73, 0x7c, 0x40, 0x6b, 0x79, 0x7a, 0x38, 0x39, 0x33, 0x2b, 0x2e, 0x36, 0x63, 0x1f,
-];
+/// The bring-up's SBIO queries, none of which needs the sensor (work/scratch/agents/sep-step8.md, sec. 3 and 6), and
+/// the communication init 0x73 27.3 sends first (AppleMesaSEPDriver::initSbioCommunication 0xfffffe0009b001d0, data 8).
+const SBIO_QUERIES: [u8; 10] = [0x73, 0x7c, 0x40, 0x6b, 0x79, 0x7a, 0x39, 0x33, 0x63, 0x1f];
 
-/// Stage 9's SBIO ops, the sensor's bring-up in 27.3's order (M273 resetSensorAndLoadPatch 0xfffffe0009aee164,
-/// work/scratch/agents/sep-step9-relay.md sec. 1), after stage 8's: never 0x19 (a first run), 0x6F (only after a
-/// calibration upload) or any provisioning, key or factory op (0x1B, 0x24, 0x30, 0x67, 0x84, 0x86).
-pub(crate) const SBIO_STAGE9: [u8; 13] = [
+/// The sensor's bring-up, its SBIO ops in 27.3's order (M273 resetSensorAndLoadPatch 0xfffffe0009aee164,
+/// work/scratch/agents/sep-step9-relay.md sec. 1), after the queries (0x19 in 0x80's place when it runs again:
+/// SBIO_SENSOR_RESET): never 0x6F (only after a calibration upload) or any provisioning, key or factory op (0x1B, 0x24,
+/// 0x30, 0x67, 0x84, 0x86).
+const SBIO_SENSOR: [u8; 13] = [
     0x80, 0x17, 0x15, 0x16, 0x42, 0x18, 0x5f, 0x5d, 0x5c, 0x6a, 0x31, 0x32, 0x01,
 ];
 /// The host's request for a reply's next packet, and the SEP's next packet (_gt_read_next_packet 0xfffffe0009d83e5c).
@@ -481,7 +476,7 @@ pub(crate) fn gt_packet_at(
     Some(n)
 }
 
-/// Stage 12 (Touch ID step 10c), an enrolment cancelled before its save, by 27.3's names (M273
+/// An enrolment and its cancel, by 27.3's names (M273
 /// enumSBIOCommandToString 0xfffffe0009b013f0 and the callers' assert strings): the context (0x2d
 /// `cmd_no_catacomb_in_v1_t` {i32 user}, case 0x31; 0x2b {i32 user}), BEGIN_ENROL 0x03, per image 0x23, 0x06, 0x65,
 /// 0x07, 0x08 (an image the SEP took for the enrolment), 0x22 (asyncCaptureHandler 0xfffffe0009addeb4,
@@ -496,7 +491,7 @@ pub(crate) const SBIO_IMAGE_PREPARE: u8 = 0x23;
 pub(crate) const SBIO_PROTECTED_CONFIG: u8 = 0x2b;
 pub(crate) const SBIO_SELECT_CONTEXT: u8 = 0x2d;
 pub(crate) const SBIO_CAPTURE: u8 = 0x65;
-pub(crate) const SBIO_STAGE12: [u8; 10] = [
+const SBIO_ENROL: [u8; 10] = [
     SBIO_SELECT_CONTEXT,
     SBIO_PROTECTED_CONFIG,
     SBIO_BEGIN_ENROL,
@@ -511,7 +506,7 @@ pub(crate) const SBIO_STAGE12: [u8; 10] = [
 /// The packets 0x65's 0x7200 bytes take at 0x3FE4 a packet: the first and one more (next sequence 1); 3 bounds it.
 pub(crate) const GT_NEXT_MAX: u64 = 3;
 
-/// Stage 12 on, before the enrolment: the sensor's factory calibration, as biometrickitd hands it to the kext
+/// The sensor's factory calibration, as biometrickitd hands it to the kext
 /// (performSpecificCommandGated case 0x20 → setCalibrationData 0xfffffe0009aea85c): 0x5B {u32 the source, the
 /// record}, the source 3 (FDR, the kext's names: 1 SysCfg, 2 EEPROM, 3 FDR, 4 Override, 5 File), then 0x63's info,
 /// 0x1c bytes, the version at 0x10. 0x5B's refusals: 0x12e the signature, 0x12f the sensor's serial number.
@@ -531,12 +526,12 @@ pub(crate) const CALIBRATION_MAX: usize = 0x1_0000;
 pub(crate) const GT_CAL_NEXT_MAX: u64 = 5;
 static_assert!((4 + CALIBRATION_MAX).div_ceil(0x3fe4) as u64 <= GT_CAL_NEXT_MAX);
 
-/// Stage 13, the save (performSpecificCommandGated cases 0x3d, 0x3f, 0x4a): a component's sealed catacomb for the
+/// The save (performSpecificCommandGated cases 0x3d, 0x3f, 0x4a): a component's sealed catacomb for the
 /// host, the confirm once the host holds it durably, and the lockout record for the host.
 pub(crate) const SBIO_SAVE_PREPARE: u8 = 0x6c;
 pub(crate) const SBIO_SAVE_CONFIRM: u8 = 0x37;
 pub(crate) const SBIO_LOCKOUT_SAVE: u8 = 0x70;
-/// Stage 17, a delete (RemoveTemplate, the kext's performSpecificCommandGated case 0xD, rda `AppleMesaSEPDriver_273`
+/// A delete (RemoveTemplate, the kext's performSpecificCommandGated case 0xD, rda `AppleMesaSEPDriver_273`
 /// 0xfffffe0009ae55e0; biometrickitd's removeIdentity): {u32 uid, the identity's UUID}, no reply data, no credential;
 /// then the save of the save-pending catacombs without the lockout record (touchid-lift.md §2).
 pub(crate) const SBIO_REMOVE_TEMPLATE: u8 = 0x57;
@@ -582,7 +577,7 @@ pub(crate) const fn encode_sbio_drop(op: u8, uid: u32) -> Message {
 /// 0x09's status that ends a match (the kext's only special case; its meaning is not named).
 pub(crate) const MATCH_STATUS_END: u32 = 0x56;
 
-/// Stage 14, the load and the match (performSpecificCommandGated cases 0x40 and 0x4b, handleMatch): a saved catacomb
+/// The load and the match (performSpecificCommandGated cases 0x40 and 0x4b, handleMatch): a saved catacomb
 /// back to the SEP verbatim (its 0x20-byte catacomb_header_t names the user at 8), the lockout record verbatim, and
 /// an unlock match's result, `match_info_t`.
 pub(crate) const SBIO_LOAD_CATACOMB: u8 = 0x6d;
@@ -613,9 +608,6 @@ pub(crate) const SBIO_LOAD: [u8; 7] = [
     SBIO_BGOPS_RESULT,
 ];
 pub(crate) const CATACOMB_HEADER: usize = 0x20;
-/// 0x6d's answer 0x101, after which the component's state is read again: a second load of a component active after
-/// a refusal answers it (build 46: the component already active).
-pub(crate) const LOAD_RECHECK: [u32; 1] = [0x101];
 
 /// 0x6d's refusals: biometrickitd's performLoadCatacombCommand:inData: turns a status whose bits 1-15 are 0x4001
 /// (0x8002, 0x8003) or 0x192 into its error 0x10D, which loadCatacombForComponent: reports as a corrupted catacomb
@@ -671,8 +663,6 @@ pub(crate) const fn save_selector(user: i32) -> [u8; 0x18] {
 
 /// 0x2d's user for the system context: the master catacomb's (case 0x31 then also selects the owner, 501).
 pub(crate) const USER_SYSTEM: i32 = -1;
-/// The owner the system context also selects, whose component 0x6b lists beside the master's.
-pub(crate) const USER_OWNER: i32 = 501;
 
 /// BEGIN_ENROL's data, `enroll_indata_v2_t` (0x44 bytes; userspace's `cmd_enroll_mode_in_v2_t` copied as it is,
 /// performSpecificCommandGated case 3): u32 flags (commandStartEnroll keeps bit 0), u32 the user, u32 the
@@ -821,22 +811,6 @@ pub(crate) fn parse_enrol_result(b: &[u8]) -> Option<EnrolResult> {
     })
 }
 
-/// Set at probe for stage 12: only then may stage 12's SBIO ops and 0x65's next packets go out (allowed).
-pub(crate) static ENROL_ARMED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-/// Set at probe for stage 13: only then may the save's ops and 0x6c's and 0x70's next-packet requests go out.
-pub(crate) static SAVE_ARMED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-/// Set at probe for stage 14: only then may the load's and the match's ops and 0x6d's and 0x71's next packets go out.
-pub(crate) static LOAD_ARMED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-/// Set at probe for stage 9: stage 9's ops and the patch's next-packet requests may go out too (allowed).
-pub(crate) static SBIO9_ARMED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
 /// scrd's request word: the endpoint, the request in byte 1, the host-written length in bytes 2-3.
 pub(crate) const fn encode_scrd(request: u8, len: u16) -> Message {
     Word::new(EP_SCRD, request, len as u8, (len >> 8) as u8, 0).msg()
@@ -869,10 +843,10 @@ pub(crate) const fn scrd_init_v1() -> [u8; SCRD_INIT_LEN as usize] {
     b
 }
 
-/// Stage 10, the enrolment's credential: ACM's commands as 27.3's kernel library builds them (rda
+/// The enrolment's credential: ACM's commands as 27.3's kernel library builds them (rda
 /// AppleCredentialManager_273 `LibCall_BuildCommand` 0xfffffe000935d4c4: {'DRCS', the command, 0, 0, version 2}, then
 /// the data) and `_performCommand` (0xfffffe0009352e28) frames them: request 4, the 0x1c-byte SCRDRequestPayload_v1
-/// {u8 1, u8 0, u16 0x1c, u32 the request ID, u32 0, u32 the caller, 12 zero bytes}. The caller is 0, as stage 8's
+/// {u8 1, u8 0, u16 0x1c, u32 the request ID, u32 0, u32 the caller, 12 zero bytes}. The caller is 0, as the
 /// INITIALIZE (the kernel's own ACMKernelTransport passes 0xfffffffe, which the kext maps to a permission bit
 /// 0x24's, 0x13's and 0x02's masks lack; how the sepOS maps it is not known). The data, as the engine's
 /// ProcessRawCommand (0xfffffe00092f81f0) parses it: 0x24 a u32 uid (CreateCredentialSet 0xfffffe00092f9874); 0x13
@@ -888,10 +862,10 @@ pub(crate) const SCRD_HEADER_V1: usize = 0x1c;
 pub(crate) const ACM_HANDLE_LEN: usize = 16;
 pub(crate) const POLICY_TOUCHID_ENROLLMENT: &[u8] = b"TouchIdEnrollment";
 /// The reply's SCRDResponsePayloadHead (sendSEPCommand 0xfffffe000935363c): u8 version (> 0), u8 an ack, u16 its own
-/// length (0x20 on 27.2, stage 8), u32 the request ID; at least 0xc bytes. The command's output follows it.
+/// length (0x20 on 27.2), u32 the request ID; at least 0xc bytes. The command's output follows it.
 pub(crate) const SCRD_REPLY_HEAD_MIN: usize = 0xc;
 
-/// The data's length for each stage-10 command, as the engine requires it.
+/// The data's length for each of the credential's commands, as the engine requires it.
 pub(crate) const fn scrd_cred_data_len(cmd: u8) -> Option<usize> {
     match cmd {
         SCRD_CMD_CONTEXT_CREATE_TRACKED => Some(4),
@@ -903,8 +877,8 @@ pub(crate) const fn scrd_cred_data_len(cmd: u8) -> Option<usize> {
     }
 }
 
-/// One stage-10 request into `out`: the payload header, the command, the data. Its length, or None for a command
-/// outside stage 10, data of another length or no room.
+/// One of the credential's requests into `out`: the payload header, the command, the data. Its length, or None for
+/// another command, data of another length or no room.
 pub(crate) fn scrd_cred_request(id: u32, cmd: u8, data: &[u8], out: &mut [u8]) -> Option<usize> {
     if scrd_cred_data_len(cmd)? != data.len() {
         return None;
@@ -933,11 +907,6 @@ pub(crate) fn scrd_policy_data(handle: &[u8; ACM_HANDLE_LEN]) -> [u8; ACM_HANDLE
 
 static_assert!(scrd_cred_data_len(SCRD_CMD_VERIFY_POLICY).unwrap() == ACM_HANDLE_LEN + 18 + 9);
 
-/// Set at probe for stage 10: only then may the credential's four scrd commands and the key store's verify-secret
-/// go out (allowed, sks::request_allowed).
-pub(crate) static CRED_ARMED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
 static_assert!(encode_gt(GT_POWER).msg0 == 0x0f_fc18);
 
 /// A single-packet transaction: the header (u32s: version 1, the total length, the offset 0, the flags, 0, the
@@ -946,18 +915,13 @@ pub(crate) fn gt_packet(command: u8, flags: u32, data: &[u8], out: &mut [u8]) ->
     gt_packet_at(command, flags, data.len(), 0, data, out)
 }
 
-/// Set at probe for stage 8: only then may scrd's and sbio's enables, stage 8's SBIO queries and scrd's
-/// INITIALIZE go out (allowed).
-pub(crate) static SBIO_ARMED: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-/// The only messages steps 2 and 3 may send: the registration (from probe, once), and the control endpoint's
-/// out-of-line size and address ops for hdcp, xarm and stac and the security-mode request. Nothing else
-/// reaches the mailbox (`SepData::send`): no boot or reset message (endpoint 0xFF), no reply to the SEP's
-/// requests (xarm, nap), no message to an app's own endpoint. Step 3 adds hdcp's ops 0x27 and 0x28, stac's power-on,
-/// and replies on xarm's endpoint with the three statuses it answers with (`SepData::serve_xarm` sends them, each
-/// to a request the SEP made). Step 6 adds sks's size and address ops and the key store's three start-up requests
-/// (sks::request_allowed); nothing answers the key store's own messages.
+/// The only messages the driver may send, checked for each (`SepData::send`, the only way to the mailbox): the
+/// registration (from probe, once); the control endpoint's out-of-line size and address ops for the apps the bring-up
+/// enables, the security-mode request, the entropy request, and SEPOS_PANIC and SLEEP where their callers armed them;
+/// hdcp's ops 0x27 and 0x28; stac's power-on; the SBIO ops above and their packets; scrd's INITIALIZE and the
+/// credential's four commands; the key store's requests (sks::request_allowed); and on xarm's endpoint an answer with a
+/// status the xART service gives (`SepData::serve_xarm` sends them, each to a request the SEP made). No boot or reset
+/// message (endpoint 0xFF), no answer to an app's own messages.
 pub(crate) fn allowed(msg: &Message) -> bool {
     let f = Word::of(msg);
     if msg.msg1 != 0 {
@@ -970,15 +934,46 @@ pub(crate) fn allowed(msg: &Message) -> bool {
     allowed_now(msg, f)
 }
 
+/// Whether `msg` is `op`'s packet of `kind` (GT_MORE's or GT_NEXT's word at sequence 0) with a sequence in `seq`.
+fn packet_of(msg: &Message, kind: Message, seq: core::ops::Range<u64>) -> bool {
+    (msg.msg0 & 0xffff_ffff) == kind.msg0
+        && (msg.msg0 >> 32) & 0xffff == 0
+        && seq.contains(&(msg.msg0 >> 48))
+}
+
+fn sbio_allowed(msg: &Message, f: Word) -> bool {
+    let first = |ops: &[u8]| {
+        ops.iter()
+            .any(|&op| msg.msg0 == encode_gt_ep(EP_SBIO, op).msg0)
+    };
+    let more = |op| packet_of(msg, encode_gt_more(EP_SBIO, op, 0), 0..GT_MORE_MAX);
+    let next = |op, max| packet_of(msg, encode_gt_next(EP_SBIO, op, 0), 1..max);
+    first(&SBIO_QUERIES)
+        || first(&SBIO_SENSOR)
+        || first(&[SBIO_LOAD_CALIBRATION, SBIO_SENSOR_RESET])
+        || first(&SBIO_ENROL)
+        || first(&SBIO_SAVE)
+        || first(&SBIO_LOAD)
+        || [SBIO_MULTI_OP, SBIO_SAVE_PREPARE, SBIO_LOCKOUT_SAVE]
+            .into_iter()
+            .any(more)
+        || next(SBIO_CAPTURE, GT_NEXT_MAX)
+        || next(SBIO_LOAD_CALIBRATION, GT_CAL_NEXT_MAX)
+        || next(SBIO_LOAD_CATACOMB, GT_MORE_MAX)
+        || next(SBIO_LOAD_LOCKOUT, GT_MORE_MAX)
+        || (matches!(f.tag, SBIO_DROP_UNLOCK_TOKEN | SBIO_DROP_BIO_TOKENS)
+            && f.op == 0
+            && f.param == 0)
+}
+
 fn allowed_now(msg: &Message, f: Word) -> bool {
     match f.ep {
         EP_SHMEM => f.tag == 0 && f.param == 0 && f.op != 0,
         EP_CONTROL => match f.op {
-            OP_OOL_IN_ADDR | OP_OOL_OUT_ADDR | OP_OOL_IN_SIZE | OP_OOL_OUT_SIZE => {
-                matches!(f.param, EP_HDCP | EP_XARM | EP_STAC | EP_SKS)
-                    || (SBIO_ARMED.load(core::sync::atomic::Ordering::Relaxed)
-                        && matches!(f.param, EP_SBIO | EP_SCRD))
-            }
+            OP_OOL_IN_ADDR | OP_OOL_OUT_ADDR | OP_OOL_IN_SIZE | OP_OOL_OUT_SIZE => matches!(
+                f.param,
+                EP_HDCP | EP_XARM | EP_STAC | EP_SKS | EP_SBIO | EP_SCRD
+            ),
             OP_SECMODE => f.param == 0 && f.data == 0,
             OP_ENTROPY => f.param == 0 && f.data == 0,
             OP_SEPOS_PANIC => {
@@ -999,58 +994,10 @@ fn allowed_now(msg: &Message, f: Word) -> bool {
                 }
         }
         EP_STAC => msg.msg0 == encode_gt(GT_POWER).msg0,
-        EP_SBIO => {
-            let nine = SBIO9_ARMED.load(core::sync::atomic::Ordering::Relaxed);
-            (SBIO_ARMED.load(core::sync::atomic::Ordering::Relaxed)
-                && SBIO_STAGE8
-                    .iter()
-                    .any(|&op| msg.msg0 == encode_gt_ep(EP_SBIO, op).msg0))
-                || (nine
-                    && SBIO_STAGE9
-                        .iter()
-                        .any(|&op| msg.msg0 == encode_gt_ep(EP_SBIO, op).msg0))
-                || (nine
-                    && (msg.msg0 & 0xffff_ffff) == encode_gt_more(EP_SBIO, SBIO_MULTI_OP, 0).msg0
-                    && (msg.msg0 >> 32) & 0xffff == 0
-                    && (msg.msg0 >> 48) < GT_MORE_MAX)
-                || (ENROL_ARMED.load(core::sync::atomic::Ordering::Relaxed)
-                    && (SBIO_STAGE12
-                        .iter()
-                        .any(|&op| msg.msg0 == encode_gt_ep(EP_SBIO, op).msg0)
-                        || msg.msg0 == encode_gt_ep(EP_SBIO, SBIO_LOAD_CALIBRATION).msg0
-                        || msg.msg0 == encode_gt_ep(EP_SBIO, SBIO_SENSOR_RESET).msg0
-                        || ((msg.msg0 & 0xffff_ffff)
-                            == encode_gt_next(EP_SBIO, SBIO_CAPTURE, 0).msg0
-                            && (msg.msg0 >> 32) & 0xffff == 0
-                            && (1..GT_NEXT_MAX).contains(&(msg.msg0 >> 48)))
-                        || ((msg.msg0 & 0xffff_ffff)
-                            == encode_gt_next(EP_SBIO, SBIO_LOAD_CALIBRATION, 0).msg0
-                            && (msg.msg0 >> 32) & 0xffff == 0
-                            && (1..GT_CAL_NEXT_MAX).contains(&(msg.msg0 >> 48)))))
-                || (SAVE_ARMED.load(core::sync::atomic::Ordering::Relaxed)
-                    && (SBIO_SAVE
-                        .iter()
-                        .any(|&op| msg.msg0 == encode_gt_ep(EP_SBIO, op).msg0)
-                        || ([SBIO_SAVE_PREPARE, SBIO_LOCKOUT_SAVE].iter().any(|&op| {
-                            (msg.msg0 & 0xffff_ffff) == encode_gt_more(EP_SBIO, op, 0).msg0
-                        }) && (msg.msg0 >> 32) & 0xffff == 0
-                            && (msg.msg0 >> 48) < GT_MORE_MAX)))
-                || (ENROL_ARMED.load(core::sync::atomic::Ordering::Relaxed)
-                    && matches!(f.tag, SBIO_DROP_UNLOCK_TOKEN | SBIO_DROP_BIO_TOKENS)
-                    && f.op == 0
-                    && f.param == 0)
-                || (LOAD_ARMED.load(core::sync::atomic::Ordering::Relaxed)
-                    && (SBIO_LOAD
-                        .iter()
-                        .any(|&op| msg.msg0 == encode_gt_ep(EP_SBIO, op).msg0)
-                        || ([SBIO_LOAD_CATACOMB, SBIO_LOAD_LOCKOUT].iter().any(|&op| {
-                            (msg.msg0 & 0xffff_ffff) == encode_gt_next(EP_SBIO, op, 0).msg0
-                        }) && (msg.msg0 >> 32) & 0xffff == 0
-                            && (1..GT_MORE_MAX).contains(&(msg.msg0 >> 48)))))
-        }
+        EP_SBIO => sbio_allowed(msg, f),
         EP_SCRD => {
-            let cred = CRED_ARMED.load(core::sync::atomic::Ordering::Relaxed)
-                && [
+            msg.msg0 == encode_scrd(SCRD_REQ_V1, SCRD_INIT_LEN).msg0
+                || [
                     SCRD_CMD_CONTEXT_CREATE_TRACKED,
                     SCRD_CMD_EXTERNALIZE,
                     SCRD_CMD_VERIFY_POLICY,
@@ -1058,17 +1005,12 @@ fn allowed_now(msg: &Message, f: Word) -> bool {
                 ]
                 .iter()
                 .filter_map(|&c| scrd_cred_data_len(c))
-                .any(|n| {
-                    msg.msg0 == encode_scrd(SCRD_REQ_V1, (SCRD_HEADER_V1 + 8 + n) as u16).msg0
-                });
-            (SBIO_ARMED.load(core::sync::atomic::Ordering::Relaxed)
-                && msg.msg0 == encode_scrd(SCRD_REQ_V1, SCRD_INIT_LEN).msg0)
-                || cred
+                .any(|n| msg.msg0 == encode_scrd(SCRD_REQ_V1, (SCRD_HEADER_V1 + 8 + n) as u16).msg0)
         }
         EP_SKS => crate::sks::request_allowed(msg),
         EP_XARM => matches!(
             f.op,
-            crate::xarm::STATUS_OK | crate::xarm::STATUS_NO_UUID | crate::xarm::STATUS_UNKNOWN_OP
+            crate::xarm::STATUS_OK | crate::xarm::STATUS_NO_UUID | crate::xart::EINVAL
         ),
         _ => false,
     }

@@ -6,7 +6,7 @@ obj-$(CONFIG_APPLE_SEP) += sep.o
 obj-$(CONFIG_APPLE_SEP) += apple-sep-sensor.o
 apple-sep-sensor-y = sensor.o
 
-# the xART store's disk writes at stage 13 (the .gl file's extents on the iBoot System Container, in place)
+# the xART store on the disk (the .gl file's extents on the iBoot System Container, written in place)
 obj-$(CONFIG_APPLE_SEP) += apple-sep-disk.o
 apple-sep-disk-y = disk.o
 
