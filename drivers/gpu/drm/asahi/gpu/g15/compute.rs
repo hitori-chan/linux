@@ -302,6 +302,7 @@ impl GpuManager::ver {
         // `(register & 0x3FFF8) | write-enable` and a u64 value. The UMA page
         // reservations are macOS's defaults: CDM minimum 0x20, reload 0x40,
         // maximum 0x60; DUPM 0x20 * 8 and 0x60 * 8.
+        let (uma_usc, uma_mgpu) = g15_uma_reserve(g15_uma_reserve_pages(true, rq.is_some()));
         let mut entries: [(u32, u64); 22] = [
             (0x1A510, preempt_gva),
             (0x1A420, cdm_gva),
@@ -324,8 +325,8 @@ impl GpuManager::ver {
             (0xD479, 0),
             (0x1A0E9, 8), // Metal's 8 without SCS
             (0x107A1, 0x00FF0000),
-            (0xA599, 0x0000_0060_0040_0020),
-            (0xD411, ((0x60 * 8) << 32) | (0x20 * 8)),
+            (0xA599, uma_usc),
+            (0xD411, uma_mgpu),
         ];
         if let Some(rq) = rq {
             rq.apply(G15RqStage::Cl, &mut entries);

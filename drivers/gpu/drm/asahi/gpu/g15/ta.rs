@@ -111,6 +111,8 @@ impl GpuManager::ver {
             5
         };
         let vdm_seg = thresh << 8 | thresh << 19 | 4 << 4;
+        let (uma_usc, uma_mgpu) =
+            g15_uma_reserve(g15_uma_reserve_pages(false, cmd.rq_ta.is_some()));
         let mut entries: [(u32, u64); 68] = [
             (0x1748, 1), // inline, write-enable clear
             (0x10141, 0x200),
@@ -178,8 +180,8 @@ impl GpuManager::ver {
             (0xD471, 0),
             (0x1A0F1, 8),
             (0x10799, 0xFF_0000),
-            (0xA5A1, 0x60_0040_0020),
-            (0xD419, ((0x60 * 8) << 32) | (0x20 * 8)),
+            (0xA5A1, uma_usc),
+            (0xD419, uma_mgpu),
         ];
         if let Some(rq) = &cmd.rq_ta {
             rq.apply(G15RqStage::Ta, &mut entries);
