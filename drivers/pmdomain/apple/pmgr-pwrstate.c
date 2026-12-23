@@ -9,6 +9,8 @@
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/err.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
@@ -74,6 +76,7 @@
 
 struct apple_pmgr_ps {
 	struct device *dev;
+	struct list_head leftover;
 	struct generic_pm_domain genpd;
 	struct reset_controller_dev rcdev;
 	struct regmap *regmap;
@@ -352,6 +355,64 @@ int apple_pmgr_ps_cycle(struct device *dev)
 EXPORT_SYMBOL_GPL(apple_pmgr_ps_cycle);
 #endif
 
+/*
+ * iBoot hands some domains over clock-gated (target 4) that no device asks for.
+ * genpd takes them as off, so nothing ever lowers them. macOS powers off, at
+ * boot and at every wake, each device that no driver requested
+ * (ApplePMGR::_syncDevicePsStatusV1). leftover_off does the same with the
+ * domains found so at the probe; 0 clock-gates them again.
+ */
+static LIST_HEAD(apple_pmgr_leftovers);
+static DEFINE_MUTEX(apple_pmgr_leftover_lock);
+static bool leftover_off;
+
+static void apple_pmgr_ps_leftover_set(struct apple_pmgr_ps *ps, bool off)
+{
+	u32 from = off ? APPLE_PMGR_PS_CLKGATE : APPLE_PMGR_PS_PWRGATE;
+	u32 to = off ? APPLE_PMGR_PS_PWRGATE : APPLE_PMGR_PS_CLKGATE;
+	unsigned long flags;
+	u32 reg;
+
+	spin_lock_irqsave(&ps->genpd.slock, flags);
+	/* a domain that a device has asked for since is genpd's */
+	if (ps->genpd.status == GENPD_STATE_OFF &&
+	    regmap_read(ps->regmap, ps->offset, &reg) == 0 &&
+	    FIELD_GET(APPLE_PMGR_PS_TARGET, reg) == from)
+		apple_pmgr_ps_set(&ps->genpd, to, false);
+	spin_unlock_irqrestore(&ps->genpd.slock, flags);
+}
+
+static int apple_pmgr_leftover_param_set(const char *val, const struct kernel_param *kp)
+{
+	struct apple_pmgr_ps *ps;
+	int ret;
+
+	guard(mutex)(&apple_pmgr_leftover_lock);
+	ret = param_set_bool(val, kp);
+	if (ret)
+		return ret;
+
+	list_for_each_entry(ps, &apple_pmgr_leftovers, leftover)
+		apple_pmgr_ps_leftover_set(ps, leftover_off);
+	return 0;
+}
+
+static const struct kernel_param_ops apple_pmgr_leftover_ops = {
+	.set = apple_pmgr_leftover_param_set,
+	.get = param_get_bool,
+};
+module_param_cb(leftover_off, &apple_pmgr_leftover_ops, &leftover_off, 0644);
+MODULE_PARM_DESC(leftover_off,
+		 "Power off the domains the bootloader left clock-gated (T6034, default: N)");
+
+static void apple_pmgr_ps_leftover_add(struct apple_pmgr_ps *ps)
+{
+	guard(mutex)(&apple_pmgr_leftover_lock);
+	list_add_tail(&ps->leftover, &apple_pmgr_leftovers);
+	if (leftover_off)
+		apple_pmgr_ps_leftover_set(ps, true);
+}
+
 static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned long id)
 {
 	struct apple_pmgr_ps *ps = rcdev_to_apple_pmgr_ps(rcdev);
@@ -438,7 +499,8 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	struct of_phandle_iterator it;
 	int ret;
 	const char *name;
-	bool active;
+	bool active, leftover;
+	u32 reg = 0;
 
 	regmap = syscon_node_to_regmap(node->parent);
 	if (IS_ERR(regmap))
@@ -514,6 +576,12 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	}
 
 	active = apple_pmgr_ps_is_active(ps);
+	/* seen on the T6034 alone so far */
+	leftover = !active && !ps->cluster &&
+		   !of_property_read_bool(node, "apple,always-on") &&
+		   of_machine_is_compatible("apple,t6034") &&
+		   regmap_read(regmap, ps->offset, &reg) == 0 &&
+		   FIELD_GET(APPLE_PMGR_PS_TARGET, reg) == APPLE_PMGR_PS_CLKGATE;
 	if (of_property_read_bool(node, "apple,always-on")) {
 		ps->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
 		if (!active) {
@@ -594,6 +662,9 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	ret = devm_reset_controller_register(dev, &ps->rcdev);
 	if (ret < 0)
 		goto err_remove;
+
+	if (leftover)
+		apple_pmgr_ps_leftover_add(ps);
 
 	return 0;
 err_remove:
