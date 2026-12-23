@@ -299,6 +299,7 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 #define S2RAM_B46_AUX		BIT(25)	/* build 72: the voltage manager's error status cleared; the PMP's requests 0x1800 (with 4) */
 #define S2RAM_B46_PMPLATE	BIT(26)	/* build 73: the PMP awake until its requests are withdrawn and answered, slept in the last step */
 #define S2RAM_B46_MCAMUX	BIT(27)	/* build 73: the audio clusters' clock switches off the NCO */
+#define S2RAM_B46_LEFT		BIT(28)	/* build 74: SPI2's and I2C6's words, the PTD's, DARTs' and AOP pins' interrupts */
 #define S2RAM_B46_ALL		(S2RAM_B46_PMP_OFF | S2RAM_B46_KEEPALIVE | S2RAM_B46_PSREQ | S2RAM_B46_SOCDPE | \
 				 S2RAM_B46_MCC_CTR | S2RAM_B46_ACC | S2RAM_B46_ATC | S2RAM_B46_GATED | \
 				 S2RAM_B46_AESPHY | S2RAM_B46_OCLA | S2RAM_B46_PCIE | S2RAM_B46_PCIE_RC | \
@@ -306,7 +307,7 @@ core_param(apple_s2ram_clu_mask, apple_s2ram_clu_mask, uint, 0644);
 				 S2RAM_B46_PTD0 | S2RAM_B46_AURW | S2RAM_B46_SPMIACK | S2RAM_B46_STAGES | \
 				 S2RAM_B46_PWRGATE | S2RAM_B46_HALTPS | S2RAM_B46_SEP_LEFT | S2RAM_B46_DISPCH | \
 				 S2RAM_B46_SPMIQ | S2RAM_B46_AUX | S2RAM_B46_PMPLATE | \
-				 S2RAM_B46_MCAMUX)
+				 S2RAM_B46_MCAMUX | S2RAM_B46_LEFT)
 static unsigned int apple_s2ram_b46;
 core_param(apple_s2ram_b46, apple_s2ram_b46, uint, 0644);
 static cpumask_t apple_cpus_in_reset, apple_cpus_late_deep;
@@ -3044,6 +3045,7 @@ static const u32 apple_s2ram_aurw_list[] = {
 	APPLE_S2RAM_AURW_PS1 | 0x148, APPLE_S2RAM_AURW_PS1 | 0x140,			/* PMS_FPWM2-1 */
 	APPLE_S2RAM_AURW_PS1 | 0x138,							/* PMS_FPWM0 */
 	APPLE_S2RAM_AURW_PS1 | 0x130, APPLE_S2RAM_AURW_PS1 | 0x168,			/* PMGR_SOC_OCLA, MSG */
+	APPLE_S2RAM_AURW_PS0 | 0x2b8, APPLE_S2RAM_AURW_PS0 | 0x260,			/* SPI2, I2C6: b74, the last two */
 };
 /*
  * [tr] mark 0x1a8: a2 the words lowered (7:0), their waits that timed out (15:8), the first one's list index
@@ -3208,6 +3210,8 @@ static void apple_s2ram_aurw(bool parked, bool disp)
 		if (!w || (apple_s2ram_aurw_list[i] == APPLE_S2RAM_AURW_FPWM0 &&
 			   (apple_s2ram_b46 & S2RAM_B46_WITNESS)))
 			continue;
+		if (i >= ARRAY_SIZE(apple_s2ram_aurw_list) - 2 && !(apple_s2ram_b46 & S2RAM_B46_LEFT))
+			break;
 		APPLE_S2RAM_SUB(0x400 | i);
 		r = apple_s2ram_aurw_lower(w);
 		n += r != 0;
@@ -3234,6 +3238,49 @@ u32 apple_s2ram_vdd_cio(void)
 EXPORT_SYMBOL_GPL(apple_s2ram_vdd_cio);
 
 /* The boot CPU's last steps: XNU's arm64_prepare_for_sleep(deep). Called by cpu_suspend(). */
+/*
+ * b46 268435456, build 74: what a T6031 that wakes quiets and ours still left. Before the commit, with nothing
+ * returning: the PTD's interrupt enables of entries 0x272 and 0x270 cleared, the error interrupts of the DARTs whose
+ * blocks stay powered masked and acknowledged, the AOP pins' pending interrupts acknowledged; SPI2's and I2C6's words
+ * go with apple_s2ram_aurw()'s list.
+ */
+#define APPLE_S2RAM_PTD_IRQ_CLR		0x1834c
+#define APPLE_S2RAM_DART_ERROR		0x100
+#define APPLE_S2RAM_DART_ERROR_MASK	0x104
+#define APPLE_S2RAM_DART_704		0x704
+static const u64 apple_s2ram_left_dart_pa[] = { 0x290300000ULL, 0x2ac808000ULL, 0x2a8818000ULL };	/* PMP, MTP, AOP */
+#define APPLE_S2RAM_AOP_PINS_PA		0x2a8824000ULL
+static void __iomem *apple_s2ram_left_dart[ARRAY_SIZE(apple_s2ram_left_dart_pa)];
+static void __iomem *apple_s2ram_aop_pins;
+
+static void __init apple_s2ram_left_init(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_left_dart_pa); i++)
+		apple_s2ram_left_dart[i] = ioremap_np(apple_s2ram_left_dart_pa[i], 0x4000);
+	apple_s2ram_aop_pins = ioremap_np(APPLE_S2RAM_AOP_PINS_PA, 0x4000);
+}
+
+static void apple_s2ram_left(void)
+{
+	unsigned int i;
+
+	/* the PMP's DART only while its words stay on, the AOP's and MTP's while build 71's step is not taken */
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_left_dart); i++) {
+		void __iomem *d = apple_s2ram_left_dart[i];
+
+		if (!d || (apple_s2ram_b46 & (i ? S2RAM_B46_HALTPS : S2RAM_B46_PMP_OFF)))
+			continue;
+		writel(~0U, d + APPLE_S2RAM_DART_ERROR_MASK);
+		writel(readl(d + APPLE_S2RAM_DART_ERROR), d + APPLE_S2RAM_DART_ERROR);
+		writel(~0U, d + APPLE_S2RAM_DART_704);
+	}
+	if (apple_s2ram_aop_pins && !(apple_s2ram_b46 & S2RAM_B46_HALTPS))
+		for (i = 0; i < 4; i++)
+			writel(~0U, apple_s2ram_aop_pins + 0x900 + 4 * i);
+}
+
 static int apple_s2ram_down(unsigned long unused)
 {
 	u64 c6 = read_sysreg_s(SYS_IMP_APL_S3_5_C15_C6_2);
@@ -3320,6 +3367,10 @@ static int apple_s2ram_down(unsigned long unused)
 		/* b48 32: quiesceACC's DVFS slots at no demand, in the PTD, so before the PMP's domain goes off */
 		if ((apple_s2ram_b46 & S2RAM_B46_ACC) && own && apple_s2ram_ptd)
 			apple_s2ram_dvfs_nodemand(false);
+		if ((apple_s2ram_b46 & S2RAM_B46_LEFT) && own && apple_s2ram_el1_due() && apple_s2ram_ptd) {
+			writel(BIT(18), apple_s2ram_ptd + APPLE_S2RAM_PTD_IRQ_CLR);
+			writel(BIT(16), apple_s2ram_ptd + APPLE_S2RAM_PTD_IRQ_CLR);
+		}
 		if (pmp_late)
 			apple_s2ram_pmp_sleep();
 		/* b46 1: the PMP's domain and its SRAM's off, as macOS after the PMP's sleep (before slpa there) */
@@ -3390,6 +3441,8 @@ static int apple_s2ram_down(unsigned long unused)
 		if ((apple_s2ram_b46 & S2RAM_B46_PCIE_RC) && own && apple_s2ram_pcie_phyphy &&
 		    (apple_s2ram_pcie_seen[0] >> 63) && (apple_s2ram_pcie_seen[1] >> 63))
 			apple_s2ram_pcie_park();
+		if ((apple_s2ram_b46 & S2RAM_B46_LEFT) && own && apple_s2ram_el1_due())
+			apple_s2ram_left();
 		/* b65 131072: Aurora's commit's steps, only where nothing returns */
 		if ((apple_s2ram_b46 & S2RAM_B46_AURW) && own && apple_s2ram_el1_due())
 			apple_s2ram_aurw((apple_s2ram_b46 & S2RAM_B46_PCIE_RC) && apple_s2ram_pcie_phyphy &&
@@ -4762,7 +4815,8 @@ static int __init apple_s2ram_init(void)
 	apple_s2ram_pins = ioremap_np(APPLE_S2RAM_PINS_PA, 0x4000);
 	if (apple_s2ram_pcie_axi2af && apple_s2ram_pcie_aus4l)
 		apple_s2ram_pcie_phyphy = ioremap_np(APPLE_S2RAM_PCIE_PHYPHY_PA, 8);
-	apple_s2ram_ptd = ioremap_np(APPLE_S2RAM_PTD_PA, APPLE_S2RAM_DVFS_SLOT + 8 * APPLE_S2RAM_ACCS);
+	apple_s2ram_ptd = ioremap_np(APPLE_S2RAM_PTD_PA, 0x1c000);	/* its registers, the interrupts at +0x18000 */
+	apple_s2ram_left_init();
 	apple_s2ram_pmp_asc = ioremap_np(APPLE_S2RAM_PMP_ASC_PA, 4);
 	for (cpu = 0; cpu < APPLE_S2RAM_ACCS; cpu++) {
 		apple_s2ram_acc[cpu] = ioremap_np(APPLE_S2RAM_ACC_PA(cpu), 0x8410);
