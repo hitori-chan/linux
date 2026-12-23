@@ -2199,6 +2199,8 @@ static unsigned long apple_s2ram_keep_busy, apple_s2ram_died;
 static u16 apple_s2ram_keep_at;
 static struct kmsg_dump_iter apple_s2ram_keep_iter;
 static unsigned int apple_s2ram_keep_late;	/* half seconds left after ->end */
+static char *apple_s2ram_keep_match;	/* only the lines that hold it */
+core_param(apple_s2ram_keep_match, apple_s2ram_keep_match, charp, 0644);
 
 static void apple_s2ram_keep_prepare(void)
 {
@@ -2252,6 +2254,8 @@ static void apple_s2ram_keep_log(bool force)
 		/* userspace's audit, the power states' list and what a lost disk brings would push the rest out */
 		if (strnstr(line, " audit: ", len) || strnstr(line, "[tr] ps ", len) || strnstr(line, "EXT4-fs", len) ||
 		    strnstr(line, "systemd", len) || strnstr(line, "I/O error", len) || strnstr(line, "Buffer I/O", len))
+			continue;
+		if (apple_s2ram_keep_match && *apple_s2ram_keep_match && !strnstr(line, apple_s2ram_keep_match, len))
 			continue;
 		/* "[   12.345678] " to "12.345 " */
 		if (len && line[0] == '[') {
