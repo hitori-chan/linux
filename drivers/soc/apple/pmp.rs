@@ -514,6 +514,12 @@ impl platform::Driver for PmpDriver {
         let (r, ctl) = {
             let mut guard = this.0.rtkit.lock();
             let mut rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
+            // Only a running PMP answers the device requests' withdrawal, and genpd powers the
+            // devices off after this callback.
+            if rtk.as_mut().s2r_later() {
+                dev_info!(pdev.as_ref(), "s2r: left running for the last step\n");
+                return Ok(());
+            }
             let r = rtk.as_mut().iop_sleep();
             // SAFETY: [tr] breadcrumbs in the PMU's boot stage (0x41-0x42 the sleep, 0x48-0x4a the wake).
             unsafe { bindings::apple_s2ram_mark(0x41) };

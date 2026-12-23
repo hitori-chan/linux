@@ -163,6 +163,7 @@ int apple_rtkit_release_awake(struct apple_rtkit *rtk);
  */
 int apple_rtkit_set_ap_asleep(struct apple_rtkit *rtk, bool asleep);
 int apple_rtkit_iop_sleep(struct apple_rtkit *rtk);
+int apple_rtkit_iop_sleep_atomic(struct apple_rtkit *rtk);
 int apple_rtkit_iop_wake(struct apple_rtkit *rtk);
 u32 apple_rtkit_mbox_recv(struct apple_rtkit *rtk, bool on);
 
@@ -174,6 +175,8 @@ extern void (*apple_s2ram_mark_fn)(u8 stage);
 void apple_s2ram_mark(u8 stage);
 /* the PMP's power domain went down for a suspend to RAM: its blocks (PTD, DART, ASC) are not to be touched until a reboot */
 bool apple_s2ram_pmp_lost(void);
+/* b46 67108864: true when the boot CPU's last step sleeps the PMP itself, with @sleep, once the requests are withdrawn */
+bool apple_s2ram_pmp_later(struct apple_rtkit *rtk, int (*sleep)(struct apple_rtkit *rtk));
 /* the PCIe ports went down for a suspend to RAM: no access to the host's blocks until a reboot */
 bool apple_s2ram_pcie_lost(void);
 /* apple_s2ram_b46 4194304: after a real sleep the SEP is left as the wake has it, its block untouched */

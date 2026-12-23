@@ -4,6 +4,7 @@
  * Copyright (C) The Asahi Linux Contributors
  */
 
+#include <linux/delay.h>
 #include "rtkit-internal.h"
 
 #include <linux/jiffies.h>
@@ -791,6 +792,12 @@ static void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 		apple_rtkit_management_rx_ap_pwr_ack(rtk, msg.msg0);
 		return;
 	}
+	if (ep == APPLE_RTKIT_EP_MGMT && READ_ONCE(rtk->rx_inline_iop_ack) &&
+	    FIELD_GET(APPLE_RTKIT_MGMT_TYPE, msg.msg0) ==
+		    APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE_ACK) {
+		apple_rtkit_management_rx_iop_pwr_ack(rtk, msg.msg0);
+		return;
+	}
 
 	if (!test_bit(ep, rtk->endpoints))
 		dev_warn(rtk->dev,
@@ -1509,6 +1516,36 @@ int apple_rtkit_iop_sleep(struct apple_rtkit *rtk)
 	return apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_IDLE);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_iop_sleep);
+
+/*
+ * apple_rtkit_iop_sleep() with interrupts off, in the boot CPU's last step
+ * before a suspend to RAM: the mailbox polled for the ack, 100 ms at most.
+ */
+int apple_rtkit_iop_sleep_atomic(struct apple_rtkit *rtk)
+{
+	u64 msg = FIELD_PREP(APPLE_RTKIT_MGMT_PWR_STATE, APPLE_RTKIT_PWR_STATE_IDLE) |
+		  FIELD_PREP(APPLE_RTKIT_MGMT_TYPE, APPLE_RTKIT_MGMT_SET_IOP_PWR_STATE);
+	unsigned int i;
+	int ret;
+
+	reinit_completion(&rtk->iop_pwr_ack_completion);
+	WRITE_ONCE(rtk->rx_inline_iop_ack, true);
+	ret = apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_MGMT, msg, NULL, true);
+	if (ret >= 0) {
+		ret = -ETIME;
+		for (i = 0; i < 10000; i++) {
+			apple_rtkit_poll(rtk);
+			if (completion_done(&rtk->iop_pwr_ack_completion)) {
+				ret = rtk->iop_power_state == APPLE_RTKIT_PWR_STATE_IDLE ? 0 : -EINVAL;
+				break;
+			}
+			udelay(10);
+		}
+	}
+	WRITE_ONCE(rtk->rx_inline_iop_ack, false);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_iop_sleep_atomic);
 
 /*
  * The way back from apple_rtkit_iop_sleep() with the CPU left running, as

@@ -269,6 +269,15 @@ impl<T: Operations> RtKit<T> {
         to_result(unsafe { bindings::apple_rtkit_iop_sleep(self.rtk) })
     }
 
+    /// Leaves the PMP's sleep to the boot CPU's last step of a suspend to RAM: true when it takes it.
+    pub fn s2r_later(self: Pin<&mut Self>) -> bool {
+        // SAFETY: `rtk` is valid per the type invariant and outlives the suspend: its driver is
+        // bound and suspended until the resume.
+        unsafe {
+            bindings::apple_s2ram_pmp_later(self.rtk, Some(bindings::apple_rtkit_iop_sleep_atomic))
+        }
+    }
+
     /// Wakes a coprocessor slept by [`Self::iop_sleep`] with its CPU left running: SetIOPPower
     /// 0x220, acked with ON, as macOS's `wakeQuiesced` does.
     pub fn iop_wake(self: Pin<&mut Self>) -> Result {
