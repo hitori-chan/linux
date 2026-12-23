@@ -40,6 +40,14 @@
 #define APPLE_ANS_COPROC_CPU_CONTROL	 0x44
 #define APPLE_ANS_COPROC_CPU_CONTROL_RUN BIT(4)
 #define APPLE_ANS_COPROC_CPU_STATUS	 0x48
+/*
+ * The wrapper's idle status, in the mailbox's window: macOS stops the CPU once
+ * one of its two low bits is set, 10 ms after the last ack at most
+ * (AppleASCWrapV6::_isIdle, AppleA7IOP::stopCPU)
+ */
+#define APPLE_ANS_ASC_IDLE_STATUS	 0x8000
+#define APPLE_ANS_ASC_IDLE_MASK		 GENMASK(1, 0)
+#define APPLE_ANS_ASC_IDLE_TIMEOUT_US	 10000
 
 #define APPLE_ANS_ACQ_DB  0x1004
 #define APPLE_ANS_IOCQ_DB 0x100c
@@ -55,6 +63,9 @@
  * takes the ANS's power clears it (Aurora's driver, measured on the M1).
  */
 #define APPLE_ANS_SART_POWER	 0x13e8
+
+/* 1 in the low two bits: macOS tells this firmware of a sleep with a command */
+#define APPLE_ANS_SLEEP_NOTIFY	 0x1314
 
 #define APPLE_ANS_BOOT_STATUS	 0x1300
 #define APPLE_ANS_BOOT_STATUS_OK 0xde71ce55
@@ -245,6 +256,9 @@ struct apple_nvme {
 
 	bool s2idle_running;
 
+	/* the last shutdown notification ran to its end: nothing is left in the cache */
+	bool shut_down;
+
 	/* a suspend to RAM may have taken the ANS's power: what its start needs is put back once */
 	bool restore;
 	u32 sart_power;
@@ -257,6 +271,17 @@ static unsigned int flush_interval = 1000;
 module_param(flush_interval, uint, 0644);
 MODULE_PARM_DESC(flush_interval,
 		 "Longest time in ms the data of a completed flush may stay in the drive's cache (0: none, each flush waits for the flash)");
+
+static bool s2r_idle;
+module_param(s2r_idle, bool, 0644);
+MODULE_PARM_DESC(s2r_idle,
+		 "Before a suspend to RAM, put the ANS to sleep as macOS does, the NAND's supply off (default: off)");
+
+/*
+ * With its NAND's supply cut (s2r_idle), the firmware waits up to 10 s for the
+ * SMC on its way up, before it is done with its acks, and panics past that
+ */
+#define APPLE_ANS_NAND_OFF_ACK_MS 11000
 
 static_assert(sizeof(struct nvme_command) == 64);
 static_assert(sizeof(struct apple_nvmmu_tcb) == 128);
@@ -953,6 +978,8 @@ static void apple_nvme_disable(struct apple_nvme *anv, bool shutdown)
 	bool dead = false, freeze = false;
 	unsigned long flags;
 
+	anv->shut_down = false;
+
 	if (apple_rtkit_is_crashed(anv->rtk))
 		dead = true;
 	if (!(csts & NVME_CSTS_RDY))
@@ -1002,7 +1029,7 @@ static void apple_nvme_disable(struct apple_nvme *anv, bool shutdown)
 		 * NVMe disabled state, after a clean shutdown).
 		 */
 		if (shutdown)
-			nvme_disable_ctrl(&anv->ctrl, shutdown);
+			anv->shut_down = !nvme_disable_ctrl(&anv->ctrl, shutdown);
 		nvme_disable_ctrl(&anv->ctrl, false);
 	}
 
@@ -1242,6 +1269,7 @@ static void apple_nvme_reset_work(struct work_struct *work)
 	} else {
 		ret = apple_rtkit_wake(anv->rtk);
 	}
+	apple_rtkit_set_ack_timeout(anv->rtk, 0);
 
 	if (ret) {
 		dev_err(anv->dev, "ANS did not boot");
@@ -1934,6 +1962,72 @@ static bool apple_nvme_suspend_running(struct apple_nvme *anv, struct device *de
 	return true;
 }
 
+/*
+ * The ANS asleep as macOS leaves it for a suspend to RAM, the controller already
+ * shut down: the AP's power state 0x201, then the IOP's, each acked, the CPU idle,
+ * then stopped. apple_rtkit_shutdown() has the firmware take the NAND's links
+ * down as well, but not have the SMC cut the NAND's supply: it does that only for
+ * an AP asleep or off, not for one that is quiesced (0x10).
+ *
+ * On an error the ANS is left as apple_nvme_reset_work() can take it up: awake,
+ * or its CPU stopped.
+ */
+static int apple_nvme_s2r_sleep(struct apple_nvme *anv)
+{
+	struct resource *res = platform_get_resource_byname(to_platform_device(anv->dev),
+							    IORESOURCE_MEM, "ans");
+	s64 ap_us, iop_us = 0, idle_us = 0;
+	u32 notify, status, idle = 0;
+	void __iomem *asc_idle;
+	ktime_t start;
+	int ret;
+
+	if (!anv->shut_down || READ_ONCE(anv->flush_failed) ||
+	    !apple_rtkit_is_running(anv->rtk)) {
+		dev_err(anv->dev, "s2r: no clean shutdown (%d, flush failed %d): the ANS stays on\n",
+			anv->shut_down, READ_ONCE(anv->flush_failed));
+		return -EIO;
+	}
+
+	asc_idle = res ? ioremap_np(res->start + APPLE_ANS_ASC_IDLE_STATUS, 4) : NULL;
+	if (!asc_idle)
+		return -ENOMEM;
+
+	notify = readl(anv->mmio_nvme + APPLE_ANS_SLEEP_NOTIFY);
+	anv->sart_power = readl(anv->mmio_nvme + APPLE_ANS_SART_POWER);
+
+	start = ktime_get();
+	ret = apple_rtkit_set_ap_asleep(anv->rtk, true);
+	ap_us = ktime_us_delta(ktime_get(), start);
+	if (!ret) {
+		start = ktime_get();
+		ret = apple_rtkit_iop_sleep(anv->rtk);
+		iop_us = ktime_us_delta(ktime_get(), start);
+	}
+	if (!ret) {
+		start = ktime_get();
+		ret = readl_poll_timeout(asc_idle, idle, idle & APPLE_ANS_ASC_IDLE_MASK,
+					 1000, APPLE_ANS_ASC_IDLE_TIMEOUT_US);
+		idle_us = ktime_us_delta(ktime_get(), start);
+	} else {
+		/* an ack is missing: awake again if it still answers */
+		apple_rtkit_set_ap_asleep(anv->rtk, false);
+	}
+	status = readl(anv->mmio_coproc + APPLE_ANS_COPROC_CPU_STATUS);
+	iounmap(asc_idle);
+
+	/* asleep, or it no longer answers; an awake one is shut down by the reset */
+	if (!apple_rtkit_is_running(anv->rtk))
+		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
+
+	anv->restore = !ret;
+	apple_rtkit_set_ack_timeout(anv->rtk, APPLE_ANS_NAND_OFF_ACK_MS);
+
+	dev_info(anv->dev, "s2r: [tr] the ANS at 0x201: %d; acks: AP %lld us, IOP %lld us; idle %#x after %lld us, CPU_STATUS %#x; sleep notify %#x\n",
+		 ret, ap_us, iop_us, idle, idle_us, status, notify);
+	return ret;
+}
+
 static int apple_nvme_suspend(struct device *dev)
 {
 	struct apple_nvme *anv = dev_get_drvdata(dev);
@@ -1957,6 +2051,14 @@ static int apple_nvme_suspend(struct device *dev)
 	apple_nvme_flush_all(anv);
 	flush_work(&anv->ctrl.reset_work);
 	apple_nvme_disable(anv, true);
+
+	if (s2r_idle && pm_suspend_target_state == PM_SUSPEND_MEM) {
+		ret = apple_nvme_s2r_sleep(anv);
+		/* a device whose own suspend fails is not resumed by the PM core */
+		if (ret && apple_nvme_resume(dev))
+			dev_err(dev, "s2r: no reset after a failed suspend\n");
+		return ret;
+	}
 
 	if (apple_rtkit_is_running(anv->rtk)) {
 		if (pm_suspend_target_state == PM_SUSPEND_MEM) {

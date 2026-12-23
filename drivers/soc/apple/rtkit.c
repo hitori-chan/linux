@@ -10,6 +10,8 @@
 #include <linux/jiffies.h>
 #include <linux/of.h>
 
+#define APPLE_RTKIT_ACK_TIMEOUT_MS 1000
+
 enum {
 	APPLE_RTKIT_PWR_STATE_OFF = 0x00, /* power off, cannot be restarted */
 	APPLE_RTKIT_PWR_STATE_SLEEP = 0x01, /* sleeping, can be restarted */
@@ -911,6 +913,7 @@ struct apple_rtkit *apple_rtkit_init(struct device *dev, void *cookie,
 	rtk->dev = dev;
 	rtk->cookie = cookie;
 	rtk->ops = ops;
+	rtk->ack_timeout = APPLE_RTKIT_ACK_TIMEOUT_MS;
 	rtk->sync_syslog_ack =
 		of_property_read_bool(dev->of_node, "apple,sync-syslog-ack");
 	rtk->keep_awake =
@@ -960,7 +963,8 @@ EXPORT_SYMBOL_GPL(apple_rtkit_init);
 
 /*
  * Not interruptible: each wait is a power-state or boot handshake the
- * co-processor completes on its own, bounded at 1 s. Given up on for a signal
+ * co-processor completes on its own, bounded at rtk->ack_timeout, 1 s unless
+ * apple_rtkit_set_ack_timeout() says otherwise. Given up on for a signal
  * to the calling task (the writer of /sys/power/state, a process whose open
  * wakes the device), it would leave the co-processor half-way, and its next
  * request crashes it ("Invalid AP power").
@@ -968,7 +972,7 @@ EXPORT_SYMBOL_GPL(apple_rtkit_init);
 static int apple_rtkit_wait_for_completion(struct apple_rtkit *rtk,
 					   struct completion *c)
 {
-	unsigned long timeout = jiffies + msecs_to_jiffies(1000);
+	unsigned long timeout = jiffies + msecs_to_jiffies(rtk->ack_timeout);
 	int ret;
 
 	do {
@@ -1505,6 +1509,16 @@ void apple_rtkit_ap_ack_inline(struct apple_rtkit *rtk, bool on)
 	WRITE_ONCE(rtk->rx_inline_ap_ack, on);
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_ap_ack_inline);
+
+/*
+ * How long each of the co-processor's acks is waited for from now on, in ms;
+ * 0: the default, 1 s. For a firmware whose way up is known to take longer.
+ */
+void apple_rtkit_set_ack_timeout(struct apple_rtkit *rtk, unsigned int ms)
+{
+	rtk->ack_timeout = ms ?: APPLE_RTKIT_ACK_TIMEOUT_MS;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_set_ack_timeout);
 
 /*
  * SetIOPPower(0x201) alone, waiting for its ack, as macOS's RTBuddy sleeps a
