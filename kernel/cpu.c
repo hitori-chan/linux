@@ -2,6 +2,7 @@
 /* CPU control.
  * (C) 2001, 2002, 2003, 2004 Rusty Russell
  */
+#include <linux/sched/debug.h>
 #include <linux/sched/mm.h>
 #include <linux/proc_fs.h>
 #include <linux/smp.h>
@@ -166,7 +167,7 @@ static bool cpuhp_step_empty(bool bringup, struct cpuhp_step *step)
  *
  * Return: %0 on success or a negative errno code
  */
-static int cpuhp_invoke_callback(unsigned int cpu, enum cpuhp_state state,
+static int __cpuhp_invoke_callback(unsigned int cpu, enum cpuhp_state state,
 				 bool bringup, struct hlist_node *node,
 				 struct hlist_node **lastp)
 {
@@ -245,6 +246,37 @@ err:
 		 */
 		WARN_ON_ONCE(rollback_ret);
 	}
+	return ret;
+}
+
+/* [tr] apple_s2ram's notes of a core's way up after a real sleep (arch/arm64/kernel/smp_spin_table.c) */
+#if defined(CONFIG_ARM64) && defined(CONFIG_SUSPEND) && defined(CONFIG_KEXEC_CORE)
+void apple_s2ram_hp_note(unsigned int cpu, unsigned int state, bool done);
+void apple_s2ram_hp_show(unsigned int cpu);
+
+void apple_s2ram_hp_show(unsigned int cpu)
+{
+	struct cpuhp_cpu_state *st = per_cpu_ptr(&cpuhp_state, cpu);
+
+	pr_err("CPU%u: hotplug state %d, to %d, callback %d\n", cpu, st->state, st->target, st->cb_state);
+	if (st->thread)
+		sched_show_task(st->thread);
+}
+#else
+static inline void apple_s2ram_hp_note(unsigned int cpu, unsigned int state, bool done) { }
+#endif
+
+static int cpuhp_invoke_callback(unsigned int cpu, enum cpuhp_state state,
+				 bool bringup, struct hlist_node *node,
+				 struct hlist_node **lastp)
+{
+	int ret;
+
+	if (bringup)
+		apple_s2ram_hp_note(cpu, state, false);
+	ret = __cpuhp_invoke_callback(cpu, state, bringup, node, lastp);
+	if (bringup)
+		apple_s2ram_hp_note(cpu, state, true);
 	return ret;
 }
 
