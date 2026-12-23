@@ -175,6 +175,9 @@ u32 apple_rtkit_mbox_recv(struct apple_rtkit *rtk, bool on);
 unsigned int apple_s2ram_mem_flags(void);
 /* drm/asahi: the GPU's firmware and CPU stopped in its late suspend (flag 4194304); row 7 may run */
 void apple_s2ram_gpu_stopped(bool stopped);
+/* the GPU's AFR and GFX words, true when both read on; and whether GFX reads off */
+bool apple_s2ram_gfx_on(u32 *afr, u32 *gfx);
+bool apple_s2ram_gfx_off(void);
 extern void (*apple_s2ram_mark_fn)(u8 stage);
 void apple_s2ram_mark(u8 stage);
 /* a suspend to RAM took the PMP's power, this one or an earlier: its blocks (PTD, DART, ASC) are not to be touched */
@@ -218,6 +221,23 @@ int apple_rtkit_ap_asleep_acked(struct apple_rtkit *rtk, bool asleep);
 /* build 48: the same with interrupts off, its echo handled in the mailbox's rx (apple_rtkit_poll()) */
 int apple_rtkit_send_ap_asleep_atomic(struct apple_rtkit *rtk);
 void apple_rtkit_ap_ack_inline(struct apple_rtkit *rtk, bool on);
+
+/*
+ * The same sleep and wake in steps, for a client whose endpoint handlers take
+ * a lock it holds around each call (the G15 GPU), with the IOP's 0x201 alone
+ * and no AP state either way, as macOS's RTBuddy sleeps the GPU's IOP.
+ * apple_rtkit_send_iop_sleep(), then apple_rtkit_iop_sleep_acked() until it
+ * is 1 (0 while not acked, or an error), then apple_rtkit_rx_stop() without
+ * that lock (it waits for the handlers); the client then stops the CPU. The
+ * CPU restarts only from a reset (its domain's power cycle): before it,
+ * apple_rtkit_prepare_resume(); after it, apple_rtkit_iop_resumed() until it
+ * is back (1 in place, 2 through a hello, its started endpoints started
+ * again; 0 while not, or an error).
+ */
+int apple_rtkit_send_iop_sleep(struct apple_rtkit *rtk);
+int apple_rtkit_iop_sleep_acked(struct apple_rtkit *rtk);
+void apple_rtkit_rx_stop(struct apple_rtkit *rtk);
+int apple_rtkit_iop_resumed(struct apple_rtkit *rtk);
 
 /*
  * Shutdown the co-processor

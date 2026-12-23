@@ -3786,6 +3786,7 @@ static void apple_s2ram_sep_disable(void)
 #define APPLE_S2RAM_GPU_PM_PA	0x408e80000ULL
 #define APPLE_S2RAM_GPU_C220	0xc220
 #define APPLE_S2RAM_GPU_AFR	0x100
+#define APPLE_S2RAM_GPU_GFX	0x110
 static void __iomem *apple_s2ram_mini5d, *apple_s2ram_gpupm;
 static bool apple_s2ram_gpu_off, apple_s2ram_row7_set;
 static u32 apple_s2ram_row7_seen[6];
@@ -5655,6 +5656,27 @@ bool apple_s2ram_power_lost(void)
 	return apple_s2ram_slept;
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_power_lost);
+
+/*
+ * The GPU's AFR and GFX as they stand, for drm/asahi after a real sleep, before it touches a register of theirs: genpd
+ * kept them on through it, and what is on is the AON engine's doing. True when both read on (actual state 0xf).
+ */
+bool apple_s2ram_gfx_on(u32 *afr, u32 *gfx)
+{
+	if (!apple_s2ram_gpupm)
+		return false;
+	*afr = readl(apple_s2ram_gpupm + APPLE_S2RAM_GPU_AFR);
+	*gfx = readl(apple_s2ram_gpupm + APPLE_S2RAM_GPU_GFX);
+	return (*afr & 0xf0) == 0xf0 && (*gfx & 0xf0) == 0xf0;
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_gfx_on);
+
+/* GFX's word reads off (actual state 0), as apple_pd_cycle() has to have it */
+bool apple_s2ram_gfx_off(void)
+{
+	return apple_s2ram_gpupm && !(readl(apple_s2ram_gpupm + APPLE_S2RAM_GPU_GFX) & 0xf0);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_gfx_off);
 
 bool apple_s2ram_pcie_lost(void)
 {
