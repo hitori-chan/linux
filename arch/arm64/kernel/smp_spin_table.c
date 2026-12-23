@@ -812,8 +812,9 @@ static void __iomem *apple_s2ram_usbaon;
 #define APPLE_S2RAM_CLU_PA	0x292818000ULL
 #define APPLE_S2RAM_CLU_CPU	3
 static void __iomem *apple_s2ram_clu;
-static u32 apple_s2ram_clu_saved[APPLE_S2RAM_CLU_CPU];
+static u32 apple_s2ram_clu_saved[APPLE_S2RAM_CLU_CPU];	/* build 79: each one's word as this entry found it */
 static bool apple_s2ram_clu_down;
+static u8 apple_s2ram_clu_lost;		/* build 79: a bit each cluster found off when put back */
 
 /*
  * Build 76 (b46 1073741824). A cluster's down program (iBoot's 0x36, 0x38, 0x3a) waits, with no timeout, for bit 10 of
@@ -886,11 +887,17 @@ static void apple_s2ram_tell_clusters(void)
  * NUB_FABRIC on and waits for it, with no timeout, and ends by leaving it to gate itself: with the words cut together E's
  * end took it from under P1's first wait (build 77: E 0x1a, P1 0x441). macOS cuts P1 long before a sleep, at runtime; the
  * boot core's own cluster is past that wait, at bit 10, until its last WFI.
+ * Build 79: their cores' stop bits (flag 4) first, by this core: they are gone before the late step in which each sets its
+ * own, and a core without one runs as soon as its cluster is on again (P1 on r268, by hand: the Mac froze).
  */
 static void apple_s2ram_others_off(void)
 {
-	unsigned int own = MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1), k = APPLE_S2RAM_CLU_CPU;
+	unsigned int own = MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1), k = APPLE_S2RAM_CLU_CPU, cpu;
 
+	if ((apple_s2ram & S2RAM_SEC_MASK) && apple_cpu_start)
+		for_each_cpu(cpu, &apple_cpus_parked)
+			if (apple_s2ram_clu_in(cpu) && MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1) != own)
+				writel(BIT(apple_cpu_start_bit[cpu]), apple_cpu_start);
 	apple_s2ram_tell_clusters();
 	while (k--) {
 		void __iomem *w = apple_s2ram_clu + 4 * k;
@@ -898,7 +905,7 @@ static void apple_s2ram_others_off(void)
 
 		if (k == own || !(apple_s2ram_clu_mask & BIT(k)) || !(readl(w) & APPLE_PMGR_CLU_STATE))
 			continue;
-		apple_s2ram_clu_saved[k] = readl(w);
+		apple_s2ram_clu_down = true;
 		writel(readl(w) & ~APPLE_PMGR_CLU_STATE, w);
 		while (readl(w + APPLE_S2RAM_CLU_ENG) != APPLE_S2RAM_CLU_ENG_DOWN) {
 			if (read_sysreg(cntvct_el0) > end) {
@@ -921,7 +928,6 @@ static void apple_s2ram_clusters_off(void)
 	for (i = 0; i < APPLE_S2RAM_CLU_CPU; i++) {
 		u32 v = readl(apple_s2ram_clu + 4 * i);
 
-		apple_s2ram_clu_saved[i] = v;
 		if (!(apple_s2ram_clu_mask & BIT(i)))
 			continue;
 		writel(v & ~APPLE_PMGR_CLU_STATE, apple_s2ram_clu + 4 * i);
@@ -1092,6 +1098,7 @@ static const u32 apple_s2ram_acc_off[] = { 0x8080, 0x250, 0x270, 0x8400, 0x8408 
 static const u64 apple_s2ram_acc_mask[] = { 0xA800000000000000ULL, BIT_ULL(63), BIT_ULL(63), BIT_ULL(63), BIT_ULL(63) };
 static void __iomem *apple_s2ram_acc[APPLE_S2RAM_ACCS];
 static u64 apple_s2ram_acc_old[APPLE_S2RAM_ACCS][ARRAY_SIZE(apple_s2ram_acc_off)];
+static u8 apple_s2ram_acc_have;		/* build 79: a bit each cluster whose words were saved in this entry */
 static u64 apple_s2ram_dvfs_old[APPLE_S2RAM_ACCS];
 static bool apple_s2ram_acc_set;
 
@@ -1182,8 +1189,85 @@ static void apple_s2ram_dvfm_back(unsigned int k)
 	writeq(apple_s2ram_dvfm_old[k][1], apple_s2ram_dvfm[k] + APPLE_S2RAM_DVFM_CTL);
 }
 
+/*
+ * Build 79: the clusters' words and their ACCs' before the first one goes. Build 77 takes E and P1 down before the steps
+ * that saved them: apple_s2ram_clusters_off() then kept "off" as the state to go back to, and quiesceACC's step nothing.
+ */
+static void apple_s2ram_clu_save(void)
+{
+	unsigned int k, i;
+
+	for (k = 0; k < APPLE_S2RAM_CLU_CPU; k++) {
+		apple_s2ram_clu_saved[k] = readl(apple_s2ram_clu + 4 * k);
+		if (!apple_s2ram_acc[k] || !(apple_s2ram_clu_saved[k] & APPLE_PMGR_CLU_STATE))
+			continue;
+		for (i = 0; i < ARRAY_SIZE(apple_s2ram_acc_off); i++)
+			apple_s2ram_acc_old[k][i] = readq(apple_s2ram_acc[k] + apple_s2ram_acc_off[i]);
+		apple_s2ram_acc_have |= BIT(k);
+	}
+}
+
+/* its power went since the entry: the engine's up program has written its block, no core of it has run */
+static bool apple_s2ram_clu_new(unsigned int k)
+{
+	return apple_s2ram_slept || (apple_s2ram_clu_lost & BIT(k));
+}
+
+/*
+ * Build 79: what a cluster's up program (iBoot's 0x30, 0x32, 0x34, as loaded in the NUB's SRAM) does not bring back. It
+ * writes every cluster word of iBoot's tunable lists (27.3: 174 of E's, 287 of P0's and of P1's), none of a core's. A P
+ * core's (HID13, HID16, HID26 were lost with P1 off on r268) are init_cpu()'s in m1n1, which each core passes on its way
+ * back; three bits of an E core's it leaves to iBoot: EHID7 bit 6, EHID9 bit 52 clear, EHID10 bit 47. The list
+ * (0x10071c977c0) through the cores' blocks, before they start, as iBoot does. And ACC +0xe440f8, 1 from m1n1 at boot,
+ * lost too, which macOS writes at every wake (AppleT6031PMGR::restoreACC 0xfffffe0009fb4678).
+ */
+#define APPLE_S2RAM_ACC_40F8		0x40f8
+#define APPLE_S2RAM_ECORE_PA(i)		(0x210050000ULL + 0x100000ULL * (i))
+#define APPLE_S2RAM_ECORES		4
+static void __iomem *apple_s2ram_ecore[APPLE_S2RAM_ECORES];
+static const struct { u32 off; u64 mask, val; } apple_s2ram_ehid[] = {
+	{ 0x1800, BIT_ULL(32), BIT_ULL(32) },			/* EHID0 */
+	{ 0x1828, BIT_ULL(6), BIT_ULL(6) },			/* EHID7 */
+	{ 0x1830, BIT_ULL(52) | GENMASK_ULL(11, 5), 0x720 },	/* EHID9 */
+	{ 0x1838, BIT_ULL(47), BIT_ULL(47) },			/* EHID10 */
+};
+
+/* A cluster other than the boot core's: its block and its cores' answer only while it is on, its engine done */
+static bool apple_s2ram_clu_on(unsigned int k)
+{
+	u32 v = readl(apple_s2ram_clu + 4 * k);
+
+	return (v & APPLE_PMGR_CLU_STATE) == APPLE_PMGR_CLU_STATE && !(v & APPLE_PMGR_CLU_BUSY) &&
+	       apple_s2ram_eng_place(readl(apple_s2ram_clu + APPLE_S2RAM_CLU_ENG + 4 * k)) == 1;
+}
+
+static void apple_s2ram_tuning_back(void)
+{
+	unsigned int own = MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1), k, i, n, core = 0, clu = 0;
+
+	for (k = 0; k < APPLE_S2RAM_ACCS; k++) {
+		if (!apple_s2ram_clu_new(k) || !(apple_s2ram_acc_have & BIT(k)) || (k != own && !apple_s2ram_clu_on(k)))
+			continue;
+		clu |= (readq(apple_s2ram_acc[k] + APPLE_S2RAM_ACC_40F8) == 1) << (4 * k);
+		writeq(1, apple_s2ram_acc[k] + APPLE_S2RAM_ACC_40F8);
+		for (i = 0; !k && k != own && i < APPLE_S2RAM_ECORES; i++) {
+			for (n = 0; apple_s2ram_ecore[i] && n < ARRAY_SIZE(apple_s2ram_ehid); n++) {
+				void __iomem *r = apple_s2ram_ecore[i] + apple_s2ram_ehid[n].off;
+				u64 v = readq(r);
+
+				if (!((v ^ apple_s2ram_ehid[n].val) & apple_s2ram_ehid[n].mask))
+					continue;
+				writeq((v & ~apple_s2ram_ehid[n].mask) | apple_s2ram_ehid[n].val, r);
+				core |= BIT(4 * i + n);
+			}
+		}
+	}
+	pr_info("apple_s2ram: b79: the tuning: ACC +0x440f8 was still set in %#x, the E cores' words lost %#x\n", clu, core);
+}
+
 static void apple_s2ram_quiesce_acc(bool restore)
 {
+	unsigned int own = MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1);
 	bool dvfm = restore ? apple_s2ram_dvfm_set : !!(apple_s2ram_b46 & S2RAM_B46_DVFM);
 	unsigned int k, i;
 
@@ -1197,7 +1281,11 @@ static void apple_s2ram_quiesce_acc(bool restore)
 		/* build 77: a cluster that is off does not answer */
 		if (!restore && apple_s2ram_clu && !(readl(apple_s2ram_clu + 4 * k) & APPLE_PMGR_CLU_STATE))
 			continue;
-		if (dvfm)
+		/* build 79: nor one that did not come back, and what was not saved is not written */
+		if (restore && (!(apple_s2ram_acc_have & BIT(k)) || (k != own && !apple_s2ram_clu_on(k))))
+			continue;
+		/* build 79: a new one is at the engine's p-state, APSC on: cpufreq sets the next */
+		if (dvfm && !(restore && apple_s2ram_clu_new(k)))
 			restore ? apple_s2ram_dvfm_back(k) : apple_s2ram_dvfm_down(k);
 		for (i = 0; i < ARRAY_SIZE(apple_s2ram_acc_off); i++) {
 			void __iomem *r = apple_s2ram_acc[k] + apple_s2ram_acc_off[i];
@@ -1380,32 +1468,43 @@ static int apple_s2ram_slc_set(bool on, u32 *seen)
 	return 0;
 }
 
+/*
+ * Build 79: one cluster at a time, its engine done before the next word, as on the way down (build 78): each up program
+ * too starts by putting NUB_FABRIC on and waiting for it with no timeout, and ends by leaving it to gate itself.
+ */
+static void apple_s2ram_cluster_on(unsigned int k)
+{
+	void __iomem *w = apple_s2ram_clu + 4 * k;
+	u64 end = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 10;
+	u32 v = readl(w), was = apple_s2ram_clu_saved[k] & APPLE_PMGR_CLU_STATE;
+
+	if (!(apple_s2ram_clu_mask & BIT(k)) || !was)
+		return;
+	if (readl(w + APPLE_S2RAM_CLU_ENG) == APPLE_S2RAM_CLU_ENG_DOWN)
+		apple_s2ram_clu_lost |= BIT(k);
+	if ((v & APPLE_PMGR_CLU_STATE) != was)
+		writel((v & ~APPLE_PMGR_CLU_STATE) | was, w);
+	while (!apple_s2ram_clu_on(k) && read_sysreg(cntvct_el0) < end)
+		cpu_relax();
+	/* powered up from nothing: bit 5 written back once it reads set (iBoot's program 7: 0xf, bit 5, 0x2f) */
+	v = readl(w);
+	if (apple_s2ram_clu_new(k) && (v & APPLE_PMGR_CLU_STATE) && (v & BIT(5)))
+		writel(v, w);
+	if (!apple_s2ram_clu_on(k))
+		pr_err("apple_s2ram: b79: cluster %u: its word %#x, its engine's %#x\n", k, readl(w),
+		       readl(w + APPLE_S2RAM_CLU_ENG));
+}
+
 static void apple_s2ram_clusters_on(void)
 {
-	u64 t = read_sysreg(cntvct_el0) + read_sysreg(cntfrq_el0) / 100;
-	unsigned int i;
-	u32 v;
+	unsigned int own = MPIDR_AFFINITY_LEVEL(read_cpuid_mpidr(), 1), k;
 
-	if (!apple_s2ram_clu_down)
+	if (!apple_s2ram_clu || (!apple_s2ram_clu_down && !apple_s2ram_slept))
 		return;
-	for (i = 0; i < APPLE_S2RAM_CLU_CPU; i++) {
-		if (!(apple_s2ram_clu_mask & BIT(i)))
-			continue;
-		v = readl(apple_s2ram_clu + 4 * i);
-		writel((v & ~APPLE_PMGR_CLU_STATE) | (apple_s2ram_clu_saved[i] & APPLE_PMGR_CLU_STATE),
-		       apple_s2ram_clu + 4 * i);
-	}
-	for (i = 0; i < APPLE_S2RAM_CLU_CPU; i++)
-		while (v = readl(apple_s2ram_clu + 4 * i),
-		       ((v & APPLE_PMGR_CLU_STATE) != (apple_s2ram_clu_saved[i] & APPLE_PMGR_CLU_STATE) ||
-			(v & APPLE_PMGR_CLU_BUSY)) && read_sysreg(cntvct_el0) < t)
-			cpu_relax();
-	/* powered up from nothing: bit 5 written back once it reads set (iBoot's program 7: 0xf, bit 5, 0x2f) */
-	for (i = 0; apple_s2ram_slept && i < APPLE_S2RAM_CLU_CPU; i++) {
-		v = readl(apple_s2ram_clu + 4 * i);
-		if ((apple_s2ram_clu_mask & BIT(i)) && (v & APPLE_PMGR_CLU_STATE) && (v & BIT(5)))
-			writel(v, apple_s2ram_clu + 4 * i);
-	}
+	apple_s2ram_cluster_on(own);
+	for (k = 0; k < APPLE_S2RAM_CLU_CPU; k++)
+		if (k != own)
+			apple_s2ram_cluster_on(k);
 	apple_s2ram_clu_down = false;
 }
 /* [tr] bisecting a reset at about +12 s: 1 no WD1 in ->prepare and ->finish, 2 no deadline there */
@@ -3532,6 +3631,11 @@ static int apple_s2ram_down(unsigned long unused)
 	memset(apple_s2ram_pcie_seen, 0, sizeof(apple_s2ram_pcie_seen));
 	memset(apple_s2ram_pcie_park_seen, 0, sizeof(apple_s2ram_pcie_park_seen));
 	apple_s2ram_tell_bad = false;
+	apple_s2ram_clu_lost = 0;
+	memset(apple_s2ram_clu_saved, 0, sizeof(apple_s2ram_clu_saved));
+	apple_s2ram_acc_have = 0;
+	if (own && apple_s2ram_clu)
+		apple_s2ram_clu_save();
 	if ((apple_s2ram_b46 & S2RAM_B46_EARLY) && (apple_s2ram_b46 & S2RAM_B46_TELL) && own && apple_s2ram_clu &&
 	    apple_s2ram_el1_due())
 		apple_s2ram_others_off();
@@ -4564,8 +4668,10 @@ static int apple_s2ram_enter(suspend_state_t state)
 	apple_s2ram_clusters_on();
 	if (!ret)
 		apple_s2ram_stage(0x35);
+	if (!ret || apple_s2ram_clu_lost)
+		apple_s2ram_tuning_back();
 	/* the ACCs are the clusters': put back once they are on */
-	if (apple_s2ram_acc_set) {
+	if (apple_s2ram_acc_set || !ret || apple_s2ram_clu_lost) {
 		apple_s2ram_quiesce_acc(true);
 		pr_info("apple_s2ram: b48: quiesceACC's accumulators and throttlers put back (E's %#llx)\n",
 			apple_s2ram_acc_old[0][0]);
@@ -4590,6 +4696,11 @@ static int apple_s2ram_enter(suspend_state_t state)
 	/* Through cpu_resume: the cores went through reset */
 	if (!ret && (apple_s2ram & S2RAM_SEC_PULSE))
 		cpumask_copy(&apple_cpus_in_reset, &apple_cpus_parked);
+	/* build 79: and those of a cluster that was off while the boot core's WFIs returned */
+	else if (apple_s2ram & S2RAM_SEC_PULSE)
+		for_each_cpu(i, &apple_cpus_parked)
+			if (apple_s2ram_clu_lost & BIT(MPIDR_AFFINITY_LEVEL(cpu_logical_map(i), 1)))
+				cpumask_set_cpu(i, &apple_cpus_in_reset);
 	pr_info("apple_s2ram: %s (%d), flags %#x, %u WFIs returned, %u with the registers lost, %u of %u secondaries sent to sleep\n",
 		ret ? "the boot CPU did not go through reset" : "back through the reset vector", ret,
 		apple_s2ram, apple_s2ram_wfis, apple_s2ram_lost,
@@ -5060,6 +5171,8 @@ static int __init apple_s2ram_init(void)
 		apple_s2ram_cpm[cpu] = ioremap_np(APPLE_S2RAM_CPM_PA(cpu), APPLE_S2RAM_CPM_STATUS + 8);
 		apple_s2ram_dvfm[cpu] = ioremap_np(APPLE_S2RAM_DVFM_PA(cpu), APPLE_S2RAM_DVFM_CTL + 8);
 	}
+	for (cpu = 0; cpu < APPLE_S2RAM_ECORES; cpu++)
+		apple_s2ram_ecore[cpu] = ioremap_np(APPLE_S2RAM_ECORE_PA(cpu), 0x4000);
 	apple_s2ram_sps = ioremap_np(APPLE_S2RAM_SPS_PA, 4 * APPLE_S2RAM_SPS_WORDS);
 	apple_s2ram_aon = ioremap_np(APPLE_S2RAM_AON_PA, 0x504);
 	apple_s2ram_halt = ioremap_np(APPLE_S2RAM_HALT_PA, APPLE_S2RAM_HALT_SZ);
