@@ -499,6 +499,19 @@ static void dpm_show_time(ktime_t starttime, pm_message_t state, int error,
 		  usecs / USEC_PER_MSEC, usecs % USEC_PER_MSEC);
 }
 
+#ifdef CONFIG_ARM64
+/* [tr] apple_s2ram's per-device marks (arch/arm64/kernel/smp_spin_table.c) */
+bool apple_s2ram_dev_trace(void);
+void apple_s2ram_dev_mark(unsigned int place);
+bool apple_s2ram_waking(void);
+void apple_s2ram_dev_note(const char *name);
+#else
+static inline bool apple_s2ram_dev_trace(void) { return false; }
+static inline void apple_s2ram_dev_mark(unsigned int place) { }
+static inline bool apple_s2ram_waking(void) { return false; }
+static inline void apple_s2ram_dev_note(const char *name) { }
+#endif
+
 static int dpm_run_callback(pm_callback_t cb, struct device *dev,
 			    pm_message_t state, const char *info)
 {
@@ -508,6 +521,7 @@ static int dpm_run_callback(pm_callback_t cb, struct device *dev,
 	if (!cb)
 		return 0;
 
+	apple_s2ram_dev_note(dev_name(dev));
 	calltime = initcall_debug_start(dev, cb);
 
 	pm_dev_dbg(dev, state, info);
@@ -696,7 +710,7 @@ bool dev_pm_skip_resume(struct device *dev)
 static bool is_async(struct device *dev)
 {
 	return dev->power.async_suspend && pm_async_enabled
-		&& !pm_trace_is_enabled();
+		&& !pm_trace_is_enabled() && !apple_s2ram_waking();
 }
 
 static bool __dpm_async(struct device *dev, async_func_t func)
@@ -1225,15 +1239,6 @@ static void async_resume(void *data, async_cookie_t cookie)
  * Execute the appropriate "resume" callback for all devices whose status
  * indicates that they are suspended.
  */
-#ifdef CONFIG_ARM64
-/* [tr] apple_s2ram's per-device marks (arch/arm64/kernel/smp_spin_table.c) */
-bool apple_s2ram_dev_trace(void);
-void apple_s2ram_dev_mark(unsigned int place);
-#else
-static inline bool apple_s2ram_dev_trace(void) { return false; }
-static inline void apple_s2ram_dev_mark(unsigned int place) { }
-#endif
-
 void dpm_resume(pm_message_t state)
 {
 	struct device *dev;

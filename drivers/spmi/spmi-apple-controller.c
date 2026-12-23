@@ -63,6 +63,10 @@ struct apple_spmi {
 	bool prev_fail;
 };
 
+#if defined(CONFIG_ARM64) && defined(CONFIG_SUSPEND)
+extern struct mutex *apple_s2ram_spmi_lock;	/* [tr] apple_s2ram's own writes on nub-spmi0 (smp_spin_table.c) */
+#endif
+
 #define poll_reg(spmi, reg, val, cond) \
 	readl_poll_timeout((spmi)->regs + (reg), (val), (cond), \
 			   REG_POLL_INTERVAL_US, REG_POLL_TIMEOUT_US)
@@ -471,6 +475,11 @@ static int apple_spmi_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "spmi_controller_add failed\n");
+
+#if defined(CONFIG_ARM64) && defined(CONFIG_SUSPEND)
+	if (platform_get_resource(pdev, IORESOURCE_MEM, 0)->start == 0x2a1014000ULL)
+		WRITE_ONCE(apple_s2ram_spmi_lock, &spmi->fifo_lock);
+#endif
 
 	return 0;
 }
