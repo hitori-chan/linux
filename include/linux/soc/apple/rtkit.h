@@ -185,6 +185,8 @@ bool apple_s2ram_pmp_later(struct apple_rtkit *rtk, int (*sleep)(struct apple_rt
 bool apple_s2ram_tvm_later(void);
 /* this suspend's sleep was a real one, every block the SoC powers off: from the wake until the next suspend begins */
 bool apple_s2ram_power_lost(void);
+/* pmgr-pwrstate.c: a device's power states off and on again beneath genpd, for a CPU parked for a sleep that was given up */
+int apple_pmgr_ps_cycle(struct device *dev);
 /* the PCIe ports went down for a suspend to RAM, this one or an earlier: no access until pcie-apple has them back */
 bool apple_s2ram_pcie_lost(void);
 /* pcie-apple's resume: the root complex's power words on, else an error; then the ports are back */

@@ -1581,8 +1581,13 @@ EXPORT_SYMBOL_GPL(apple_rtkit_iop_sleep_atomic);
  */
 int apple_rtkit_iop_wake(struct apple_rtkit *rtk)
 {
-	int ret = apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_INIT);
+	int ret;
 
+	/* never slept: a suspend to RAM given up before its last step */
+	if (!rtk->crashed && (rtk->iop_power_state & 0xff) == APPLE_RTKIT_PWR_STATE_ON)
+		return 0;
+
+	ret = apple_rtkit_set_iop_power_state(rtk, APPLE_RTKIT_PWR_STATE_INIT);
 	if (ret)
 		return ret;
 	return (rtk->iop_power_state & 0xff) == APPLE_RTKIT_PWR_STATE_ON ? 0 : -EINVAL;

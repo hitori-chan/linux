@@ -1245,9 +1245,20 @@ static void apple_nvme_reset_work(struct work_struct *work)
 	 * Asleep at 0x201: the firmware resumes from what it saved in DRAM. No
 	 * reset, as macOS (AppleANS2NVMeController::PowerStateAction): what the
 	 * block lost is written back, the mailbox is up, then the CPU runs.
+	 * A suspend that was given up has cut no power, though, and a CPU parked
+	 * at 0x201 starts again only from a reset: the block's, in its place.
 	 */
 	if (anv->asleep) {
 		anv->asleep = false;
+		if (!apple_s2ram_power_lost()) {
+			ret = reset_control_assert(anv->reset);
+			if (ret)
+				goto out;
+			ret = reset_control_deassert(anv->reset);
+			if (ret)
+				goto out;
+			dev_info(anv->dev, "s2r: given up: the ANS reset from its 0x201\n");
+		}
 		ret = apple_rtkit_prepare_resume(anv->rtk);
 		if (ret)
 			goto out;

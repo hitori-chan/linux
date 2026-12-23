@@ -6770,6 +6770,8 @@ static void apple_s2ram_end(void)
 	apple_s2ram_polls = false;
 	if (apple_s2ram_slept && apple_s2ram_psok[1])
 		apple_s2ram_ps_print();
+	if (apple_s2ram_entering && !apple_s2ram_slept)
+		pr_info("apple_s2ram: b96: no real sleep: the drivers resumed without a power loss\n");
 	/* disableWatchdog's order: the deadline, then the configuration (->finish is skipped when a suspend fails) */
 	if (apple_s2ram_apwd_set) {
 		u32 v = readl(apple_s2ram_apwd);

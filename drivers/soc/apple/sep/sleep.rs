@@ -694,6 +694,15 @@ impl SepData {
             dev_warn!(this.dev, "[sep2] s2r: a real sleep: the SEP not resumed (apple_s2ram_b46 4194304), its block and its DART left alone; Touch ID is unavailable until a reboot\n");
             return;
         }
+        // A sleep given up after SLEEP: the SEP has gated its block and only a power loss resumes it; an access does
+        // not end (#780). It stays asleep, its DART let go, and the next real sleep's wake resumes it. macOS has no
+        // such case. [tr] flags 32768 and 536870912 try the block all the same.
+        // SAFETY: plain reads of the kernel's state and flags.
+        let (slept, flags) = unsafe { (bindings::apple_s2ram_power_lost(), bindings::apple_s2ram_mem_flags()) };
+        if !slept && flags & (S2RAM_SEP_TOUCH | S2RAM_SEP_FORCE_ON) == 0 {
+            dev_warn!(this.dev, "[sep2] s2r: given up after the SEP's SLEEP: it stays asleep, its block and its DART left alone; Touch ID is back after the next real sleep or a reboot\n");
+            return;
+        }
         this.sep_power.store(PWR_RESUMING, CR);
         // SAFETY: [tr] a breadcrumb.
         unsafe { bindings::apple_s2ram_mark(0x5b) };
@@ -725,8 +734,6 @@ impl SepData {
             // SAFETY: [tr] a breadcrumb.
             unsafe { bindings::apple_s2ram_mark(m as u8) };
         }
-        // SAFETY: a plain read of the kernel's flags.
-        let flags = unsafe { bindings::apple_s2ram_mem_flags() };
         // 2. The block on before any access: flag 536870912 powers an auto-gated one on, auto-PM held off until the
         // wake ends (_auto_off, dropped before ps).
         let (v, _auto_off) = match (ps.as_ref(), v) {
@@ -741,8 +748,6 @@ impl SepData {
         // After a real sleep the engines have cut and raised the SEP's partition, and an auto-gated word is what an idle
         // SEP reads on any day: an access powers it (#1045). macOS looks at no word there. [tr] flag 32768: the same
         // after an entry that came back.
-        // SAFETY: a plain read of the kernel's state.
-        let slept = unsafe { bindings::apple_s2ram_power_lost() };
         let touch = flags & S2RAM_SEP_TOUCH != 0 || (slept && v.is_some_and(ps_enabled));
         if !v.is_some_and(ps_reachable) && !touch {
             // SAFETY: [tr] a breadcrumb.

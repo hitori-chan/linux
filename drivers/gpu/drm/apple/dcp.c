@@ -1892,19 +1892,19 @@ static int dcp_platform_resume_early(struct device *dev)
 #ifdef DCP_S2R
 	/*
 	 * Its power went after its stop, as it does after a runtime sleep: it is
-	 * left to its next use, whose dcp_runtime_resume() wakes it.
+	 * left to its next use, whose dcp_runtime_resume() wakes it. An entry
+	 * that gave up has kept it on, and RUN alone does not restart the parked
+	 * CPU: its power goes here, its DARTs' registers with it, which their
+	 * own resumes still ahead put back.
 	 */
-	if (apple_s2ram_power_lost()) {
+	if (apple_s2ram_power_lost() || !apple_pmgr_ps_cycle(dev)) {
 		WRITE_ONCE(dcp->domain_off, true);
 		pm_runtime_put_noidle(dcp->pipe_dart);
 		pm_runtime_set_suspended(dev);
 		return 0;
 	}
 #endif
-	/*
-	 * The entry gave up with the domain on: RUN alone does not restart the
-	 * parked CPU, so commits are refused, not sent to it.
-	 */
+	/* parked still: commits are refused, not sent to it */
 	dcp->crashed = true;
 	return 0;
 }

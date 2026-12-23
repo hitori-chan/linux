@@ -7,6 +7,7 @@
 
 #include <linux/bitops.h>
 #include <linux/bitfield.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -16,6 +17,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/reset-controller.h>
 #include <linux/module.h>
+#include <linux/soc/apple/rtkit.h>
 
 #define APPLE_PMGR_RESET        BIT(31)
 #define APPLE_PMGR_AUTO_ENABLE  BIT(28)
@@ -291,6 +293,66 @@ static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 		return 0;
 	return apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false);
 }
+
+#define APPLE_PMGR_CYCLE_MAX 4
+
+/**
+ * apple_pmgr_ps_cycle() - a device's power states off and on again beneath genpd
+ * @dev: a device with one power domain, this driver's
+ *
+ * For a coprocessor that parked its CPU for a suspend to RAM that was then
+ * given up: only its power's return starts it again, and genpd turns nothing
+ * off before the system sleep has completed, later than the display's resume
+ * wants it. The words and their order are genpd's own at a runtime power-off
+ * and power-on: the device's domain, then each parent that only this chain
+ * holds on.
+ *
+ * The caller sees to it that nothing uses the blocks: in the early resume,
+ * where the drivers of the others in the domain have still to resume.
+ *
+ * Return: 0 once every state was off and is on again, or a negative error.
+ */
+int apple_pmgr_ps_cycle(struct device *dev)
+{
+	struct generic_pm_domain *chain[APPLE_PMGR_CYCLE_MAX], *genpd;
+	struct gpd_link *link;
+	unsigned long flags;
+	int i, n = 0, off, on, ret = 0;
+
+	if (IS_ERR_OR_NULL(dev->pm_domain))
+		return -ENODEV;
+
+	for (genpd = pd_to_genpd(dev->pm_domain); genpd && n < APPLE_PMGR_CYCLE_MAX;
+	     genpd = link ? link->parent : NULL) {
+		if (genpd->power_off != apple_pmgr_ps_power_off ||
+		    (genpd->flags & GENPD_FLAG_ALWAYS_ON) || genpd->status != GENPD_STATE_ON ||
+		    atomic_read(&genpd->sd_count) != (n ? 1 : 0) || (n && genpd->device_count))
+			break;
+		chain[n++] = genpd;
+		link = list_is_singular(&genpd->child_links) ?
+		       list_first_entry(&genpd->child_links, struct gpd_link, child_node) : NULL;
+	}
+	if (!n)
+		return -EBUSY;
+
+	for (off = 0; off < n && !ret; off++) {
+		spin_lock_irqsave(&chain[off]->slock, flags);
+		ret = apple_pmgr_ps_set(chain[off], APPLE_PMGR_PS_PWRGATE, false);
+		spin_unlock_irqrestore(&chain[off]->slock, flags);
+	}
+	usleep_range(1000, 2000);
+	for (i = off - 1; i >= 0; i--) {
+		spin_lock_irqsave(&chain[i]->slock, flags);
+		on = apple_pmgr_ps_set(chain[i], APPLE_PMGR_PS_ACTIVE, true);
+		spin_unlock_irqrestore(&chain[i]->slock, flags);
+		if (on && !ret)
+			ret = on;
+	}
+	dev_info(dev, "power off and on again beneath genpd: %d states from %s: %d\n", off, chain[0]->name, ret);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_cycle);
 
 static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned long id)
 {
