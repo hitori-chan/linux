@@ -16,6 +16,20 @@ config APPLE_MAILBOX
 
 	  Say Y here if you have an Apple SoC.
 
+config APPLE_CPU_CLUSTER
+	bool "Apple M3 Max CPU cluster power-off"
+	depends on ARCH_APPLE
+	depends on HOTPLUG_CPU && KEXEC_CORE
+	depends on OF && PM_GENERIC_DOMAINS
+	select MFD_SYSCON
+	default y
+	help
+	  Cuts the power of the M3 Max's second performance cluster while all
+	  its CPUs are offline, as macOS does, and brings it back before the
+	  first of them starts. Off unless apple_cpu_cluster.cut is set.
+
+	  Say Y here if you have an Apple M3 Max.
+
 config APPLE_MCC
 	tristate "Apple SoC memory cache controller power gating"
 	depends on ARCH_APPLE || COMPILE_TEST

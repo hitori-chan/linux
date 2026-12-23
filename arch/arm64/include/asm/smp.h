@@ -153,6 +153,11 @@ static inline void __noreturn cpu_panic_kernel(void)
 bool cpus_are_stuck_in_kernel(void);
 bool smp_spin_table_parks_cpus(void);
 
+/* Apple SoCs: for the driver that cuts a cluster's power under its parked CPUs */
+phys_addr_t smp_spin_table_reset_entry(const struct cpumask *cpus);
+bool smp_spin_table_parked(const struct cpumask *cpus);
+void smp_spin_table_cut(const struct cpumask *cpus);
+
 extern void crash_smp_send_stop(void);
 extern bool smp_crash_stop_failed(void);
 

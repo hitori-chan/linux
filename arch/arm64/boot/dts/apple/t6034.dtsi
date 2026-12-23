@@ -130,6 +130,19 @@
 			<0x2 0x28000000 0x0 0x2000000>,
 			<0x2 0x2a000000 0x0 0x2000000>;
 	};
+
+	/* The second P cluster, whose power goes while its CPUs are all offline */
+	cpu-cluster@212e00000 {
+		compatible = "apple,t6034-cpu-cluster";
+		reg = <0x2 0x12e00000 0x0 0x174000>,	/* the cluster's own block */
+			<0x2 0x12050000 0x0 0x504000>,	/* its cores', 0x100000 apart */
+			<0x2 0x92888000 0x0 0x4000>;	/* the PMGR's core stop and start words */
+		cpus = <&cpu_p10 &cpu_p11 &cpu_p12 &cpu_p13 &cpu_p14 &cpu_p15>;
+		apple,pmgr = <&pmgr_cio 0x8>;
+		/* its first core's bit in the stop and ready words */
+		apple,start-bit = <10>;
+		power-domains = <&pmp_report_pacc1>;
+	};
 };
 
 &gpu {
