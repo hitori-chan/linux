@@ -1953,6 +1953,19 @@ static int apple_nvme_suspend(struct device *dev)
 		writel(0, anv->mmio_coproc + APPLE_ANS_COPROC_CPU_CONTROL);
 	}
 
+	/*
+	 * The PM core does not resume a device whose own suspend failed, so the
+	 * controller comes back from here. RTKit may still count the CPU stopped
+	 * above as running, and the reset would try to shut it down again: that
+	 * state is forgotten first. A crash is not, the reset gives up on one.
+	 */
+	if (ret) {
+		if (!apple_rtkit_is_crashed(anv->rtk))
+			apple_rtkit_reinit(anv->rtk);
+		if (apple_nvme_resume(dev))
+			dev_err(dev, "no reset after a failed suspend\n");
+	}
+
 	return ret;
 }
 
