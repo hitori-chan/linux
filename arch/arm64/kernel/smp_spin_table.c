@@ -2023,13 +2023,23 @@ static void apple_s2ram_spmi_notify(void __iomem *mini)
 	}
 }
 
-static void apple_s2ram_spmi_unquiet(void)
+static void apple_s2ram_spmi_unquiet(void __iomem *mini)
 {
 	unsigned int i, j;
 
 	for (i = 0; i < APPLE_S2RAM_SPMIQ_BUSES; i++) {
 		if (!apple_s2ram_spmiq_was[i].set)
 			continue;
+		/*
+		 * build 85: after a real sleep only a bus whose word has a target: an access to one that is off hangs the
+		 * core. The AOP's two have no word here and no user in Linux: left quiet.
+		 */
+		if (apple_s2ram_slept &&
+		    (i >= APPLE_S2RAM_SPMIQ_AOP ||
+		     (apple_s2ram_spmiq_bus[i].ps && (!mini || !(readl(mini + apple_s2ram_spmiq_bus[i].ps) & 0xf))))) {
+			apple_s2ram_spmiq_was[i].set = false;
+			continue;
+		}
 		for (j = 0; j < 3; j++)
 			writel(apple_s2ram_spmiq_was[i].mask[j], apple_s2ram_spmiq[i] + 0x20 + 4 * j);
 		writel(apple_s2ram_spmiq_was[i].en, apple_s2ram_spmiq[i] + 0x40);
@@ -2238,6 +2248,7 @@ static void apple_s2ram_eobs_remove(void)
 		return;
 	if (!apple_s2ram_ce_power(true)) {
 		pr_err("apple_s2ram: [tr] eobs: the engines' SRAM does not come on: the observer stays in its slot\n");
+		apple_s2ram_ce_power(false);
 		return;
 	}
 	writel(apple_s2ram_ce_was, apple_s2ram_ce_ram + apple_s2ram_ce_slot);
@@ -2270,6 +2281,7 @@ static int apple_s2ram_eobs_install(void)
 		return -ENOMEM;
 	o = w + APPLE_S2RAM_CE_MAX;
 	if (!apple_s2ram_ce_power(true)) {
+		apple_s2ram_ce_power(false);
 		kfree(w);
 		return -EIO;
 	}
@@ -2304,8 +2316,11 @@ static int apple_s2ram_eobs_install(void)
 	for (i = 0; i < n; i++)
 		if (readl(ram + APPLE_S2RAM_CE_FREE + 4 * i) != o[i])
 			why = "the copy does not read back";
-	if (why)	/* the slot is untouched: nothing runs the copy */
+	if (why) {	/* the slot is untouched: nothing runs the copy */
+		for (i = 0; i < n; i++)
+			writel(0, ram + APPLE_S2RAM_CE_FREE + 4 * i);
 		goto out;
+	}
 	apple_s2ram_ce_slot = d + 8 * c->slot;
 	apple_s2ram_ce_was = readl(ram + apple_s2ram_ce_slot);
 	writel((APPLE_S2RAM_CE_RAM_BUS + APPLE_S2RAM_CE_FREE) >> 4 | 0x20000000, ram + apple_s2ram_ce_slot);
@@ -3840,6 +3855,9 @@ static void apple_s2ram_pcie_park(void)
 #define APPLE_S2RAM_GPCLK_OFF2	BIT(2)
 #define APPLE_S2RAM_GPCLK_RUN	BIT(5)
 #define APPLE_S2RAM_GPCLK_BUSY	BIT(31)
+#define APPLE_S2RAM_GPCLK_UP	0x239		/* as macOS runs it, and as the engine's wake program sets it with bit 31 */
+#define APPLE_S2RAM_GPCLK_CFG_OFF	0x2200
+#define APPLE_S2RAM_GPCLK_CFG	0x81f55
 #define APPLE_S2RAM_AURW_PS0	(0U << 16)	/* pmgr 0x292280000 */
 #define APPLE_S2RAM_AURW_PS1	(1U << 16)	/* pmgr1 0x292800000 */
 #define APPLE_S2RAM_AURW_AON	(2U << 16)	/* pmgr_mini 0x2a0280000 */
@@ -5127,8 +5145,9 @@ static struct { unsigned int raised, late, left; u64 first; u32 firstv; } apple_
  * - the cores' (iBoot's programs, the start block; never 0x292800000: power.md)
  * - the PMP's and its SRAM's: Linux never powers the PMP on (power.md § rules), its drivers leave it alone instead
  * - words outside Aurora's list, no domain of the DT's: PMGR window 0 +0x510-0x530, +0x570-0x590, +0x5d8-0x620
- * - the AOP's and MTP's, which the sleep keeps on (MTP_DMA, +0x2050, is lowered with Aurora's commit's and comes back)
- * - APCIE_PHY_SW, which wants the root complex's clocks first (t6031_apcie_wake()): nothing brings PCIe back
+ * - the AOP's and MTP's, which the sleep keeps on (MTP_DMA, +0x2050, is lowered with Aurora's commit's and comes back):
+ *   apple_s2ram_nub_back() raises one that did go off
+ * - APCIE_PHY_SW, which wants the root complex's clocks first: apple_s2ram_phy_sw_back()
  * - the GPU's GFX, off there too: only the driver's own start raises it
  */
 static const u64 apple_s2ram_ps_leave[][2] = {
@@ -5224,6 +5243,78 @@ static void apple_s2ram_ps_back_words(bool clustered)
 	apple_s2ram_back.late += late;
 }
 
+/*
+ * Build 85: APCIE_PHY_SW, the PHY of the SSD's links too (inferred), always on for Linux's genpd, which cannot know what a
+ * real sleep left: the last of the engines' wake programs (0x2a140af60) raises PCIe's words, sets the ANS up and lowers
+ * them all again, PHY_SW to clock-gated (0xf000244, +0xbf4). So its own way up is taken once more, +0xac4 to +0xbc8 less
+ * its writes to the ANS: each word awaited (5 ms here, no limit there), the root complex's clock generator between
+ * SYS_GP and GE, where its block is on. The words' own autos and targets follow in apple_s2ram_ps_back_words(); GE and
+ * SYS_GE, off before the sleep, stay on: there is one real sleep a boot.
+ */
+static const u32 apple_s2ram_phy_sw_up[][2] = {
+	{ APPLE_S2RAM_AURW_GP, 0x0000024f }, { APPLE_S2RAM_AURW_SYS_GP, 0x0f00030f },
+	{ APPLE_S2RAM_AURW_PS0 | 0x110, 0x0000024f }, { APPLE_S2RAM_AURW_PS0 | 0x540, 0x0f00030f },
+	{ APPLE_S2RAM_AURW_PS0 | 0x550, 0x0f00030f }, { APPLE_S2RAM_AURW_PS0 | 0x118, 0x0000024f },
+	{ APPLE_S2RAM_AURW_PS0 | 0x560, 0x0f00030f }, { APPLE_S2RAM_AURW_PS0 | 0x570, 0x0f00030f },
+	{ APPLE_S2RAM_AURW_PHY_SW, 0x0f00024f },
+};
+
+static void apple_s2ram_phy_sw_back(void)
+{
+	void __iomem *r = apple_s2ram_aurw_reg(APPLE_S2RAM_AURW_PHY_SW);
+	unsigned int i;
+	u32 was = 0;
+
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_psall); i++)
+		if (apple_s2ram_psall[i] == apple_s2ram_aurw_base_pa[0] + (APPLE_S2RAM_AURW_PHY_SW & 0xffff))
+			was = apple_s2ram_ps_was[i];
+	if (!r || !apple_s2ram_gpclk || (was & APPLE_S2RAM_PS_TARGET) != 0xf ||
+	    (readl(r) & (APPLE_S2RAM_PS_TARGET | APPLE_S2RAM_PS_ACTUAL)) == 0xff)
+		return;
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_phy_sw_up); i++) {
+		r = apple_s2ram_aurw_reg(apple_s2ram_phy_sw_up[i][0]);
+		writel(apple_s2ram_phy_sw_up[i][1], r);
+		if (!apple_s2ram_aurw_wait(r, 0xf)) {
+			pr_err("apple_s2ram: APCIE_PHY_SW not raised: word %#x reads %#010x; the SSD may not come back\n",
+			       apple_s2ram_phy_sw_up[i][0], readl(r));
+			return;
+		}
+		if (apple_s2ram_phy_sw_up[i][0] == APPLE_S2RAM_AURW_SYS_GP) {
+			writel(APPLE_S2RAM_GPCLK_CFG, apple_s2ram_gpclk + APPLE_S2RAM_GPCLK_CFG_OFF);
+			writel(APPLE_S2RAM_GPCLK_BUSY | APPLE_S2RAM_GPCLK_UP, apple_s2ram_gpclk);
+		}
+	}
+	writel((readl(r) & ~APPLE_S2RAM_PS_CLR) | 0xf | (was & APPLE_S2RAM_PS_AUTO), r);
+	pr_info("apple_s2ram: APCIE_PHY_SW raised again, %#010x, the clock generator %#x\n", readl(r),
+		readl(apple_s2ram_gpclk));
+}
+
+/*
+ * Build 85: no engine program writes the AOP's and the MTP's words (read: no write to their pages in the whole SRAM), so
+ * they should be as they were. One that lost its target, or its state without auto-gating, is raised all the same: its
+ * firmware is gone, but an access to a block that is on ends, where the MTP's mailbox would hang the core.
+ */
+static void apple_s2ram_nub_back(void)
+{
+	unsigned int i, n = 0;
+
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_psall); i++) {
+		u32 was = apple_s2ram_ps_was[i], now;
+
+		if (!apple_s2ram_psallm[i] || apple_s2ram_psall[i] < 0x2a0282000 || !apple_s2ram_ps_left(apple_s2ram_psall[i]) ||
+		    apple_s2ram_psall[i] > 0x2a02880ff || !(was & APPLE_S2RAM_PS_TARGET))
+			continue;
+		now = readl(apple_s2ram_psallm[i]);
+		if ((now & APPLE_S2RAM_PS_TARGET) &&
+		    ((was & APPLE_S2RAM_PS_AUTO) || !(was & APPLE_S2RAM_PS_ACTUAL) || (now & APPLE_S2RAM_PS_ACTUAL)))
+			continue;
+		n++;
+		apple_s2ram_ps_raise(apple_s2ram_psallm[i], was);
+	}
+	if (n)
+		pr_err("apple_s2ram: the sleep took %u of the AOP's and MTP's words: raised, their firmware is gone\n", n);
+}
+
 static void apple_s2ram_ps_back(void)
 {
 	unsigned int i;
@@ -5232,6 +5323,8 @@ static void apple_s2ram_ps_back(void)
 	/* before any power word, as macOS's restoreHW and Aurora's first wake step: bit 31 of the power-gate words */
 	if ((apple_s2ram_b46 & S2RAM_B46_PWRGATE) && apple_s2ram_pwrgate)
 		apple_s2ram_pwrgate_enable();
+	apple_s2ram_nub_back();
+	apple_s2ram_phy_sw_back();
 	apple_s2ram_ps_back_words(false);
 	/* CLU3-5 (the ANE's, the displays'): the target, busy (bit 4) waited clear, then bit 5 with it */
 	for (i = APPLE_S2RAM_CLU_CPU; apple_s2ram_clu && i < ARRAY_SIZE(apple_s2ram_clu_was); i++) {
@@ -5363,6 +5456,7 @@ static int apple_s2ram_enter(suspend_state_t state)
 	ret = cpu_suspend(0, apple_s2ram_down);
 	if (!ret) {
 		apple_s2ram_slept = true;
+		apple_s2ram_stage_last = false;	/* build 85: or 0x31-0x33 below are not written, and the entry's stage stays */
 		/* the last step left WD1 off and the deadline cleared: both again before anything that can hang */
 		if (!(apple_s2ram_dbg & 1))
 			apple_s2ram_wdt_rearm();
@@ -5443,7 +5537,7 @@ static int apple_s2ram_enter(suspend_state_t state)
 			apple_s2ram_pmp_seen[0], apple_s2ram_pmp_seen[1], apple_s2ram_pmp_seen[2], apple_s2ram_pmp_seen[3],
 			apple_s2ram_pmp_lowered ? ": the deadline stays armed, the Mac resets" : "");
 	apple_s2ram_stage_last = false;
-	apple_s2ram_spmi_unquiet();
+	apple_s2ram_spmi_unquiet(apple_s2ram_aurw_base[2]);
 	apple_s2ram_mcasw_back();
 	if (apple_s2ram_spmi_set) {
 		writel(apple_s2ram_spmi_old, apple_s2ram_spmi + 0x40);
@@ -5957,7 +6051,7 @@ static int __init apple_s2ram_init(void)
 	apple_s2ram_fpwm0_ps = ioremap_np(APPLE_S2RAM_FPWM0_PS_PA, 4);
 	for (cpu = 0; cpu < ARRAY_SIZE(apple_s2ram_aurw_base); cpu++)
 		apple_s2ram_aurw_base[cpu] = ioremap_np(apple_s2ram_aurw_base_pa[cpu], apple_s2ram_aurw_size[cpu]);
-	apple_s2ram_gpclk = ioremap_np(APPLE_S2RAM_GPCLK_PA, 4);
+	apple_s2ram_gpclk = ioremap_np(APPLE_S2RAM_GPCLK_PA, APPLE_S2RAM_GPCLK_CFG_OFF + 4);
 	apple_s2ram_volman = ioremap_np(APPLE_S2RAM_VOLMAN_PA, 8);
 	for (cpu = 0; cpu < APPLE_S2RAM_SPMIQ_BUSES; cpu++)
 		apple_s2ram_spmiq[cpu] = ioremap_np(0x200000000ULL + apple_s2ram_spmiq_bus[cpu].pa, 0x100);
