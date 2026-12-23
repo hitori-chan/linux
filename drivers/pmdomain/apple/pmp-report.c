@@ -987,6 +987,43 @@ void apple_pmp_report_back(void)
 	rep->partly = false;
 }
 
+/* apple,dvfs-index: the SOC-DEV-DVFS slot less 0x210; apple,dvfs-levels: (own, other) pairs for states 1 and up */
+static int apple_pmp_report_entry_dvfs(struct apple_pmp_report_entry *ent)
+{
+	struct device_node *node = ent->dev->of_node;
+	struct apple_pmp_report *rep = dev_get_drvdata(ent->dev->parent);
+	u32 lv[2 * PMP_ENTRY_MAX_STATES];
+	unsigned int i;
+	int n, ret;
+
+	if (!of_property_present(node, "apple,dvfs-index"))
+		return 0;
+	if (!rep->offsets->dvfs_write)
+		return -EINVAL;
+	ret = of_property_read_u32(node, "apple,dvfs-index", &ent->dvfs_idx);
+	if (ret)
+		return ret;
+	if (ent->dvfs_idx < 3 || ent->dvfs_idx >= 0x30)
+		return -EINVAL;
+	n = of_property_count_u32_elems(node, "apple,dvfs-levels");
+	if (n < 2 || n > ARRAY_SIZE(lv) || n % 2)
+		return -EINVAL;
+	ret = of_property_read_u32_array(node, "apple,dvfs-levels", lv, n);
+	if (ret)
+		return ret;
+	ent->nstate = n / 2;
+	for (i = 0; i < ent->nstate; i++) {
+		/* the dvfs-domain table's three levels each */
+		if (lv[2 * i] > 2 || lv[2 * i + 1] > 2)
+			return -EINVAL;
+		ent->dvfs_word[i + 1] = PMP_DVFS_VALID | FIELD_PREP(PMP_DVFS_FAB, lv[2 * i + 1]) |
+					FIELD_PREP(PMP_DVFS_OWN, lv[2 * i]);
+	}
+	ent->genpd.set_performance_state = apple_pmp_report_entry_set_performance_state;
+	ent->genpd.flags |= GENPD_FLAG_OPP_TABLE_FW;
+	return 0;
+}
+
 static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
