@@ -40,6 +40,7 @@
 #define DART_MAX_STREAMS 256
 #define DART_MAX_TTBR 4
 #define MAX_DARTS_PER_DEVICE 3
+#define DART_APF_WORDS 6
 
 /* Common registers */
 
@@ -48,6 +49,7 @@
 
 #define DART_PARAMS2 0x04
 #define DART_PARAMS2_BYPASS_SUPPORT BIT(0)
+#define DART_T8110_PARAMS2_APF_SLICES GENMASK(15, 8)
 
 /* T8020/T6000 registers */
 
@@ -137,9 +139,20 @@
 #define DART_T8110_UNPROTECT 0x204
 #define DART_T8110_PROTECT_LOCK 0x208
 #define DART_T8110_PROTECT_TTBR_TCR BIT(0)
+#define DART_T8110_PROTECT_APF BIT(2)
 
 #define DART_T8110_ENABLE_STREAMS  0xc00
 #define DART_T8110_DISABLE_STREAMS 0xc20
+
+/* The address filter (DAPF), in a register page of its own: a slice's words */
+#define DART_T8110_APF_SLICE		0x40
+#define DART_T8110_APF_CTRL		0x00
+#define DART_T8110_APF_CTRL_ENABLE	BIT(0)
+#define DART_T8110_APF_START_LO		0x08
+#define DART_T8110_APF_START_HI		0x0c
+#define DART_T8110_APF_END_LO		0x10
+#define DART_T8110_APF_END_HI		0x14
+#define DART_T8110_APF_SIDS		0x20
 
 #define DART_T8110_TCR                  0x1000
 #define DART_T8110_TCR_REMAP            GENMASK(11, 8)
@@ -218,6 +231,9 @@ struct apple_dart_hw {
  * @lock_lost: a locked DART came back from a power-off unlocked once
  * @sid2group: maps stream ids to iommu_groups
  * @iommu: iommu core device
+ * @apf: the address filter's registers, where a suspend to RAM loses them
+ * @apf_slices: the slices the bootloader set
+ * @save_apf: their words, as of the probe
  */
 struct apple_dart {
 	struct device *dev;
@@ -252,6 +268,10 @@ struct apple_dart {
 	u32 save_ttbr[DART_MAX_STREAMS][DART_MAX_TTBR];
 
 	u64 *locked_ttbr[DART_MAX_STREAMS][DART_MAX_TTBR];
+
+	void __iomem *apf;
+	unsigned int apf_slices;
+	u32 (*save_apf)[DART_APF_WORDS];
 };
 
 /*
@@ -1454,6 +1474,93 @@ static bool apple_dart_is_locked(struct apple_dart *dart)
 	return !!(readl(dart->regs + dart->hw->lock) & dart->hw->lock_bit);
 }
 
+/*
+ * The ISP's address filter: what matches one of its slices leaves the DART
+ * untranslated, which is how the ISP's firmware reaches its own power words
+ * in the PMGR. Only the bootloader writes it, from the device tree Apple's
+ * firmware leaves. An idle keeps it, a suspend to RAM does not, and then the
+ * firmware's first access to a power word is a translation fault and its
+ * capture never starts.
+ */
+#define APPLE_DART_ISP0		0x38e4a8000ULL
+#define APPLE_DART_ISP0_APF	0x38e4ac000ULL
+
+/* in the order macOS's SPTM writes them, a slice's control last */
+static const u8 apple_dart_apf_words[DART_APF_WORDS] = {
+	DART_T8110_APF_START_LO, DART_T8110_APF_START_HI,
+	DART_T8110_APF_END_LO, DART_T8110_APF_END_HI,
+	DART_T8110_APF_SIDS, DART_T8110_APF_CTRL,
+};
+
+static void __iomem *apple_dart_apf_reg(struct apple_dart *dart, unsigned int slice,
+					unsigned int word)
+{
+	return dart->apf + slice * DART_T8110_APF_SLICE + apple_dart_apf_words[word];
+}
+
+/* The bootloader's slices, with the DART's domain on. Without them the DART works as before. */
+static void apple_dart_apf_save(struct apple_dart *dart, const struct resource *regs)
+{
+	struct resource res = DEFINE_RES_MEM(APPLE_DART_ISP0_APF, SZ_16K);
+	unsigned int slices, i, w;
+
+	if (dart->hw->type != DART_T8110 || regs->start != APPLE_DART_ISP0)
+		return;
+
+	slices = FIELD_GET(DART_T8110_PARAMS2_APF_SLICES, readl(dart->regs + DART_PARAMS2));
+	if (!slices)
+		return;
+
+	res.flags |= regs->flags & IORESOURCE_MEM_NONPOSTED;
+	dart->apf = devm_ioremap_resource(dart->dev, &res);
+	if (IS_ERR(dart->apf))
+		return;
+	dart->save_apf = devm_kcalloc(dart->dev, slices, sizeof(*dart->save_apf), GFP_KERNEL);
+	if (!dart->save_apf)
+		return;
+
+	for (i = 0; i < slices; i++) {
+		for (w = 0; w < DART_APF_WORDS; w++)
+			dart->save_apf[i][w] = readl(apple_dart_apf_reg(dart, i, w));
+		if (!(dart->save_apf[i][DART_APF_WORDS - 1] & DART_T8110_APF_CTRL_ENABLE))
+			break;
+	}
+	dart->apf_slices = i;
+}
+
+/*
+ * As macOS's SPTM does at each power-up of a DART (sptm_t6031_273
+ * 0xfffffff0270e1e28): a filter whose lock came through is left alone, else its
+ * slices are written again. Here only when they changed: an idle keeps them.
+ */
+static void apple_dart_apf_restore(struct apple_dart *dart)
+{
+	unsigned int i, w, lost = 0;
+
+	for (i = 0; i < dart->apf_slices; i++)
+		for (w = 0; w < DART_APF_WORDS; w++)
+			if (readl(apple_dart_apf_reg(dart, i, w)) != dart->save_apf[i][w]) {
+				lost++;
+				break;
+			}
+	if (!lost)
+		return;
+
+	if (readl(dart->regs + DART_T8110_PROTECT) & readl(dart->regs + DART_T8110_PROTECT_LOCK) &
+	    DART_T8110_PROTECT_APF) {
+		dev_warn(dart->dev,
+			 "resume: the address filter is locked, but %u of %u slices changed\n",
+			 lost, dart->apf_slices);
+		return;
+	}
+
+	for (i = 0; i < dart->apf_slices; i++)
+		for (w = 0; w < DART_APF_WORDS; w++)
+			writel(dart->save_apf[i][w], apple_dart_apf_reg(dart, i, w));
+	dev_info(dart->dev, "resume: %u of the address filter's %u slices were lost, restored\n",
+		 lost, dart->apf_slices);
+}
+
 static int apple_dart_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -1558,6 +1665,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 		if (ret)
 			goto err_clk_disable;
 	}
+	apple_dart_apf_save(dart, res);
 
 	ret = request_irq(dart->irq, apple_dart_irq, IRQF_SHARED,
 			  "apple-dart fault handler", dart);
@@ -1888,6 +1996,7 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 			       dart->regs + DART_TTBR(dart, sid, idx));
 		writel(dart->save_tcr[sid], dart->regs + DART_TCR(dart, sid));
 	}
+	apple_dart_apf_restore(dart);
 
 	return 0;
 }
