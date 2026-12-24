@@ -1285,18 +1285,14 @@ static void apple_pcie_restore_init(struct apple_pcie *pcie, struct pci_config_w
 	}
 	pcie->can_restore = true;
 
-	/* [tr] not AXI2AF GE's: its domain is off, a read would hang */
-	for (int i = 0; i < RC_NUM_SETS; i++)
-		if (i != RC_SET_AXI2AF_GE)
-			apple_pcie_set_look(pcie, "probe", apple_pcie_rc_sets[i].prop, &pcie->sets[i]);
-	list_for_each_entry(port, &pcie->ports, entry) {
-		for (int i = 0; i < PORT_NUM_SETS; i++)
-			apple_pcie_set_look(pcie, port->idx ? "probe, port 1" : "probe, port 0",
-					    apple_pcie_port_sets[i], &port->sets[i]);
-		dev_info(pcie->dev, "[tr] probe: port %d: 0x890 %#x, LNKCAP %#x, LNKCAP2 %#x, LNKCTL2 %#x, 0x710 %#x, 0x80c %#x\n",
-			 port->idx, readl(port->rc + RC_GEN3_RELATED), port->lnkcap, port->lnkcap2, port->lnkctl2,
-			 port->link_ctl, port->width_speed);
-	}
+	/* [tr] no set is read back here, with the PHY running: only in the resume, where macOS reads and writes it */
+	dev_info(pcie->dev, "[tr] probe: ready for a loss of power: %zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu words\n",
+		 pcie->sets[0].tunable->sz, pcie->sets[1].tunable->sz, pcie->sets[2].tunable->sz, pcie->sets[3].tunable->sz,
+		 pcie->sets[4].tunable->sz, pcie->sets[5].tunable->sz, pcie->sets[6].tunable->sz, pcie->sets[7].tunable->sz);
+	list_for_each_entry(port, &pcie->ports, entry)
+		dev_info(pcie->dev, "[tr] probe: port %d: %zu, %zu, %zu, %zu words, LNKCAP %#x, LNKCAP2 %#x, LNKCTL2 %#x, 0x710 %#x, 0x80c %#x\n",
+			 port->idx, port->sets[0].tunable->sz, port->sets[1].tunable->sz, port->sets[2].tunable->sz,
+			 port->sets[3].tunable->sz, port->lnkcap, port->lnkcap2, port->lnkctl2, port->link_ctl, port->width_speed);
 }
 
 static int apple_pcie_init(struct pci_config_window *cfg)
