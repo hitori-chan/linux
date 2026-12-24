@@ -131,6 +131,24 @@ config APPLE_PMP
 
 	  Say 'y' here if you have an Apple SoC.
 
+config APPLE_S2RAM
+	bool "Suspend to RAM on the Apple M3 Max (T6034)"
+	depends on ARCH_APPLE && ARM64
+	depends on SUSPEND && HOTPLUG_CPU && KEXEC_CORE
+	depends on APPLE_AIC && APPLE_PMGR_PWRSTATE && APPLE_PMP_REPORT
+	depends on APPLE_DART=y && APPLE_RTKIT=y
+	default y
+	help
+	  The "deep" state of /sys/power/mem_sleep: every block of the SoC without
+	  power, the memory in self-refresh. It needs a bootloader (m1n1) that takes
+	  the boot CPU's reset back to the kernel, and the drivers of the NVMe, PCIe,
+	  display, GPU, SEP, SMC and PMP: with one missing or not stopped the sleep
+	  is refused.
+
+	  Other SoCs are not affected. apple_s2ram=off turns it off at boot.
+
+	  Say 'y' here if you have a MacBook Pro with this SoC.
+
 endmenu
 
 endif
