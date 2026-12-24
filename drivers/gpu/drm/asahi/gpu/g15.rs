@@ -1149,19 +1149,14 @@ impl GpuManager::ver {
     }
 
     /// Points the G15 MMU configuration block at the TTBAT (macOS's
-    /// `AGXSecureMonitorG15::setupMMUConfig`): programs it if its gate reads
-    /// 0, else checks that it points at our TTBAT. This runs after make_uat
+    /// `AGXSecureMonitorG15::setupMMUConfig`): sets what is missing if its gate
+    /// reads 0, and checks that it points at our TTBAT. This runs after make_uat
     /// filled the TTBAT and before any job, through `res`: the device's
     /// resources are not pinned yet.
     pub(super) fn g15_setup_mmu(dev: &AsahiDrmDevice, res: &regs::Resources<'_>, uat: &mmu::Uat) {
         let want = ((uat.ttb_base() >> 14) & 0xfff_ffff) as u32;
         match res.setup_g15_mmu(uat.ttb_base()) {
-            Some((programmed, enable, base)) => {
-                let msg = if programmed {
-                    "programmed"
-                } else {
-                    "already set"
-                };
+            Some((msg, enable, base)) => {
                 if enable == 1 && base == want {
                     dev_info!(
                         dev.as_ref(),

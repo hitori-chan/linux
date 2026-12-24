@@ -69,6 +69,11 @@ impl GpuManager::ver {
         }
     }
 
+    /// Whether a suspend to RAM holds the runs at the gate.
+    pub(crate) fn g15_sleeping(&self) -> bool {
+        self.g15.asleep.load(Ordering::Acquire)
+    }
+
     /// Opens submission and the control ring again.
     fn g15_sleep_open(&self) {
         self.g15.ctl_quiet.store(false, Ordering::Release);
@@ -309,7 +314,7 @@ impl GpuManager::ver {
             self.g15_sleep_lost();
             return;
         }
-        // Before the core runs: the MMU's block checked (programmed if its
+        // Before the core runs: the MMU's block checked (completed if its
         // gate reads 0, as at probe), the TTBA invalidations that waited, and
         // the scratch.
         self.g15_sleep_regs(|r| {

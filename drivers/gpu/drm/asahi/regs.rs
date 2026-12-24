@@ -263,19 +263,40 @@ impl Resources<'_> {
     /// macOS's `AGXSecureMonitorG15::setupMMUConfig` does (uat.md).
     ///
     /// The GPTBAT, the array of per-context table bases the GPU's MMU reads,
-    /// lives in the TTBAT region in RAM; +0x2C holds its PA >> 14. The
-    /// enable word at +0x0 is the gate: the block is programmed only when
-    /// it reads 0, and the word is written last. The block normally reads
-    /// programmed after the GFX power-on, so this only checks it.
+    /// lives in the TTBAT region in RAM; +0x2C holds its PA >> 14. The word
+    /// at +0x0 is the gate: the block is programmed only when it reads 0, and
+    /// the word is written last. After a boot iBoot has done it all.
     ///
-    /// Returns whether it programmed the block, and the enable word and
-    /// GPTBAT base after the call.
-    pub(crate) fn setup_g15_mmu(&self, ttbs_pa: u64) -> Option<(bool, u32, u32)> {
+    /// After a suspend to RAM the block is set, by the PMGR's wake program,
+    /// from iBoot's own values (+0x14 and +0x18 with a high half that macOS's
+    /// 0x80d8 lacks), but for what iBoot writes last, at its hand-over
+    /// (`iBoot_273` 0x10071ad10c0): each half's gate, +0x0 and +0x34, and the
+    /// mask before it, a bit for each of the half's ten and eight registers.
+    /// Those alone are written then, as iBoot does; macOS, whose
+    /// `setupMMUConfig` runs only at its init, leaves them.
+    ///
+    /// Returns what it did, and the gate and the GPTBAT base after the call.
+    pub(crate) fn setup_g15_mmu(&self, ttbs_pa: u64) -> Option<(&'static str, u32, u32)> {
         let r = self.sgx.as_view().relaxed();
         let m = G15_MMU_CFG;
-        let programmed = r.read32(m) == 0;
-        if programmed {
-            r.write32(((ttbs_pa >> 14) & 0xfff_ffff) as u32, m + 0x2C);
+        let base = ((ttbs_pa >> 14) & 0xfff_ffff) as u32;
+        let did = if r.read32(m) != 0 {
+            "already set"
+        } else if r.read32(m + 0x08) & 1 != 0 && r.read32(m + 0x2C) == base {
+            for (reg, bits) in [
+                (0x08, 1),
+                (0x04, 0x3ff),
+                (0x00, 1),
+                (0x3c, 1),
+                (0x38, 0xff),
+                (0x34, 1),
+            ] {
+                r.write32(r.read32(m + reg) | bits, m + reg);
+            }
+            crate::mem::sync();
+            "handed over"
+        } else {
+            r.write32(base, m + 0x2C);
             r.write32(0x80d8, m + 0x14);
             r.write32(0x80d8, m + 0x18);
             r.write32(0, m + 0x0c);
@@ -288,8 +309,9 @@ impl Resources<'_> {
             r.write32(0x3ff, m + 0x04);
             r.write32(1, m);
             crate::mem::sync();
-        }
-        Some((programmed, r.read32(m), r.read32(m + 0x2C)))
+            "programmed"
+        };
+        Some((did, r.read32(m), r.read32(m + 0x2C)))
     }
 
     /// Initialize the MMIO registers for the GPU.
