@@ -6341,6 +6341,9 @@ static int apple_s2ram_begin(suspend_state_t state)
 			apple_s2ram_apwd_was, readl(apple_s2ram_apwd), readl(apple_s2ram_apwd + APPLE_S2RAM_APWD_MSG),
 			apple_s2ram_obsm[4] ? readl(apple_s2ram_obsm[4]) : ~0U);
 	}
+	/* as psci_system_suspend_begin(): the drivers whose block loses its registers write them again (apple-mcc's gating) */
+	if (apple_s2ram_entering)
+		pm_set_suspend_via_firmware();
 	return 0;
 }
 
@@ -6937,6 +6940,7 @@ static int apple_s2ram_enter(suspend_state_t state)
 		u64 cnt = read_sysreg(cntvct_el0);
 
 		apple_s2ram_slept = true;
+		pm_set_resume_via_firmware();
 		apple_s2ram_sleeps++;
 		WRITE_ONCE(apple_s2ram_pmp_gone, true);
 		WRITE_ONCE(apple_s2ram_pcie_gone, true);
