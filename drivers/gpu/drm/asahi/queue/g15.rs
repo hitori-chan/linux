@@ -384,6 +384,8 @@ impl QueueJob::ver {
             Some(Ok(gpu)) => gpu,
             _ => return Err(EIO),
         };
+        // A run that meets a suspend to RAM waits for its end.
+        let _sleep_gate = gpu.g15_run_gate();
         // The submission counts in the PB table's submit-in-progress word
         // only until its last command is rung, a held-back run's included, as
         // on macOS, whose `AGXWorkQueue::didSubmitCommands` counts it out once

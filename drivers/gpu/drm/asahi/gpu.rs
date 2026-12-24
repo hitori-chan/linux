@@ -431,6 +431,22 @@ pub(crate) trait GpuManager: Send + Sync {
     fn g15_busy_any(&self) -> (u64, u64, bool);
     /// Prints the performance counters (debugfs `asahi/perf`).
     fn perf_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
+    /// G15: a suspend to RAM's stop of the firmware, `stop_cpu` stopping the
+    /// coprocessor's CPU. Returns whether it is stopped; an error refuses the
+    /// sleep.
+    fn s2r_stop(&self, stop_cpu: &dyn Fn() -> Result<(u32, bool)>) -> Result<bool>;
+    /// G15: the end of a system sleep in which `s2r_stop` ran: `slept`, it
+    /// took the GPU's power; `reset` checks that power, or cycles it.
+    fn s2r_back(
+        &self,
+        slept: bool,
+        reset: &dyn Fn() -> Result,
+        start_cpu: &dyn Fn() -> Result,
+        stop_cpu: &dyn Fn() -> Result<(u32, bool)>,
+    );
+    /// G15: that end could not have the device: the GPU is lost, its jobs
+    /// fail. Touches no register.
+    fn s2r_lost(&self);
     /// Prints the last retired jobs' times (debugfs `asahi/jobs`).
     fn jobs_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
     /// Prints the hardware counters' session (debugfs `asahi/perfctr`).
@@ -2099,6 +2115,24 @@ impl GpuManager for GpuManager::ver {
 
     fn perf_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
         self.g15_perf_show(f)
+    }
+
+    fn s2r_stop(&self, stop_cpu: &dyn Fn() -> Result<(u32, bool)>) -> Result<bool> {
+        self.g15_s2r_stop(stop_cpu)
+    }
+
+    fn s2r_back(
+        &self,
+        slept: bool,
+        reset: &dyn Fn() -> Result,
+        start_cpu: &dyn Fn() -> Result,
+        stop_cpu: &dyn Fn() -> Result<(u32, bool)>,
+    ) {
+        self.g15_s2r_back(slept, reset, start_cpu, stop_cpu)
+    }
+
+    fn s2r_lost(&self) {
+        self.g15_s2r_lost()
     }
 
     fn jobs_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {
