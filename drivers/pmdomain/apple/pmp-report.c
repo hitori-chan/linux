@@ -1038,20 +1038,43 @@ int apple_pmp_report_online(void)
 	return ret;
 }
 
-/* [tr] DVFS-STATE is the PTD's entries 8 (the levels) and 9 (their targets): bits 19:16 DISP_INT, 23:20 DISP_EXT */
+/*
+ * [tr] What the PMP does until it has answered: DVFS-STATE is the PTD's entries 8 (the levels) and 10 (what they go to):
+ * a nibble each for DCS, the fabric, AFR, SOC, DISP_INT, DISP_EXT. The PMGR's words: 3:0 asked, 11:8 there, 31 busy. An
+ * answer that has not come in 20 ms gets the same word written once more: one that comes then was not held, but unheard.
+ */
 static void apple_pmp_report_tr(struct work_struct *work)
 {
 	struct apple_pmp_report *rep = container_of(work, struct apple_pmp_report, tr);
-	u64 lv = readq(rep->base + 0x80), to = readq(rep->base + 0x90), val, us;
+	void __iomem *perf = ioremap(0x29020c000ULL, 0x800);
+	u64 now[5], was[5] = { ~0ULL }, us, again = 0;
+	unsigned int lines = 0;
 
+	if (!perf)
+		return;
 	do {
-		usleep_range(200, 300);
-		val = readq(rep->base + rep->offsets->actual);
+		now[0] = readq(rep->base + 0x80);
+		now[1] = readq(rep->base + 0xa0);
+		now[2] = readl(perf);
+		now[3] = readl(perf + 0x400);
+		now[4] = readq(rep->base + rep->offsets->actual);
 		us = div_u64(ktime_get_ns() - rep->tr_ns, NSEC_PER_USEC);
-	} while ((val & rep->asked) != rep->asked && us < USEC_PER_SEC);
+		if (memcmp(now, was, sizeof(now)) && lines++ < 24)
+			dev_info(rep->dev, "s2r: [tr] +%llu us: levels %#llx, to %#llx, fabric %#llx, DCS %#llx, answer %#llx\n",
+				 us, now[0], now[1], now[2], now[3], now[4]);
+		memcpy(was, now, sizeof(was));
+		if ((now[4] & rep->asked) == rep->asked)
+			break;
+		if (!again && us > 20000) {
+			apple_pmp_report_write(rep, 0, true);
+			again = us;
+		}
+		usleep_range(200, 300);
+	} while (us < USEC_PER_SEC);
+	iounmap(perf);
 
-	dev_info(rep->dev, "s2r: [tr] the PMP's answer %#llx to %#llx after %llu us, DVFS-STATE %#llx to %#llx, then %#llx to %#llx\n",
-		 val, rep->asked, us, lv, to, readq(rep->base + 0x80), readq(rep->base + 0x90));
+	dev_info(rep->dev, "s2r: [tr] the PMP's answer %#llx to %#llx after %llu us, the word written again at %llu us\n",
+		 now[4], rep->asked, us, again);
 }
 
 /*
