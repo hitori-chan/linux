@@ -5876,35 +5876,54 @@ EXPORT_SYMBOL_GPL(apple_s2ram_pcie_back);
 
 /*
  * The first step of the PCIe driver's resume, as macOS's (AppleT6031PCIe::_enableRootComplex, rda AppleT6031PCIe_273
- * 0xfffffe0009fa9334: the ADT's clock gates 0-6 in this order): each power word on. GE and SYS_GE rest off under Linux
- * and are raised here; an access to GE's AXI2AF hangs the core without them. APCIE_PHY_SW, gate 7, is only looked at:
- * apple_s2ram_phy_sw_back() has raised it, or could not. A word under auto-gating comes on by the access.
+ * 0xfffffe0009fa9334): the ADT's clock gates 0-6 on, each after its parents, which macOS's PMGR driver raises first
+ * (ApplePMGR::_updateDeviceStatus, rda ApplePMGR_273 0xfffffe0009be68e0). The order is the engine's wake program's
+ * (0x2a140af60 +0xac4). The ANS is no gate of PCIe's but SYS_ST's and SYS_ST1's parent: genpd has it off until the
+ * NVMe driver's resume, and a child raised under it stays busy with its actual state at 4. macOS waits for an actual
+ * state of 0xf as well (_setPSLevel, 0xfffffe0009be3df0). The fabric's words above these are always on in the DT.
+ * GE and SYS_GE rest off under Linux; an access to GE's AXI2AF hangs the core without them. APCIE_PHY_SW, gate 7, is
+ * only looked at: apple_s2ram_phy_sw_back() has raised it, or could not. A word under auto-gating comes on by the
+ * access.
  */
 int apple_s2ram_pcie_power(void)
 {
-	static const u32 words[] = {
-		APPLE_S2RAM_AURW_GP, APPLE_S2RAM_AURW_SYS_GP,
-		APPLE_S2RAM_AURW_PS0 | 0x118, APPLE_S2RAM_AURW_PS0 | 0x560, APPLE_S2RAM_AURW_PS0 | 0x570,
-		APPLE_S2RAM_AURW_PS0 | 0x110, APPLE_S2RAM_AURW_PS0 | 0x540,
-		APPLE_S2RAM_AURW_PHY_SW,
+	static const struct {
+		u32 word;
+		const char *name;
+	} words[] = {
+		{ APPLE_S2RAM_AURW_GP, "APCIE_GP" },
+		{ APPLE_S2RAM_AURW_SYS_GP, "APCIE_SYS_GP" },
+		{ APPLE_S2RAM_AURW_PS0 | 0x110, "APCIE_GE" },
+		{ APPLE_S2RAM_AURW_PS0 | 0x540, "APCIE_SYS_GE" },
+		{ APPLE_S2RAM_AURW_PS0 | 0x550, "ANS" },
+		{ APPLE_S2RAM_AURW_PS0 | 0x118, "APCIE_ST" },
+		{ APPLE_S2RAM_AURW_PS0 | 0x560, "APCIE_SYS_ST" },
+		{ APPLE_S2RAM_AURW_PS0 | 0x570, "APCIE_SYS_ST1" },
+		{ APPLE_S2RAM_AURW_PHY_SW, "APCIE_PHY_SW" },
 	};
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(words); i++) {
-		void __iomem *r = apple_s2ram_aurw_reg(words[i]);
+		void __iomem *r = apple_s2ram_aurw_reg(words[i].word);
+		bool on;
 		u32 v;
 
 		if (!r)
 			return -ENODEV;
 		v = readl(r);
-		if ((v & 0xf) == 0xf && !(v & (BIT(31) | BIT(10))) && ((v & BIT(28)) || (v & 0xf0) == 0xf0))
-			continue;
-		if (words[i] != APPLE_S2RAM_AURW_PHY_SW) {
-			writel((v & ~(BIT(31) | BIT(28) | GENMASK(19, 16) | GENMASK(12, 8))) | 0xf, r);
-			if (apple_s2ram_aurw_wait(r, 0xf))
-				continue;
+		on = (v & 0xf) == 0xf && !(v & (BIT(31) | BIT(10))) && ((v & BIT(28)) || (v & 0xf0) == 0xf0);
+		if (!on && words[i].word != APPLE_S2RAM_AURW_PHY_SW) {
+			/* PS_MIN kept, as macOS and genpd do */
+			writel((v & ~(BIT(31) | BIT(28) | GENMASK(12, 8))) | 0xf, r);
+			on = apple_s2ram_aurw_wait(r, 0xf);
 		}
-		pr_err("apple_s2ram: PCIe stays off: power word %#x reads %#010x\n", words[i] & 0xffff, readl(r));
+		/* [tr] every word, as found and as left */
+		pr_info("apple_s2ram: [tr] PCIe's power: %s %#x: %#010x, now %#010x\n", words[i].name,
+			words[i].word & 0xffff, v, readl(r));
+		if (on)
+			continue;
+		pr_err("apple_s2ram: PCIe stays off: power word %#x (%s) reads %#010x\n", words[i].word & 0xffff,
+		       words[i].name, readl(r));
 		return -EIO;
 	}
 	return 0;
