@@ -8293,6 +8293,182 @@ static inline bool cpu_overutilized(int cpu)
 	return !util_fits_cpu(cpu_util_cfs(cpu), 0, rq_util_max, cpu);
 }
 
+static int active_load_balance_cpu_stop(void *data);
+
+#if defined(CONFIG_ENERGY_MODEL) && defined(CONFIG_CPU_FREQ_GOV_SCHEDUTIL)
+#define PD_WIDTH_SAMPLE_NS	NSEC_PER_MSEC
+#define PD_WIDTH_UP_NS		(8 * NSEC_PER_MSEC)
+#define PD_WIDTH_DOWN_NS	(200 * NSEC_PER_MSEC)
+
+/* Whether a CPU's tasks leave it next to no rest */
+static bool cpu_full(int cpu)
+{
+	return !fits_capacity(cpu_util_cfs(cpu), arch_scale_cpu_capacity(cpu));
+}
+
+/*
+ * PD_WIDTH: how many of the biggest CPUs were busy of late, in 1024ths. It
+ * follows a load up in 8 ms and down in 200 ms, so that a load that comes and
+ * goes keeps the CPUs it had. Two CPUs that never rest count as a full home,
+ * as pd_spread() parts them.
+ */
+static unsigned long pd_width(struct root_domain *rd, struct perf_domain *home)
+{
+	u64 now = local_clock(), stamp = READ_ONCE(rd->width_stamp);
+	long width = READ_ONCE(rd->width), busy = 0;
+	s64 delta = now - stamp;
+	struct perf_domain *pd;
+	int cpu, full = 0;
+
+	if (delta < PD_WIDTH_SAMPLE_NS || !try_cmpxchg64(&rd->width_stamp, &stamp, now))
+		return width;
+
+	for (pd = rcu_dereference_all(rd->pd); pd; pd = pd->next) {
+		if (pd != home && pd->home != home)
+			continue;
+		for_each_cpu_and(cpu, perf_domain_span(pd), cpu_active_mask) {
+			if (available_idle_cpu(cpu))
+				continue;
+			busy += SCHED_CAPACITY_SCALE;
+			full += cpu_full(cpu);
+		}
+	}
+	if (full > 1)
+		busy = max_t(long, busy, cpumask_weight(perf_domain_span(home)) * SCHED_CAPACITY_SCALE);
+
+	if (busy > width)
+		width += div_s64((busy - width) * min_t(s64, delta, PD_WIDTH_UP_NS), PD_WIDTH_UP_NS);
+	else
+		width -= div_s64((width - busy) * min_t(s64, delta, PD_WIDTH_DOWN_NS), PD_WIDTH_DOWN_NS);
+	WRITE_ONCE(rd->width, width);
+
+	return width;
+}
+
+/*
+ * PD_WIDTH: whether a domain is kept out of the present load: fewer than three
+ * quarters of its home's CPUs were busy of late, and the home has an idle one
+ * among @allowed. A powered cluster costs more than its CPUs do, which the
+ * energy model does not know.
+ */
+static bool pd_closed(struct root_domain *rd, struct perf_domain *pd, const struct cpumask *allowed)
+{
+	struct perf_domain *home = pd->home;
+	int cpu;
+
+	if (!home || !sched_feat(PD_WIDTH))
+		return false;
+
+	if (pd_width(rd, home) >= cpumask_weight_and(perf_domain_span(home), cpu_active_mask) *
+				  SCHED_CAPACITY_SCALE * 3 / 4)
+		return false;
+
+	for_each_cpu_and(cpu, perf_domain_span(home), allowed) {
+		if (cpu_active(cpu) && available_idle_cpu(cpu))
+			return true;
+	}
+
+	return false;
+}
+
+static bool cpu_closed(int cpu, const struct cpumask *allowed)
+{
+	struct root_domain *rd = cpu_rq(cpu)->rd;
+	struct perf_domain *pd;
+
+	if (!sched_energy_enabled())
+		return false;
+
+	for (pd = rcu_dereference_all(rd->pd); pd; pd = pd->next) {
+		if (cpumask_test_cpu(cpu, perf_domain_span(pd)))
+			return pd_closed(rd, pd, allowed);
+	}
+
+	return false;
+}
+
+/* The same for the CPUs of a balancing group, in a domain that has the home's too */
+static bool span_closed(struct sched_domain *sd, int cpu, const struct cpumask *allowed)
+{
+	struct root_domain *rd = cpu_rq(cpu)->rd;
+	struct perf_domain *pd;
+
+	if (!sched_energy_enabled())
+		return false;
+
+	for (pd = rcu_dereference_all(rd->pd); pd; pd = pd->next) {
+		if (cpumask_test_cpu(cpu, perf_domain_span(pd)))
+			return pd->home && cpumask_intersects(sched_domain_span(sd), perf_domain_span(pd->home)) &&
+			       pd_closed(rd, pd, allowed);
+	}
+
+	return false;
+}
+
+/*
+ * PD_WIDTH: tasks that run on slow each other down in one cluster, by the cache
+ * and the clock they share. The load balancer leaves them there, as each fits
+ * its CPU, so from the tick such a task moves itself to an idle CPU of an equal
+ * domain that has at least two fewer of them.
+ */
+static void pd_spread(struct rq *rq)
+{
+	int cpu = cpu_of(rq), own = 0, least = 0, dst = -1;
+	struct perf_domain *pd, *pds, *home = NULL;
+	struct task_struct *p = rq->curr;
+	bool push = false;
+
+	if (!sched_feat(PD_WIDTH) || !sched_energy_enabled() || (jiffies + cpu) % 8 || rq->nr_running != 1 ||
+	    p->sched_class != &fair_sched_class || p->nr_cpus_allowed == 1 || !cpu_full(cpu))
+		return;
+
+	pds = rcu_dereference_all(rq->rd->pd);
+	for (pd = pds; pd; pd = pd->next) {
+		if (cpumask_test_cpu(cpu, perf_domain_span(pd)))
+			home = pd->home ?: pd;
+	}
+
+	for (pd = pds; pd; pd = pd->next) {
+		int i, full = 0, idle = -1;
+
+		if (!home || (pd != home && pd->home != home))
+			continue;
+
+		for_each_cpu_and(i, perf_domain_span(pd), cpu_active_mask) {
+			if (!available_idle_cpu(i))
+				full += cpu_full(i);
+			else if (idle < 0 && cpumask_test_cpu(i, p->cpus_ptr))
+				idle = i;
+		}
+
+		if (cpumask_test_cpu(cpu, perf_domain_span(pd))) {
+			own = full;
+		} else if (idle >= 0 && (dst < 0 || full < least)) {
+			dst = idle;
+			least = full;
+		}
+	}
+
+	if (dst < 0 || own < least + 2)
+		return;
+
+	scoped_guard (raw_spin_rq_lock_irqsave, rq) {
+		if (!rq->active_balance && rq->curr->on_rq) {
+			rq->active_balance = 1;
+			rq->push_cpu = dst;
+			push = true;
+		}
+	}
+	if (push)
+		stop_one_cpu_nowait(cpu, active_load_balance_cpu_stop, rq, &rq->active_balance_work);
+}
+#else
+static inline void pd_spread(struct rq *rq) { }
+static inline bool pd_closed(struct root_domain *rd, struct perf_domain *pd, const struct cpumask *allowed) { return false; }
+static inline bool cpu_closed(int cpu, const struct cpumask *allowed) { return false; }
+static inline bool span_closed(struct sched_domain *sd, int cpu, const struct cpumask *allowed) { return false; }
+#endif
+
 /*
  * overutilized value make sense only if EAS is enabled
  */
@@ -9258,7 +9434,7 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 	bool has_idle_core = sched_smt_active() && test_idle_cores(target);
 	unsigned long task_util, util_min, util_max, best_cap = 0;
 	int fits, best_fits = ASYM_IDLE_THREAD_MISFIT;
-	int cpu, best_cpu = -1;
+	int cpu, best_cpu = -1, closed_cpu = -1;
 	struct cpumask *cpus;
 	int nr = INT_MAX;
 
@@ -9289,7 +9465,7 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 		 * select_idle_cpu() logic).
 		 */
 		if (!has_idle_core && --nr <= 0)
-			return best_cpu;
+			return closed_cpu >= 0 && best_fits != ASYM_IDLE_THREAD_FITS ? closed_cpu : best_cpu;
 
 		if (!choose_idle_cpu(cpu, p))
 			continue;
@@ -9303,8 +9479,14 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 		 * Short-circuit the rank-based selection and return
 		 * immediately.
 		 */
-		if (fits > 0 && preferred_core)
-			return cpu;
+		if (fits > 0 && preferred_core) {
+			if (!cpu_closed(cpu, p->cpus_ptr))
+				return cpu;
+			/* Only if its home's idle CPU is gone by the time the scan gets there */
+			if (closed_cpu < 0)
+				closed_cpu = cpu;
+			continue;
+		}
 		/*
 		 * Only the min performance hint (i.e. uclamp_min) doesn't fit.
 		 * Look for the CPU with best capacity.
@@ -9361,10 +9543,11 @@ select_idle_capacity(struct task_struct *p, struct sched_domain *sd, int target)
 	if (has_idle_core && best_fits > ASYM_IDLE_COMPLETE_MISFIT)
 		set_idle_cores(target, false);
 
-	return best_cpu;
+	return closed_cpu >= 0 && best_fits != ASYM_IDLE_THREAD_FITS ? closed_cpu : best_cpu;
 }
 
-static inline bool asym_fits_cpu(unsigned long util,
+static inline bool asym_fits_cpu(struct task_struct *p,
+				 unsigned long util,
 				 unsigned long util_min,
 				 unsigned long util_max,
 				 int cpu)
@@ -9383,7 +9566,8 @@ static inline bool asym_fits_cpu(unsigned long util,
 		 * NO_ASYM path does not do.
 		 */
 		return (!sched_smt_active() || is_core_idle(cpu)) &&
-		       (util_fits_cpu(util, util_min, util_max, cpu) > 0);
+		       (util_fits_cpu(util, util_min, util_max, cpu) > 0) &&
+		       !cpu_closed(cpu, p->cpus_ptr);
 	}
 
 	return true;
@@ -9416,7 +9600,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 	lockdep_assert_irqs_disabled();
 
 	if (choose_idle_cpu(target, p) &&
-	    asym_fits_cpu(task_util, util_min, util_max, target))
+	    asym_fits_cpu(p, task_util, util_min, util_max, target))
 		return target;
 
 	/*
@@ -9424,7 +9608,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 	 */
 	if (prev != target && cpus_share_cache(prev, target) &&
 	    choose_idle_cpu(prev, p) &&
-	    asym_fits_cpu(task_util, util_min, util_max, prev)) {
+	    asym_fits_cpu(p, task_util, util_min, util_max, prev)) {
 
 		if (!static_branch_unlikely(&sched_cluster_active) ||
 		    cpus_share_resources(prev, target))
@@ -9445,7 +9629,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 	    in_task() &&
 	    prev == smp_processor_id() &&
 	    this_rq()->nr_running <= 1 &&
-	    asym_fits_cpu(task_util, util_min, util_max, prev)) {
+	    asym_fits_cpu(p, task_util, util_min, util_max, prev)) {
 		return prev;
 	}
 
@@ -9457,7 +9641,7 @@ static int select_idle_sibling(struct task_struct *p, int prev, int target)
 	    cpus_share_cache(recent_used_cpu, target) &&
 	    choose_idle_cpu(recent_used_cpu, p) &&
 	    cpumask_test_cpu(recent_used_cpu, p->cpus_ptr) &&
-	    asym_fits_cpu(task_util, util_min, util_max, recent_used_cpu)) {
+	    asym_fits_cpu(p, task_util, util_min, util_max, recent_used_cpu)) {
 
 		if (!static_branch_unlikely(&sched_cluster_active) ||
 		    cpus_share_resources(recent_used_cpu, target))
@@ -9980,7 +10164,7 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
 	target = prev_cpu;
 
 	sync_entity_load_avg(&p->se);
-	if (!task_util_est(p) && p_util_min == 0)
+	if (!task_util_est(p) && p_util_min == 0 && !cpu_closed(prev_cpu, p->cpus_ptr))
 		return target;
 
 	eenv_task_busy_time(&eenv, p, prev_cpu);
@@ -9995,6 +10179,9 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
 		int fits, max_fits = -1;
 
 		if (!cpumask_and(cpus, perf_domain_span(pd), cpu_online_mask))
+			continue;
+
+		if (pd_closed(rd, pd, p->cpus_ptr))
 			continue;
 
 		/* Account external pressure for the energy estimation */
@@ -10860,6 +11047,8 @@ struct lb_env {
 
 	struct cpumask		*dst_grpmask;
 	int			new_dst_cpu;
+	/* PD_WIDTH: dst_cpu pulls only what cannot use an idle CPU of its home */
+	bool			closed;
 	enum cpu_idle_type	idle;
 	long			imbalance;
 	/* The set of CPUs under consideration for load-balancing */
@@ -11433,6 +11622,9 @@ int can_migrate_task(struct task_struct *p, struct lb_env *env)
 
 	/* Record that we found at least one task that could run on dst_cpu */
 	env->flags &= ~LBF_ALL_PINNED;
+
+	if (env->closed && cpu_closed(env->dst_cpu, p->cpus_ptr))
+		return 0;
 
 	if (task_on_cpu(env->src_rq, p) ||
 	    task_current_donor(env->src_rq, p)) {
@@ -12958,6 +13150,7 @@ sched_balance_find_dst_group(struct sched_domain *sd, struct task_struct *p, int
 	struct sg_lb_stats local_sgs, tmp_sgs;
 	struct sg_lb_stats *sgs;
 	unsigned long imbalance;
+	bool closed, local_closed = false;
 	struct sg_lb_stats idlest_sgs = {
 			.avg_load = UINT_MAX,
 			.group_type = group_overloaded,
@@ -12978,9 +13171,14 @@ sched_balance_find_dst_group(struct sched_domain *sd, struct task_struct *p, int
 		local_group = cpumask_test_cpu(this_cpu,
 					       sched_group_span(group));
 
+		closed = span_closed(sd, cpumask_first(sched_group_span(group)), p->cpus_ptr);
+		if (closed && !local_group)
+			continue;
+
 		if (local_group) {
 			sgs = &local_sgs;
 			local = group;
+			local_closed = closed;
 		} else {
 			sgs = &tmp_sgs;
 		}
@@ -12999,8 +13197,8 @@ sched_balance_find_dst_group(struct sched_domain *sd, struct task_struct *p, int
 	if (!idlest)
 		return NULL;
 
-	/* The local group has been skipped because of CPU affinity */
-	if (!local)
+	/* The local group has been skipped because of CPU affinity, or is kept out of the load */
+	if (!local || local_closed)
 		return idlest;
 
 	/*
@@ -13863,7 +14061,6 @@ static int need_active_balance(struct lb_env *env)
 	return 0;
 }
 
-static int active_load_balance_cpu_stop(void *data);
 static int active_load_balance_llc_cpu_stop(void *data);
 
 /*
@@ -13891,6 +14088,8 @@ static int should_we_balance(struct lb_env *env)
 	 */
 	if (!cpumask_test_cpu(env->dst_cpu, env->cpus))
 		return 0;
+
+	env->closed = env->idle && span_closed(env->sd, env->dst_cpu, cpu_active_mask);
 
 	/*
 	 * In the newly idle case, we will allow all the CPUs
@@ -14180,7 +14379,7 @@ more_balance:
 	 * behavior and don't pollute nr_balance_failed.
 	 * See can_migrate_task().
 	 */
-	if (idle != CPU_NEWLY_IDLE &&
+	if (idle != CPU_NEWLY_IDLE && !env.closed &&
 	    env.migration_type != migrate_misfit &&
 	    !(env.flags & LBF_LLC_PINNED))
 		sd->nr_balance_failed++;
@@ -14199,6 +14398,9 @@ more_balance:
 
 		/* Record that we found at least one task that could run on this_cpu */
 		env.flags &= ~LBF_ALL_PINNED;
+
+		if (env.closed && cpu_closed(this_cpu, busiest->curr->cpus_ptr))
+			goto out_unbalanced;
 
 		/*
 		 * ->active_balance synchronizes accesses to
@@ -15298,6 +15500,7 @@ void sched_balance_trigger(struct rq *rq)
 		raise_softirq(SCHED_SOFTIRQ);
 
 	nohz_balancer_kick(rq);
+	pd_spread(rq);
 }
 
 static void rq_online_fair(struct rq *rq)

@@ -401,6 +401,31 @@ static void sched_energy_set(bool has_eas)
 }
 
 /*
+ * PD_WIDTH: of several domains of the biggest CPUs, the one with the lowest CPU
+ * is the others' home: they stay out of light loads until it is filled.
+ */
+static void set_pd_homes(struct perf_domain *pds)
+{
+	struct perf_domain *pd, *home = NULL;
+	unsigned long cap, max_cap = 0;
+
+	for (pd = pds; pd; pd = pd->next) {
+		cap = arch_scale_cpu_capacity(cpumask_first(perf_domain_span(pd)));
+		if (!home || cap > max_cap ||
+		    (cap == max_cap && cpumask_first(perf_domain_span(pd)) <
+				       cpumask_first(perf_domain_span(home)))) {
+			max_cap = cap;
+			home = pd;
+		}
+	}
+
+	for (pd = pds; pd; pd = pd->next) {
+		cap = arch_scale_cpu_capacity(cpumask_first(perf_domain_span(pd)));
+		pd->home = pd != home && cap == max_cap ? home : NULL;
+	}
+}
+
+/*
  * EAS can be used on a root domain if it meets all the following conditions:
  *    1. an Energy Model (EM) is available;
  *    2. the SD_ASYM_CPUCAPACITY flag is set in the sched_domain hierarchy.
@@ -434,6 +459,7 @@ static bool build_perf_domains(const struct cpumask *cpu_map)
 		pd = tmp;
 	}
 
+	set_pd_homes(pd);
 	perf_domain_debug(cpu_map, pd);
 
 	/* Attach the new list of performance domains to the root domain. */

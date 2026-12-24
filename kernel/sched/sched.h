@@ -1029,6 +1029,7 @@ static inline bool sched_asym_prefer(int a, int b)
 
 struct perf_domain {
 	struct em_perf_domain *em_pd;
+	struct perf_domain *home; /* PD_WIDTH: the big domain that fills before this one, NULL for the others */
 	struct perf_domain *next;
 	struct rcu_head rcu;
 };
@@ -1101,6 +1102,10 @@ struct root_domain {
 	 * CPUs of the rd. Protected by RCU.
 	 */
 	struct perf_domain __rcu *pd;
+
+	/* PD_WIDTH: the big CPUs that were busy of late, in 1024ths, and when they were counted */
+	unsigned long		width;
+	u64			width_stamp;
 };
 
 extern void init_defrootdomain(void);
