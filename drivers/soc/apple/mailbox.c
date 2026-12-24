@@ -42,6 +42,7 @@
 #define APPLE_ASC_MBOX_A2I_RECV1 0x818
 
 #define APPLE_ASC_MBOX_I2A_CONTROL 0x114
+#define APPLE_ASC_MBOX_CONTROL_ENABLE BIT(0)
 #define APPLE_ASC_MBOX_I2A_SEND0 0x820
 #define APPLE_ASC_MBOX_I2A_SEND1 0x828
 #define APPLE_ASC_MBOX_I2A_RECV0 0x830
@@ -261,6 +262,7 @@ EXPORT_SYMBOL(apple_mbox_poll);
 int apple_mbox_start(struct apple_mbox *mbox)
 {
 	int ret;
+	u32 ctrl;
 
 	if (mbox->active)
 		return 0;
@@ -269,6 +271,11 @@ int apple_mbox_start(struct apple_mbox *mbox)
 	if (ret)
 		return ret;
 
+	if (!mbox->hw->has_irq_controls && !mbox->recv_enabled) {
+		/* one the bootloader enabled, for apple_mbox_recv_enable() */
+		ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+		mbox->recv_enabled = ctrl & APPLE_ASC_MBOX_CONTROL_ENABLE;
+	}
 	/*
 	 * Only some variants of this mailbox HW provide interrupt control
 	 * at the mailbox level. We therefore need to handle enabling/disabling
@@ -300,6 +307,48 @@ void apple_mbox_stop(struct apple_mbox *mbox)
 	pm_runtime_put_autosuspend(mbox->dev);
 }
 EXPORT_SYMBOL(apple_mbox_stop);
+
+/*
+ * Turns the receive (I2A) FIFO's enable off, as macOS's AppleA7IOP::stopCPU
+ * does before it masks the mailbox's interrupts (AppleASCWrapV6::
+ * _enableOutbox(0): the control word read, bit 0 cleared, written back).
+ * apple_mbox_start() turns it on again on a mailbox that takes the enable,
+ * apple_mbox_recv_enable() on one that was seen with it set. One without the
+ * bit is left as it is. Call it before apple_mbox_stop().
+ */
+void apple_mbox_recv_disable(struct apple_mbox *mbox)
+{
+	unsigned long flags;
+	u32 ctrl;
+
+	spin_lock_irqsave(&mbox->rx_lock, flags);
+	ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	if (mbox->recv_enabled)
+		writel_relaxed(ctrl & ~APPLE_ASC_MBOX_CONTROL_ENABLE,
+			       mbox->regs + mbox->hw->i2a_control);
+	spin_unlock_irqrestore(&mbox->rx_lock, flags);
+}
+EXPORT_SYMBOL(apple_mbox_recv_disable);
+
+/*
+ * The receive FIFO's enable on again with the mailbox kept, as macOS's
+ * startCPUWithOptions does before it wakes a coprocessor it slept
+ * (AppleASCWrapV6::_enableOutbox(1)), or after its block lost its power, on a
+ * mailbox that takes the enable or was seen with it set.
+ */
+void apple_mbox_recv_enable(struct apple_mbox *mbox)
+{
+	unsigned long flags;
+	u32 ctrl;
+
+	spin_lock_irqsave(&mbox->rx_lock, flags);
+	ctrl = readl_relaxed(mbox->regs + mbox->hw->i2a_control);
+	if (mbox->recv_enabled && !(ctrl & APPLE_ASC_MBOX_CONTROL_ENABLE))
+		writel_relaxed(ctrl | APPLE_ASC_MBOX_CONTROL_ENABLE,
+			       mbox->regs + mbox->hw->i2a_control);
+	spin_unlock_irqrestore(&mbox->rx_lock, flags);
+}
+EXPORT_SYMBOL(apple_mbox_recv_enable);
 
 struct apple_mbox *apple_mbox_get(struct device *dev, int index)
 {
