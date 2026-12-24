@@ -6258,6 +6258,18 @@ void apple_s2ram_pcie_ready(void)
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pcie_ready);
 
+static u64 apple_s2ram_wake_cnt;
+
+/* since the boot core came back from the last real sleep; UINT_MAX without one: no device's supply was cut */
+unsigned int apple_s2ram_awake_ms(void)
+{
+	if (!apple_s2ram_wake_cnt)
+		return UINT_MAX;
+	return min_t(u64, div_u64((read_sysreg(cntvct_el0) - apple_s2ram_wake_cnt) * MSEC_PER_SEC,
+				  read_sysreg(cntfrq_el0)), UINT_MAX);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_awake_ms);
+
 bool apple_s2ram_pci_kept(void)
 {
 	return READ_ONCE(apple_s2ram_pci_keep) && READ_ONCE(apple_s2ram_pcie_can);
@@ -7186,6 +7198,7 @@ static int apple_s2ram_enter(suspend_state_t state)
 		u64 cnt = read_sysreg(cntvct_el0);
 
 		apple_s2ram_slept = true;
+		apple_s2ram_wake_cnt = cnt;
 		pm_set_resume_via_firmware();
 		apple_s2ram_sleeps++;
 		WRITE_ONCE(apple_s2ram_pmp_gone, true);

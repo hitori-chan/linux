@@ -1712,6 +1712,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 {
 	struct apple_pcie *pcie = apple_pcie_lookup(dev);
 	struct apple_pcie_port *port;
+	unsigned int awake;
 	int ret;
 
 	if (!apple_s2ram_pcie_lost())
@@ -1737,8 +1738,13 @@ static int apple_pcie_resume_noirq(struct device *dev)
 		return 0;
 	}
 
-	/* the clock's 100 us, and 100 ms for a device whose supply has only just come up */
-	msleep(100);
+	/*
+	 * PERST# off 100 us after the clock, and 100 ms after a device's supply
+	 * has come up: the wake at the latest, from which macOS counts them too
+	 * (AppleEmbeddedPCIEPort::setEndpointReset).
+	 */
+	awake = apple_s2ram_awake_ms();
+	fsleep(awake < 100 ? (100 - awake) * USEC_PER_MSEC : 100);
 	list_for_each_entry(port, &pcie->ports, entry) {
 		for (int i = 0; i < ARRAY_SIZE(port->reset) && port->reset[i]; i++)
 			gpiod_set_value_cansleep(port->reset[i], 0);
