@@ -128,11 +128,14 @@ static int __maybe_unused apple_pmgr_misc_suspend_noirq(struct device *dev)
 	int i;
 
 	/*
-	 * A suspend to RAM takes them down later, between the CPU clusters'
-	 * quiesce and the fabric's (drivers/soc/apple/s2ram/).
+	 * A suspend to RAM does all of it in its last step, in macOS's order
+	 * (drivers/soc/apple/s2ram/): the SEP still has to save itself to the
+	 * memory whose path the keepalive words hold awake.
 	 */
-	if (!apple_s2ram_entering())
-		apple_pmgr_misc_set_tvm(misc, false);
+	if (apple_s2ram_entering())
+		return 0;
+
+	apple_pmgr_misc_set_tvm(misc, false);
 
 	for (i = 0; i < DEV_MAX; i++)
 		apple_pmgr_sys_dev_set_pstate(misc, i, false);
