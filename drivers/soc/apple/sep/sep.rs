@@ -62,6 +62,7 @@ mod proto;
 mod rk;
 mod shmem;
 mod sks;
+mod sleep;
 mod xarm;
 mod xart;
 
@@ -940,6 +941,10 @@ struct SepData {
     /// `/dev/apple-sep-bio`, from probe until remove().
     #[pin]
     service: Mutex<Option<Pin<KBox<bio::Service>>>>,
+    /// The SEP's power over a system sleep (sleep.rs: PWR_AWAKE and on), read by `post` under the mailbox's lock; and
+    /// whether it let its DART go for one.
+    sep_power: core::sync::atomic::AtomicU32,
+    dart_released: Atomic<bool>,
 
     #[pin]
     rx_work: Work<SepData, 0>,
@@ -1086,6 +1091,8 @@ impl SepData {
                 catacomb_dirty: Atomic::new(false),
                 capture_armed: Atomic::new(false),
                 service <- new_mutex!(None),
+                sep_power: core::sync::atomic::AtomicU32::new(sleep::PWR_AWAKE),
+                dart_released: Atomic::new(false),
                 rx_work <- new_work!("SepData::rx_work"),
                 bringup_work <- new_work!("SepData::bringup_work"),
                 fido_work <- new_work!("SepData::fido_work"),
@@ -1094,7 +1101,8 @@ impl SepData {
         )
     }
 
-    /// The only way to the mailbox: refuses anything outside proto::allowed's list.
+    /// The way to the mailbox: refuses anything outside proto::allowed's list, and what the SEP's sleep does not let
+    /// through (sleep::may_send).
     fn send(&self, msg: Message, what: &str) -> Result {
         if !proto::allowed(&msg) {
             dev_err!(
@@ -1106,12 +1114,38 @@ impl SepData {
             );
             return Err(EPERM);
         }
+        self.post(msg, what, false)
+    }
+
+    /// A system sleep's own messages (sleep.rs), which go out whatever the SEP's power.
+    fn send_power(&self, msg: Message, what: &str) -> Result {
+        if !proto::power_allowed(&msg) {
+            return Err(EPERM);
+        }
+        self.post(msg, what, true)
+    }
+
+    /// One message to the mailbox. The SEP's power is read under the mailbox's lock, which sep_sleep takes to close the
+    /// gate, so nothing but `power`'s goes out once it closed.
+    fn post(&self, msg: Message, what: &str, power: bool) -> Result {
         if self.closing.load(Relaxed) {
             return Err(ENODEV);
         }
+        let f = proto::Word::of(&msg);
+        let mbox = self.mbox.lock();
+        if !power && !sleep::may_send(self.sep_power.load(CR), f.ep) {
+            drop(mbox);
+            vinfo!(
+                self.dev,
+                "[sep2] tx refused while the SEP sleeps ({}): ep {:#04x} op {:#04x}\n",
+                what,
+                f.ep,
+                f.op
+            );
+            return Err(EBUSY);
+        }
         let n = self.tx_count.load(Relaxed) + 1;
         self.tx_count.store(n, Relaxed);
-        let f = proto::Word::of(&msg);
         vinfo!(
             self.dev,
             "[sep2] tx #{} ep {:#04x} tag {:#04x} op {:#04x} param {:#04x} data {:#010x} (msg0 {:#018x}): {}\n",
@@ -1127,7 +1161,8 @@ impl SepData {
         // The buffers a message points at are written before it: the mailbox leaves the barrier to its callers
         // (rtkit.c has its own).
         barrier::dma_mb(barrier::Write);
-        let r = self.mbox.lock().as_ref().ok_or(ENODEV)?.send(msg, false);
+        let r = mbox.as_ref().ok_or(ENODEV)?.send(msg, false);
+        drop(mbox);
         if let Err(e) = r {
             dev_err!(self.dev, "[sep2] tx #{} failed: {:?}\n", n, e);
         }
@@ -1170,7 +1205,6 @@ impl SepData {
     fn on_message(&self, msg: Message) {
         let f = proto::Word::of(&msg);
         let mut to_serve = None;
-        let mut woke = false;
         let mut st = self.state.lock();
         st.rx_total += 1;
         let n = st.rx_total;
@@ -1223,12 +1257,21 @@ impl SepData {
                 }
             }
             proto::EP_CONTROL => match f.op {
-                0x0d => rx!("control: op 0x0d, the OS is active (after the boot or a resume)"),
+                proto::OP_OS_ACTIVE | proto::OP_OS_ACTIVE_2 => {
+                    rx!("control: the OS is active (after the boot or a sleep)");
+                    // Here, before the SEP's next message: its first xART request after a sleep may follow at once, and
+                    // an answer refused would end that service.
+                    let _ = self.sep_power.compare_exchange(
+                        sleep::PWR_RESUMING,
+                        sleep::PWR_AWAKE,
+                        CR,
+                        CR,
+                    );
+                }
                 0x10 => rx!("control: op 0x10, wrapping active (not answered)"),
                 0x11 => {
                     rx!("control: op 0x11; macOS answers it with op 0x12 (nap ok): NOT answered")
                 }
-                0x15 => rx!("control: op 0x15, the OS is active"),
                 0x29 => rx!("control: op 0x29, SEP info"),
                 _ => rx!("control: unsolicited op (not answered)"),
             },
@@ -1329,9 +1372,6 @@ impl SepData {
         }
         drop(st);
         self.wq.notify_all();
-        if woke {
-            self.serve_held();
-        }
         if let Some(m) = to_serve {
             self.serve_xarm(m);
         }
@@ -2525,7 +2565,7 @@ impl SepData {
     /// answer nothing (work/scratch/agents/sep-users-lock-irq.md sec. 4). The SEP shuts down before the internal disk,
     /// which it waited for at probe, so an xART write meanwhile still reaches it.
     fn shutdown_sleep(&self) {
-        if !self.bio_ready.load(Relaxed) || self.closing.load(Relaxed) {
+        if !self.bio_ready.load(Relaxed) || self.closing.load(Relaxed) || !self.sep_up() {
             dev_info!(
                 self.dev,
                 "[sep2] shutdown: Touch ID's service is not up: no SLEEP\n"
@@ -5671,6 +5711,52 @@ impl platform::Driver for SepDriver {
         this: Pin<&Self::Data<'bound>>,
     ) {
         this.0.shutdown_sleep();
+    }
+
+    // A suspend to RAM (sleep.rs): the DART let go before its own suspend, the SEP asleep in the late suspend, both back
+    // in the resume, after the DART's own.
+    const HAS_SUSPEND: bool = true;
+    const HAS_RESUME: bool = true;
+    const HAS_SLEEP_LATE: bool = true;
+
+    fn suspend<'bound>(
+        _pdev: &'bound platform::Device<device::Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        // SAFETY: a read of the PM core's state.
+        if unsafe { bindings::apple_s2ram_entering() } {
+            this.0.dart_release();
+        }
+        Ok(())
+    }
+
+    fn suspend_late<'bound>(
+        _pdev: &'bound platform::Device<device::Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        // SAFETY: a read of the PM core's state.
+        if !unsafe { bindings::apple_s2ram_entering() } {
+            return Ok(());
+        }
+        this.0.sep_sleep()?;
+        // SAFETY: takes no pointer; the SEP is asleep, as it says.
+        unsafe { bindings::apple_s2ram_stopped(bindings::apple_s2ram_block_APPLE_S2RAM_SEP) };
+        Ok(())
+    }
+
+    fn resume_early<'bound>(
+        _pdev: &'bound platform::Device<device::Core<'_>>,
+        _this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        Ok(())
+    }
+
+    fn resume<'bound>(
+        _pdev: &'bound platform::Device<device::Core<'_>>,
+        this: Pin<&Self::Data<'bound>>,
+    ) -> Result {
+        SepData::sep_wake(&this.0);
+        Ok(())
     }
 
     fn probe<'bound>(

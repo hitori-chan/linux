@@ -126,9 +126,14 @@ pub(crate) const OP_ENTROPY: u8 = 0x36;
 /// Control op 0x0C, SLEEP: the sleep type in byte 3 and a tag the reply echoes, data 0; the reply's byte 3 is its
 /// status (`AppleSEPControl::cmsgSLEEP`, rda AppleSEPManager_273 0xfffffe0009df63e8; `_cmsgAction` 0xfffffe0009df572c).
 pub(crate) const OP_SLEEP: u8 = 0x0c;
-/// SLEEP's type at shutdown and restart: 4 (2 a system sleep, 3 when hibernating; `systemWillShutdown`
-/// 0xfffffe0009de0018, `_sleepSEPAsync` 0xfffffe0009dd8c54).
+/// SLEEP's type for a system sleep, 2, and at shutdown and restart, 4 (3 when hibernating; `_sleepSEPAsync`
+/// 0xfffffe0009dd8c54, `systemWillShutdown` 0xfffffe0009de0018).
+pub(crate) const SLEEP_SYSTEM: u8 = 2;
 pub(crate) const SLEEP_SHUTDOWN: u8 = 4;
+/// The SEP's own control ops that say its OS is active, after a boot or a sleep (`_cmsgAction`, `_callActiveAsync`
+/// 0xfffffe0009dc9b30 of 27.2, not re-read).
+pub(crate) const OP_OS_ACTIVE: u8 = 0x0d;
+pub(crate) const OP_OS_ACTIVE_2: u8 = 0x15;
 /// SLEEP's tag. macOS takes one from its command pool; here one no other control request uses (TAG_OWN, the bring-up's
 /// 0x06-0x08), so a late answer to one of those is never taken for SLEEP's.
 pub(crate) const TAG_SLEEP: u8 = 0x02;
@@ -921,7 +926,7 @@ pub(crate) fn gt_packet(command: u8, flags: u32, data: &[u8], out: &mut [u8]) ->
 /// hdcp's ops 0x27 and 0x28; stac's power-on; the SBIO ops above and their packets; scrd's INITIALIZE and the
 /// credential's four commands; the key store's requests (sks::request_allowed); and on xarm's endpoint an answer with a
 /// status the xART service gives (`SepData::serve_xarm` sends them, each to a request the SEP made). No boot or reset
-/// message (endpoint 0xFF), no answer to an app's own messages.
+/// message (endpoint 0xFF), no answer to an app's own messages. A system sleep's messages are power_allowed's.
 pub(crate) fn allowed(msg: &Message) -> bool {
     let f = Word::of(msg);
     if msg.msg1 != 0 {
@@ -932,6 +937,20 @@ pub(crate) fn allowed(msg: &Message) -> bool {
             || (f.ep == EP_XARM && allowed_now(msg, f));
     }
     allowed_now(msg, f)
+}
+
+/// The boot ROM's status request, tag 1.
+pub(crate) const fn rom_status() -> Message {
+    Word::new(EP_BOOT, 0x01, 0x02, 0, 0).msg()
+}
+
+static_assert!(rom_status().msg0 == 0x0002_01ff);
+
+/// The only messages `SepData::send_power` posts, whatever the SEP's power: a system sleep's SLEEP and the first message
+/// of its wake (sleep.rs).
+pub(crate) fn power_allowed(msg: &Message) -> bool {
+    msg.msg1 == 0
+        && (msg.msg0 == sleep_request(SLEEP_SYSTEM).raw() || msg.msg0 == rom_status().msg0)
 }
 
 /// Whether `msg` is `op`'s packet of `kind` (GT_MORE's or GT_NEXT's word at sequence 0) with a sequence in `seq`.
