@@ -48,7 +48,7 @@ enum s2r_block {
 	S2R_AOP_PINS,
 	S2R_SIO,
 	S2R_WAKE,
-	S2R_DEADLINE,
+	S2R_APWD,
 	S2R_GPU_FLAGS,
 	S2R_COMMIT,
 	S2R_PINS,
@@ -207,6 +207,7 @@ void s2r_spmi_ack(void);
 void s2r_spmi_quiet(void);
 void s2r_spmi_back(void);
 bool s2r_alarm_rang(void);
+u32 s2r_alarm_in(void);
 void s2r_alarm_keep(void);
 void s2r_alarm_soon(void);
 void s2r_alarm_back(void);

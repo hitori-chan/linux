@@ -135,6 +135,7 @@ static u8 pmu_read(u16 reg)
 #define RTC_SECS		0x2004
 #define RTC_ALARM		0x2008
 #define RTC_IRQ_MASK		0x200e
+#define RTC_IRQ_MASKED		BIT(0)
 
 static struct {
 	u32 at;
@@ -187,6 +188,18 @@ bool s2r_alarm_rang(void)
 		writel(SPMI_IRQ_PMU, status);
 	}
 	return alarm_near();
+}
+
+/* Seconds until the alarm that is set rings, 0 without one. A masked one wakes nothing */
+u32 s2r_alarm_in(void)
+{
+	s32 in;
+
+	if (!(pmu_read(RTC_CTRL) & RTC_CTRL_ENABLE) ||
+	    (pmu_read(RTC_IRQ_MASK) & RTC_IRQ_MASKED))
+		return 0;
+	in = rtc_read(RTC_ALARM) - rtc_read(RTC_SECS);
+	return max(in, 0);
 }
 
 static void alarm_set(u32 at, u8 mask, u8 ctrl)

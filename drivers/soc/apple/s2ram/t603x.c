@@ -41,7 +41,7 @@ static const struct {
 	[S2R_AOP_PINS]		= { 0x2a8824000, 0x910 },
 	[S2R_SIO]		= { 0x391c00000, 0x8118 },
 	[S2R_WAKE]		= { 0x2a0004000, 0x54 },
-	[S2R_DEADLINE]		= { 0x2a02c0008, 0x4 },
+	[S2R_APWD]		= { 0x2a02c0008, 0x8 },
 	[S2R_GPU_FLAGS]		= { 0x2a02dd010, 0x4 },
 	[S2R_COMMIT]		= { 0x2a05c4000, 0x4 },
 	[S2R_PINS]		= { 0x2b3000000, 0xc4c },
