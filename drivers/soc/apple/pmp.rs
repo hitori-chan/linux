@@ -483,6 +483,9 @@ impl PmpData {
         unsafe { bindings::apple_s2ram_mark(0x4a) };
         if r.is_err() {
             let status = asc_status(pdev);
+            let crashed = self.rtkit.lock().as_ref().is_some_and(|r| r.is_crashed());
+            // SAFETY: [tr] the PMP's power is on: its SRAM was just written.
+            unsafe { bindings::apple_s2ram_pmp_tr(status.unwrap_or(!0), crashed) };
             let w = asc_run(pdev, false);
             dev_err!(
                 pdev.as_ref(),

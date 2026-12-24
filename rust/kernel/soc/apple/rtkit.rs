@@ -340,6 +340,12 @@ impl<T: Operations> RtKit<T> {
         Ok(ret > 0)
     }
 
+    /// [tr] Whether the co-processor crashed.
+    pub fn is_crashed(&self) -> bool {
+        // SAFETY: `rtk` is valid per the type invariant.
+        unsafe { bindings::apple_rtkit_is_crashed(self.rtk) }
+    }
+
     /// The AP's 0x20 to a co-processor that [`RtKit::s2r_later`]'s sleep told 0x201, once it is on
     /// again; false when none is due. [`RtKit::ap_asleep_acked`] looks for the echo.
     pub fn send_ap_awake(self: Pin<&mut Self>) -> Result<bool> {

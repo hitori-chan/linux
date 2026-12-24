@@ -4317,6 +4317,21 @@ void apple_s2ram_pmp_end(const char *why, int err)
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pmp_end);
 
+/*
+ * [tr] A way back that failed after RUN, the PMP's power on: how far its firmware came. The warm word is 0xbaadf1ac once
+ * it took its context (0x10024a8), if its cache wrote it back. Its syslog and crashlog print themselves (rtkit.c).
+ */
+void apple_s2ram_pmp_tr(u32 cpu, bool crashed)
+{
+	pr_info("apple_s2ram: [tr] the PMP: PMP-STATUS %#llx, its answer %#llx to %#llx, CPU status %#x, warm word %#x, %s\n",
+		apple_s2ram_ptd ? readq(apple_s2ram_ptd + APPLE_S2RAM_PTD_STATUS) : ~0ULL,
+		apple_s2ram_ptd ? readq(apple_s2ram_ptd + APPLE_S2RAM_PTD_ACTUAL) : ~0ULL,
+		apple_s2ram_ptd ? readq(apple_s2ram_ptd + APPLE_S2RAM_PSREQ_RD) : ~0ULL, cpu,
+		readl(apple_s2ram_pmp_sram + APPLE_S2RAM_PMP_TEXT_SZ + APPLE_S2RAM_PMP_WARM_OFF),
+		crashed ? "crashed" : "no crash");
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pmp_tr);
+
 /* In ->begin, before anything sleeps: 0, or an error that refuses the entry */
 static int apple_s2ram_pmp_begin(void)
 {

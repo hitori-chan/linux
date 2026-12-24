@@ -199,6 +199,7 @@ void apple_s2ram_pmp_save(void);
 bool apple_s2ram_pmp_stopped(void);	/* saved in this suspend */
 const char *apple_s2ram_pmp_restore(void);
 void apple_s2ram_pmp_end(const char *why, int err);
+void apple_s2ram_pmp_tr(u32 cpu, bool crashed);	/* [tr] */
 /* drivers/pmdomain/apple/pmp-report.c */
 void apple_pmp_report_ask(bool slept);
 int apple_pmp_report_online(void);
