@@ -23,6 +23,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/soc/apple/s2ram.h>
 #include <linux/string.h>
 #include <linux/usb/typec_altmode.h>
 #include <linux/usb/typec_dp.h>
@@ -864,6 +865,7 @@ void dcp_poweron(struct platform_device *pdev)
 			dcp_dptx_connect(dcp, 0);
 	}
 
+	dcp->pipe_off = false;
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:
 		iomfb_poweron_v12_3(dcp);
@@ -902,6 +904,7 @@ void dcp_poweroff(struct platform_device *pdev)
 		av_service_disconnect(dcp);
 
 	_dcp_poweroff(dcp);
+	dcp->pipe_off = true;
 
 	if (dcp->hdmi_hpd) {
 		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
@@ -1401,36 +1404,27 @@ static const struct component_ops dcp_comp_ops = {
 	.unbind	= dcp_comp_unbind,
 };
 
-/*
- * The internal DCP sleeps while its panel is off, as macOS 27.2's
- * AppleDCPExpert goes to its state 0 once the display stack drops its last
- * power assertion (rda AppleDCP_273 _changeDCPPowerStateInternal
- * 0xfffffe0009371098; this Mac's ADT has no require-* property, so no
- * axi2af reset or clock write of the expert's own): RTBuddy takes the RTKit to
- * 0x201, AppleA7IOP stops the CPU once idle, lets the DART go and turns
- * DISP-CPU-V off (KC_AppleA7IOP_273 stopCPU 0xfffffe0008c26110); genpd here
- * takes DISP_FE, DISP_CPU and DISP_SYS off. Its use wakes it: the domains on,
- * the DARTs restored, the mailbox up, the CPU run, and the firmware, resuming
- * on the context it saved at 0x201, acks 0x20 (startCPUWithOptions
- * 0xfffffe0008c25dac).
- */
-static int dcp_runtime_suspend(struct device *dev)
+static bool dcp_can_sleep(struct apple_dcp *dcp)
 {
-	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	return dcp->rpm && !dcp->crashed && !dcp->sleep_failed &&
+	       !IS_ERR_OR_NULL(dcp->rtk) && dcp->fw_compat >= DCP_FIRMWARE_V_27_3;
+}
+
+/*
+ * The DCP asleep in macOS's order: the link closed (A550), the AP's 0x201,
+ * the IOP's, the CPU parked, its RUN off, then bit 5. Its pipe is off before.
+ * -EAGAIN: a call under way, nothing sent.
+ */
+static int dcp_stop(struct apple_dcp *dcp)
+{
+	struct device *dev = dcp->dev;
 	u32 cpu_ctrl, idle;
 	int ret;
 
-	if (dcp->crashed || dcp->sleep_failed || IS_ERR_OR_NULL(dcp->rtk) ||
-	    dcp->fw_compat < DCP_FIRMWARE_V_27_3)
-		return -EBUSY;
-
 	/* the link first: the firmware echoes the AP's 0x201 only once it is closed */
 	ret = iomfb_link_shutdown_v27_3_0(dcp);
-	if (ret == -EAGAIN || ret == -ENOMEM) {
-		/* busy: tried again an autosuspend delay from here */
-		pm_runtime_mark_last_busy(dev);
-		return -EBUSY;
-	}
+	if (ret == -EAGAIN || ret == -ENOMEM)
+		return -EAGAIN;
 	if (ret) {
 		/* half closed, its call still pending: nothing gets through it */
 		dev_err(dev, "link not closed: %d\n", ret);
@@ -1478,13 +1472,43 @@ static int dcp_runtime_suspend(struct device *dev)
 	cpu_ctrl = readl_relaxed(dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
 	writel_relaxed(cpu_ctrl & ~APPLE_DCP_COPROC_CPU_CONTROL_BIT5,
 		       dcp->coproc_reg + APPLE_DCP_COPROC_CPU_CONTROL);
+	dev_info(dev, "asleep: RTKit 0x201, CPU stopped (idle 0x%x)\n", idle);
+	return 0;
+}
+
+/*
+ * The internal DCP sleeps while its panel is off, as macOS 27.2's
+ * AppleDCPExpert goes to its state 0 once the display stack drops its last
+ * power assertion (rda AppleDCP_273 _changeDCPPowerStateInternal
+ * 0xfffffe0009371098; this Mac's ADT has no require-* property, so no
+ * axi2af reset or clock write of the expert's own): RTBuddy takes the RTKit to
+ * 0x201, AppleA7IOP stops the CPU once idle, lets the DART go and turns
+ * DISP-CPU-V off (KC_AppleA7IOP_273 stopCPU 0xfffffe0008c26110); genpd here
+ * takes DISP_FE, DISP_CPU and DISP_SYS off. Its use wakes it: the domains on,
+ * the DARTs restored, the mailbox up, the CPU run, and the firmware, resuming
+ * on the context it saved at 0x201, acks 0x20 (startCPUWithOptions
+ * 0xfffffe0008c25dac).
+ */
+static int dcp_runtime_suspend(struct device *dev)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	int ret;
+
+	if (!dcp_can_sleep(dcp))
+		return -EBUSY;
+
+	ret = dcp_stop(dcp);
+	if (ret == -EAGAIN)
+		/* busy: tried again an autosuspend delay from here */
+		pm_runtime_mark_last_busy(dev);
+	if (ret)
+		return -EBUSY;
 
 	/* suspended here, not beside the DCP (dcp_kick_domain) */
 	WRITE_ONCE(dcp->domain_off, false);
 	pm_runtime_put_sync(dcp->pipe_dart);
 	dcp->domain_off_tries = 0;
 	schedule_delayed_work(&dcp->domain_off_work, msecs_to_jiffies(10));
-	dev_info(dev, "asleep: RTKit 0x201, CPU stopped (idle 0x%x)\n", idle);
 	return 0;
 }
 
@@ -1594,6 +1618,16 @@ static int dcp_init_sleep(struct apple_dcp *dcp)
 	if (ret)
 		return ret;
 	pm_runtime_set_suspended(&dcp->piodma->dev);
+
+	/*
+	 * Over a system sleep the display's resume may be the first to wake the
+	 * DCP, which takes the DART: not before the DART's own resume, until
+	 * which its runtime PM is off.
+	 */
+	if (!device_link_add(dev, dcp->pipe_dart, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+		ret = -EINVAL;
+		goto err_dart;
+	}
 
 	INIT_DELAYED_WORK(&dcp->domain_off_work, dcp_domain_off_work);
 	dcp->pd_nb.notifier_call = dcp_domain_notify;
@@ -1803,6 +1837,73 @@ static void dcp_platform_shutdown(struct platform_device *pdev)
 	destroy_piodma_device(dcp);
 }
 
+/*
+ * A suspend to RAM stops the DCP as its display-off sleep does, late, when no
+ * CRTC change can follow. One that cannot be stopped ends the entry: the core
+ * driver takes no power from a DCP that runs.
+ */
+static int dcp_platform_suspend_late(struct device *dev)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+	int i, ret;
+
+	if (dcp->connector_type != DRM_MODE_CONNECTOR_eDP || !apple_s2ram_entering())
+		return 0;
+
+	/* dark since before the suspend: stopped then, its registers unpowered */
+	if (!dcp->crashed && READ_ONCE(dcp->asleep)) {
+		apple_s2ram_stopped(APPLE_S2RAM_DCP);
+		return 0;
+	}
+	if (!dcp_can_sleep(dcp) || !dcp->active) {
+		dev_warn(dev, "this DCP cannot sleep\n");
+		return -EBUSY;
+	}
+
+	/* no CRTC was ever on: the pipe is as the boot left it */
+	if (!dcp->pipe_off) {
+		_dcp_poweroff(dcp);
+		dcp->pipe_off = true;
+	}
+	/* a call under way ends by itself, and no later try comes */
+	for (i = 0; i < 100; i++) {
+		ret = dcp_stop(dcp);
+		if (ret != -EAGAIN)
+			break;
+		usleep_range(1000, 2000);
+	}
+	if (ret) {
+		dev_err(dev, "not stopped for the suspend: %d\n", ret);
+		return ret;
+	}
+	apple_s2ram_stopped(APPLE_S2RAM_DCP);
+	return 0;
+}
+
+static int dcp_platform_resume_early(struct device *dev)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+
+	if (!READ_ONCE(dcp->asleep) || pm_runtime_status_suspended(dev))
+		return 0;
+	/*
+	 * Its power went after its stop, as it does after a runtime sleep: it is
+	 * left to its next use, whose dcp_runtime_resume() wakes it. An entry
+	 * that was given up has kept it on, and RUN alone does not restart the
+	 * parked CPU: its power goes here, its DARTs' registers with it, which
+	 * their own resumes still ahead put back.
+	 */
+	if (apple_s2ram_slept() || !apple_pmgr_ps_cycle(dev)) {
+		WRITE_ONCE(dcp->domain_off, true);
+		pm_runtime_put_noidle(dcp->pipe_dart);
+		pm_runtime_set_suspended(dev);
+		return 0;
+	}
+	/* parked still: commits are refused, not sent to it */
+	dcp->crashed = true;
+	return 0;
+}
+
 static int dcp_platform_suspend(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
@@ -1838,6 +1939,8 @@ static int dcp_platform_resume(struct device *dev)
 		dcp->sys_asleep = false;
 		return 0;
 	}
+	if (READ_ONCE(dcp->asleep))
+		return 0;
 
 	if (dcp->hdmi_hpd_irq)
 		enable_irq(dcp->hdmi_hpd_irq);
@@ -1851,6 +1954,7 @@ static int dcp_platform_resume(struct device *dev)
 static const struct dev_pm_ops dcp_platform_pm_ops = {
 	SYSTEM_SLEEP_PM_OPS(dcp_platform_suspend, dcp_platform_resume)
 	RUNTIME_PM_OPS(dcp_runtime_suspend, dcp_runtime_resume, NULL)
+	LATE_SYSTEM_SLEEP_PM_OPS(dcp_platform_suspend_late, dcp_platform_resume_early)
 };
 
 
