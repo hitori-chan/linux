@@ -38,6 +38,10 @@ struct apple_rtkit {
 
 	unsigned int iop_power_state;
 	unsigned int ap_power_state;
+	/* apple_rtkit_set_ack_timeout(), in ms */
+	unsigned int ack_timeout;
+	/* the power states' acks handled in the mailbox's rx itself, with interrupts off */
+	bool acks_inline;
 	bool crashed;
 	bool keep_awake;
 	/*
