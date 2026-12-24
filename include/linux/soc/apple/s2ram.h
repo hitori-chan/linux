@@ -15,6 +15,7 @@
 #include <linux/suspend.h>
 #include <linux/types.h>
 
+struct apple_rtkit;
 struct apple_sleep_end;
 struct device;
 
@@ -97,6 +98,16 @@ void apple_s2ram_pcie_back(void);
 
 /* the GPU's power words, AFR and GFX, read on after a sleep */
 bool apple_s2ram_gfx_on(void);
+
+/*
+ * The PMP's driver. Its late suspend leaves the PMP running for the last step,
+ * which withdraws the requests first, as only a running PMP answers that, and
+ * then sleeps it over @rtk. At the wake its SRAM written back, before its CPU
+ * runs, and its firmware up: the PMP no longer lost.
+ */
+void apple_s2ram_pmp_handover(struct apple_rtkit *rtk);
+int apple_s2ram_pmp_restore(void);
+void apple_s2ram_pmp_back(void);
 
 /*
  * drivers/pmdomain/apple/pmp-report.c, after a sleep that lost the power: the
@@ -186,6 +197,14 @@ static inline bool apple_s2ram_gfx_on(void)
 	return false;
 }
 
+static inline void apple_s2ram_pmp_handover(struct apple_rtkit *rtk) {}
+
+static inline int apple_s2ram_pmp_restore(void)
+{
+	return -ENODEV;
+}
+
+static inline void apple_s2ram_pmp_back(void) {}
 static inline void apple_pmp_report_ask(void) {}
 
 static inline int apple_pmp_report_online(void)
