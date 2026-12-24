@@ -17,6 +17,7 @@
 #include <linux/pm_domain.h>
 #include <linux/sched/topology.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/s2ram.h>
 #include <asm/sysreg.h>
 
 #define PMP_REPORT_READY 0x1
@@ -48,7 +49,12 @@ struct apple_pmp_report {
 	void __iomem *base;
 	spinlock_t lock;
 	struct apple_pmp_floor *floor;
+	struct list_head entries;	/* grows at their probes, none in a system sleep */
+	u64 asked;	/* the requests of apple_pmp_report_ask() */
 };
+
+/* The one whose PMP the kernel boots, and starts again after a suspend to RAM */
+static struct apple_pmp_report *apple_pmp_report_own __maybe_unused;
 
 /*
  * The CPU's DRAM and fabric floor (SOC-DEV-DVFS PACC0 and PACC1): macOS's
@@ -264,6 +270,11 @@ static int apple_pmp_mstall_on(unsigned int cpu)
 	sysreg_clear_set_s(AON_CPU_MSTALL_CTL2, GENMASK_ULL(63, 32), 0x815ULL << 32);
 	isb();
 	return 0;
+}
+
+static void apple_pmp_mstall_again(void *unused)
+{
+	apple_pmp_mstall_on(smp_processor_id());
 }
 
 static void apple_pmp_mstall_read(void *info)
@@ -627,6 +638,7 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	spin_lock_init(&rep->lock);
+	INIT_LIST_HEAD(&rep->entries);
 	rep->dev = dev;
 	rep->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(rep->base))
@@ -641,6 +653,8 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to create child devices\n");
 
+	if (rep->offsets->wait_online)
+		apple_pmp_report_own = rep;
 	return 0;
 }
 
@@ -699,11 +713,15 @@ static const struct of_device_id apple_pmp_report_of_match[] = {
 	{}
 };
 
+static void apple_pmp_report_note_used(struct apple_pmp_report *rep);
+
 /* Through system sleep the floor is down, as CLPC's is. */
 static int apple_pmp_report_suspend(struct device *dev)
 {
-	struct apple_pmp_floor *fl = ((struct apple_pmp_report *)dev_get_drvdata(dev))->floor;
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	struct apple_pmp_floor *fl = rep->floor;
 
+	apple_pmp_report_note_used(rep);
 	if (fl) {
 		mutex_lock(&fl->lock);
 		fl->suspended = true;
@@ -719,7 +737,11 @@ static int apple_pmp_report_resume(struct device *dev)
 {
 	struct apple_pmp_floor *fl = ((struct apple_pmp_report *)dev_get_drvdata(dev))->floor;
 
-	if (fl) {
+	/* a suspend to RAM took the counters' setup, and the boot CPU saw no hotplug since */
+	if (fl && apple_s2ram_slept())
+		on_each_cpu(apple_pmp_mstall_again, NULL, 1);
+	/* the PTD is in the PMP's power domain: without the PMP the floor stays down */
+	if (fl && !apple_s2ram_pmp_lost()) {
 		mutex_lock(&fl->lock);
 		fl->suspended = false;
 		fl->due = jiffies;
@@ -736,12 +758,15 @@ static struct platform_driver apple_pmp_report_driver = {
 	.probe = apple_pmp_report_probe,
 	.driver = {
 		.name = "apple-pmp-report",
+		.suppress_bind_attrs = true,	/* a suspend to RAM needs it */
 		.of_match_table = apple_pmp_report_of_match,
 		.pm = pm_sleep_ptr(&apple_pmp_report_pm_ops),
 	},
 };
 
 #define PMP_ENTRY_MAX_STATES 4
+#define PMP_REPORT_T6031_GFX 0xd
+#define PMP_REPORT_T6031_DISPINT 0x10
 
 /*
  * A media block's entry may vote for its domains' levels, as macOS's virtual
@@ -753,9 +778,13 @@ static struct platform_driver apple_pmp_report_driver = {
 struct apple_pmp_report_entry {
 	struct device *dev;
 	struct generic_pm_domain genpd;
+	struct list_head list;
 	u32 id;
 	bool always_on;
+	bool probed_on;	/* always on by the probe's request, genpd has not turned it on yet */
 	bool on;
+	bool used;	/* on for genpd as the system sleep began */
+	bool left;	/* on for genpd since a suspend to RAM, its request left to its first use */
 	u32 dvfs_idx;
 	unsigned int nstate;
 	unsigned int pstate;
@@ -765,22 +794,33 @@ struct apple_pmp_report_entry {
 #define genpd_to_apple_pmp_report_entry(_genpd) \
 	container_of(_genpd, struct apple_pmp_report_entry, genpd)
 
+static void apple_pmp_report_write(struct apple_pmp_report *rep, u64 bits, bool enable)
+{
+	unsigned long flags;
+	u64 val;
+
+	spin_lock_irqsave(&rep->lock, flags);
+	val = readq(rep->base + rep->offsets->tgt_read);
+	val &= ~bits;
+	if (enable)
+		val |= bits;
+	writeq(val, rep->base + rep->offsets->tgt_write);
+	spin_unlock_irqrestore(&rep->lock, flags);
+}
+
 static int apple_pmp_report_set_state(struct generic_pm_domain *genpd, bool enable)
 {
 	struct apple_pmp_report_entry *ent = genpd_to_apple_pmp_report_entry(genpd);
 	struct apple_pmp_report *rep = dev_get_drvdata(ent->dev->parent);
 	u64 bit_val = BIT_ULL(ent->id);
 	u64 val;
-	unsigned long flags;
 	int ret;
 
-	spin_lock_irqsave(&rep->lock, flags);
-	val = readq(rep->base + rep->offsets->tgt_read);
-	val &= ~bit_val;
-	if (enable)
-		val |= bit_val;
-	writeq(val, rep->base + rep->offsets->tgt_write);
-	spin_unlock_irqrestore(&rep->lock, flags);
+	/* a suspend to RAM took the PMP, the PTD with it: no access, and nothing to wait for */
+	if (apple_s2ram_pmp_lost())
+		return enable && !ent->always_on ? -ENODEV : 0;
+
+	apple_pmp_report_write(rep, bit_val, enable);
 	val = readq(rep->base + rep->offsets->status);
 	if ((val & PMP_REPORT_READY) == 0) {
 		if (!rep->offsets->wait_online || !enable || ent->always_on)
@@ -806,6 +846,8 @@ static void apple_pmp_report_entry_vote(struct apple_pmp_report_entry *ent, u64 
 {
 	struct apple_pmp_report *rep = dev_get_drvdata(ent->dev->parent);
 
+	if (apple_s2ram_pmp_lost())
+		return;
 	writeq(word, rep->base + rep->offsets->dvfs_write + 8 * ent->dvfs_idx);
 }
 
@@ -821,6 +863,11 @@ static int apple_pmp_report_entry_set_performance_state(struct generic_pm_domain
 
 	if (state > ent->nstate)
 		return -EINVAL;
+	if (ent->left && state && !apple_s2ram_pmp_lost()) {
+		apple_pmp_report_write(dev_get_drvdata(ent->dev->parent), BIT_ULL(ent->id), true);
+		ent->left = false;
+		ent->on = true;
+	}
 	if (ent->on && state != ent->pstate)
 		apple_pmp_report_entry_vote(ent, ent->dvfs_word[state]);
 	ent->pstate = state;
@@ -835,6 +882,8 @@ static int apple_pmp_report_entry_power_on(struct generic_pm_domain *genpd)
 	ret = apple_pmp_report_set_state(genpd, true);
 	if (ret)
 		return ret;
+	ent->probed_on = false;
+	ent->left = false;
 	ent->on = true;
 	if (ent->pstate)
 		apple_pmp_report_entry_vote(ent, ent->dvfs_word[ent->pstate]);
@@ -848,8 +897,139 @@ static int apple_pmp_report_entry_power_off(struct generic_pm_domain *genpd)
 	if (ent->on && ent->pstate)
 		apple_pmp_report_entry_vote(ent, 0);
 	ent->on = false;
+	ent->left = false;
 	return apple_pmp_report_set_state(genpd, false);
 }
+
+/* In the devices' suspend: genpd drops no domain any more, and its noirq phases are still ahead */
+static void apple_pmp_report_note_used(struct apple_pmp_report *rep)
+{
+	struct apple_pmp_report_entry *ent;
+
+	list_for_each_entry(ent, &rep->entries, list) {
+		mutex_lock(&ent->genpd.mlock);
+		ent->used = ent->genpd.status == GENPD_STATE_ON;
+		mutex_unlock(&ent->genpd.mlock);
+	}
+}
+
+#ifdef CONFIG_APPLE_S2RAM
+/*
+ * A suspend to RAM ends every request, as the PMP sleeps last and answers that
+ * itself. genpd does not ask again: its noirq resume finds the PMP down and counts
+ * every domain as on all the same. So the PMP's driver has them all written here,
+ * before the PMP's CPU runs, as at a boot, in one write. GFX's needs it: written
+ * after the start, 0 to 10 ms, it is not answered until the same word is written a
+ * second time (30 sleeps of 31); standing there as the PMP starts it is answered at
+ * once, and the other domains' requests after that at their first write.
+ *
+ * Left to their first use:
+ * - A media block that was idle as the sleep began. genpd drops it in its complete
+ *   phase, and a driver that comes sooner brings the request with its vote.
+ * - The display, whose request goes out as its driver wakes the DCP, after the
+ *   display's power words, as macOS has it (KC_PMGR_273 _enableDeviceGated
+ *   0xfffffe0009c04418).
+ *
+ * GFX is asked for with its PMGR words on alone, as at a boot: with them off the
+ * PMP's own access to the GPU is an SError.
+ */
+void apple_pmp_report_ask(void)
+{
+	struct apple_pmp_report *rep = apple_pmp_report_own;
+	struct apple_pmp_report_entry *ent;
+
+	if (!rep)
+		return;
+	rep->asked = 0;
+	list_for_each_entry(ent, &rep->entries, list) {
+		bool held, ask;
+
+		mutex_lock(&ent->genpd.mlock);
+		held = ent->probed_on || ent->genpd.status == GENPD_STATE_ON;
+		ent->left = held && (ent->id == PMP_REPORT_T6031_DISPINT ||
+				     (ent->nstate && !ent->used && !ent->pstate));
+		ask = held && !ent->left &&
+		      (ent->id != PMP_REPORT_T6031_GFX || apple_s2ram_gfx_on());
+		if (ask)
+			rep->asked |= BIT_ULL(ent->id);
+		ent->on = ask && !ent->probed_on;
+		mutex_unlock(&ent->genpd.mlock);
+	}
+	apple_pmp_report_write(rep, rep->asked, true);
+
+	/* a vote counts with its request alone */
+	list_for_each_entry(ent, &rep->entries, list) {
+		mutex_lock(&ent->genpd.mlock);
+		if (ent->on && ent->pstate)
+			apple_pmp_report_entry_vote(ent, ent->dvfs_word[ent->pstate]);
+		mutex_unlock(&ent->genpd.mlock);
+	}
+}
+
+/* The PMP's CPU runs again: up to 1 s for its firmware to be online, and as much for its answer */
+int apple_pmp_report_online(void)
+{
+	struct apple_pmp_report *rep = apple_pmp_report_own;
+	u64 status, val = 0;
+	int ret;
+
+	if (!rep)
+		return -ENODEV;
+	ret = readq_poll_timeout(rep->base + rep->offsets->status, status,
+				 status & PMP_REPORT_READY, 1000, USEC_PER_SEC);
+	if (!ret)
+		ret = readq_poll_timeout(rep->base + rep->offsets->actual, val,
+					 (val & rep->asked) == rep->asked, 1000, USEC_PER_SEC);
+	if (ret)
+		dev_err(rep->dev, "the PMP's status %#llx, its answer %#llx to %#llx\n", status,
+			val, rep->asked);
+	return ret;
+}
+
+/*
+ * The DCP's driver, before it wakes the DCP: the display's request if it was
+ * left, and its answer.
+ */
+void apple_pmp_report_disp(void)
+{
+	struct apple_pmp_report *rep = apple_pmp_report_own;
+	struct apple_pmp_report_entry *ent;
+	bool left = false;
+	u64 val;
+
+	if (!rep || apple_s2ram_pmp_lost())
+		return;
+	list_for_each_entry(ent, &rep->entries, list) {
+		if (ent->id != PMP_REPORT_T6031_DISPINT)
+			continue;
+		mutex_lock(&ent->genpd.mlock);
+		left = ent->left;
+		if (left) {
+			apple_pmp_report_write(rep, BIT_ULL(ent->id), true);
+			ent->left = false;
+			ent->on = true;
+		}
+		mutex_unlock(&ent->genpd.mlock);
+		break;
+	}
+	if (left && readq_poll_timeout(rep->base + rep->offsets->actual, val,
+				       val & BIT_ULL(PMP_REPORT_T6031_DISPINT), 100, 50000))
+		dev_warn(rep->dev, "the PMP's answer %#llx, not the display\n", val);
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_disp);
+
+/* drm/asahi, before its first access after a suspend to RAM: GFX was asked for and answered */
+bool apple_pmp_report_gfx(void)
+{
+	struct apple_pmp_report *rep = apple_pmp_report_own;
+
+	if (!rep || apple_s2ram_pmp_lost())
+		return false;
+	return readq(rep->base + rep->offsets->tgt_read) &
+	       readq(rep->base + rep->offsets->actual) & BIT_ULL(PMP_REPORT_T6031_GFX);
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_gfx);
+#endif
 
 /* apple,dvfs-index: the SOC-DEV-DVFS slot less 0x210; apple,dvfs-levels: (own, other) pairs for states 1 and up */
 static int apple_pmp_report_entry_dvfs(struct apple_pmp_report_entry *ent)
@@ -892,6 +1072,7 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct device_node *node = dev->of_node;
+	struct apple_pmp_report *rep = dev_get_drvdata(dev->parent);
 	struct apple_pmp_report_entry *ent;
 	int ret;
 	const char *name;
@@ -915,6 +1096,7 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 	ent->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 	if (of_property_read_bool(node, "apple,always-on")) {
 		ent->always_on = true;
+		ent->probed_on = true;
 		apple_pmp_report_set_state(&ent->genpd, true);
 	}
 
@@ -954,6 +1136,9 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 	}
 
 	pm_genpd_remove_device(dev);
+	spin_lock_irq(&rep->lock);
+	list_add_tail(&ent->list, &rep->entries);
+	spin_unlock_irq(&rep->lock);
 
 	return 0;
 err_remove:
@@ -971,6 +1156,7 @@ static struct platform_driver apple_pmp_report_entry_driver = {
 	.probe = apple_pmp_report_entry_probe,
 	.driver = {
 		.name = "apple-pmp-report-entry",
+		.suppress_bind_attrs = true,	/* its place in the list stays */
 		.of_match_table = apple_pmp_report_entry_of_match,
 	},
 };

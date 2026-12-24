@@ -95,6 +95,20 @@ int apple_s2ram_pcie_phy_sw(void);
 void apple_s2ram_pcie_auto(void);
 void apple_s2ram_pcie_back(void);
 
+/* the GPU's power words, AFR and GFX, read on after a sleep */
+bool apple_s2ram_gfx_on(void);
+
+/*
+ * drivers/pmdomain/apple/pmp-report.c, after a sleep that lost the power: the
+ * requests of all that is in use, before the PMP's CPU runs, and its answer to
+ * them. The DCP's driver asks for the display before it wakes the DCP, drm/asahi
+ * whether GFX's request is answered.
+ */
+void apple_pmp_report_ask(void);
+int apple_pmp_report_online(void);
+void apple_pmp_report_disp(void);
+bool apple_pmp_report_gfx(void);
+
 /* drivers/iommu/apple-dart.c: @master's locked DART, before its own resume */
 int apple_dart_sleep_back(struct device *master);
 
@@ -166,6 +180,25 @@ static inline int apple_s2ram_pcie_phy_sw(void)
 
 static inline void apple_s2ram_pcie_auto(void) {}
 static inline void apple_s2ram_pcie_back(void) {}
+
+static inline bool apple_s2ram_gfx_on(void)
+{
+	return false;
+}
+
+static inline void apple_pmp_report_ask(void) {}
+
+static inline int apple_pmp_report_online(void)
+{
+	return -ENODEV;
+}
+
+static inline void apple_pmp_report_disp(void) {}
+
+static inline bool apple_pmp_report_gfx(void)
+{
+	return false;
+}
 
 static inline int apple_dart_sleep_back(struct device *master)
 {
