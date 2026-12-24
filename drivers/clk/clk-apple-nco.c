@@ -15,6 +15,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/spinlock.h>
 
 #define NCO_CHANNEL_STRIDE	0x4000
@@ -28,6 +29,7 @@
 #define REG_INC1	8
 #define REG_INC2	12
 #define REG_ACCINIT	16
+#define NCO_NREGS	(NCO_CHANNEL_REGSIZE / 4)
 
 /*
  * Theory of operation (postulated)
@@ -70,6 +72,7 @@ struct applnco_channel {
 	struct clk_hw hw;
 
 	spinlock_t lock;
+	u32 saved[NCO_NREGS];
 };
 
 #define to_applnco_channel(_hw) container_of(_hw, struct applnco_channel, hw)
@@ -315,9 +318,60 @@ static int applnco_probe(struct platform_device *pdev)
 		onecell_data->hws[i] = &chan->hw;
 	}
 
+	platform_set_drvdata(pdev, onecell_data);
+
 	return devm_of_clk_add_hw_provider(&pdev->dev, of_clk_hw_onecell_get,
 							onecell_data);
 }
+
+static int applnco_suspend_noirq(struct device *dev)
+{
+	struct clk_hw_onecell_data *data = dev_get_drvdata(dev);
+	unsigned int i, k;
+
+	for (i = 0; i < data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(data->hws[i]);
+
+		for (k = 0; k < NCO_NREGS; k++)
+			chan->saved[k] = readl_relaxed(chan->base + 4 * k);
+	}
+
+	return 0;
+}
+
+/*
+ * A suspend to RAM takes the SoC's power, and what brings it back switches
+ * every channel on with no divider set. The clock core, whose cached rate has
+ * not changed, would not set one again. A channel that kept its registers is
+ * left alone, as it may be running. In the noirq phase, where the power
+ * domains come back: an audio cluster's does not without its clock.
+ */
+static int applnco_resume_noirq(struct device *dev)
+{
+	struct clk_hw_onecell_data *data = dev_get_drvdata(dev);
+	unsigned int i, k;
+
+	for (i = 0; i < data->num; i++) {
+		struct applnco_channel *chan = to_applnco_channel(data->hws[i]);
+
+		for (k = 0; k < NCO_NREGS; k++)
+			if (readl_relaxed(chan->base + 4 * k) != chan->saved[k])
+				break;
+		if (k == NCO_NREGS)
+			continue;
+
+		applnco_disable_nolock(&chan->hw);
+		for (k = 1; k < NCO_NREGS; k++)
+			writel_relaxed(chan->saved[k], chan->base + 4 * k);
+		writel_relaxed(chan->saved[0], chan->base + REG_CTRL);
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops applnco_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(applnco_suspend_noirq, applnco_resume_noirq)
+};
 
 static const struct of_device_id applnco_ids[] = {
 	{ .compatible = "apple,t8103-nco" },
@@ -330,6 +384,7 @@ static struct platform_driver applnco_driver = {
 	.driver = {
 		.name = "apple-nco",
 		.of_match_table = applnco_ids,
+		.pm = pm_sleep_ptr(&applnco_pm_ops),
 	},
 	.probe = applnco_probe,
 };
