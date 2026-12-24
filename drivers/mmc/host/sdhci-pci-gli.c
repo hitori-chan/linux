@@ -1696,6 +1696,8 @@ static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
 	gl9755_hw_setting(slot);
 	gli_pcie_enable_msi(slot);
 	slot->host->mmc->caps2 |= MMC_CAP2_NO_SDIO;
+	/* the reader's runtime suspend waits for the card's */
+	host->mmc->caps |= MMC_CAP_AGGRESSIVE_PM;
 	sdhci_enable_v4_mode(host);
 	gl9755_vendor_init(host);
 
@@ -1975,6 +1977,62 @@ static void gl9763e_hw_setting(struct sdhci_pci_slot *slot)
 }
 
 #ifdef CONFIG_PM
+/*
+ * sdhci's runtime suspend masks the card-detect interrupts: the reader in
+ * D3hot sees an insertion or a removal only through its wake-up control, which
+ * signals PME, and the PCIe port's PME service resumes it. No interrupt is left
+ * to report the change, so the resume scans the slot when its state is not the
+ * one the core was last told. (Not against the core's card: its own rescan
+ * resumes the reader before the card exists, and a card that fails its init
+ * would be scanned again at each resume.)
+ */
+static int gl9755_runtime_resume(struct sdhci_pci_chip *chip)
+{
+	struct sdhci_pci_slot *slot = chip->slots[0];
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
+	struct sdhci_host *host = slot->host;
+	struct mmc_host *mmc = host->mmc;
+
+	/* the IRQ's wake is dropped only where it was taken; the controller's wake bits always */
+	if (host->irq_wake_enabled)
+		sdhci_disable_irq_wakeups(host);
+	else
+		sdhci_writeb(host, sdhci_readb(host, SDHCI_WAKE_UP_CONTROL) &
+			     ~(SDHCI_WAKE_ON_INSERT | SDHCI_WAKE_ON_REMOVE | SDHCI_WAKE_ON_INT),
+			     SDHCI_WAKE_UP_CONTROL);
+	sdhci_runtime_resume_host(host, 0);
+
+	if ((gs->get_cd(mmc) > 0) != READ_ONCE(gs->card_known))
+		mmc_detect_change(mmc, msecs_to_jiffies(200));
+	return 0;
+}
+
+/*
+ * A powered card keeps the reader in D0: after D3hot it no longer answers (the
+ * first read's command and data timed out with the current-limit error set, and
+ * no interrupt came). The core powers an idle card off after 3 s
+ * (MMC_CAP_AGGRESSIVE_PM) and starts it anew at the next access; the reader
+ * then follows. Not before the slot's state can be trusted again, nor with a
+ * change that the core was not told of: its interrupt may be masked by now, and
+ * the wake-up control reports only the next one.
+ */
+static int gl9755_runtime_suspend(struct sdhci_pci_chip *chip)
+{
+	struct sdhci_pci_slot *slot = chip->slots[0];
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
+	struct mmc_host *mmc = slot->host->mmc;
+
+	if (mmc->ios.power_mode != MMC_POWER_OFF || READ_ONCE(gs->cd_settles))
+		return -EBUSY;
+	sdhci_runtime_suspend_host(slot->host);
+	sdhci_enable_irq_wakeups(slot->host);
+	if ((gs->get_cd(mmc) > 0) != READ_ONCE(gs->card_known)) {
+		gl9755_runtime_resume(chip);
+		return -EBUSY;
+	}
+	return 0;
+}
+
 static int gl9763e_runtime_suspend(struct sdhci_pci_chip *chip)
 {
 	struct sdhci_pci_slot *slot = chip->slots[0];
@@ -2186,6 +2244,11 @@ const struct sdhci_pci_fixes sdhci_gl9755 = {
 	.ops            = &sdhci_gl9755_ops,
 #ifdef CONFIG_PM_SLEEP
 	.resume         = gl9755_resume,
+#endif
+#ifdef CONFIG_PM
+	.runtime_suspend = gl9755_runtime_suspend,
+	.runtime_resume  = gl9755_runtime_resume,
+	.allow_runtime_pm = true,
 #endif
 };
 
