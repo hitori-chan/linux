@@ -53,11 +53,11 @@ properties:
 
   reg:
     minItems: 3
-    maxItems: 10
+    maxItems: 20
 
   reg-names:
     minItems: 3
-    maxItems: 10
+    maxItems: 20
 
   ranges:
     minItems: 2
@@ -81,6 +81,17 @@ properties:
     maxItems: 1
 
 patternProperties:
+  "^apple,tunable-(axi2af-g[ep]|cio3pll|clkgen|common|phy|phy-pll|phy-auspma)$":
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    description:
+      Values the boot loader fills in, which the operating system applies when
+      it finds the controller without power, after a suspend to RAM.
+    items:
+      items:
+        - description: Offset into the block of the same name
+        - description: Mask of the bits to clear
+        - description: Bits to set
+
   "^pci@":
     $ref: /schemas/pci/pci-bus.yaml#
     type: object
@@ -93,6 +104,13 @@ patternProperties:
       pwren-gpios:
         description: Optional GPIO to power on the device
         maxItems: 1
+
+    patternProperties:
+      "^apple,tunable-(config|rc|rc-gen3|rc-gen4)$":
+        $ref: /schemas/types.yaml#/definitions/uint32-matrix
+        description:
+          As the controller's, for the port's registers (config) and for the
+          root port's configuration space (rc).
 
     required:
       - reset-gpios
@@ -179,6 +197,17 @@ allOf:
             - const: phy1
             - const: phy2
             - const: phy3
+            - const: axi2af-gp
+            - const: axi2af-ge
+            - const: cio3pll
+            - const: clkgen
+            - const: phy
+            - const: phy-ip
+            - const: intr2axi0
+            - const: intr2axi1
+            - const: intr2axi2
+            - const: intr2axi3
+          minItems: 10
   - if:
       properties:
         compatible:
