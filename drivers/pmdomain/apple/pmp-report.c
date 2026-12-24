@@ -1013,7 +1013,8 @@ void apple_pmp_report_ask(bool slept)
 	if (!rep)
 		return;
 	rep->partly = slept;
-	rep->disp_later = slept && READ_ONCE(wake_disp);
+	/* a DCP that did not stop is not woken either: its request goes with the others */
+	rep->disp_later = slept && READ_ONCE(wake_disp) && READ_ONCE(apple_s2ram_disp_stopped);
 	WRITE_ONCE(rep->disp_left, false);
 	apple_pmp_report_again(rep, !slept);
 }

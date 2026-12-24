@@ -176,6 +176,8 @@ u32 apple_rtkit_mbox_recv(struct apple_rtkit *rtk, bool on);
 
 /* arch/arm64/kernel/smp_spin_table.c: apple_s2ram's flags during a suspend to RAM, else 0 */
 unsigned int apple_s2ram_mem_flags(void);
+/* drm/apple's late suspend: the DCP is stopped, so the display's power may go, and its driver wakes it at its next use */
+extern bool apple_s2ram_disp_stopped;
 /* drm/asahi: the GPU's firmware and CPU stopped in its late suspend (flag 4194304); row 7 may run */
 void apple_s2ram_gpu_stopped(bool stopped);
 /* the GPU's AFR and GFX words, true when both are on, gated by auto-PM or not; GFX's auto bit; whether GFX reads off */

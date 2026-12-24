@@ -1841,7 +1841,6 @@ module_param(s2r_stop, bool, 0644);
 MODULE_PARM_DESC(s2r_stop, "[WIP] suspend to RAM stops the DCP as its display-off sleep does; its display does not come back");
 
 #if defined(CONFIG_ARM64) && defined(CONFIG_SUSPEND) && defined(CONFIG_HOTPLUG_CPU) && defined(CONFIG_KEXEC_CORE)
-extern bool apple_s2ram_disp_stopped;
 #define DCP_S2R 1
 #endif
 
