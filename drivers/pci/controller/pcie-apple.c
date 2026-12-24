@@ -1745,6 +1745,8 @@ static int apple_pcie_resume_noirq(struct device *dev)
 	 */
 	awake = apple_s2ram_awake_ms();
 	fsleep(awake < 100 ? (100 - awake) * USEC_PER_MSEC : 100);
+	dev_info(dev, "[tr] resume: both ports ready %u ms after the wake, PERST# off at %u ms\n", awake,
+		 apple_s2ram_awake_ms());
 	list_for_each_entry(port, &pcie->ports, entry) {
 		for (int i = 0; i < ARRAY_SIZE(port->reset) && port->reset[i]; i++)
 			gpiod_set_value_cansleep(port->reset[i], 0);

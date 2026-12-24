@@ -6235,6 +6235,12 @@ void apple_s2ram_pcie_auto(void)
 {
 	unsigned int i;
 
+	/* [tr] the PHY as the park found it and as it is, before its word may gate it */
+	if (apple_s2ram_pcie_phyphy && apple_s2ram_gpclk)
+		pr_info("apple_s2ram: [tr] PCIe's PHY back: %#llx before the sleep, now %#llx, the clock generator %#x\n",
+			apple_s2ram_pcie_park_seen[0],
+			readl(apple_s2ram_pcie_phyphy) | (u64)readl(apple_s2ram_pcie_phyphy + 4) << 32,
+			readl(apple_s2ram_gpclk));
 	for (i = 0; i < ARRAY_SIZE(apple_s2ram_pcie_words); i++) {
 		void __iomem *r = apple_s2ram_aurw_reg(apple_s2ram_pcie_words[i].word);
 		u32 v = readl(r), was = apple_s2ram_pcie_was[i];
@@ -6248,6 +6254,10 @@ void apple_s2ram_pcie_auto(void)
 					     i == 3 ? 0x0f0003f0 : 0x000003f0) < 0)
 			pr_warn("apple_s2ram: %s stays on after the sleep: %#010x\n", apple_s2ram_pcie_words[i].name,
 				readl(apple_s2ram_aurw_reg(apple_s2ram_pcie_words[i].word)));
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_pcie_words); i++)	/* [tr] */
+		pr_info("apple_s2ram: [tr] PCIe's power back: %s: %#010x before the sleep, now %#010x\n",
+			apple_s2ram_pcie_words[i].name, apple_s2ram_pcie_was[i],
+			readl(apple_s2ram_aurw_reg(apple_s2ram_pcie_words[i].word)));
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pcie_auto);
 
