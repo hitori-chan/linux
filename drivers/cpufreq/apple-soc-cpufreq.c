@@ -165,6 +165,13 @@ static unsigned int apple_soc_cpufreq_get_rate(unsigned int cpu)
 		if (p->driver_data == pstate)
 			return p->frequency;
 
+	/*
+	 * The performance clusters' p-state 1 is a clone of 2 and not in the
+	 * table. A cluster whose power was cut comes back there.
+	 */
+	if (pstate && pstate < policy->freq_table[0].driver_data)
+		return policy->freq_table[0].frequency;
+
 	dev_err(priv->cpu_dev, "could not find frequency for pstate %d\n",
 		pstate);
 	return 0;
