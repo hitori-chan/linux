@@ -1001,6 +1001,18 @@ static void apple_pmp_report_check(struct apple_pmp_report *rep)
 }
 
 /*
+ * [tr] The floors' zeros after the requests: the entry wrote them, and the PMP has them in the data that comes back.
+ * Written here they land in the same word of written flags as the request, right behind it. No difference (#1058).
+ */
+static bool back_votes;
+module_param(back_votes, bool, 0644);
+/* [tr] 1: every request in the word the PMP reads as it starts; else the rest this long after its start's answer */
+static bool back_ask;
+module_param(back_ask, bool, 0644);
+static uint back_delay_us;
+module_param(back_delay_us, uint, 0644);
+
+/*
  * Before the PMP's CPU runs, as at a boot: an online PMP powers what nobody requests down, the panel too. After a
  * real sleep (@slept) the always-on requests alone, which the entry had withdrawn; macOS's restoreACC writes the CPU
  * clusters' there, with no wait for an answer while PMP-STATUS reads 0 (KC_PMGR_273 _pmpWriteDashBoardSetDeviceState
@@ -1016,7 +1028,7 @@ void apple_pmp_report_ask(bool slept)
 	/* a DCP that did not stop is not woken either: its request goes with the others */
 	rep->disp_later = slept && READ_ONCE(wake_disp) && READ_ONCE(apple_s2ram_disp_stopped);
 	WRITE_ONCE(rep->disp_left, false);
-	apple_pmp_report_again(rep, !slept);
+	apple_pmp_report_again(rep, !slept || back_ask);
 }
 
 /* Its firmware is up again: it has to say so and to answer the requests, 1 s for both. 0 or -ETIMEDOUT */
@@ -1082,9 +1094,6 @@ static void apple_pmp_report_tr(struct work_struct *work)
  * [tr] The floors' zeros after the requests: the entry wrote them, and the PMP has them in the data that comes back.
  * Written here they land in the same word of written flags as the request, right behind it.
  */
-static bool back_votes;
-module_param(back_votes, bool, 0644);
-
 /*
  * After a real sleep, once apple_s2ram_pmp_lost() is false: the request of every domain in use, its answer not waited
  * for (apple_pmp_report_check(), apple_pmp_report_gfx()). Then the CPU's floors, which the entry left at no demand: no
@@ -1097,7 +1106,11 @@ void apple_pmp_report_back(void)
 
 	if (!rep)
 		return;
-	apple_pmp_report_again(rep, true);
+	if (!back_ask) {
+		if (back_delay_us)
+			fsleep(back_delay_us);
+		apple_pmp_report_again(rep, true);
+	}
 	rep->tr_ns = ktime_get_ns();
 	queue_work(system_dfl_wq, &rep->tr);
 
