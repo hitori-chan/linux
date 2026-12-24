@@ -103,8 +103,8 @@ const AFK_MSG_STOP: u64 = 0xa4 << 48;
 // How long a queue's stop or start at a system sleep waits for its acknowledgement: RTKit's own
 // wait for a power state's echo
 const AFK_QUEUE_TIMEOUT: Delta = Delta::from_secs(1);
-// How long a system sleep waits for the echo of the AP's power state, and how often it looks:
-// RTKit's own wait (apple_rtkit_wait_for_completion: 1 s, the mailbox polled every 10 ms)
+// How long a system sleep waits for the echo of the AP's power state, as RTKit's own wait
+// (apple_rtkit_wait_for_completion), and how often it looks, its lock dropped between
 const AP_POWER_TIMEOUT: Delta = Delta::from_secs(1);
 const AP_POWER_POLL: Delta = Delta::from_millis(10);
 const AFK_MSG_SHUTDOWN: u64 = 0xc0 << 48;

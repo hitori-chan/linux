@@ -113,23 +113,36 @@ void afk_shutdown(struct apple_dcp_afkep *afkep)
 	destroy_workqueue(afkep->wq);
 }
 
+/*
+ * The endpoint's start and INIT right behind it, as macOS sends them
+ * (AppleFirmwareKit_273 afk_msgr_start_standard 0xfffffe000954483c, no wait
+ * between): the firmware opens the endpoint in its mailbox's interrupt, before
+ * it takes the next message (t603xdcp_273 sub_1E600, sub_22D0C). START_ACK
+ * ends the exchange.
+ */
 int afk_start(struct apple_dcp_afkep *ep)
 {
+	u64 init = FIELD_PREP(RBEP_TYPE, RBEP_INIT);
 	int ret;
 
-	reinit_completion(&ep->started);
-	apple_rtkit_start_ep(ep->dcp->rtk, ep->endpoint);
 	if (ep->dcp->fw_compat >= DCP_FIRMWARE_V_27_3)
-		afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_INIT) |
-			     FIELD_PREP(INIT_PROTOCOL, INIT_PROTOCOL_EPIC_V1));
-	else
-		afk_send(ep, FIELD_PREP(RBEP_TYPE, RBEP_INIT));
+		init |= FIELD_PREP(INIT_PROTOCOL, INIT_PROTOCOL_EPIC_V1);
 
-	ret = wait_for_completion_timeout(&ep->started, msecs_to_jiffies(1000));
-	if (ret <= 0)
+	reinit_completion(&ep->started);
+	ret = apple_rtkit_start_ep(ep->dcp->rtk, ep->endpoint);
+	if (ret) {
+		dev_err(ep->dcp->dev, "AFK endpoint %02x not started: %d\n",
+			ep->endpoint, ret);
+		return ret;
+	}
+	afk_send(ep, init);
+
+	if (!wait_for_completion_timeout(&ep->started, msecs_to_jiffies(1000))) {
+		dev_err(ep->dcp->dev, "AFK endpoint %02x: no START_ACK in 1 s\n",
+			ep->endpoint);
 		return -ETIMEDOUT;
-	else
-		return 0;
+	}
+	return 0;
 }
 
 static void afk_getbuf(struct apple_dcp_afkep *ep, u64 message)
