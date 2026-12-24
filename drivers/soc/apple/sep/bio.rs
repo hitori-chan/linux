@@ -232,6 +232,11 @@ fn ready(data: &SepData) -> bool {
     data.bio_ready.load(Relaxed) && !data.closing.load(Relaxed)
 }
 
+/// Operations may begin: none does while the SEP sleeps (sleep.rs).
+fn open(data: &SepData) -> bool {
+    ready(data) && data.sep_up()
+}
+
 /// The bring-up stopped short of the service, or the driver is going away: no operation runs.
 fn stopped(data: &SepData) -> bool {
     data.bio_stopped.load(Relaxed) || data.closing.load(Relaxed)
@@ -310,7 +315,7 @@ fn load(data: &SepData, user: UserPtr) -> Result<isize> {
     UserSlice::new(UserPtr::from_addr(le64(&b, 16) as usize), len)
         .read_all(&mut rec, GFP_KERNEL)?;
     let mut st = data.bio_op.lock();
-    if !ready(data) {
+    if !open(data) {
         return Err(EAGAIN);
     }
     if st.op.is_some() || st.save.is_some() {
@@ -386,7 +391,7 @@ fn list(data: &SepData, user: UserPtr) -> Result<isize> {
     let uid = le32(&head, 0);
     let a = {
         let _st = data.bio_op.lock();
-        if !ready(data) {
+        if !open(data) {
             return Err(EAGAIN);
         }
         data.sbio_query(proto::SBIO_IDENTITIES_LIST, &uid.to_le_bytes(), false)
@@ -449,7 +454,7 @@ fn unlock(data: &SepData, user: UserPtr) -> Result<isize> {
         id.bag = Some(v);
     }
     let st = data.bio_op.lock();
-    if !ready(data) {
+    if !open(data) {
         return Err(EAGAIN);
     }
     if st.op.is_some() || st.save.is_some() {
@@ -559,7 +564,7 @@ fn presence_op(data: &SepData, user: UserPtr) -> Result<isize> {
     }
     {
         let st = data.bio_op.lock();
-        if !ready(data) {
+        if !open(data) {
             return Err(EAGAIN);
         }
         if st.op.is_some() || st.save.is_some() {
@@ -626,7 +631,7 @@ fn begin(data: &SepData, user: UserPtr, kind: Kind) -> Result<isize> {
         return Err(EINVAL);
     }
     let mut st = data.bio_op.lock();
-    if !ready(data) {
+    if !open(data) {
         return Err(EAGAIN);
     }
     if st.op.is_some() || st.save.is_some() {
@@ -749,7 +754,7 @@ fn capture(data: &SepData, user: UserPtr) -> Result<isize> {
     }
     let o = {
         let mut st = data.bio_op.lock();
-        if !ready(data) {
+        if !open(data) {
             return Err(EAGAIN);
         }
         match st.op.as_mut() {
@@ -1097,7 +1102,7 @@ fn match_relay(data: &SepData, op: &Op, i: u32, img: &[u8], ticks: u64, o: &mut 
 /// save open, the service not ready or the sensor's error.
 pub(crate) fn presence(data: &SepData, window: u32, tick: &mut dyn FnMut() -> bool) -> Presence {
     let st = data.bio_op.lock();
-    if !ready(data) || st.op.is_some() || st.save.is_some() {
+    if !open(data) || st.op.is_some() || st.save.is_some() {
         return Presence::Failed;
     }
     data.bio_cancel.store(false, Relaxed);
@@ -1199,7 +1204,7 @@ pub(crate) fn verify(
         return Verify::Unavailable;
     };
     let st = data.bio_op.lock();
-    if !ready(data) || st.op.is_some() || st.save.is_some() {
+    if !open(data) || st.op.is_some() || st.save.is_some() {
         return Verify::Failed;
     }
     if locked_out(data, uid) || token_gone(data, uid) {
@@ -1356,7 +1361,7 @@ pub(crate) fn verify(
 /// Whether verify() could run now: the authenticator's user's session unlocked, operations open. The user's
 /// component is checked by verify() itself (a request to the SEP).
 pub(crate) fn verify_ready(data: &SepData) -> bool {
-    data.auth_uid().is_some() && ready(data)
+    data.auth_uid().is_some() && open(data)
 }
 
 /// The fingers verify() takes before it answers NoMatch: under the SEP's five to its lockout.
@@ -1522,7 +1527,7 @@ fn save_next(data: &SepData, user: UserPtr) -> Result<isize> {
     r.read_slice(&mut b)?;
     let (room, ptr) = (le32(&b, 8) as usize, le64(&b, 16));
     let mut st = data.bio_op.lock();
-    if !ready(data) {
+    if !open(data) {
         return Err(EAGAIN);
     }
     if st.save.is_none() && st.op.is_none() && data.lockout_dirty.load(Relaxed) {
@@ -1622,7 +1627,7 @@ fn save_next(data: &SepData, user: UserPtr) -> Result<isize> {
 /// 0x3F); the lockout record has no confirm and ends the save, the credential closed.
 fn save_confirm(data: &SepData) -> Result<isize> {
     let mut st = data.bio_op.lock();
-    if !ready(data) {
+    if !open(data) {
         return Err(EAGAIN);
     }
     let s = st.save.as_mut().ok_or(EINVAL)?;
@@ -1668,7 +1673,7 @@ fn delete(data: &SepData, user: UserPtr) -> Result<isize> {
         return Err(EINVAL);
     }
     let mut st = data.bio_op.lock();
-    if !ready(data) {
+    if !open(data) {
         return Err(EAGAIN);
     }
     if st.op.is_some() || st.save.is_some() {
@@ -1712,6 +1717,20 @@ fn delete(data: &SepData, user: UserPtr) -> Result<isize> {
         }
         Some(Err(e)) => Err(e),
         None => Err(EIO),
+    }
+}
+
+/// Before the SEP sleeps (SepData::sep_sleep, which holds `bio_op`): an enrolment or a match left open between CAPTUREs
+/// stopped as END stops it and its credential closed, as macOS's `powerOffCompletionHandler` cancels one in progress and
+/// powers the sensor off (rda AppleMesaSEPDriver_272 0xfffffe0009aae474). Userspace's next CAPTURE or END then finds
+/// none (EINVAL). A save stays: the SEP keeps its RAM, and the next SAVE_NEXT goes on (not verified).
+pub(crate) fn sleep_stop(data: &SepData, st: &mut OpState) {
+    let Some(op) = st.op.take() else {
+        return;
+    };
+    stop(data, &op);
+    if let (Some(acm), true) = (op.acm, ready(data)) {
+        data.cred_close(&acm, op.uid);
     }
 }
 

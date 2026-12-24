@@ -104,6 +104,7 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/soc/apple/s2ram.h>
 #include <linux/sys_soc.h>
 #include <linux/task_work.h>
 #include <linux/thermal.h>
