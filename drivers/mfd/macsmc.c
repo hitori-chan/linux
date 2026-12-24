@@ -273,6 +273,8 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 
 	ret = apple_rtkit_send_message(smc->rtk, SMC_ENDPOINT, msg, NULL, true);
 	if (ret < 0) {
+		/* no reply is coming: a pending flag left set would swallow the next command's */
+		smc->atomic_pending = false;
 		dev_err(smc->dev, "Failed to send command (%d)\n", ret);
 		return ret;
 	}
@@ -283,6 +285,11 @@ int apple_smc_write_atomic(struct apple_smc *smc, smc_key key, const void *buf, 
 	 */
 	while (smc->atomic_pending) {
 		if (polls++ >= SMC_TIMEOUT_MS * 10) {
+			/*
+			 * The atomic mode ends at a resume: a flag left set
+			 * would swallow the next reply.
+			 */
+			smc->atomic_pending = false;
 			dev_err(smc->dev, "Atomic command timed out (%llx)", msg);
 			return -ETIMEDOUT;
 		}
