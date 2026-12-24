@@ -56,6 +56,7 @@
 #include <linux/limits.h>
 #include <linux/of_address.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/s2ram.h>
 #include <asm/apple_m1_pmu.h>
 #include <asm/cputype.h>
 #include <asm/exception.h>
@@ -1130,6 +1131,122 @@ err_unmap:
 	kfree(irqc);
 	return -ENODEV;
 }
+
+#ifdef CONFIG_APPLE_S2RAM
+/*
+ * A suspend to RAM takes the AIC's power, and nothing in the wake's programs
+ * writes it. macOS puts its state back itself (AppleInterruptControllerV3_273
+ * _aicPlatformActiveActions 0xfffffe00098e3998): the global configuration, the
+ * IRQs' target words, then the masks. Here also the timeout, the cluster
+ * priorities, every software-set line cleared, and the boot CPU's own part,
+ * which no hotplug callback runs for it.
+ *
+ * Called by the boot CPU alone, interrupts off, right around its last step and
+ * no syscore ops: aic_init_cpu() masks the CPU's timers, so it must be through
+ * before timekeeping's syscore resume starts the tick again.
+ */
+static struct {
+	u32 config, timeout, prio;
+	u32 *irq_cfg, *mask;
+} aic_sleep;
+
+void apple_aic_save(void)
+{
+	struct aic_irq_chip *ic = aic_irqc;
+	unsigned int die, i, n = BITS_TO_U32(ic->nr_irq);
+
+	aic_sleep.config = aic_ic_read(ic, AIC2_CONFIG);
+	aic_sleep.timeout = aic_ic_read(ic, AIC2_TIMEOUT);
+	aic_sleep.prio = aic_ic_read(ic, AIC2_CLUSTER_PRIO);
+	for (die = 0; die < ic->nr_die; die++) {
+		u32 off = die * ic->info.die_stride;
+
+		for (i = 0; i < ic->nr_irq; i++)
+			aic_sleep.irq_cfg[die * ic->nr_irq + i] =
+				aic_ic_read(ic, ic->info.irq_cfg + off + 4 * i);
+		/* a MASK_SET word reads the masks */
+		for (i = 0; i < n; i++)
+			aic_sleep.mask[die * n + i] =
+				aic_ic_read(ic, ic->info.mask_set + off + 4 * i);
+	}
+}
+
+void apple_aic_restore(void)
+{
+	struct aic_irq_chip *ic = aic_irqc;
+	unsigned int die, i, n = BITS_TO_U32(ic->nr_irq);
+	u32 fiq;
+
+	aic_ic_write(ic, AIC2_TIMEOUT, aic_sleep.timeout);
+	aic_ic_write(ic, AIC2_CLUSTER_PRIO, aic_sleep.prio);
+	aic_ic_write(ic, AIC2_CONFIG, aic_sleep.config);
+
+	/*
+	 * No FIQ user is new here: the mask state is kept, with the guest timers'
+	 * enables it stands for.
+	 */
+	fiq = __this_cpu_read(aic_fiq_unmasked);
+	aic_init_cpu(smp_processor_id());
+	__this_cpu_write(aic_fiq_unmasked, fiq);
+	if (is_kernel_in_hyp_mode()) {
+		sysreg_clear_set_s(SYS_IMP_APL_VM_TMR_FIQ_ENA_EL2, 0,
+				   (fiq & BIT(AIC_TMR_EL02_PHYS) ? VM_TMR_FIQ_ENABLE_P : 0) |
+				   (fiq & BIT(AIC_TMR_EL02_VIRT) ? VM_TMR_FIQ_ENABLE_V : 0));
+		isb();
+	}
+
+	for (die = 0; die < ic->nr_die; die++) {
+		u32 off = die * ic->info.die_stride;
+
+		for (i = 0; i < n; i++) {
+			aic_ic_write(ic, ic->info.mask_set + off + 4 * i, U32_MAX);
+			aic_ic_write(ic, ic->info.sw_clr + off + 4 * i, U32_MAX);
+		}
+		for (i = 0; i < ic->nr_irq; i++) {
+			u32 was = aic_sleep.irq_cfg[die * ic->nr_irq + i];
+
+			if (aic_ic_read(ic, ic->info.irq_cfg + off + 4 * i) != was)
+				aic_ic_write(ic, ic->info.irq_cfg + off + 4 * i, was);
+		}
+		for (i = 0; i < n; i++)
+			aic_ic_write(ic, ic->info.mask_clr + off + 4 * i,
+				     ~aic_sleep.mask[die * n + i]);
+	}
+}
+
+/* For the one SoC that offers a suspend to RAM */
+int __init apple_aic_sleep_init(void)
+{
+	struct aic_irq_chip *ic = aic_irqc;
+
+	if (!ic || ic->info.version == 1)
+		return -ENODEV;
+	aic_sleep.irq_cfg = kcalloc(ic->nr_irq * ic->nr_die, sizeof(u32), GFP_KERNEL);
+	aic_sleep.mask = kcalloc(BITS_TO_U32(ic->nr_irq) * ic->nr_die, sizeof(u32), GFP_KERNEL);
+	if (!aic_sleep.irq_cfg || !aic_sleep.mask) {
+		kfree(aic_sleep.irq_cfg);
+		kfree(aic_sleep.mask);
+		return -ENOMEM;
+	}
+	return 0;
+}
+
+/*
+ * The boot CPU's last step, after apple_aic_save(): macOS masks every line before
+ * the PMGR's sleep (AppleInterruptControllerV3::_aicPlatformQuiesceActions,
+ * Quiesce 97000).
+ */
+void apple_aic_mask_all(void)
+{
+	struct aic_irq_chip *ic = aic_irqc;
+	unsigned int die, i;
+
+	for (die = 0; die < ic->nr_die; die++)
+		for (i = 0; i < ic->max_irq >> 5; i++)
+			aic_ic_write(ic, ic->info.mask_set + die * ic->info.die_stride + 4 * i,
+				     U32_MAX);
+}
+#endif
 
 IRQCHIP_DECLARE(apple_aic, "apple,aic", aic_of_ic_init);
 IRQCHIP_DECLARE(apple_aic2, "apple,aic2", aic_of_ic_init);
