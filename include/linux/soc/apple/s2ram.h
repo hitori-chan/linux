@@ -11,9 +11,11 @@
 
 #include <linux/errno.h>
 #include <linux/init.h>
+#include <linux/limits.h>
 #include <linux/suspend.h>
 #include <linux/types.h>
 
+struct apple_sleep_end;
 struct device;
 
 /*
@@ -78,6 +80,21 @@ u32 apple_s2ram_vdd_cio(void);
 bool apple_s2ram_pmp_lost(void);
 bool apple_s2ram_pcie_lost(void);
 
+/* the time since the wake's reset vector, UINT_MAX without a sleep that lost the power */
+unsigned int apple_s2ram_awake_ms(void);
+
+/*
+ * pcie-apple: the ports' power words, noted in its noirq suspend. In its noirq
+ * resume the root complex's words on, with the clock generator stopped; once
+ * that runs, the PHY's word; the words under auto-gating as they were; and the
+ * ports no longer lost.
+ */
+void apple_s2ram_pcie_note(void);
+int apple_s2ram_pcie_power(void);
+int apple_s2ram_pcie_phy_sw(void);
+void apple_s2ram_pcie_auto(void);
+void apple_s2ram_pcie_back(void);
+
 /* drivers/iommu/apple-dart.c: @master's locked DART, before its own resume */
 int apple_dart_sleep_back(struct device *master);
 
@@ -101,8 +118,6 @@ int apple_pmgr_ps_cycle(struct device *dev);
  * drivers/soc/apple/pd-cycle.c: a call at the end of a system sleep, with every
  * device resumed, and there @dev's power domains off and on again
  */
-struct apple_sleep_end;
-
 struct apple_sleep_end *apple_sleep_end_register(struct device *dev,
 						 void (*back)(void *data),
 						 void (*lost)(void *data), void *data);
@@ -131,6 +146,26 @@ static inline bool apple_s2ram_pcie_lost(void)
 {
 	return false;
 }
+
+static inline unsigned int apple_s2ram_awake_ms(void)
+{
+	return UINT_MAX;
+}
+
+static inline void apple_s2ram_pcie_note(void) {}
+
+static inline int apple_s2ram_pcie_power(void)
+{
+	return -ENODEV;
+}
+
+static inline int apple_s2ram_pcie_phy_sw(void)
+{
+	return -ENODEV;
+}
+
+static inline void apple_s2ram_pcie_auto(void) {}
+static inline void apple_s2ram_pcie_back(void) {}
 
 static inline int apple_dart_sleep_back(struct device *master)
 {
