@@ -2022,7 +2022,8 @@ static int sdhci_pci_suspend(struct device *dev)
 {
 	struct sdhci_pci_chip *chip = dev_get_drvdata(dev);
 
-	if (!chip)
+	/* or its link did not come back from an earlier sleep */
+	if (!chip || pci_dev_is_disconnected(chip->pdev))
 		return 0;
 
 	if (chip->fixes && chip->fixes->suspend)

@@ -14,6 +14,7 @@
 #include <linux/delay.h>
 #include <linux/of.h>
 #include <linux/iopoll.h>
+#include <linux/suspend.h>
 #include "sdhci.h"
 #include "sdhci-cqhci.h"
 #include "sdhci-pci.h"
@@ -1954,6 +1955,28 @@ static int sdhci_pci_gli_resume(struct sdhci_pci_chip *chip)
 	return sdhci_pci_resume_host(chip);
 }
 
+static int gl9755_resume(struct sdhci_pci_chip *chip)
+{
+	struct sdhci_pci_slot *slot = chip->slots[0];
+
+	/* no link: the MMC core's scan after the resume stays off the BAR */
+	if (pci_dev_is_disconnected(chip->pdev)) {
+		slot->host->flags |= SDHCI_DEVICE_DEAD;
+		return -ENODEV;
+	}
+
+	/*
+	 * A sleep that took the chip's power took what the probe wrote to its
+	 * own configuration registers, which the PCI core does not save.
+	 */
+	if (pm_resume_via_firmware()) {
+		gl9755_hw_setting(slot);
+		gl9755_vendor_init(slot->host);
+	}
+
+	return sdhci_pci_gli_resume(chip);
+}
+
 static int gl9763e_resume(struct sdhci_pci_chip *chip)
 {
 	struct sdhci_pci_slot *slot = chip->slots[0];
@@ -2079,7 +2102,7 @@ const struct sdhci_pci_fixes sdhci_gl9755 = {
 	.remove_host	= sdhci_pci_uhs2_remove_host,
 	.ops            = &sdhci_gl9755_ops,
 #ifdef CONFIG_PM_SLEEP
-	.resume         = sdhci_pci_gli_resume,
+	.resume         = gl9755_resume,
 #endif
 };
 
