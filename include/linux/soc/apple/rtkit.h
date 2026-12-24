@@ -205,6 +205,7 @@ void apple_s2ram_pmp_tr(u32 cpu, bool crashed);	/* [tr] */
 void apple_pmp_report_ask(bool slept);
 int apple_pmp_report_online(void);
 void apple_pmp_report_back(void);
+void apple_pmp_report_disp(void);	/* the DCP is about to wake: nothing but after a real sleep */
 /* GFX's request: true when an online PMP has it and has answered. Not with the PMP lost: its block aborts */
 bool apple_pmp_report_gfx(u64 *req, u64 *ack);
 /* drivers/iommu/apple-dart.c: @master's locked DART, before its own resume: compared, its TLB flushed; 0 or an error */

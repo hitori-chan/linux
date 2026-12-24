@@ -53,6 +53,8 @@ struct apple_pmp_report {
 	struct work_struct tr;	/* [tr] when the answer comes, and the domains' levels meanwhile */
 	u64 tr_ns;
 	u64 asked;	/* what the PMP has to answer after its way back */
+	bool disp_later;	/* a real sleep's way back leaves DISPINT's request to the DCP's driver */
+	bool disp_left;		/* and it has not come yet */
 	bool partly;	/* back after a real sleep without apple_pmp_report_back(): the floor stays down */
 };
 
@@ -779,6 +781,16 @@ static struct platform_driver apple_pmp_report_driver = {
 #define PMP_ENTRY_MAX_STATES 4
 /* GFX's request on the t6031: with its PMGR word off the PMP's pm task SErrors on a GPU register */
 #define PMP_REPORT_T6031_GFX 0xd
+#define PMP_REPORT_T6031_DISPINT 0x10
+
+/*
+ * macOS withdraws DISPINT's request with DISP_FE's power, and asks again as its display driver enables DISP_FE, before
+ * the DCP runs (KC_PMGR_273 _enableDeviceGated 0xfffffe0009c04418; at the wake restoreACC asks for the CPU clusters
+ * alone). Off, it goes out before the PMP runs, as at a boot, where the panel is lit already.
+ */
+static bool wake_disp;
+module_param(wake_disp, bool, 0644);
+MODULE_PARM_DESC(wake_disp, "after a real sleep the display is requested as the DCP wakes, not with the PMP's start");
 
 /*
  * A media block's entry may vote for its domains' levels, as macOS's virtual
@@ -935,12 +947,13 @@ static void apple_pmp_report_again(struct apple_pmp_report *rep, bool all)
 	rep->asked = 0;
 	list_for_each_entry(ent, &rep->entries, list) {
 		u64 bit_val = BIT_ULL(ent->id);
-		bool held, idle, ask;
+		bool held, idle, disp, ask;
 
 		mutex_lock(&ent->genpd.mlock);
 		held = ent->probed_on || ent->genpd.status == GENPD_STATE_ON;
 		idle = held && ent->nstate && !ent->used && !ent->pstate;
-		ask = held && !idle && (all || ent->always_on);
+		disp = held && rep->disp_later && ent->id == PMP_REPORT_T6031_DISPINT;
+		ask = held && !idle && !disp && (all || ent->always_on);
 		if (ask && ent->id == PMP_REPORT_T6031_GFX)
 			ask = apple_s2ram_gfx_on(&afr, &gfx);
 		if (ask || !all)
@@ -950,6 +963,8 @@ static void apple_pmp_report_again(struct apple_pmp_report *rep, bool all)
 		else if (held)
 			left |= bit_val;
 		ent->left = idle;
+		if (disp)
+			WRITE_ONCE(rep->disp_left, true);
 		ent->on = ask && !ent->probed_on;
 		if (ent->on && ent->pstate)
 			apple_pmp_report_entry_vote(ent, ent->dvfs_word[ent->pstate]);
@@ -998,6 +1013,8 @@ void apple_pmp_report_ask(bool slept)
 	if (!rep)
 		return;
 	rep->partly = slept;
+	rep->disp_later = slept && READ_ONCE(wake_disp);
+	WRITE_ONCE(rep->disp_left, false);
 	apple_pmp_report_again(rep, !slept);
 }
 
@@ -1066,6 +1083,22 @@ void apple_pmp_report_back(void)
 	}
 	rep->partly = false;
 }
+
+/* For the DCP's driver, as it wakes the DCP, its power on: DISPINT's request, if the way back left it, and its answer */
+void apple_pmp_report_disp(void)
+{
+	struct apple_pmp_report *rep = apple_pmp_report_own;
+	u64 val;
+
+	if (!rep || !READ_ONCE(rep->disp_left) || apple_s2ram_pmp_lost())
+		return;
+	WRITE_ONCE(rep->disp_left, false);
+	apple_pmp_report_write(rep, BIT_ULL(PMP_REPORT_T6031_DISPINT), true);
+	if (readq_poll_timeout(rep->base + rep->offsets->actual, val, val & BIT_ULL(PMP_REPORT_T6031_DISPINT), 100,
+			       50000))
+		dev_warn(rep->dev, "s2r: DISPINT's request is not answered: %#llx\n", val);
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_disp);
 
 /*
  * For drm/asahi after a real sleep, before its first access: the PMP has GFX's request and answers it in 50 ms. macOS's
