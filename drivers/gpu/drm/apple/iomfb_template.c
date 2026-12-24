@@ -2410,7 +2410,15 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->clear = 1;
 	}
 
-	if (has_surface && (dcp->use_timestamps || crtc_state->vrr_enabled || force_vrr)) {
+	/*
+	 * Every swap but a clear: one with no surface, the backlight's or the
+	 * CTM's, leaves the last frame up and still sets how long the panel
+	 * holds it. With a presentation time of 0 that is four subframes, both
+	 * the least and the most (rda t603xdcp_273 sub_2A9070), so a still
+	 * desktop would refresh at 60 Hz instead of 24 from a brightness step
+	 * to its next frame.
+	 */
+	if (!req->clear && (dcp->use_timestamps || crtc_state->vrr_enabled || force_vrr)) {
 		/*
 		 * TODO: ascertain with certainty what these timestamps
 		 * are. They are something to do with presentation timing,
