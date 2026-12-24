@@ -715,11 +715,16 @@ static const struct of_device_id apple_pmp_report_of_match[] = {
 	{}
 };
 
+static void apple_pmp_report_mark(struct apple_pmp_report *rep);
+static void apple_pmp_report_check(struct apple_pmp_report *rep);
+
 /* Through system sleep the floor is down, as CLPC's is. */
 static int apple_pmp_report_suspend(struct device *dev)
 {
-	struct apple_pmp_floor *fl = ((struct apple_pmp_report *)dev_get_drvdata(dev))->floor;
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	struct apple_pmp_floor *fl = rep->floor;
 
+	apple_pmp_report_mark(rep);
 	if (fl) {
 		mutex_lock(&fl->lock);
 		fl->suspended = true;
@@ -733,14 +738,17 @@ static int apple_pmp_report_suspend(struct device *dev)
 
 static int apple_pmp_report_resume(struct device *dev)
 {
-	struct apple_pmp_floor *fl = ((struct apple_pmp_report *)dev_get_drvdata(dev))->floor;
+	struct apple_pmp_report *rep = dev_get_drvdata(dev);
+	struct apple_pmp_floor *fl = rep->floor;
+
+	apple_pmp_report_check(rep);
 
 	/* a suspend to RAM takes the counters' setup, and the boot CPU has no hotplug callback to write it again */
 	if (fl)
 		on_each_cpu(apple_pmp_mstall_again, NULL, 1);
 
 	/* the PTD is in the PMP's power domain: with that off the floor stays down */
-	if (fl && !apple_s2ram_pmp_lost() && !fl->rep->partly) {
+	if (fl && !apple_s2ram_pmp_lost() && !rep->partly) {
 		mutex_lock(&fl->lock);
 		fl->suspended = false;
 		fl->due = jiffies;
@@ -781,6 +789,8 @@ struct apple_pmp_report_entry {
 	bool always_on;
 	bool probed_on;	/* always on, and genpd has not turned it on yet: the probe's own request */
 	bool on;
+	bool used;	/* genpd had it on when the system sleep began */
+	bool left;	/* on for genpd since a suspend to RAM, and not requested: asked for with its first vote */
 	u32 dvfs_idx;
 	unsigned int nstate;
 	unsigned int pstate;
@@ -859,6 +869,11 @@ static int apple_pmp_report_entry_set_performance_state(struct generic_pm_domain
 
 	if (state > ent->nstate)
 		return -EINVAL;
+	if (ent->left && state && !apple_s2ram_pmp_lost()) {
+		apple_pmp_report_write(dev_get_drvdata(ent->dev->parent), BIT_ULL(ent->id), true);
+		ent->left = false;
+		ent->on = true;
+	}
 	if (ent->on && state != ent->pstate)
 		apple_pmp_report_entry_vote(ent, ent->dvfs_word[state]);
 	ent->pstate = state;
@@ -874,6 +889,7 @@ static int apple_pmp_report_entry_power_on(struct generic_pm_domain *genpd)
 	if (ret)
 		return ret;
 	ent->probed_on = false;
+	ent->left = false;
 	ent->on = true;
 	if (ent->pstate)
 		apple_pmp_report_entry_vote(ent, ent->dvfs_word[ent->pstate]);
@@ -887,6 +903,7 @@ static int apple_pmp_report_entry_power_off(struct generic_pm_domain *genpd)
 	if (ent->on && ent->pstate)
 		apple_pmp_report_entry_vote(ent, 0);
 	ent->on = false;
+	ent->left = false;
 	return apple_pmp_report_set_state(genpd, false);
 }
 
@@ -897,6 +914,10 @@ static int apple_pmp_report_entry_power_off(struct generic_pm_domain *genpd)
  * later use asks again. With @all none is withdrawn, without it all but the always-on ones held are. GFX's only with
  * its PMGR words on, as at a boot, where AFR and GFX are under auto-PM before it: drm/asahi looks at the same words, and
  * at the answer (apple_pmp_report_gfx()), and keeps the GPU down without them.
+ *
+ * genpd's noirq resume turns every domain on, in use or not, and its complete drops the idle ones. A media block that
+ * was idle when the sleep began is left out: it is asked for at its driver's power-up. A driver that comes before genpd
+ * dropped it finds the domain on, so there its first vote brings the request.
  */
 static void apple_pmp_report_again(struct apple_pmp_report *rep, bool all)
 {
@@ -908,11 +929,12 @@ static void apple_pmp_report_again(struct apple_pmp_report *rep, bool all)
 	rep->asked = 0;
 	list_for_each_entry(ent, &rep->entries, list) {
 		u64 bit_val = BIT_ULL(ent->id);
-		bool held, ask;
+		bool held, idle, ask;
 
 		mutex_lock(&ent->genpd.mlock);
 		held = ent->probed_on || ent->genpd.status == GENPD_STATE_ON;
-		ask = held && (all || ent->always_on);
+		idle = held && ent->nstate && !ent->used && !ent->pstate;
+		ask = held && !idle && (all || ent->always_on);
 		if (ask && ent->id == PMP_REPORT_T6031_GFX)
 			ask = apple_s2ram_gfx_on(&afr, &gfx);
 		if (ask || !all)
@@ -921,6 +943,7 @@ static void apple_pmp_report_again(struct apple_pmp_report *rep, bool all)
 			rep->asked |= bit_val;
 		else if (held)
 			left |= bit_val;
+		ent->left = idle;
 		ent->on = ask && !ent->probed_on;
 		if (ent->on && ent->pstate)
 			apple_pmp_report_entry_vote(ent, ent->dvfs_word[ent->pstate]);
@@ -929,6 +952,31 @@ static void apple_pmp_report_again(struct apple_pmp_report *rep, bool all)
 	dev_info(rep->dev, "s2r: requests %#llx, then %#llx, not sent %#llx (AFR %#x, GFX %#x); the PMP's status %#llx, its answer %#llx\n",
 		 was, readq(rep->base + rep->offsets->tgt_read), left, afr, gfx,
 		 readq(rep->base + rep->offsets->status), readq(rep->base + rep->offsets->actual));
+}
+
+/* The domains in use as the sleep begins: past the prepare genpd drops none, and its noirq phases have not run */
+static void apple_pmp_report_mark(struct apple_pmp_report *rep)
+{
+	struct apple_pmp_report_entry *ent;
+
+	rep->asked = 0;
+	list_for_each_entry(ent, &rep->entries, list) {
+		mutex_lock(&ent->genpd.mlock);
+		ent->used = ent->genpd.status == GENPD_STATE_ON;
+		mutex_unlock(&ent->genpd.mlock);
+	}
+}
+
+/* In the devices' resume, long after the requests were written: has the PMP answered them all? */
+static void apple_pmp_report_check(struct apple_pmp_report *rep)
+{
+	u64 val;
+
+	if (!rep->asked || apple_s2ram_pmp_lost())
+		return;
+	val = readq(rep->base + rep->offsets->actual);
+	if ((val & rep->asked) != rep->asked)
+		dev_warn(rep->dev, "s2r: the PMP's answer %#llx to %#llx\n", val, rep->asked);
 }
 
 /*
@@ -968,21 +1016,18 @@ int apple_pmp_report_online(void)
 }
 
 /*
- * After a real sleep, once apple_s2ram_pmp_lost() is false: the request of every domain genpd holds on. Then the CPU's
- * floors, which the entry left at no demand: no floor, and the suspended worker goes on in the devices' resume.
+ * After a real sleep, once apple_s2ram_pmp_lost() is false: the request of every domain in use, its answer not waited
+ * for (apple_pmp_report_check(), apple_pmp_report_gfx()). Then the CPU's floors, which the entry left at no demand: no
+ * floor, and the suspended worker goes on in the devices' resume.
  */
 void apple_pmp_report_back(void)
 {
 	struct apple_pmp_report *rep = apple_pmp_report_own;
 	unsigned int s, i;
-	u64 val;
 
 	if (!rep)
 		return;
 	apple_pmp_report_again(rep, true);
-	if (readq_poll_timeout(rep->base + rep->offsets->actual, val, (val & rep->asked) == rep->asked, 100, 50000))
-		dev_warn(rep->dev, "s2r: the PMP's answer %#llx to %#llx [tr] DVFS-STATE %#llx\n", val, rep->asked,
-			 readq(rep->base + 0x80));
 
 	if (rep->floor) {
 		mutex_lock(&rep->floor->lock);
@@ -999,7 +1044,7 @@ void apple_pmp_report_back(void)
 }
 
 /*
- * For drm/asahi after a real sleep, before its first access: the PMP has GFX's request and has answered it. macOS's
+ * For drm/asahi after a real sleep, before its first access: the PMP has GFX's request and answers it in 50 ms. macOS's
  * order at a power-up (KC_PMGR_273 _enableDeviceGated 0xfffffe0009c04418): AFR's word, GFX's, the request, the wait for
  * its answer, and only then the GPU's driver.
  */
@@ -1011,8 +1056,10 @@ bool apple_pmp_report_gfx(u64 *req, u64 *ack)
 		return false;
 	*req = readq(rep->base + rep->offsets->tgt_read);
 	*ack = readq(rep->base + rep->offsets->actual);
-	return (readq(rep->base + rep->offsets->status) & PMP_REPORT_READY) &&
-	       (*req & *ack & BIT_ULL(PMP_REPORT_T6031_GFX));
+	if (!(readq(rep->base + rep->offsets->status) & PMP_REPORT_READY) || !(*req & BIT_ULL(PMP_REPORT_T6031_GFX)))
+		return false;
+	return !readq_poll_timeout(rep->base + rep->offsets->actual, *ack, *ack & BIT_ULL(PMP_REPORT_T6031_GFX), 100,
+				   50000);
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_gfx);
 
