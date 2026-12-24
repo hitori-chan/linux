@@ -2976,6 +2976,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 fail_brcmf:
 	brcmf_free(&devinfo->pdev->dev);
 fail_bus:
+	dev_set_drvdata(&pdev->dev, NULL);
 	kfree(bus->msgbuf);
 	kfree(bus);
 fail:
@@ -2994,6 +2995,7 @@ fail:
 static void
 brcmf_pcie_remove(struct pci_dev *pdev)
 {
+	bool gone = pci_dev_is_disconnected(pdev);
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_bus *bus;
 
@@ -3005,11 +3007,12 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 
 	devinfo = bus->bus_priv.pcie->devinfo;
 	unregister_pm_notifier(&devinfo->pm_nb);
-	brcmf_pcie_bus_console_read(devinfo, false);
+	if (!gone)
+		brcmf_pcie_bus_console_read(devinfo, false);
 	brcmf_pcie_fwcon_timer(devinfo, false);
 
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
-	if (devinfo->ci)
+	if (devinfo->ci && !gone)
 		brcmf_pcie_intr_disable(devinfo);
 
 	if (devinfo->irq_allocated)
@@ -3028,7 +3031,8 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
-	brcmf_pcie_reset_device(devinfo);
+	if (!gone)
+		brcmf_pcie_reset_device(devinfo);
 	brcmf_pcie_release_resource(devinfo);
 	release_firmware(devinfo->clm_fw);
 	release_firmware(devinfo->txcap_fw);
@@ -3053,8 +3057,15 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 
 	brcmf_dbg(PCIE, "Enter\n");
 
+	/* the probe after an earlier sleep failed */
 	bus = dev_get_drvdata(dev);
+	if (!bus)
+		return 0;
 	devinfo = bus->bus_priv.pcie->devinfo;
+
+	/* its link did not come back from an earlier sleep: down since */
+	if (pci_dev_is_disconnected(devinfo->pdev))
+		return 0;
 
 	brcmf_pcie_fwcon_timer(devinfo, false);
 	/*
@@ -3094,11 +3105,21 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	brcmf_dbg(PCIE, "Enter\n");
 
 	bus = dev_get_drvdata(dev);
+	if (!bus)
+		return 0;
 	devinfo = bus->bus_priv.pcie->devinfo;
 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
 
-	/* Check if device is still up and running, if so we are ready */
-	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask) != 0) {
+	if (pci_dev_is_disconnected(devinfo->pdev))
+		return -ENODEV;
+
+	/*
+	 * Check if device is still up and running, if so we are ready. After a
+	 * sleep that took its power the firmware is gone, whatever the reset
+	 * value of the mask says.
+	 */
+	if (!pm_resume_via_firmware() &&
+	    brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask) != 0) {
 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
 		/* Set the device up, so we can write the MB data message in ring mode */
 		devinfo->state = BRCMFMAC_PCIE_STATE_UP;
