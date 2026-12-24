@@ -2443,6 +2443,18 @@ bool apple_s2ram_waking(void)
 }
 
 /*
+ * [tr] The devices of a real sleep's wake one after another, so that 0xa2fc names the last whose resume began. 0: in
+ * parallel, as every other resume (with apple_s2ram_dbg 16 clear too, which makes the normal phase serial).
+ */
+static bool apple_s2ram_serial = true;
+core_param(apple_s2ram_serial, apple_s2ram_serial, bool, 0644);
+
+bool apple_s2ram_wake_serial(void)
+{
+	return READ_ONCE(apple_s2ram_serial) && apple_s2ram_waking();
+}
+
+/*
  * With interrupts on: the driver's lock, and its notify interrupt masked, or a write of ours would end a wait of its own.
  * With them off (one CPU runs, or this one dies) no lock.
  */

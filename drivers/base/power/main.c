@@ -503,12 +503,12 @@ static void dpm_show_time(ktime_t starttime, pm_message_t state, int error,
 /* [tr] apple_s2ram's per-device marks (arch/arm64/kernel/smp_spin_table.c) */
 bool apple_s2ram_dev_trace(void);
 void apple_s2ram_dev_mark(unsigned int place);
-bool apple_s2ram_waking(void);
+bool apple_s2ram_wake_serial(void);
 void apple_s2ram_dev_note(const char *name);
 #else
 static inline bool apple_s2ram_dev_trace(void) { return false; }
 static inline void apple_s2ram_dev_mark(unsigned int place) { }
-static inline bool apple_s2ram_waking(void) { return false; }
+static inline bool apple_s2ram_wake_serial(void) { return false; }
 static inline void apple_s2ram_dev_note(const char *name) { }
 #endif
 
@@ -710,7 +710,7 @@ bool dev_pm_skip_resume(struct device *dev)
 static bool is_async(struct device *dev)
 {
 	return dev->power.async_suspend && pm_async_enabled
-		&& !pm_trace_is_enabled() && !apple_s2ram_waking();
+		&& !pm_trace_is_enabled() && !apple_s2ram_wake_serial();
 }
 
 static bool __dpm_async(struct device *dev, async_func_t func)
