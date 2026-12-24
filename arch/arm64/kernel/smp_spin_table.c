@@ -933,6 +933,12 @@ core_param(apple_s2ram_deadline, apple_s2ram_deadline, uint, 0644);
  */
 static unsigned int apple_s2ram_wdoff_s = 10;
 core_param(apple_s2ram_wdoff_s, apple_s2ram_wdoff_s, uint, 0644);
+/*
+ * [tr] build 98: WD1 counts on through the boot core's last step and stops right before the commit; 0: as that step
+ * begins, from where nothing covered it until the engine arms its own watchdog
+ */
+static bool apple_s2ram_wd1_late;
+core_param(apple_s2ram_wd1_late, apple_s2ram_wd1_late, bool, 0644);
 static void __iomem *apple_s2ram_dl;
 /* The SMC's AP watchdog configuration, the ADT wdt's reg[3] (flag 134217728); +0x10 the engines' word to the SMC */
 #define APPLE_S2RAM_APWD_PA	0x2a02c000cULL
@@ -5623,7 +5629,7 @@ static int apple_s2ram_down(unsigned long unused)
 	struct apple_s2ram_quiet q = {};
 	u32 fiq_first = 0, fiq_last = 0;
 	bool smc_first = own && apple_s2ram_b81_on(S2RAM_B81_SMC) && READ_ONCE(apple_s2ram_late_notice);
-	bool rc_down = false, disp, ptd;
+	bool rc_down = false, wd1_late = false, disp, ptd;
 	bool pmp = own && !apple_s2ram_pmp_lost();	/* else its requests, slots and interrupts are skipped, and its sleep */
 	bool pcie_lost = apple_s2ram_pcie_lost();	/* before this entry's own marks of the ports are cleared */
 
@@ -5655,7 +5661,10 @@ static int apple_s2ram_down(unsigned long unused)
 		       apple_s2ram_dl);
 		if (!apple_s2ram_b81_on(S2RAM_B81_WD0))
 			writel(0, apple_s2ram_wdt + APPLE_WDT_WD0_CTRL);
-		writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
+		wd1_late = apple_s2ram_wd1_late && last && (apple_s2ram & S2RAM_MACOS_ORDER) &&
+			   (apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt;
+		if (!wd1_late)
+			writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
 	} else {
 		apple_s2ram_deadline_arm();
 	}
@@ -5866,6 +5875,8 @@ static int apple_s2ram_down(unsigned long unused)
 		APPLE_S2RAM_STEP(11);
 		if (last && !apple_s2ram_order())	/* the caches now, so that little is left of it after the commit */
 			apple_s2ram_clean_sw();
+		if (wd1_late)
+			writel(0, apple_s2ram_wdt + APPLE_WDT_WD1_CTRL);
 		if ((apple_s2ram & S2RAM_S2RT) && apple_s2ram_s2rt)
 			writel(1, apple_s2ram_s2rt);
 		if (own)
