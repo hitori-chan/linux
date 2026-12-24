@@ -5198,27 +5198,46 @@ static bool apple_s2ram_pcie_rc_down(void)
 }
 
 /*
- * [tr] a real entry's steps for PCIe alone, for pcie-apple's s2r_try in a dry run: port 1, port 0, the root complex's
- * PHY; the power words stay as they are. True when both ports went down.
+ * [tr] a real entry's steps for PCIe alone, for pcie-apple's s2r_try in a dry run: the words held on, port 1, port 0,
+ * the PHY parked, APCIE_PHY_SW off, the clock generator stopped, then the power words off. Whether the registers lose
+ * their values with the words is what the resume's look at the tunables tells. True when both ports went down and no
+ * wait timed out.
  */
 bool apple_s2ram_pcie_drop(void)
 {
 	unsigned long flags;
+	unsigned int i;
+	bool down;
 
-	if (!apple_s2ram_pcie_phyphy || !apple_s2ram_ps_gpio)
+	if (!apple_s2ram_pcie_phyphy || !apple_s2ram_ps_gpio || !apple_s2ram_gpclk)
 		return false;
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_by_hand); i++)
+		if (!apple_s2ram_aurw_reg(apple_s2ram_by_hand[i][0]))
+			return false;
 	WRITE_ONCE(apple_s2ram_pcie_up, false);
 	local_irq_save(flags);
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_by_hand); i++) {
+		void __iomem *w = apple_s2ram_aurw_reg(apple_s2ram_by_hand[i][0]);
+
+		writel(apple_s2ram_by_hand[i][1], w);
+		apple_s2ram_aurw_wait(w, 0xf);
+	}
 	apple_s2ram_ps_gpio_on();
 	apple_s2ram_pcie_down(1);
 	apple_s2ram_pcie_down(0);
-	if ((apple_s2ram_pcie_seen[0] >> 63) && (apple_s2ram_pcie_seen[1] >> 63))
+	down = (apple_s2ram_pcie_seen[0] >> 63) && (apple_s2ram_pcie_seen[1] >> 63);
+	apple_s2ram_aurw_seen[0] = 0;
+	if (down) {
 		apple_s2ram_pcie_park();
+		apple_s2ram_aurw_pcie(true);
+		apple_s2ram_aurw_set_off(APPLE_S2RAM_AURW_PS0 | 0x540, 0x0f0000ff, 0x0f0003f0);
+		apple_s2ram_aurw_set_off(APPLE_S2RAM_AURW_PS0 | 0x110, 0, 0x000003f0);
+	}
 	local_irq_restore(flags);
-	pr_info("apple_s2ram: [tr] the PCIe ports down in a dry run: %#llx %#llx, the park %#llx %#llx\n",
+	pr_info("apple_s2ram: [tr] the PCIe ports down in a dry run: %#llx %#llx, the park %#llx %#llx, the power %#llx\n",
 		apple_s2ram_pcie_seen[0], apple_s2ram_pcie_seen[1], apple_s2ram_pcie_park_seen[0],
-		apple_s2ram_pcie_park_seen[1]);
-	return (apple_s2ram_pcie_seen[0] >> 63) && (apple_s2ram_pcie_seen[1] >> 63);
+		apple_s2ram_pcie_park_seen[1], apple_s2ram_aurw_seen[0]);
+	return down && !(apple_s2ram_aurw_seen[0] & (BIT_ULL(28) | BIT_ULL(30)));
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pcie_drop);
 
@@ -5962,6 +5981,7 @@ static int apple_s2ram_gpclk_down(void)
 	if (!c || !apple_s2ram_pcie_axi2af)
 		return -ENODEV;
 	v = readl(c);
+	pr_info("apple_s2ram: [tr] PCIe's clock generator as found: %#x, %#x\n", v, readl(c + 4));
 	if (!(v & (APPLE_S2RAM_GPCLK_BUSY | APPLE_S2RAM_GPCLK_ENABLE)))
 		return 0;
 
@@ -5980,6 +6000,8 @@ static int apple_s2ram_gpclk_down(void)
 		return -EIO;
 	}
 	apple_s2ram_pcie_rmw(c, 0, APPLE_S2RAM_GPCLK_OFF2);
+	pr_info("apple_s2ram: [tr] PCIe's clock generator stopped: %#x, APCIE_PHY_SW %#010x\n", readl(c),
+		readl(apple_s2ram_aurw_reg(APPLE_S2RAM_AURW_PHY_SW)));
 	return 0;
 }
 

@@ -43,10 +43,10 @@ static int link_up_timeout = 500;
 module_param(link_up_timeout, int, 0644);
 MODULE_PARM_DESC(link_up_timeout, "PCIe link training timeout in milliseconds");
 
-/* [tr] a dry run (pm_test) of a suspend to RAM takes the ports down as the entry does, and the resume brings them back */
+/* [tr] a dry run (pm_test) of a suspend to RAM: the ports and their power down as in an entry, then the resume */
 static bool s2r_try;
 module_param(s2r_try, bool, 0644);
-MODULE_PARM_DESC(s2r_try, "[tr] suspend to RAM: the ports down and the PHY parked in the noirq suspend, once");
+MODULE_PARM_DESC(s2r_try, "[tr] suspend to RAM: the ports, the PHY and their power down in the noirq suspend, once");
 
 /* T8103 (original M1) and related SoCs */
 #define CORE_RC_PHYIF_CTL		0x00024
@@ -1154,22 +1154,28 @@ static void apple_pcie_set_look(struct apple_pcie *pcie, const char *when, const
 {
 	struct apple_tunable *t = set->tunable;
 	u32 off = 0, reads = 0, want = 0;
-	unsigned int n = 0;
+	unsigned int n = 0, top = 0;
 
 	for (size_t i = 0; i < t->sz; i++) {
 		u32 v = readl(set->regs + t->values[i].offset);
 
 		if ((v & t->values[i].mask) == t->values[i].value)
 			continue;
-		if (!n++) {
+		n++;
+		/* the AXI2AF's flow control words: +0x200 reads its bit 31 as 0, the rest as the table (#1051) */
+		if (((v & t->values[i].mask) ^ t->values[i].value) == BIT(31)) {
+			top++;
+			continue;
+		}
+		if (n - top == 1) {
 			off = t->values[i].offset;
 			reads = v & t->values[i].mask;
 			want = t->values[i].value;
 		}
 	}
 	if (n)
-		dev_info(pcie->dev, "[tr] %s: %s: %u of %zu words differ, first +%#x: %#x, table %#x\n", when, name, n,
-			 t->sz, off, reads, want);
+		dev_info(pcie->dev, "[tr] %s: %s: %u of %zu words differ, %u in bit 31 alone, the first other +%#x: %#x, table %#x\n",
+			 when, name, n, t->sz, top, off, reads, want);
 	else
 		dev_info(pcie->dev, "[tr] %s: %s: all %zu words as the table\n", when, name, t->sz);
 }
@@ -1467,7 +1473,7 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 			readl(port->base + PORT_INTMSK);
 		}
 		if (!apple_s2ram_pcie_drop())
-			dev_warn(dev, "[tr] s2r_try: a port did not go down\n");
+			dev_warn(dev, "[tr] s2r_try: not all of it went down\n");
 	}
 	return 0;
 }
@@ -1520,6 +1526,8 @@ static int apple_pcie_restore_rc(struct apple_pcie *pcie)
 	if (ret)
 		return ret;
 	apple_pcie_rmw(clkgen + CLKGEN_CTL, 0, CLKGEN_CTL_RUN);
+	dev_info(pcie->dev, "[tr] resume: the clock generator started: %#x, %#x\n", readl(clkgen + CLKGEN_CTL),
+		 readl(clkgen + CLKGEN_CFG));
 	ret = apple_s2ram_pcie_phy_sw();
 	if (ret)
 		return ret;

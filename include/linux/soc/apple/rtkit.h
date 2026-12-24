@@ -227,7 +227,7 @@ int apple_s2ram_pcie_power(void);
 int apple_s2ram_pcie_phy_sw(void);
 void apple_s2ram_pcie_auto(void);
 void apple_s2ram_pcie_back(void);
-/* [tr] pcie-apple's s2r_try: the ports down and the PHY parked, the power left */
+/* [tr] pcie-apple's s2r_try: the ports, the PHY, the clock generator and their power words down, as in a real entry */
 bool apple_s2ram_pcie_drop(void);
 /* apple_s2ram_b46 4194304: after a real sleep the SEP is left as the wake has it, its block untouched */
 bool apple_s2ram_sep_left(void);
