@@ -981,7 +981,8 @@ void apple_pmp_report_back(void)
 		return;
 	apple_pmp_report_again(rep, true);
 	if (readq_poll_timeout(rep->base + rep->offsets->actual, val, (val & rep->asked) == rep->asked, 100, 50000))
-		dev_warn(rep->dev, "s2r: the PMP's answer %#llx to %#llx\n", val, rep->asked);
+		dev_warn(rep->dev, "s2r: the PMP's answer %#llx to %#llx [tr] DVFS-STATE %#llx\n", val, rep->asked,
+			 readq(rep->base + 0x80));
 
 	if (rep->floor) {
 		mutex_lock(&rep->floor->lock);
