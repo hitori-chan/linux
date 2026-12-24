@@ -4,6 +4,7 @@
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
 #include <linux/regmap.h>
+#include <linux/soc/apple/s2ram.h>
 #include <linux/spmi.h>
 
 #include "tps6598x.h"
@@ -241,6 +242,24 @@ static void sn201202x_remove(struct spmi_device *device)
 	spmi_command_sleep(sn->sdev);
 }
 
+/*
+ * For a suspend to RAM macOS puts each port controller in system power state
+ * S3, about a second before its sleep's commit, and back in S0 at the wake.
+ */
+static int sn201202x_power_state(struct tps6598x *tps, u8 state)
+{
+	int err;
+
+	mutex_lock(&tps->lock);
+	err = tps->data->switch_power_state(tps, state);
+	mutex_unlock(&tps->lock);
+	if (err)
+		dev_warn(tps->dev, "system power state S%u: %d\n", state, err);
+	else
+		dev_dbg(tps->dev, "system power state S%u\n", state);
+	return err;
+}
+
 static int __maybe_unused sn201202x_resume(struct device *dev)
 {
 	struct tps6598x *tps = dev_get_drvdata(dev);
@@ -253,6 +272,10 @@ static int __maybe_unused sn201202x_resume(struct device *dev)
 		return err;
 	if (!wait_for_completion_timeout(&sn->wake_completion, msecs_to_jiffies(100)))
 		return -ETIMEDOUT;
+	if (sn->s3_sent) {
+		sn->s3_sent = false;
+		sn201202x_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+	}
 	return tipd_resume(tps);
 }
 
@@ -265,6 +288,9 @@ static int __maybe_unused sn201202x_suspend(struct device *dev)
 	err = tipd_suspend(tps);
 	if (err)
 		return err;
+	sn->s3_sent = apple_s2ram_entering() &&
+		      tps->data->switch_power_state &&
+		      !sn201202x_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
 	reinit_completion(&sn->sleep_completion);
 	err = spmi_command_sleep(sn->sdev);
 	if (err)
@@ -275,6 +301,10 @@ static int __maybe_unused sn201202x_suspend(struct device *dev)
 	return 0;
 
 out_resume:
+	if (sn->s3_sent) {
+		sn->s3_sent = false;
+		sn201202x_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+	}
 	tipd_resume(tps);
 	return err;
 }
