@@ -35,7 +35,24 @@ static inline bool apple_s2ram_slept(void)
 	return pm_resume_via_firmware();
 }
 
+/*
+ * drivers/mfd/macsmc.c, with interrupts off: @poll reads the SMC's mailbox
+ * before anything goes down, for an event that ends the entry; @ap_sleeps tells
+ * the SMC that the AP sleeps, after which nothing may end it.
+ */
+struct apple_s2ram_smc_ops {
+	void (*poll)(void *smc);
+	int (*ap_sleeps)(void *smc);
+};
+
 #ifdef CONFIG_APPLE_S2RAM
+
+/* the operations of an SMC ready for the last step, or NULL */
+void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc);
+/* an event that ends the entry, or the sleep; the first is kept for the log */
+void apple_s2ram_event(u32 event);
+/* the VDD_CIO rail's request, pmVC, by the USB blocks' power words */
+u32 apple_s2ram_vdd_cio(void);
 
 /*
  * drivers/irqchip/irq-apple-aic.c, for the boot CPU with interrupts off: its
@@ -67,6 +84,14 @@ void apple_sleep_end_due(struct apple_sleep_end *e);
 int apple_pd_cycle(struct device *dev, bool (*off)(void));
 
 #else
+
+static inline void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc) {}
+static inline void apple_s2ram_event(u32 event) {}
+
+static inline u32 apple_s2ram_vdd_cio(void)
+{
+	return 0;
+}
 
 static inline int apple_pmgr_ps_cycle(struct device *dev)
 {

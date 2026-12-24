@@ -96,6 +96,10 @@ enum apple_smc_boot_stage {
  * @msg_id: Current message id for commands, will be incremented for each command
  * @atomic_mode: Flag set when atomic mode is entered
  * @atomic_pending: Flag indicating pending atomic command
+ * @entering: A suspend to RAM is under way, up to the early resume
+ * @sleep_told: MBSE = slpw was sent, waka is due
+ * @asleep: MBSE = slpa was sent: no key command until the wake
+ * @wake_event: The first event since slpa, 0 for none
  * @cmd_done: Completion for command execution in non-atomic mode
  * @cmd_ret: Return value from SMC for last command
  * @mutex: Mutex for non-atomic mode
@@ -123,6 +127,10 @@ struct apple_smc {
 
 	bool atomic_mode;
 	bool atomic_pending;
+	bool entering;
+	bool sleep_told;
+	bool asleep;
+	u32 wake_event;
 	struct completion cmd_done;
 	u64 cmd_ret;
 
