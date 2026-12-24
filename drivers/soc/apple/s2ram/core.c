@@ -15,7 +15,8 @@
  * the first driver runs. The drivers see pm_resume_via_firmware().
  *
  * The order is macOS's (IOCPUSleepKernel and _PE_cpu_machine_quiesce, rda
- * KC_PMGR_273). The entry can be given up until s2r_down() begins, never after.
+ * KC_PMGR_273). The entry can be given up until the SEP sleeps, right before
+ * s2r_down(), never after.
  */
 
 #define pr_fmt(fmt) "apple_s2ram: " fmt
@@ -63,6 +64,9 @@ static bool wd1_armed;
 /* The least time from the SMC's answer to the commit: macOS's on this SoC */
 #define SMC_SLEEP_US		50000
 
+/* The ADT's limit for the SEP's own power gate (function-wait_for_power_gate) */
+#define SEP_GATE_US		5000000
+
 static const char * const block_names[] = {
 	[APPLE_S2RAM_ANS] = "the ANS",
 	[APPLE_S2RAM_DCP] = "the DCP",
@@ -74,6 +78,8 @@ static const char * const block_names[] = {
 static unsigned long blocks_stopped;
 static const struct apple_s2ram_smc_ops *smc_ops;
 static void *smc_data;
+static int (*sep_sleep)(void *sep);
+static void *sep_data;
 static u32 smc_event;
 static bool last_step;
 
@@ -118,6 +124,14 @@ void apple_s2ram_stopped(enum apple_s2ram_block block)
 	set_bit(block, &blocks_stopped);
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_stopped);
+
+void apple_s2ram_sep_handover(int (*sleep)(void *sep), void *sep)
+{
+	sep_data = sep;
+	sep_sleep = sleep;
+	apple_s2ram_stopped(APPLE_S2RAM_SEP);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_sep_handover);
 
 void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc)
 {
@@ -352,12 +366,32 @@ static bool s2r_event_pending(void)
 	return true;
 }
 
+/*
+ * The SEP's SLEEP, after the last look for a wakeup: with the SoC awake there is
+ * no way back from it. It gates its own power once it has answered. One that does
+ * not has saved itself all the same, and s2r_sep_disable() notes it.
+ */
+static int s2r_sep_sleep(void)
+{
+	int ret = sep_sleep(sep_data);
+
+	if (ret) {
+		pr_err("no suspend to RAM: the SEP does not sleep\n");
+		return ret;
+	}
+	s2r_poll(s2r_word(PS_SEP), PS_ACTUAL, 0, SEP_GATE_US);
+	return 0;
+}
+
 static int s2r_enter(suspend_state_t state)
 {
 	int ret;
 
 	if (s2r_event_pending())
 		return -EBUSY;
+	ret = s2r_sep_sleep();
+	if (ret)
+		return ret;
 	s2r_ps_save();
 	apple_aic_save();
 	ret = cpu_suspend(0, s2r_down);

@@ -48,7 +48,10 @@ struct apple_s2ram_smc_ops {
 	int (*ap_sleeps)(void *smc);
 };
 
-/* Blocks whose drivers stop them before the last step takes their power */
+/*
+ * Blocks whose drivers stop them before the last step takes their power; the
+ * SEP's by apple_s2ram_sep_handover()
+ */
 enum apple_s2ram_block {
 	APPLE_S2RAM_ANS,
 	APPLE_S2RAM_DCP,
@@ -65,6 +68,15 @@ enum apple_s2ram_block {
  * its power may go. An entry with one that was not said is given up.
  */
 void apple_s2ram_stopped(enum apple_s2ram_block block);
+
+/*
+ * drivers/soc/apple/sep/: its clients are quiet, and @sleep sends the SEP to
+ * sleep, once the entry is not given up for an event any more: the SEP gates its
+ * own power then, and only a loss of the SoC's brings it back. Called alone, with
+ * interrupts off and timekeeping suspended. An error ends the entry. Said in each
+ * entry, by the late suspend.
+ */
+void apple_s2ram_sep_handover(int (*sleep)(void *sep), void *sep);
 
 /* the operations of an SMC ready for the last step, or NULL */
 void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc);
@@ -158,6 +170,7 @@ int apple_pd_cycle(struct device *dev, bool (*off)(void));
 #else
 
 static inline void apple_s2ram_stopped(enum apple_s2ram_block block) {}
+static inline void apple_s2ram_sep_handover(int (*sleep)(void *sep), void *sep) {}
 
 static inline void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc) {}
 static inline void apple_s2ram_event(u32 event) {}

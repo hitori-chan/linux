@@ -24,6 +24,8 @@ struct apple_mbox {
 	bool active;
 	/* the receive FIFO's enable, bit 0, was seen set by a previous stage */
 	bool recv_enabled;
+	/* apple_mbox_irq_off() has the receive interrupt off already */
+	bool irq_off;
 
 	int irq_recv_not_empty;
 	int irq_send_empty;
@@ -47,6 +49,7 @@ int apple_mbox_start(struct apple_mbox *mbox);
 void apple_mbox_stop(struct apple_mbox *mbox);
 void apple_mbox_recv_disable(struct apple_mbox *mbox);
 void apple_mbox_recv_enable(struct apple_mbox *mbox);
+void apple_mbox_irq_off(struct apple_mbox *mbox);
 int apple_mbox_poll(struct apple_mbox *mbox);
 int apple_mbox_send(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 		    bool atomic);

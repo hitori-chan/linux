@@ -4,36 +4,43 @@
 // 27.3, where no other database is named). The node is `iop-sep,ascwrap-v6` with `self-power-gate` and
 // `cpu-ctrl-filtered`: the SEP gates its own power once it has slept, and there is no CPU register to stop or run it.
 //
-// The sleep (`_sleepSEPAsync` 0xfffffe0009dacd9c): the clients quiet, the SEP's DART let go, SLEEP and its answer, the
-// mailbox off, the wait for the SEP's power gate. The wake (`_setPowerState` 0xfffffe0009db0a84): the DART back, the
+// The sleep (`_sleepSEPAsync` 0xfffffe0009dacd9c): the SEP's DART let go, the clients quiet, SLEEP and its answer, the
+// mailbox off, the wait for the SEP's power gate. SLEEP goes out in the last step only (sleep_last), called by the core
+// driver of the suspend to RAM with interrupts off and nothing left that could give the entry up: a SEP that slept has
+// gated its block, only a power loss resumes it, and an access to the block does not end. macOS has no way back from it
+// either (AppleSEPManager_273 `_setPowerState` 0xfffffe0009ddc728). The wake (`_setPowerState` 0xfffffe0009db0a84): the DART back, the
 // mailbox, then the SEP's own word that its OS is active, which it sends a few ms after the first access: it resumes by
 // itself from what it kept in RAM.
 //
 // The SEP's DART is in its power domain and `dart-sep` has no clock or power gate of its own, so the SEP carries it:
 // the IOMMU's device link (DL_FLAG_PM_RUNTIME) follows the SEP's runtime status. Dropped in the suspend, before the
 // DART's own, it has the DART saved and left suspended through the system's resume; taken again just before the
-// mailbox, it has the DART restored. macOS sets the SEP's mappers inactive and active at the same two places.
+// mailbox, it has the DART restored. macOS sets the SEP's mappers inactive and active at the same two places. Let go is
+// not off: the DART's suspend only reads, its domain is always on, and the SEP uses it until its SLEEP. In an entry that
+// is given up nothing resets it (apple-dart.c, apple_dart_kept).
 //
-// A SEP that cannot sleep ends the suspend. One that slept in an entry that was then given up stays asleep: it has gated
-// its block, only a power loss resumes it, and an access to the block does not end. The next real sleep's wake has it
-// back.
+// A SEP that cannot sleep ends the suspend, awake as it was; one that did not answer SLEEP is lost until a reboot.
+//
+// An xART request is never answered but by the xART service with what the store holds. One that comes before SLEEP ends
+// the entry, and the service answers it. One between SLEEP and its answer stays in the inbox, then with the requests
+// held (`SepData::on_message`), until the SEP is awake again. None came there in 75 sleeps.
 
-use crate::{bio, proto, State, SepData, CR, POLL_MS, SLEEP_REPLY_MS};
+use crate::{bio, proto, SepData, State, CR, POLL_MS};
 use kernel::{
     bindings,
     error::to_result,
     prelude::*,
-    soc::apple::mailbox::Mailbox,
-    sync::{atomic::Relaxed, Arc, CondVarTimeoutResult, Mutex, MutexGuard},
+    soc::apple::mailbox::{Mailbox, Message},
+    sync::{atomic::Relaxed, barrier, Arc, CondVarTimeoutResult, Mutex, MutexGuard},
     time,
 };
 
 /// How long the operations in flight may take to end before SLEEP, as `AppleSEPGenericTransfer::disable` waits for
 /// the transport's lock (rda AppleSEPGenericTransfer_272 0xfffffe0009d59064, 10 s).
 const QUIESCE_MS: u32 = 10_000;
-/// The wait for the SEP's power gate (`function-wait_for_power_gate`, 5 s).
-const GATE_MS: u32 = 5000;
-const GATE_POLL_MS: u32 = 5;
+/// The wait for SLEEP's answer, which takes 10 to 19 ms, and how often the mailbox is read for it.
+const SLEEP_ANSWER_US: u32 = 1_000_000;
+const SLEEP_POLL_US: u32 = 100;
 /// The wait for the SEP's OS after a sleep, which takes a few ms.
 const OS_ACTIVE_MS: u32 = 5000;
 
@@ -49,8 +56,8 @@ const PS_AUTO_ENABLE: u32 = 1 << 28;
 pub(crate) const PWR_AWAKE: u32 = 0;
 /// New operations refused (bio::open), those in flight ending; messages still go out.
 pub(crate) const PWR_QUIESCING: u32 = 1;
-/// SLEEP sent.
-pub(crate) const PWR_SLEEPING: u32 = 2;
+/// The clients quiet and SLEEP in the control slot, for the last step to send.
+pub(crate) const PWR_QUIET: u32 = 2;
 /// SLEEP answered.
 pub(crate) const PWR_ASLEEP: u32 = 3;
 /// Its block is up again; its OS-active op opens the endpoints (`SepData::on_message`).
@@ -58,12 +65,21 @@ pub(crate) const PWR_RESUMING: u32 = 4;
 /// SLEEP or the wake failed: nothing more goes to the SEP this boot (macOS panics).
 pub(crate) const PWR_LOST: u32 = 5;
 
-/// Whether a message to `ep` may go out (`SepData::post`). While SLEEP is under way the xART service still answers the
+/// How the last step ended with the SEP not asleep (`SepData::sleep_end`), for sep_wake to say: no line of the last
+/// step's own would be out before the power goes. END_STATUS is or'ed with SLEEP's status.
+const END_NONE: u32 = 0;
+const END_BUSY: u32 = 1;
+const END_XART: u32 = 2;
+const END_NOT_SENT: u32 = 3;
+const END_NO_ANSWER: u32 = 4;
+const END_STATUS: u32 = 0x100;
+
+/// Whether a message to `ep` may go out (`SepData::post`). With the clients quiet the xART service still answers the
 /// SEP's own requests; asleep, waking or lost, nothing goes out but this file's own (`SepData::send_power`).
 pub(crate) fn may_send(power: u32, ep: u8) -> bool {
     match power {
         PWR_AWAKE | PWR_QUIESCING => true,
-        PWR_SLEEPING => ep == proto::EP_XARM,
+        PWR_QUIET => ep == proto::EP_XARM,
         _ => false,
     }
 }
@@ -120,13 +136,31 @@ mod rpm_ffi {
     pub(super) const RPM_SUSPENDED: core::ffi::c_uint = 2;
 }
 
+/// sleep_last for the core driver of the suspend to RAM (`apple_s2ram_sep_handover`).
+///
+/// # Safety
+///
+/// `data` is the `SepData` that sep_quiet handed over in this entry. Its driver stays bound through it: every task that
+/// could unbind it is frozen.
+unsafe extern "C" fn sleep_last(data: *mut core::ffi::c_void) -> core::ffi::c_int {
+    // SAFETY: by this function's own requirement.
+    let this = unsafe { &*data.cast_const().cast::<SepData>() };
+    match this.sleep_last() {
+        Ok(()) => 0,
+        Err(end) => {
+            this.sleep_end.store(end, Relaxed);
+            EBUSY.to_errno()
+        }
+    }
+}
+
 impl SepData {
     /// Operations may run: the SEP is awake (bio::open).
     pub(crate) fn sep_up(&self) -> bool {
         self.sep_power.load(CR) == PWR_AWAKE
     }
 
-    /// Whether sep_sleep would sleep the SEP now.
+    /// Whether sep_quiet would hand the SEP over to be slept now.
     fn may_sleep(&self) -> bool {
         self.sep_up()
             && self.bio_ready.load(Relaxed)
@@ -218,31 +252,22 @@ impl SepData {
         EBUSY
     }
 
-    /// The SEP put to sleep, in the late suspend:
-    /// 1. the clients' operations end and their endpoints go quiet. macOS's clients each wait for their request in
-    ///    flight, then disable their endpoint; `sbio` cancels a match or an enrolment and powers the sensor off first
-    ///    (rda AppleMesaSEPDriver_272 `powerOffCompletionHandler` 0xfffffe0009aae474). Here: new operations refused, the
-    ///    touch waits cancelled, then `bio_op` and `sks_serial` taken (held until SLEEP's answer), an open enrolment or
-    ///    match stopped (bio::sleep_stop), and no app, key store or control request left in flight;
-    /// 2. SLEEP type 2 and its answer;
-    /// 3. the IOP's `stopCPU`, at once: the outbox's enable off, then the mailbox's interrupts (stop_mailbox);
-    /// 4. the wait for the SEP's own power gate.
-    pub(crate) fn sep_sleep(&self) -> Result {
-        // an entry given up after SLEEP left it so
-        if self.sep_power.load(CR) == PWR_ASLEEP {
-            return Ok(());
-        }
+    /// The SEP made ready for the last step, in the late suspend. The clients' operations end and their endpoints go
+    /// quiet: macOS's clients each wait for their request in flight, then disable their endpoint; `sbio` cancels a match
+    /// or an enrolment and powers the sensor off first (rda AppleMesaSEPDriver_272 `powerOffCompletionHandler`
+    /// 0xfffffe0009aae474). Here: new operations refused, the touch waits cancelled, then `bio_op` and `sks_serial`
+    /// taken, an open enrolment or match stopped (bio::sleep_stop), and no app, key store or control request left in
+    /// flight. The SEP stays awake, its xART service served, until sleep_last.
+    pub(crate) fn sep_quiet(&self) -> Result {
         if !self.may_sleep() || !self.dart_released.load(Relaxed) {
             dev_warn!(
                 self.dev,
-                "[sep2] sleep: the SEP cannot sleep (its bring-up not done or stopped, or lost at an earlier wake)\n"
+                "[sep2] sleep: the SEP cannot sleep (its bring-up not done or stopped, or lost at an earlier sleep)\n"
             );
             return Err(EBUSY);
         }
-        let ps = PsSep::map()?;
         let start = time::Instant::<time::Monotonic>::now();
 
-        // 1. the clients
         self.sep_power.store(PWR_QUIESCING, CR);
         self.bio_cancel.store(true, Relaxed);
         self.fido_cancel.store(true, CR);
@@ -254,9 +279,9 @@ impl SepData {
         let Some(keys) = Self::lock_by(&self.sks_serial, start) else {
             return Err(self.sleep_abort("a key store request did not end"));
         };
-        // No reply awaited on an app's or the key store's endpoint, SLEEP in the control slot, and the gate closed under
-        // the mailbox's lock (state's, then the mailbox's: no path takes them the other way), so nothing but the xART
-        // service's replies goes out after it.
+        // No reply awaited on an app's or the key store's endpoint, SLEEP in the control slot until sep_wake, and the
+        // gate closed under the mailbox's lock (state's, then the mailbox's: no path takes them the other way), so
+        // nothing but the xART service's replies goes out after it.
         let req = proto::sleep_request(proto::SLEEP_SYSTEM);
         let left = (i64::from(QUIESCE_MS) - start.elapsed().as_millis()).max(0) as u32;
         let quiet = self.wait_for(left, |st| {
@@ -264,69 +289,98 @@ impl SepData {
                 return None;
             }
             let _tx = self.mbox.lock();
-            self.sep_power.store(PWR_SLEEPING, CR);
+            self.sep_power.store(PWR_QUIET, CR);
             Some(())
         });
+        drop(keys);
+        drop(ops);
         if quiet.is_none() {
             return Err(self.sleep_abort("a request to the SEP was still in flight"));
         }
-
-        // 2. SLEEP
-        let sent = self.send_power(req.msg(), "SLEEP").is_ok();
-        let reply = if sent {
-            self.wait_for(SLEEP_REPLY_MS, |st| st.ctl.take())
-        } else {
-            None
+        self.sleep_end.store(END_NONE, Relaxed);
+        self.sleep_xart.store(false, Relaxed);
+        // SAFETY: sleep_last's requirement: `self` is the driver's data, alive while it is bound. It is called in this
+        // entry only: the core driver forgets it as the next one begins.
+        unsafe {
+            bindings::apple_s2ram_sep_handover(
+                Some(sleep_last),
+                core::ptr::from_ref(self).cast_mut().cast(),
+            )
         };
-        self.state.lock().ctl.disarm();
-        drop(keys);
-        drop(ops);
-        match reply {
-            Some(r) if r.param == proto::SLEEP_DONE => {}
-            // it answered, or was not asked: its OS runs, and the endpoints open again
-            Some(r) => {
-                dev_err!(self.dev, "[sep2] sleep: SLEEP answered status {}\n", r.param);
-                return Err(self.sleep_abort("SLEEP was refused"));
-            }
-            None if !sent => return Err(self.sleep_abort("SLEEP was not sent")),
-            None => {
-                self.lost("no answer to SLEEP");
-                return Err(ETIMEDOUT);
-            }
-        }
-        self.sep_power.store(PWR_ASLEEP, CR);
-
-        // 3. with no wait after SLEEP's answer
-        self.stop_mailbox();
-
-        // 4. SLEEP was answered: the SEP has saved itself, gated or not
-        let start = time::Instant::<time::Monotonic>::now();
-        while ps_actual(ps.read()) != 0 {
-            if start.elapsed().as_millis() >= i64::from(GATE_MS) {
-                dev_err!(
-                    self.dev,
-                    "[sep2] sleep: the SEP did not gate itself: ps_sep {:#010x}\n",
-                    ps.read()
-                );
-                break;
-            }
-            time::delay::fsleep(time::Delta::from_millis(i64::from(GATE_POLL_MS)));
-        }
         Ok(())
     }
 
-    /// The IOP's `stopCPU()` on this node (rda AppleA7IOP_272 0xfffffe0008c11e50): the outbox's enable off, then the
-    /// mailbox's interrupts masked, the Mailbox dropped. `cpu-ctrl-filtered` skips the rest. The wake's new Mailbox turns
-    /// the enable on again, as `startCPUWithOptions` does.
-    fn stop_mailbox(&self) {
-        let mb = {
-            let mut mb = self.mbox.lock();
-            if let Some(m) = mb.as_ref() {
-                m.recv_disable();
-            }
-            mb.take()
+    /// The SEP put to sleep, in the last step: on the only CPU up, with interrupts off and timekeeping suspended, so
+    /// nothing here sleeps, reads the clock or prints:
+    /// 1. SLEEP type 2, unless a message is still in work or the SEP waits for an xART answer;
+    /// 2. its answer, for which the mailbox is read here. What else comes stays in the inbox for the work;
+    /// 3. the IOP's `stopCPU()` on this node, at once (rda AppleA7IOP_272 0xfffffe0008c11e50): the outbox's enable off,
+    ///    then the mailbox's interrupts. `cpu-ctrl-filtered` skips the rest. sep_wake's new Mailbox turns the enable on
+    ///    again, as `startCPUWithOptions` does.
+    ///
+    /// The core driver then waits for the SEP's own power gate.
+    ///
+    /// An error is one of END_*: the SEP is awake, or with END_NO_ANSWER lost, and nothing in its block is read again.
+    fn sleep_last(&self) -> core::result::Result<(), u32> {
+        if self.sep_power.load(CR) != PWR_QUIET {
+            return Err(END_BUSY);
+        }
+        // The locks of a task that was stopped on its way: a message half handled, or a reply not sent yet.
+        let _rx = self.rx_serial.try_lock().ok_or(END_BUSY)?;
+        let mbox = self.mbox.try_lock().ok_or(END_BUSY)?;
+        let mb = mbox.as_ref().ok_or(END_NOT_SENT)?;
+        let answers = |m: &Message| {
+            let f = proto::Word::of(m);
+            f.ep == proto::EP_CONTROL && f.tag == proto::TAG_SLEEP
         };
-        drop(mb);
+        let xart = |m: &Message| proto::Word::of(m).ep == proto::EP_XARM;
+
+        mb.poll();
+        if self.rx.find(xart).is_some() {
+            return Err(END_XART);
+        }
+        // an earlier SLEEP's answer, not to be taken for this one's
+        if self.rx.find(answers).is_some() {
+            return Err(END_BUSY);
+        }
+
+        let req = proto::sleep_request(proto::SLEEP_SYSTEM).msg();
+        if !proto::power_allowed(&req) {
+            return Err(END_NOT_SENT);
+        }
+        self.tx_count
+            .store(self.tx_count.load(Relaxed) + 1, Relaxed);
+        barrier::dma_mb(barrier::Write);
+        mb.send(req, true).map_err(|_| END_NOT_SENT)?;
+
+        let mut answer = None;
+        for _ in 0..SLEEP_ANSWER_US / SLEEP_POLL_US {
+            mb.poll();
+            answer = self.rx.find(answers);
+            if answer.is_some() {
+                break;
+            }
+            time::delay::udelay(time::Delta::from_micros(i64::from(SLEEP_POLL_US)));
+        }
+        if self.rx.find(xart).is_some() {
+            self.sleep_xart.store(true, Relaxed);
+        }
+        match answer.map(|m| proto::Word::of(&m).param) {
+            Some(proto::SLEEP_DONE) => {
+                mb.recv_disable();
+                mb.irq_off();
+                self.sep_power.store(PWR_ASLEEP, CR);
+                Ok(())
+            }
+            // it answered: its OS runs
+            Some(status) => Err(END_STATUS | u32::from(status)),
+            None => {
+                // it may still sleep, and gate its block: no interrupt of the mailbox's reads it then
+                mb.irq_off();
+                self.sep_power.store(PWR_LOST, CR);
+                Err(END_NO_ANSWER)
+            }
+        }
     }
 
     fn lost(&self, why: &str) {
@@ -339,23 +393,77 @@ impl SepData {
         self.check_panic("the sleep");
     }
 
-    /// In the resume: the SEP back after sep_sleep, or its DART back if it was let go and the SEP did not sleep.
+    /// The entry given up with the SEP quiet: it ran on all the time, and its endpoints open again.
+    fn sep_unquiet(&self, end: u32) {
+        self.state.lock().ctl.disarm();
+        self.cancels_off();
+        self.sep_power.store(PWR_AWAKE, CR);
+        self.wq.notify_all();
+        let why = match end {
+            END_NONE => return,
+            END_BUSY => "a message to or from the SEP was still under way",
+            END_XART => "the SEP asked its xART service for a record",
+            END_NOT_SENT => "SLEEP was not sent",
+            _ => {
+                dev_err!(
+                    self.dev,
+                    "[sep2] sleep: SLEEP answered status {}: the SEP stays awake\n",
+                    end & 0xff
+                );
+                return;
+            }
+        };
+        dev_warn!(self.dev, "[sep2] sleep: {}: the SEP stays awake\n", why);
+    }
+
+    /// In the resume: the SEP back after sleep_last, or its DART and its endpoints if the entry was given up.
     pub(crate) fn sep_wake(this: &Arc<SepData>) {
-        match this.sep_power.load(CR) {
+        let power = this.sep_power.load(CR);
+        let end = this.sleep_end.load(Relaxed);
+        this.sleep_end.store(END_NONE, Relaxed);
+        if this.sleep_xart.load(Relaxed) {
+            this.sleep_xart.store(false, Relaxed);
+            let then = if power == PWR_LOST {
+                "never answered, as the SEP is lost"
+            } else {
+                "kept, for the xART service to answer"
+            };
+            dev_warn!(
+                this.dev,
+                "[sep2] sleep: an xART request came between SLEEP and its answer: {}\n",
+                then
+            );
+        }
+        match power {
             PWR_ASLEEP => {}
-            // its DART left as it is, too
-            PWR_LOST => return,
+            // nothing in its block is read, and its DART is left as it is
+            PWR_LOST => {
+                if end == END_NO_ANSWER {
+                    this.lost("no answer to SLEEP");
+                }
+                return;
+            }
             _ => {
                 if let Err(e) = this.dart_take() {
-                    dev_err!(this.dev, "[sep2] sleep: the DART did not come back: {:?}\n", e);
+                    dev_err!(
+                        this.dev,
+                        "[sep2] sleep: the DART did not come back: {:?}\n",
+                        e
+                    );
+                }
+                if power == PWR_QUIET {
+                    this.sep_unquiet(end);
                 }
                 return;
             }
         }
+        // the rest of the mailbox's stop, which touches nothing of it
+        let old = this.mbox.lock().take();
+        drop(old);
+        this.state.lock().ctl.disarm();
         // SAFETY: a read of the PM core's state.
         if !unsafe { bindings::apple_s2ram_slept() } {
-            dev_warn!(this.dev, "[sep2] sleep: given up after the SEP's SLEEP: Touch ID is back after the next sleep or a reboot\n");
-            return;
+            return this.lost("the SoC kept its power after the SEP's SLEEP");
         }
 
         // The wake's programs have cut and raised the SEP's partition. An access to a block still disabled does not end.

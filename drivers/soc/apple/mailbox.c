@@ -308,11 +308,29 @@ void apple_mbox_stop(struct apple_mbox *mbox)
 		return;
 
 	mbox->active = false;
-	disable_irq(mbox->irq_recv_not_empty);
+	if (!mbox->irq_off)
+		disable_irq(mbox->irq_recv_not_empty);
+	mbox->irq_off = false;
 	pm_runtime_mark_last_busy(mbox->dev);
 	pm_runtime_put_autosuspend(mbox->dev);
 }
 EXPORT_SYMBOL(apple_mbox_stop);
+
+/*
+ * The first half of apple_mbox_stop(), for the only CPU up with its interrupts
+ * off: the receive interrupt disabled, so that nothing reads the mailbox any
+ * more, whose block may be about to go. No register of it is touched.
+ * apple_mbox_stop() does the rest from where it may sleep.
+ */
+void apple_mbox_irq_off(struct apple_mbox *mbox)
+{
+	if (!mbox->active || mbox->irq_off)
+		return;
+
+	mbox->irq_off = true;
+	disable_irq_nosync(mbox->irq_recv_not_empty);
+}
+EXPORT_SYMBOL(apple_mbox_irq_off);
 
 /*
  * Turns the receive (I2A) FIFO's enable off, as macOS's AppleA7IOP::stopCPU

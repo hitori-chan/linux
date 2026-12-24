@@ -946,8 +946,8 @@ pub(crate) const fn rom_status() -> Message {
 
 static_assert!(rom_status().msg0 == 0x0002_01ff);
 
-/// The only messages `SepData::send_power` posts, whatever the SEP's power: a system sleep's SLEEP and the first message
-/// of its wake (sleep.rs).
+/// The only messages of a suspend to RAM's own (sleep.rs), whatever the SEP's power: its SLEEP, which `sleep_last` sends,
+/// and the first message of its wake, through `SepData::send_power`.
 pub(crate) fn power_allowed(msg: &Message) -> bool {
     msg.msg1 == 0
         && (msg.msg0 == sleep_request(SLEEP_SYSTEM).raw() || msg.msg0 == rom_status().msg0)

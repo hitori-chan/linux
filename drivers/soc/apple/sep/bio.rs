@@ -1720,7 +1720,7 @@ fn delete(data: &SepData, user: UserPtr) -> Result<isize> {
     }
 }
 
-/// Before the SEP sleeps (SepData::sep_sleep, which holds `bio_op`): an enrolment or a match left open between CAPTUREs
+/// Before the SEP sleeps (SepData::sep_quiet, which holds `bio_op`): an enrolment or a match left open between CAPTUREs
 /// stopped as END stops it and its credential closed, as macOS's `powerOffCompletionHandler` cancels one in progress and
 /// powers the sensor off (rda AppleMesaSEPDriver_272 0xfffffe0009aae474). Userspace's next CAPTURE or END then finds
 /// none (EINVAL). A save stays: the SEP keeps its RAM, and the next SAVE_NEXT goes on (not verified).

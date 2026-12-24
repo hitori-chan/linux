@@ -1853,6 +1853,23 @@ static bool apple_dart_lost(struct apple_dart *dart)
 }
 
 /*
+ * The SEP's, whose domain is always on, in a suspend to RAM that is given up: no
+ * register of it was lost, and the SEP runs on behind it, so its streams are
+ * not to be turned off for a reset.
+ */
+#define APPLE_DART_T6031_SEP		0x388ac0000ULL
+
+static bool apple_dart_kept(struct apple_dart *dart)
+{
+	struct resource *res;
+
+	if (!apple_s2ram_entering() || apple_s2ram_slept())
+		return false;
+	res = platform_get_resource(to_platform_device(dart->dev), IORESOURCE_MEM, 0);
+	return res && res->start == APPLE_DART_T6031_SEP;
+}
+
+/*
  * A locked DART's translation registers are the bootloader's and are saved
  * too: its domain's power-off may lose them with the lock. macOS's SPTM keeps
  * its own copy and, at each power-up, checks the registers while the lock
@@ -1969,6 +1986,8 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 		dev_warn(dev, "its block did not come back from the sleep: left alone\n");
 		return 0;
 	}
+	if (apple_dart_kept(dart))
+		return 0;
 	if (dart->locked) {
 		if (apple_dart_is_locked(dart)) {
 			dev_dbg(dev, "resume: the lock came through\n");

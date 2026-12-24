@@ -92,6 +92,19 @@ impl<T: MailCallback> Mailbox<T> {
         // SAFETY: Calling the c function, `mbox` is a valid pointer
         unsafe { bindings::apple_mbox_recv_disable(self.mbox) }
     }
+
+    /// Hands each message that waits to [`MailCallback::recv_message`] now, without the interrupt.
+    pub fn poll(&self) {
+        // SAFETY: Calling the c function, `mbox` is a valid pointer
+        unsafe { bindings::apple_mbox_poll(self.mbox) };
+    }
+
+    /// The receive interrupt off, for the only CPU up with its interrupts off: nothing reads the
+    /// mailbox after it, and it touches no register of it. The drop does the rest.
+    pub fn irq_off(&self) {
+        // SAFETY: Calling the c function, `mbox` is a valid pointer
+        unsafe { bindings::apple_mbox_irq_off(self.mbox) }
+    }
 }
 
 impl<T: MailCallback> Drop for Mailbox<T> {

@@ -61,6 +61,23 @@ impl Inbox {
         Some(m)
     }
 
+    /// The work's side, too: the oldest waiting message that `f` accepts, left in its place for `get`.
+    pub(crate) fn find(&self, f: impl Fn(&Message) -> bool) -> Option<Message> {
+        let mut n = self.taken.load(Relaxed);
+        while n != self.stored.load(Acquire) {
+            let s = &self.slots[n as usize % SLOTS];
+            let m = Message {
+                msg0: s.0.load(Relaxed),
+                msg1: s.1.load(Relaxed),
+            };
+            if f(&m) {
+                return Some(m);
+            }
+            n = n.wrapping_add(1);
+        }
+        None
+    }
+
     /// Messages dropped on a full inbox since the start.
     pub(crate) fn lost(&self) -> u32 {
         self.lost.load(Relaxed)

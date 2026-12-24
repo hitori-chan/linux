@@ -31,7 +31,8 @@
 //!
 //! What may be sent is fixed by proto::allowed, checked in `SepData::send`, the only way to the mailbox. The SEP's own
 //! messages are logged, never answered, but for the xART service's requests. The block-device access is disk.c's, the
-//! sensor access sensor.c's; no boot or reset message is sent, and SLEEP only at shutdown.
+//! sensor access sensor.c's; no boot or reset message is sent, and SLEEP only at shutdown and in a suspend to RAM
+//! (sleep.rs, whose last step reads and writes the mailbox by itself).
 
 /// The detailed logging (`apple_sep.verbose=1`): every message, SBIO transaction, key store reply and the sensor's
 /// status. Without it the driver logs that /dev/apple-sep-bio is ready, one line per operation and the errors. No
@@ -294,6 +295,12 @@ struct SksCounts {
 }
 
 impl State {
+    /// The requests held, in their order, and their count: none is held any more.
+    fn take_held(&mut self) -> ([Option<Message>; HELD_MAX], usize) {
+        let held = self.held;
+        (held, core::mem::take(&mut self.n_held))
+    }
+
     fn hold(&mut self, msg: Message) {
         if self.n_held < HELD_MAX {
             self.held[self.n_held] = Some(msg);
@@ -883,6 +890,10 @@ struct SepData {
     disk: disk::Live,
 
     rx: inbox::Inbox,
+    /// Held by the work while it takes messages from `rx` and handles them (drain), and by sleep_last, which reads the
+    /// mailbox itself.
+    #[pin]
+    rx_serial: Mutex<()>,
     rx_dropped_logged: Atomic<u32>,
     tx_count: Atomic<u32>,
     xarm_held: Atomic<u32>,
@@ -945,6 +956,10 @@ struct SepData {
     /// whether it let its DART go for one.
     sep_power: core::sync::atomic::AtomicU32,
     dart_released: Atomic<bool>,
+    /// What sleep_last leaves for sep_wake to say: how it ended (sleep.rs's END_*), and whether an xART request came
+    /// between SLEEP and its answer.
+    sleep_end: Atomic<u32>,
+    sleep_xart: Atomic<bool>,
 
     #[pin]
     rx_work: Work<SepData, 0>,
@@ -1060,6 +1075,7 @@ impl SepData {
                 }),
                 wq <- new_condvar!("SepData::wq"),
                 rx: inbox::Inbox::new(),
+                rx_serial <- new_mutex!(()),
                 rx_dropped_logged: Atomic::new(0),
                 tx_count: Atomic::new(0),
                 xarm_held: Atomic::new(0),
@@ -1093,6 +1109,8 @@ impl SepData {
                 service <- new_mutex!(None),
                 sep_power: core::sync::atomic::AtomicU32::new(sleep::PWR_AWAKE),
                 dart_released: Atomic::new(false),
+                sleep_end: Atomic::new(0),
+                sleep_xart: Atomic::new(false),
                 rx_work <- new_work!("SepData::rx_work"),
                 bringup_work <- new_work!("SepData::bringup_work"),
                 fido_work <- new_work!("SepData::fido_work"),
@@ -1125,7 +1143,7 @@ impl SepData {
         self.post(msg, what, true)
     }
 
-    /// One message to the mailbox. The SEP's power is read under the mailbox's lock, which sep_sleep takes to close the
+    /// One message to the mailbox. The SEP's power is read under the mailbox's lock, which sep_quiet takes to close the
     /// gate, so nothing but `power`'s goes out once it closed.
     fn post(&self, msg: Message, what: &str, power: bool) -> Result {
         if self.closing.load(Relaxed) {
@@ -1188,6 +1206,7 @@ impl SepData {
     // --- receive ---
 
     fn drain(&self) {
+        let _one = self.rx_serial.lock();
         while let Some(msg) = self.rx.get() {
             self.on_message(msg);
         }
@@ -1205,6 +1224,7 @@ impl SepData {
     fn on_message(&self, msg: Message) {
         let f = proto::Word::of(&msg);
         let mut to_serve = None;
+        let mut woke = false;
         let mut st = self.state.lock();
         st.rx_total += 1;
         let n = st.rx_total;
@@ -1261,12 +1281,10 @@ impl SepData {
                     rx!("control: the OS is active (after the boot or a sleep)");
                     // Here, before the SEP's next message: its first xART request after a sleep may follow at once, and
                     // an answer refused would end that service.
-                    let _ = self.sep_power.compare_exchange(
-                        sleep::PWR_RESUMING,
-                        sleep::PWR_AWAKE,
-                        CR,
-                        CR,
-                    );
+                    woke = self
+                        .sep_power
+                        .compare_exchange(sleep::PWR_RESUMING, sleep::PWR_AWAKE, CR, CR)
+                        .is_ok();
                 }
                 0x10 => rx!("control: op 0x10, wrapping active (not answered)"),
                 0x11 => {
@@ -1277,7 +1295,10 @@ impl SepData {
             },
             proto::EP_XARM => {
                 let r = xarm::Req::of(&msg);
-                let serve = st.serving && st.stopped.is_none();
+                // not one that the SEP sent as it went to sleep: no answer would go out before it is awake again
+                let serve = st.serving
+                    && st.stopped.is_none()
+                    && sleep::may_send(self.sep_power.load(CR), f.ep);
                 if !serve {
                     st.hold(msg);
                     self.xarm_held
@@ -1372,6 +1393,9 @@ impl SepData {
         }
         drop(st);
         self.wq.notify_all();
+        if woke {
+            self.serve_held();
+        }
         if let Some(m) = to_serve {
             self.serve_xarm(m);
         }
@@ -1884,14 +1908,10 @@ impl SepData {
     /// Opens the xART service: what was held is answered in order, then each request as it comes.
     fn open_xart(&self) {
         let mut store = self.xart.lock();
-        let mut held = [None; HELD_MAX];
-        let n = {
+        let (held, n) = {
             let mut st = self.state.lock();
             st.serving = true;
-            let n = st.n_held;
-            held[..n].copy_from_slice(&st.held[..n]);
-            st.n_held = 0;
-            n
+            st.take_held()
         };
         vinfo!(
             self.dev,
@@ -1901,6 +1921,31 @@ impl SepData {
         for m in held[..n].iter().flatten() {
             self.serve_one(&mut store, *m);
         }
+    }
+
+    /// The SEP awake after a suspend to RAM: what it had asked for before its sleep and got no answer to, answered now.
+    fn serve_held(&self) {
+        let mut store = self.xart.lock();
+        let (held, n) = {
+            let mut st = self.state.lock();
+            if !st.serving || st.stopped.is_some() {
+                return;
+            }
+            st.take_held()
+        };
+        if n == 0 {
+            return;
+        }
+        for m in held[..n].iter().flatten() {
+            self.serve_one(&mut store, *m);
+        }
+        let stopped = self.state.lock().stopped.is_some();
+        dev_warn!(
+            self.dev,
+            "[sep2] xART: {} requests from before the SEP's sleep {}\n",
+            n,
+            if stopped { "not answered" } else { "answered" }
+        );
     }
 
     // --- the key store ---
@@ -5713,8 +5758,8 @@ impl platform::Driver for SepDriver {
         this.0.shutdown_sleep();
     }
 
-    // A suspend to RAM (sleep.rs): the DART let go before its own suspend, the SEP asleep in the late suspend, both back
-    // in the resume, after the DART's own.
+    // A suspend to RAM (sleep.rs): the DART let go before its own suspend, the SEP's clients quiet in the late suspend,
+    // which hands its SLEEP over to the last step; all of it back in the resume, after the DART's own.
     const HAS_SUSPEND: bool = true;
     const HAS_RESUME: bool = true;
     const HAS_SLEEP_LATE: bool = true;
@@ -5738,10 +5783,7 @@ impl platform::Driver for SepDriver {
         if !unsafe { bindings::apple_s2ram_entering() } {
             return Ok(());
         }
-        this.0.sep_sleep()?;
-        // SAFETY: takes no pointer; the SEP is asleep, as it says.
-        unsafe { bindings::apple_s2ram_stopped(bindings::apple_s2ram_block_APPLE_S2RAM_SEP) };
-        Ok(())
+        this.0.sep_quiet()
     }
 
     fn resume_early<'bound>(

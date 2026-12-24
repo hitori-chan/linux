@@ -18,6 +18,12 @@ __rust_helper void rust_helper_apple_s2ram_stopped(enum apple_s2ram_block block)
 	apple_s2ram_stopped(block);
 }
 
+__rust_helper void
+rust_helper_apple_s2ram_sep_handover(int (*sleep)(void *sep), void *sep)
+{
+	apple_s2ram_sep_handover(sleep, sep);
+}
+
 __rust_helper bool rust_helper_apple_s2ram_pmp_lost(void)
 {
 	return apple_s2ram_pmp_lost();
