@@ -336,6 +336,11 @@ impl<T: Operations> RtKit<T> {
         Ok(ret > 0)
     }
 
+    /// The C side's co-processor, for a kernel function that takes one. It is freed with this.
+    pub fn as_raw(&self) -> *mut bindings::apple_rtkit {
+        self.rtk
+    }
+
     /// The receive side, to stop with [`RxSide::stop`] without the lock that guards this
     /// [`RtKit`]: the stop waits for the endpoint handlers, which may take that lock.
     pub fn rx_side(&self) -> RxSide {
