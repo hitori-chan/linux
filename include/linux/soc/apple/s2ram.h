@@ -53,6 +53,19 @@ void apple_aic_mask_all(void);
  */
 int apple_pmgr_ps_cycle(struct device *dev);
 
+/*
+ * drivers/soc/apple/pd-cycle.c: a call at the end of a system sleep, with every
+ * device resumed, and there @dev's power domains off and on again
+ */
+struct apple_sleep_end;
+
+struct apple_sleep_end *apple_sleep_end_register(struct device *dev,
+						 void (*back)(void *data),
+						 void (*lost)(void *data), void *data);
+void apple_sleep_end_unregister(struct apple_sleep_end *e);
+void apple_sleep_end_due(struct apple_sleep_end *e);
+int apple_pd_cycle(struct device *dev, bool (*off)(void));
+
 #else
 
 static inline int apple_pmgr_ps_cycle(struct device *dev)
