@@ -1248,7 +1248,7 @@ static const struct {
 	{ 146, "ATC2.PMGRUSBWakeup" }, { 147, "ATC3.PMGRUSBWakeup" },
 	{ 172, "MTP.DOCK.CHANNELS.AP0.IRQ (a key, the touchpad)" },
 };
-enum { APPLE_S2RAM_AT_ENTER, APPLE_S2RAM_AT_WAKE, APPLE_S2RAM_LOOKS };
+enum { APPLE_S2RAM_AT_ENTER, APPLE_S2RAM_AT_COMMIT, APPLE_S2RAM_AT_WAKE, APPLE_S2RAM_LOOKS };
 static u32 apple_s2ram_wake_seen[APPLE_S2RAM_LOOKS][9];
 static bool apple_s2ram_wake_set, apple_s2ram_aic_set;
 bool apple_aic_s2r_mask(bool mask);
@@ -5826,6 +5826,7 @@ static int apple_s2ram_down(unsigned long unused)
 		/* 97000, the AIC; 98000, the PMU's suspend_helper: the timer again */
 		if ((apple_s2ram & S2RAM_WAKE_MASK) && apple_s2ram_wake)
 			apple_s2ram_wake_mask_set(true);
+		apple_s2ram_wake_look(APPLE_S2RAM_AT_COMMIT);	/* [tr] */
 		/* [tr] build 83: the PMP's status as the engine will find it, while its domain is on */
 		if (pmp_late && apple_s2ram_pmpps && (readl(apple_s2ram_pmpps) & GENMASK(7, 4)) == GENMASK(7, 4)) {
 			apple_s2ram_pmp_stat_seen[3] = readl(apple_s2ram_pmp_stat);
@@ -7329,8 +7330,12 @@ static int apple_s2ram_enter(suspend_state_t state)
 		pr_info("apple_s2ram: the wake mask restored (was %#x...), AIC masks %s\n",
 			apple_s2ram_wake_saved[0], apple_s2ram_aic_set ? "restored" : "not readable, left");
 	}
-	if (!ret)
+	if (!ret) {
 		apple_s2ram_wake_print(APPLE_S2RAM_AT_WAKE, "woken by");
+		/* [tr] what these name and "woken by" does too, after a short sleep: a pending line ends the sleep at once */
+		apple_s2ram_wake_print(APPLE_S2RAM_AT_ENTER, "[tr] pending at ->enter");
+		apple_s2ram_wake_print(APPLE_S2RAM_AT_COMMIT, "[tr] pending at the commit");
+	}
 	apple_s2ram_wake_stage(0x39);
 
 	/*
