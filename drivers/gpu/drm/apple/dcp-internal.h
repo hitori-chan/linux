@@ -327,6 +327,8 @@ struct apple_dcp {
 	int domain_off_tries;
 	bool pm_crtc_held;
 	bool sys_asleep;
+	/* the last CRTC change turned the display pipe off; false from the boot */
+	bool pipe_off;
 	struct device *pipe_dart;
 	void __iomem *asc_idle;
 
