@@ -207,6 +207,7 @@ void s2r_spmi_ack(void);
 void s2r_spmi_quiet(void);
 void s2r_spmi_back(void);
 bool s2r_alarm_rang(void);
+void s2r_alarm_keep(void);
 void s2r_alarm_soon(void);
 void s2r_alarm_back(void);
 void s2r_wake_mask_set(void);

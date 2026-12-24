@@ -260,6 +260,7 @@ static int s2r_down(unsigned long unused)
 	writel(0, wdt + WD1_CUR_TIME);
 	writel(0, s2r_reg(S2R_DEADLINE, 0));
 	s2r_clusters_save();
+	s2r_alarm_keep();
 
 	/* what needs the PMP's answer, then the PMP */
 	s2r_autos_on();

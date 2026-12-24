@@ -142,24 +142,6 @@ static struct {
 	bool taken;
 } alarm_was;
 
-/*
- * It rang and its driver has not had it. The PMU's interrupt without an alarm
- * behind it, or without a driver, is acknowledged: nothing of the entry does so
- * from here on, and it would end the sleep.
- */
-bool s2r_alarm_rang(void)
-{
-	void __iomem *status = s2r_reg(S2R_SPMI, SPMI_IRQ_STATUS(0));
-
-	if (!(readl(status) & SPMI_IRQ_PMU))
-		return false;
-	if ((readl(s2r_reg(S2R_SPMI, SPMI_IRQ_ENABLE(0))) & SPMI_IRQ_PMU) &&
-	    (pmu_read(RTC_CTRL) & RTC_CTRL_EVENT))
-		return true;
-	writel(SPMI_IRQ_PMU, status);
-	return false;
-}
-
 /* a byte at a time, so again until two agree */
 static u32 rtc_read(u16 reg)
 {
@@ -172,6 +154,39 @@ static u32 rtc_read(u16 reg)
 			v |= (u32)pmu_read(reg + i) << (8 * i);
 	} while ((!tries || v != was) && ++tries < 5);
 	return v;
+}
+
+/*
+ * An alarm that rings before the PMU sleeps, a while after the commit, may end no
+ * sleep, and nothing else would. So none may ring in the entry's last seconds.
+ */
+#define ALARM_ENTRY_S		3
+
+static bool alarm_near(void)
+{
+	u8 ctrl = pmu_read(RTC_CTRL);
+
+	return (ctrl & RTC_CTRL_ENABLE) &&
+	       ((ctrl & RTC_CTRL_EVENT) ||
+		rtc_read(RTC_ALARM) - rtc_read(RTC_SECS) <= ALARM_ENTRY_S);
+}
+
+/*
+ * It rang and its driver has not had it, or it is about to. The PMU's interrupt
+ * without an alarm behind it, or without a driver, is acknowledged: nothing of
+ * the entry does so from here on, and it would end the sleep.
+ */
+bool s2r_alarm_rang(void)
+{
+	void __iomem *status = s2r_reg(S2R_SPMI, SPMI_IRQ_STATUS(0));
+
+	if (readl(status) & SPMI_IRQ_PMU) {
+		if ((readl(s2r_reg(S2R_SPMI, SPMI_IRQ_ENABLE(0))) & SPMI_IRQ_PMU) &&
+		    (pmu_read(RTC_CTRL) & RTC_CTRL_EVENT))
+			return true;
+		writel(SPMI_IRQ_PMU, status);
+	}
+	return alarm_near();
 }
 
 static void alarm_set(u32 at, u8 mask, u8 ctrl)
@@ -190,22 +205,27 @@ static void alarm_set(u32 at, u8 mask, u8 ctrl)
 
 /*
  * The last step read an event of the SMC's, too late to give the entry up. The
- * SMC sends each once, so nothing would end the sleep for it: the alarm does,
- * two seconds from now. The one that was set comes back at the wake.
+ * SMC sends each once, so nothing would end the sleep for it: the alarm does, as
+ * soon as it safely can. The one that was set comes back at the wake.
  */
 void s2r_alarm_soon(void)
 {
-	u32 now = rtc_read(RTC_SECS), at = rtc_read(RTC_ALARM);
-	u8 ctrl = pmu_read(RTC_CTRL);
-
-	/* one that rang, or is about to, does it */
-	if ((ctrl & RTC_CTRL_ENABLE) && ((ctrl & RTC_CTRL_EVENT) || at - now - 1 < 2))
+	if (alarm_was.taken)
 		return;
-	alarm_was.at = at;
+	alarm_was.at = rtc_read(RTC_ALARM);
 	alarm_was.mask = pmu_read(RTC_IRQ_MASK);
-	alarm_was.ctrl = ctrl & ~RTC_CTRL_EVENT;
+	alarm_was.ctrl = pmu_read(RTC_CTRL) & ~RTC_CTRL_EVENT;
 	alarm_was.taken = true;
-	alarm_set(now + 2, 0, RTC_CTRL_MONITOR | RTC_CTRL_ENABLE);
+	alarm_set(rtc_read(RTC_SECS) + ALARM_ENTRY_S, 0, RTC_CTRL_MONITOR | RTC_CTRL_ENABLE);
+	/* one that rang has raised the line already: the new one has to raise it again */
+	writel(SPMI_IRQ_PMU, s2r_reg(S2R_SPMI, SPMI_IRQ_STATUS(0)));
+}
+
+/* The same for an alarm that came near, or rang, while the SEP went to sleep */
+void s2r_alarm_keep(void)
+{
+	if (alarm_near())
+		s2r_alarm_soon();
 }
 
 void s2r_alarm_back(void)
@@ -223,7 +243,7 @@ void s2r_alarm_back(void)
 		alarm_set(alarm_was.at, alarm_was.mask, alarm_was.ctrl);
 	/* ours, not its driver's */
 	writel(SPMI_IRQ_PMU, s2r_reg(S2R_SPMI, SPMI_IRQ_STATUS(0)));
-	pr_info("woken by an alarm of our own, for an event of the SMC's in the last step\n");
+	pr_info("woken by an alarm of our own, for an event or an alarm in the last step\n");
 }
 
 /*
