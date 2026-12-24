@@ -38,8 +38,9 @@ use kernel::{
 /// How long the operations in flight may take to end before SLEEP, as `AppleSEPGenericTransfer::disable` waits for
 /// the transport's lock (rda AppleSEPGenericTransfer_272 0xfffffe0009d59064, 10 s).
 const QUIESCE_MS: u32 = 10_000;
-/// The wait for SLEEP's answer, which takes 10 to 19 ms, and how often the mailbox is read for it.
-const SLEEP_ANSWER_US: u32 = 1_000_000;
+/// The wait for SLEEP's answer, macOS's (`_sleepSEPAsync`, rda AppleSEPManager_273 0xfffffe0009dd8b94), and how often
+/// the mailbox is read for it. It takes 10 to 19 ms in the late suspend, but 0.95 to 1.15 s with no OS up (from m1n1).
+const SLEEP_ANSWER_US: u32 = 15_000_000;
 const SLEEP_POLL_US: u32 = 100;
 /// The wait for the SEP's OS after a sleep, which takes a few ms.
 const OS_ACTIVE_MS: u32 = 5000;
