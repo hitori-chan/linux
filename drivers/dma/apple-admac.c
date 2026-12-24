@@ -13,6 +13,7 @@
 #include <linux/of.h>
 #include <linux/of_dma.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/reset.h>
 #include <linux/spinlock.h>
 #include <linux/interrupt.h>
@@ -121,6 +122,10 @@ struct admac_chan {
 	struct tasklet_struct tasklet;
 
 	u32 carveout;
+
+	/* The last configuration, written again after a system sleep */
+	struct dma_slave_config config;
+	bool configured;
 
 	spinlock_t lock;
 	struct admac_tx *current_tx;
@@ -613,6 +618,7 @@ static void admac_free_chan_resources(struct dma_chan *chan)
 	admac_synchronize(chan);
 	admac_free_sram_carveout(adchan->host, admac_chan_direction(adchan->no),
 				 adchan->carveout);
+	adchan->configured = false;
 }
 
 static struct dma_chan *admac_dma_of_xlate(struct of_phandle_args *dma_spec,
@@ -829,6 +835,13 @@ static int admac_device_config(struct dma_chan *chan,
 	writel_relaxed(bus_width, ad->base + REG_BUS_WIDTH(adchan->no));
 
 	/*
+	 * Its carveout again: a sound card holds its channels for good, and
+	 * a suspend to RAM takes the register with the SoC's power.
+	 */
+	writel_relaxed(adchan->carveout,
+		       ad->base + REG_CHAN_SRAM_CARVEOUT(adchan->no));
+
+	/*
 	 * By FIFOCTL_LIMIT we seem to set the maximal number of bytes allowed to be
 	 * held in controller's per-channel FIFO. Transfers seem to be triggered
 	 * around the time FIFO occupancy touches FIFOCTL_THRESHOLD.
@@ -855,6 +868,9 @@ static int admac_device_config(struct dma_chan *chan,
 		v = readl_relaxed(ad->base + REG_CHAN_UNKA0(adchan->no));
 		writel_relaxed(v | CHAN_UNKA0_EN, ad->base + REG_CHAN_UNKA0(adchan->no));
 	}
+
+	adchan->config = *config;
+	adchan->configured = true;
 
 	return 0;
 }
@@ -999,6 +1015,30 @@ static void admac_remove(struct platform_device *pdev)
 	reset_control_rearm(ad->rstc);
 }
 
+/*
+ * A client that stayed open over the sleep starts its next transfer without
+ * another configuration. No channel runs here, and the transfer that was
+ * current is the client's to terminate.
+ */
+static int admac_resume_early(struct device *dev)
+{
+	struct admac_data *ad = dev_get_drvdata(dev);
+	int i;
+
+	for (i = 0; i < ad->nchannels; i++) {
+		struct admac_chan *adchan = &ad->channels[i];
+
+		if (adchan->configured)
+			admac_device_config(&adchan->chan, &adchan->config);
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops admac_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(NULL, admac_resume_early)
+};
+
 static const struct admac_hw admac_t8013_hw = {
 	.set_unk28 = false,
 };
@@ -1019,6 +1059,7 @@ static struct platform_driver apple_admac_driver = {
 	.driver = {
 		.name = "apple-admac",
 		.of_match_table = admac_of_match,
+		.pm = pm_sleep_ptr(&admac_pm_ops),
 	},
 	.probe = admac_probe,
 	.remove = admac_remove,
