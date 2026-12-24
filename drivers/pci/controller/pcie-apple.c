@@ -37,6 +37,7 @@
 #include <linux/suspend.h>
 #include <linux/workqueue.h>
 
+#include "../pci.h"
 #include "pci-host-common.h"
 
 static int link_up_timeout = 500;
@@ -1290,6 +1291,7 @@ static void apple_pcie_restore_init(struct apple_pcie *pcie, struct pci_config_w
 		}
 	}
 	pcie->can_restore = true;
+	apple_s2ram_pcie_ready();
 
 	/* [tr] no set is read back here, with the PHY running: only in the resume, where macOS reads and writes it */
 	dev_info(pcie->dev, "[tr] probe: ready for a loss of power: %zu, %zu, %zu, %zu, %zu, %zu, %zu, %zu words\n",
@@ -1365,8 +1367,8 @@ static int apple_pcie_probe_port(struct device_node *np)
 }
 
 /*
- * A suspend to RAM is entered with the root ports removed (->begin refuses it
- * otherwise), so the bus is empty after it and its devices are probed anew.
+ * A suspend to RAM entered with the root ports removed (->begin asks for it
+ * unless apple_s2ram_pci_keep is set) leaves an empty bus: probed anew.
  */
 static void apple_pcie_rescan(struct work_struct *work)
 {
@@ -1460,13 +1462,13 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 			port->rid2sid[i] = test_bit(i, port->sid_map) ? readl(port_rid2sid_addr(port, i)) : 0;
 	}
 	apple_s2ram_pcie_note();
-	/* [tr] with the bus empty, as an entry wants it; no port interrupt while its registers go away */
+	/* [tr] with the bus as an entry wants it; no port interrupt while its registers go away */
 	if (s2r_try) {
 		struct pci_bus *bus = pci_host_bridge_from_priv(pcie)->bus;
 
 		s2r_try = false;
-		if (!list_empty(&bus->devices)) {
-			dev_warn(dev, "[tr] s2r_try: the bus is not empty: refused\n");
+		if (!list_empty(&bus->devices) && !apple_s2ram_pci_kept()) {
+			dev_warn(dev, "[tr] s2r_try: the bus is not empty and apple_s2ram_pci_keep is 0: refused\n");
 			return 0;
 		}
 		list_for_each_entry(port, &pcie->ports, entry) {
@@ -1679,9 +1681,32 @@ static int apple_pcie_restore_port(struct apple_pcie_port *port)
 }
 
 /*
+ * No link: the PCI core and the drivers leave the devices kept behind port
+ * @idx alone (behind any port with -1), as after a bridge that stays in D3cold.
+ */
+static void apple_pcie_disconnect(struct apple_pcie *pcie, int idx)
+{
+	struct pci_bus *bus = pci_host_bridge_from_priv(pcie)->bus;
+	struct pci_dev *pdev;
+
+	list_for_each_entry(pdev, &bus->devices, bus_list) {
+		if (idx >= 0 && PCI_SLOT(pdev->devfn) != idx)
+			continue;
+		if (idx < 0)
+			pci_dev_set_disconnected(pdev, NULL);
+		if (pdev->subordinate)
+			pci_walk_bus(pdev->subordinate, pci_dev_set_disconnected, NULL);
+	}
+}
+
+/*
  * After a suspend to RAM that took the ports: all of it set up again, before
- * the PCI devices' and the ports' DARTs' own resume. On an error the ports
- * stay lost, and nothing touches them.
+ * the PCI core's noirq resume of the root ports and what is behind them. That
+ * finds the links up and writes each configuration space back (the L1
+ * substates, LTR, AER and MSI included); the DARTs follow in their own resume,
+ * before the drivers', which learn from pm_resume_via_firmware() that their
+ * devices were reset. On an error the ports stay lost, and nothing touches
+ * them.
  */
 static int apple_pcie_resume_noirq(struct device *dev)
 {
@@ -1693,6 +1718,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 		return 0;
 	if (!pcie->can_restore) {
 		dev_warn(dev, "resume: the ports stay off: no tunables from the bootloader\n");
+		apple_pcie_disconnect(pcie, -1);
 		return 0;
 	}
 
@@ -1707,6 +1733,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 	}
 	if (ret) {
 		dev_err(dev, "resume: the ports stay off: %pe\n", ERR_PTR(ret));
+		apple_pcie_disconnect(pcie, -1);
 		return 0;
 	}
 
@@ -1725,15 +1752,22 @@ static int apple_pcie_resume_noirq(struct device *dev)
 		/* the "Link up" interrupt is suspended */
 		ret = readl_poll_timeout(port->base + PORT_LINKSTS, stat, stat & PORT_LINKSTS_UP,
 					 1000, link_up_timeout * USEC_PER_MSEC);
-		if (ret)
+		if (ret) {
 			dev_warn(dev, "resume: %pOF link didn't come up (%#x)\n", port->np, stat);
-		else
+			apple_pcie_disconnect(pcie, port->idx);
+		} else {
 			dev_info(dev, "resume: %pOF link up\n", port->np);
+		}
 	}
 
 	apple_s2ram_socd(0x1b3, 0, 0);	/* [tr] */
 	apple_s2ram_pcie_auto();
 	apple_s2ram_pcie_back();
+	/*
+	 * After a real sleep it is said already. After an entry that gave up
+	 * with the ports down, the devices behind them were reset as well.
+	 */
+	pm_set_resume_via_firmware();
 	list_for_each_entry(port, &pcie->ports, entry) {
 		bool dropped;
 

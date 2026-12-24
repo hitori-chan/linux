@@ -227,8 +227,11 @@ bool apple_s2ram_pcie_lost(void);
 int apple_s2ram_pcie_power(void);
 int apple_s2ram_pcie_phy_sw(void);
 void apple_s2ram_pcie_auto(void);
-/* pcie-apple's suspend: the words as they are, for apple_s2ram_pcie_auto() */
+/* pcie-apple's suspend: the words as they are, for apple_s2ram_pcie_auto(); its probe: it can bring the ports back */
 void apple_s2ram_pcie_note(void);
+void apple_s2ram_pcie_ready(void);
+/* an entry keeps the devices on the PCI bus (apple_s2ram_pci_keep), and the ports can come back */
+bool apple_s2ram_pci_kept(void);
 void apple_s2ram_pcie_back(void);
 /* [tr] pcie-apple's s2r_try: the ports, the PHY, the clock generator and their power words down, as in a real entry */
 bool apple_s2ram_pcie_drop(void);

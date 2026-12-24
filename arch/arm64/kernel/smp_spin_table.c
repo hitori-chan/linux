@@ -4886,6 +4886,13 @@ static void apple_s2ram_ps_gpio_on(void)
 static u64 apple_s2ram_pcie_seen[APPLE_S2RAM_PCIE_PORTS];
 /* pcie-apple has put the root complex and the ports back since */
 static bool apple_s2ram_pcie_up;
+/*
+ * 1: an entry may keep the devices on the PCI bus, as every other machine does. Their drivers then find them reset in
+ * the resume, which pm_resume_via_firmware() tells (pcie-apple sets it once a lost port is back). 0 until it ran.
+ */
+static bool apple_s2ram_pci_keep;
+core_param(apple_s2ram_pci_keep, apple_s2ram_pci_keep, bool, 0644);
+static bool apple_s2ram_pcie_can;
 
 static u64 apple_s2ram_since_100us(u64 t0, bool timed_out)
 {
@@ -6244,6 +6251,19 @@ void apple_s2ram_pcie_auto(void)
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pcie_auto);
 
+/* pcie-apple has all it needs to bring the root complex and its ports back from no power */
+void apple_s2ram_pcie_ready(void)
+{
+	WRITE_ONCE(apple_s2ram_pcie_can, true);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pcie_ready);
+
+bool apple_s2ram_pci_kept(void)
+{
+	return READ_ONCE(apple_s2ram_pci_keep) && READ_ONCE(apple_s2ram_pcie_can);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pci_kept);
+
 bool apple_s2ram_sep_left(void)
 {
 	return apple_s2ram_slept && (apple_s2ram_b46 & S2RAM_B46_SEP_LEFT);
@@ -6483,16 +6503,21 @@ static int apple_s2ram_begin(suspend_state_t state)
 			str_yes_no(apple_s2ram_b46 & S2RAM_B46_PCIE_RC));
 	}
 	/*
-	 * The ports go down and nothing brings them back: a PCI device's resume would read its configuration space
-	 * through a dead host, in the noirq resume, and hang the boot core. Not dry runs, which stop short of that.
+	 * The ports go down. Unless pcie-apple brings them back, a PCI device's resume would read its configuration
+	 * space through a dead host, in the noirq resume, and hang the boot core; and its driver must cope with a device
+	 * that was reset (apple_s2ram_pci_keep). Not dry runs, which stop short of that.
 	 */
 	if (apple_s2ram_entering && !apple_s2ram_sample && !apple_s2ram_dry() &&
-	    (apple_s2ram_b46 & (S2RAM_B46_PCIE | S2RAM_B46_EL1))) {
+	    (apple_s2ram_b46 & (S2RAM_B46_PCIE | S2RAM_B46_EL1)) &&
+	    (!apple_s2ram_pci_kept() || apple_s2ram_pcie_lost())) {
 		struct pci_dev *pdev = pci_get_device(PCI_ANY_ID, PCI_ANY_ID, NULL);
 
 		if (pdev) {
-			pr_err("apple_s2ram: b46 %#x refused with %s on the PCI bus: no port comes back from a real sleep; remove the root ports first (echo 1 > /sys/bus/pci/devices/0000:00:0N.0/remove)\n",
-			       apple_s2ram_b46, pci_name(pdev));
+			pr_err("apple_s2ram: b46 %#x refused with %s on the PCI bus: %s; remove the root ports first (echo 1 > /sys/bus/pci/devices/0000:00:0N.0/remove)\n",
+			       apple_s2ram_b46, pci_name(pdev),
+			       !READ_ONCE(apple_s2ram_pcie_can) ? "no port comes back from a real sleep" :
+			       apple_s2ram_pcie_lost() ? "the ports did not come back from the last one" :
+			       "apple_s2ram_pci_keep is 0");
 			pci_dev_put(pdev);
 			return -EBUSY;
 		}
