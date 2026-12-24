@@ -1523,6 +1523,10 @@ static int dcp_runtime_resume(struct device *dev)
 	if (READ_ONCE(dcp->asleep) && !READ_ONCE(dcp->domain_off))
 		return -EAGAIN;
 
+	/* a suspend to RAM leaves the display's request to here: its power, the request, the DCP */
+	if (dcp->connector_type == DRM_MODE_CONNECTOR_eDP)
+		apple_pmp_report_disp();
+
 	ret = pm_runtime_resume_and_get(dcp->pipe_dart);
 	if (ret)
 		return ret;
