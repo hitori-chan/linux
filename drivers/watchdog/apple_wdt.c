@@ -14,6 +14,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/suspend.h>
 #include <linux/watchdog.h>
 
 /*
@@ -205,14 +206,22 @@ static int apple_wdt_probe(struct platform_device *pdev)
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
 	}
 	watchdog_stop_on_unregister(&wdt->wdd);
+	watchdog_stop_ping_on_suspend(&wdt->wdd);
 	watchdog_set_restart_priority(&wdt->wdd, 128);
 
 	return devm_watchdog_register_device(dev, &wdt->wdd);
 }
 
+/*
+ * A suspend to RAM has the watchdog for itself from before the devices' suspend
+ * to after their resume, and gives it back as it was (drivers/soc/apple/s2ram).
+ */
 static int apple_wdt_resume(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
+
+	if (pm_suspend_via_firmware())
+		return 0;
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		apple_wdt_start(&wdt->wdd);
@@ -223,6 +232,9 @@ static int apple_wdt_resume(struct device *dev)
 static int apple_wdt_suspend(struct device *dev)
 {
 	struct apple_wdt *wdt = dev_get_drvdata(dev);
+
+	if (pm_suspend_via_firmware())
+		return 0;
 
 	if (watchdog_active(&wdt->wdd) || watchdog_hw_running(&wdt->wdd))
 		apple_wdt_stop(&wdt->wdd);
