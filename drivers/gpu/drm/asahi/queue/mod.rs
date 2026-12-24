@@ -572,6 +572,11 @@ impl sched::JobImpl for QueueJob::ver {
             if let Some(Ok(gpu)) =
                 reg_gpu(&job.dev).map(|g| g.arc_as_any().downcast::<gpu::GpuManager::ver>())
             {
+                // Its run waits for the end of a suspend to RAM, while the
+                // other devices resume: it gets its time again.
+                if gpu.g15_sleeping() {
+                    return sched::Status::NoHang;
+                }
                 dev_err!(
                     job.dev.as_ref(),
                     "QueueJob {}: Job timed out on the DRM scheduler (ran: {})\n",
@@ -582,8 +587,10 @@ impl sched::JobImpl for QueueJob::ver {
                     gpu.g15_cl_dump_pending();
                 }
                 gpu.g15_ask_stop();
-                return sched::Status::NoHang;
             }
+            // Without a registration too: the scheduler's teardown cancels
+            // and frees what is on its list.
+            return sched::Status::NoHang;
         }
         // FIXME: Handle timeouts properly
         dev_err!(

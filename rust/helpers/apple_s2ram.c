@@ -53,4 +53,49 @@ __rust_helper int rust_helper_apple_dart_sleep_back(struct device *master)
 {
 	return apple_dart_sleep_back(master);
 }
+
+__rust_helper bool rust_helper_apple_s2ram_gfx_on(void)
+{
+	return apple_s2ram_gfx_on();
+}
+
+__rust_helper void rust_helper_apple_s2ram_gfx_auto(void)
+{
+	apple_s2ram_gfx_auto();
+}
+
+__rust_helper bool rust_helper_apple_s2ram_gfx_off(void)
+{
+	return apple_s2ram_gfx_off();
+}
+
+__rust_helper bool rust_helper_apple_pmp_report_gfx(void)
+{
+	return apple_pmp_report_gfx();
+}
+
+__rust_helper struct apple_sleep_end *
+rust_helper_apple_sleep_end_register(struct device *dev,
+				     void (*back)(void *data),
+				     void (*lost)(void *data), void *data)
+{
+	return apple_sleep_end_register(dev, back, lost, data);
+}
+
+__rust_helper void
+rust_helper_apple_sleep_end_unregister(struct apple_sleep_end *e)
+{
+	apple_sleep_end_unregister(e);
+}
+
+__rust_helper void rust_helper_apple_sleep_end_due(struct apple_sleep_end *e)
+{
+	apple_sleep_end_due(e);
+}
+
+__rust_helper int rust_helper_apple_pd_cycle(struct device *dev,
+					     bool (*off)(void))
+{
+	return apple_pd_cycle(dev, off);
+}
 #endif

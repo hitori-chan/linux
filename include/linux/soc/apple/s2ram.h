@@ -96,8 +96,13 @@ int apple_s2ram_pcie_phy_sw(void);
 void apple_s2ram_pcie_auto(void);
 void apple_s2ram_pcie_back(void);
 
-/* the GPU's power words, AFR and GFX, read on after a sleep */
+/*
+ * drm/asahi: AFR and GFX read on after a sleep; GFX under auto-gating again;
+ * GFX reads off, for apple_pd_cycle()
+ */
 bool apple_s2ram_gfx_on(void);
+void apple_s2ram_gfx_auto(void);
+bool apple_s2ram_gfx_off(void);
 
 /*
  * The PMP's driver. Its late suspend leaves the PMP running for the last step,
@@ -197,6 +202,13 @@ static inline bool apple_s2ram_gfx_on(void)
 	return false;
 }
 
+static inline void apple_s2ram_gfx_auto(void) {}
+
+static inline bool apple_s2ram_gfx_off(void)
+{
+	return false;
+}
+
 static inline void apple_s2ram_pmp_handover(struct apple_rtkit *rtk) {}
 
 static inline int apple_s2ram_pmp_restore(void)
@@ -225,6 +237,21 @@ static inline int apple_dart_sleep_back(struct device *master)
 }
 
 static inline int apple_pmgr_ps_cycle(struct device *dev)
+{
+	return -ENODEV;
+}
+
+static inline struct apple_sleep_end *
+apple_sleep_end_register(struct device *dev, void (*back)(void *data),
+			 void (*lost)(void *data), void *data)
+{
+	return NULL;
+}
+
+static inline void apple_sleep_end_unregister(struct apple_sleep_end *e) {}
+static inline void apple_sleep_end_due(struct apple_sleep_end *e) {}
+
+static inline int apple_pd_cycle(struct device *dev, bool (*off)(void))
 {
 	return -ENODEV;
 }
