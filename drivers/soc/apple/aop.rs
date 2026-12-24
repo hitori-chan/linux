@@ -1241,7 +1241,8 @@ impl AOP for AopData {
         // As macOS's RTBuddy for the AOP, which it does not power-manage: the AP's state only
         // (0x201), the AOP's own untouched. Recorded before the echo: one that comes late still
         // moves RTKit's AP state, which then refuses every endpoint message until resume's 0x20.
-        // Sent under `rtkit`, its echo waited for without it (ap_asleep_wait).
+        // Sent under `rtkit`, its echo waited for without it (ap_asleep_wait). Once a sleep, suspend
+        // to RAM's too: the firmware panics on the state it already holds ("Invalid AP power", #801).
         let sent = {
             let mut guard = self.rtkit.lock();
             let Some(rtk) = guard.as_mut().as_pin_mut() else {
