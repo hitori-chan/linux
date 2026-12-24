@@ -1068,6 +1068,24 @@ static void macsmc_power_remove(struct platform_device *pdev)
 	blocking_notifier_chain_unregister(&power->smc->event_handlers, &power->nb);
 }
 
+/*
+ * The SMC drops what it saw of the adapter and the battery in a suspend to RAM
+ * once the AP is awake (rda t603xsmc_273 0x98a4), and sends nothing: userspace
+ * is told to look again.
+ */
+static int macsmc_power_resume(struct device *dev)
+{
+	struct macsmc_power *power = dev_get_drvdata(dev);
+
+	if (power->batt)
+		power_supply_changed(power->batt);
+	if (power->ac)
+		power_supply_changed(power->ac);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(macsmc_power_pm_ops, NULL, macsmc_power_resume);
+
 static const struct platform_device_id macsmc_power_id[] = {
 	{ .name = "macsmc-power" },
 	{ /* sentinel */ }
@@ -1077,6 +1095,7 @@ MODULE_DEVICE_TABLE(platform, macsmc_power_id);
 static struct platform_driver macsmc_power_driver = {
 	.driver = {
 		.name = "macsmc-power",
+		.pm = pm_sleep_ptr(&macsmc_power_pm_ops),
 	},
 	.id_table = macsmc_power_id,
 	.probe = macsmc_power_probe,
