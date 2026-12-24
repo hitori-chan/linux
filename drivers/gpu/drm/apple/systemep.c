@@ -117,10 +117,17 @@ static const struct apple_epic_service_ops systemep_ops[] = {
 
 int systemep_init(struct apple_dcp *dcp)
 {
+	int ret;
+
 	init_completion(&dcp->systemep_done);
 
 	dcp->systemep = afk_init(dcp, SYSTEM_ENDPOINT, systemep_ops);
-	afk_start(dcp->systemep);
+	if (IS_ERR(dcp->systemep))
+		return PTR_ERR(dcp->systemep);
+
+	ret = afk_start(dcp->systemep);
+	if (ret)
+		return ret;
 
 	if (!enable_verbose_logging)
 		return 0;
