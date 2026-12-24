@@ -241,6 +241,12 @@ u32 apple_s2ram_vdd_cio(void);
  * quiesceHW and before the AIC: MBSE = slpa, then the AP asleep with its echo; 0 or a negative error
  */
 extern int (*apple_s2ram_late_notice)(void);
+/*
+ * build 97: macsmc's mailbox read with interrupts off, by ->enter before anything goes down; and the first event since
+ * ->prepare that ends a sleep, 0 none: set in the mailbox's rx, by whoever reads it
+ */
+extern void (*apple_s2ram_late_look)(void);
+extern u32 apple_s2ram_late_event;
 extern bool apple_s2ram_max_waits;
 extern u64 apple_s2ram_late_info;
 

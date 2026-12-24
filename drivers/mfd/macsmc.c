@@ -355,6 +355,47 @@ static int apple_smc_rtkit_shmem_setup(void *cookie, struct apple_rtkit_shmem *b
 	return 0;
 }
 
+/*
+ * The events that end a suspend to RAM, or its entry: what macsmc-input reports as a wakeup, and the SMC's own word to an
+ * AP it was told sleeps, one for whatever its wake mask lets through (rda t603xsmc_273 0x98a4, 0x1bca4; MBSW names it).
+ */
+#define SMC_EV_WAKE	0x7007
+#define SMC_EV_BTN	0x7201
+#define SMC_EV_LID	0x7203
+
+static bool apple_smc_event_wakes(u32 event)
+{
+	u8 what = event >> 8;
+
+	switch (event >> 16) {
+	case SMC_EV_WAKE:
+		return true;
+	case SMC_EV_BTN:	/* the power button or Touch ID's, pressed */
+		return (what == 0x01 || what == 0x06) && (event & 0xff);
+	case SMC_EV_LID:	/* opened */
+		return !what;
+	default:
+		return false;
+	}
+}
+
+/*
+ * In the mailbox's interrupt or a poll with interrupts off. The SMC sends an event once, and its handlers run on a
+ * workqueue, which the entry's last step does not wait for: told to the PM core here, so that it cannot be missed.
+ */
+static void apple_smc_s2r_event(struct apple_smc *smc, u32 event)
+{
+	if (!smc->s2r)
+		return;
+	if ((smc->s2r_asleep || smc->atomic_mode) && !smc->s2r_event)
+		WRITE_ONCE(smc->s2r_event, event);
+	if (!apple_smc_event_wakes(event))
+		return;
+	if (!READ_ONCE(apple_s2ram_late_event))
+		WRITE_ONCE(apple_s2ram_late_event, event);
+	pm_system_wakeup();
+}
+
 static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 {
 	struct apple_smc *smc = cookie;
@@ -379,6 +420,7 @@ static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 		complete(&smc->init_done);
 	} else if (FIELD_GET(SMC_MSG, message) == SMC_MSG_NOTIFICATION) {
 		/* Handle these in the RTKit worker thread */
+		apple_smc_s2r_event(smc, FIELD_GET(SMC_DATA, message));
 		return false;
 	} else {
 		smc->cmd_ret = message;
@@ -568,6 +610,14 @@ static bool apple_smc_s2r_max(void)
 	return apple_smc_s2r_handshake & SMC_S2R_MAX;
 }
 
+static void apple_smc_s2r_late_look(void)
+{
+	struct apple_smc *smc = READ_ONCE(apple_smc_late);
+
+	if (smc)
+		apple_rtkit_poll(smc->rtk);
+}
+
 static int apple_smc_s2r_late_notice(void)
 {
 	struct apple_smc *smc = READ_ONCE(apple_smc_late);
@@ -629,10 +679,12 @@ static int apple_smc_prepare(struct device *dev)
 	struct apple_smc *smc = dev_get_drvdata(dev);
 	int ret;
 
+	WRITE_ONCE(apple_s2ram_late_event, 0);
 	smc->s2r = apple_smc_s2r_handshake && pm_suspend_target_state == PM_SUSPEND_MEM;
 	if (!smc->s2r)
 		return 0;
 	smc->s2r_pmvc = false;
+	smc->s2r_event = 0;
 	dev_info(dev, "s2r: handshake %#x\n", apple_smc_s2r_handshake);
 	if (!(apple_smc_s2r_handshake & SMC_S2R_SLPW))
 		return 0;
@@ -683,6 +735,7 @@ static int apple_smc_suspend_late(struct device *dev)
 		/* the boot CPU's last step tells it (apple_smc_s2r_late_notice) */
 		WRITE_ONCE(apple_s2ram_max_waits, apple_smc_s2r_max());
 		WRITE_ONCE(apple_smc_late, smc);
+		WRITE_ONCE(apple_s2ram_late_look, apple_smc_s2r_late_look);
 		WRITE_ONCE(apple_s2ram_late_notice, apple_smc_s2r_late_notice);
 		dev_info(dev, "s2r: slpa and the AP power left to the boot CPU's last step\n");
 		return 0;
@@ -712,8 +765,32 @@ static int apple_smc_suspend_late(struct device *dev)
 	return 0;
 }
 
+/*
+ * MBSW, the event that made the SMC wake the AP, latched from slpa to waka: the ADT's event_name-bitN of smc-pmu. It lets
+ * them all through by default, but for 10, 11, 46 and 48 (t603xsmc_273: 0x9e7c4, 0xd428, 0xd440; MBSw masks more), so
+ * nothing has to be armed. The alarm is the PMU's and wakes the AP itself: 0 here.
+ */
+static void apple_smc_s2r_reason(struct apple_smc *smc, u64 mbsw)
+{
+	static const char * const names[64] = {
+		[0] = "the power button", [8] = "the lid", [9] = "the SD slot", [10] = "the headphone jack",
+		[11] = "the charger", [12] = "the keyboard or touchpad", [13] = "Wi-Fi or Bluetooth",
+		[40] = "power attached", [41] = "power detached", [42] = "a USB-C plug", [43] = "a USB 2 plug",
+		[44] = "a USB 2 wakeup", [45] = "aupo", [48] = "rtc",
+	};
+	unsigned int bit = mbsw ? __ffs64(mbsw) : 0;
+	u32 event = READ_ONCE(smc->s2r_event);
+
+	if (!mbsw && !event)
+		dev_info(smc->dev, "s2r: the SMC woke nobody\n");
+	else
+		dev_info(smc->dev, "s2r: the SMC's wake: %s (MBSW %#llx), its first event %#010x\n",
+			 mbsw ? names[bit] ?: "an event with no name" : "no reason", mbsw, event);
+}
+
 static void apple_smc_s2r_wake(struct apple_smc *smc)
 {
+	bool told = smc->s2r_asleep;	/* slpa */
 	u32 mbse = 0;
 	u64 mbsw = 0;
 	int ret, r1, r2;
@@ -732,6 +809,8 @@ static void apple_smc_s2r_wake(struct apple_smc *smc)
 	r2 = apple_smc_read(smc, SMC_KEY(MBSW), &mbsw, sizeof(mbsw));
 	dev_info(smc->dev, "s2r: AP power 0x20: %d; MBSE %#x (%d), wake reasons MBSW %#llx (%d)\n",
 		 ret, mbse, r1, mbsw, r2);
+	if (told && r2 >= 0)
+		apple_smc_s2r_reason(smc, mbsw);
 	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
 	if (ret)
 		dev_warn(smc->dev, "s2r: MBSE = waka: %d\n", ret);
@@ -747,6 +826,7 @@ static int apple_smc_resume_early(struct device *dev)
 	struct apple_smc *smc = dev_get_drvdata(dev);
 
 	if (READ_ONCE(apple_smc_late) == smc) {
+		WRITE_ONCE(apple_s2ram_late_look, NULL);
 		WRITE_ONCE(apple_s2ram_late_notice, NULL);
 		WRITE_ONCE(apple_smc_late, NULL);
 		apple_rtkit_ap_ack_inline(smc->rtk, false);

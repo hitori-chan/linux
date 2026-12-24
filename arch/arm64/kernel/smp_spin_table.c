@@ -1228,6 +1228,28 @@ static const u32 apple_s2ram_wake_mask[9] = {
 };
 static void __iomem *apple_s2ram_wake;
 static u32 apple_s2ram_wake_saved[9];
+/*
+ * Build 97: the sources that are up, nine words at + 0x4030 beside the masks, read only, as macOS reads them for its wake
+ * reason (AppleT6031PMGR::getAPWakeupSources, rda AppleT6031PMGR_273 0xfffffe0009fb550c). Their numbers and names are the
+ * ADT's ap-wake-sources. Read at ->enter and first thing at the wake: that the lines are levels, so that one
+ * that is up at the commit ends the sleep at once, is inferred. macOS counts on it: nothing looks at them on its way down
+ * (IOCPUSleepKernel, KC_PMGR_273 0xfffffe000c660234, drops what each action returns).
+ */
+static const struct {
+	u16 bit;
+	const char *name;
+} apple_s2ram_wake_lines[] = {
+	{ 13, "AOP.GPIO.IRQ4" }, { 15, "AOP.GPIO.IRQ6" }, { 29, "AOP.OutboxNotEmpty" }, { 30, "AOP.CPUWakeupAP" },
+	{ 43, "NUB.WakeupAP" }, { 46, "NUB.GPIO.IRQ2" }, { 52, "NUB.APWatchdog" }, { 53, "NUB.APWakeupTime" },
+	{ 54, "NUB.SPMI0Sw0IRQ" }, { 55, "NUB.SPMI0Sw1IRQ" }, { 57, "NUB.SPMI0Sw3IRQ (the PMU: the alarm)" },
+	{ 108, "SMC.CPUWakeupAP" }, { 113, "SMC.OutboxNotEmpty" },
+	{ 140, "ATC0.PMGRCIOWakeup" }, { 141, "ATC1.PMGRCIOWakeup" }, { 142, "ATC2.PMGRCIOWakeup" },
+	{ 143, "ATC3.PMGRCIOWakeup" }, { 144, "ATC0.PMGRUSBWakeup" }, { 145, "ATC1.PMGRUSBWakeup" },
+	{ 146, "ATC2.PMGRUSBWakeup" }, { 147, "ATC3.PMGRUSBWakeup" },
+	{ 172, "MTP.DOCK.CHANNELS.AP0.IRQ (a key, the touchpad)" },
+};
+enum { APPLE_S2RAM_AT_ENTER, APPLE_S2RAM_AT_WAKE, APPLE_S2RAM_LOOKS };
+static u32 apple_s2ram_wake_seen[APPLE_S2RAM_LOOKS][9];
 static bool apple_s2ram_wake_set, apple_s2ram_aic_set;
 bool apple_aic_s2r_mask(bool mask);
 /* irq-apple-aic: its whole state around a real sleep, whichever flags mask it before */
@@ -1254,6 +1276,34 @@ static void apple_s2ram_wake_mask_set(bool on)
 				writel(apple_s2ram_wake_saved[i], apple_s2ram_wake + 0xc + 4 * i);
 		apple_s2ram_wake_set = false;
 	}
+}
+
+static void apple_s2ram_wake_look(unsigned int when)
+{
+	unsigned int i;
+
+	for (i = 0; apple_s2ram_wake && i < 9; i++)
+		apple_s2ram_wake_seen[when][i] = readl(apple_s2ram_wake + 0x30 + 4 * i);
+}
+
+static void apple_s2ram_wake_print(unsigned int when, const char *what)
+{
+	static char buf[256];
+	unsigned int bit, i, n = 0;
+
+	buf[0] = 0;
+	for (bit = 0; bit < 9 * 32; bit++) {
+		if (!(apple_s2ram_wake_seen[when][bit / 32] & ~apple_s2ram_wake_mask[bit / 32] & BIT(bit % 32)))
+			continue;
+		for (i = 0; i < ARRAY_SIZE(apple_s2ram_wake_lines); i++)
+			if (apple_s2ram_wake_lines[i].bit == bit)
+				break;
+		if (i < ARRAY_SIZE(apple_s2ram_wake_lines))
+			n += scnprintf(buf + n, sizeof(buf) - n, "%s%s", n ? ", " : "", apple_s2ram_wake_lines[i].name);
+		else
+			n += scnprintf(buf + n, sizeof(buf) - n, "%s%u", n ? ", " : "", bit);
+	}
+	pr_info("apple_s2ram: %s: %s\n", what, n ? buf : "none");
 }
 
 /*
@@ -2084,10 +2134,115 @@ static u8 apple_s2ram_spmi_read(u8 sid, u16 reg)
 }
 
 /*
+ * Build 97: the PMU's alarm, as rtc-macsmc sets it and macOS does (AppleDialogSPMIPMURTC::programRTCAlarm, rda
+ * AppleSPMIPMU_273 0xfffffe0009e4b588): its event, then the second, the interrupt's mask, the control. The counter is 48
+ * bits at 0x2002, 16 of them below the second (_readRTCUpcountTicks 0xfffffe0009e4b8d0, the ADT's info-rtc).
+ */
+#define APPLE_S2RAM_RTC_CTRL	0x2000
+#define APPLE_S2RAM_RTC_MONITOR	BIT(0)
+#define APPLE_S2RAM_RTC_EVENT	BIT(1)
+#define APPLE_S2RAM_RTC_ENABLE	BIT(6)
+#define APPLE_S2RAM_RTC_SECS	0x2004
+#define APPLE_S2RAM_RTC_ALARM	0x2008
+#define APPLE_S2RAM_RTC_MASK	0x200e
+#define APPLE_S2RAM_RTC_IRQ	BIT(2)	/* the PMU's interrupt, in nub-spmi0's status word 0 (+0x60, its enable +0x20) */
+
+/*
+ * ->enter: the alarm rang and its driver has not had it. The PMU's interrupt with no alarm behind it, or no driver, is
+ * acked: from here on nothing of the entry acks it, and it would end the sleep.
+ */
+static bool apple_s2ram_alarm_rang(void)
+{
+	if (!apple_s2ram_spmi || !(readl(apple_s2ram_spmi + 0x60) & APPLE_S2RAM_RTC_IRQ))
+		return false;
+	if ((readl(apple_s2ram_spmi + 0x20) & APPLE_S2RAM_RTC_IRQ) &&
+	    (apple_s2ram_spmi_read(0xb, APPLE_S2RAM_RTC_CTRL) & APPLE_S2RAM_RTC_EVENT))
+		return true;
+	writel(APPLE_S2RAM_RTC_IRQ, apple_s2ram_spmi + 0x60);
+	return false;
+}
+
+static u32 apple_s2ram_rtc_read(u16 reg)
+{
+	u32 v = 0, was;
+	unsigned int i, tries = 0;
+
+	do {	/* a byte at a time: again until two agree */
+		was = v;
+		for (i = 0, v = 0; i < 4; i++)
+			v |= (u32)apple_s2ram_spmi_read(0xb, reg + i) << (8 * i);
+	} while ((!tries || v != was) && ++tries < 5);
+	return v;
+}
+
+static void apple_s2ram_alarm_set(u32 at, u8 mask, u8 ctrl)
+{
+	unsigned int i;
+
+	if (apple_s2ram_spmi_read(0xb, APPLE_S2RAM_RTC_CTRL) & APPLE_S2RAM_RTC_EVENT)
+		apple_s2ram_spmi_write(0xb, APPLE_S2RAM_RTC_CTRL, APPLE_S2RAM_RTC_EVENT);
+	/* off while its second is written a byte at a time */
+	apple_s2ram_spmi_write(0xb, APPLE_S2RAM_RTC_CTRL, APPLE_S2RAM_RTC_MONITOR);
+	for (i = 0; i < 4; i++)
+		apple_s2ram_spmi_write(0xb, APPLE_S2RAM_RTC_ALARM + i, at >> (8 * i));
+	apple_s2ram_spmi_write(0xb, APPLE_S2RAM_RTC_MASK, mask);
+	apple_s2ram_spmi_write(0xb, APPLE_S2RAM_RTC_CTRL, ctrl);
+}
+
+/*
+ * An event of the SMC's was read by the last step itself, too late to give the entry up: the SMC sends each once, so
+ * nothing would end the sleep for it. The alarm does, two seconds from now; the one that was set comes back at the wake.
+ */
+static struct {
+	u32 at;
+	u8 mask, ctrl;
+	bool set;
+} apple_s2ram_alarm_was;
+
+static void apple_s2ram_alarm_soon(void)
+{
+	u32 now, at;
+	u8 ctrl;
+
+	if (!apple_s2ram_spmi || apple_s2ram_alarm_was.set)
+		return;
+	now = apple_s2ram_rtc_read(APPLE_S2RAM_RTC_SECS);
+	at = apple_s2ram_rtc_read(APPLE_S2RAM_RTC_ALARM);
+	ctrl = apple_s2ram_spmi_read(0xb, APPLE_S2RAM_RTC_CTRL);
+	/* one that rang, or is about to, does it */
+	if ((ctrl & APPLE_S2RAM_RTC_ENABLE) && ((ctrl & APPLE_S2RAM_RTC_EVENT) || at - now - 1 < 2))
+		return;
+	apple_s2ram_alarm_was.at = at;
+	apple_s2ram_alarm_was.mask = apple_s2ram_spmi_read(0xb, APPLE_S2RAM_RTC_MASK);
+	apple_s2ram_alarm_was.ctrl = ctrl & ~APPLE_S2RAM_RTC_EVENT;
+	apple_s2ram_alarm_was.set = true;
+	apple_s2ram_alarm_set(now + 2, 0, APPLE_S2RAM_RTC_MONITOR | APPLE_S2RAM_RTC_ENABLE);
+}
+
+static void apple_s2ram_alarm_back(void)
+{
+	u32 now;
+
+	if (!apple_s2ram_alarm_was.set)
+		return;
+	apple_s2ram_alarm_was.set = false;
+	now = apple_s2ram_rtc_read(APPLE_S2RAM_RTC_SECS);
+	/* one whose second has passed meanwhile rings now: the PMU looks for the second itself */
+	if ((apple_s2ram_alarm_was.ctrl & APPLE_S2RAM_RTC_ENABLE) && (s32)(apple_s2ram_alarm_was.at - now) < 2)
+		apple_s2ram_alarm_set(now + 2, 0, APPLE_S2RAM_RTC_MONITOR | APPLE_S2RAM_RTC_ENABLE);
+	else
+		apple_s2ram_alarm_set(apple_s2ram_alarm_was.at, apple_s2ram_alarm_was.mask, apple_s2ram_alarm_was.ctrl);
+	writel(APPLE_S2RAM_RTC_IRQ, apple_s2ram_spmi + 0x60);	/* ours, not its driver's */
+	pr_info("apple_s2ram: b97: an event of the SMC's came in the last step: woken by an alarm of our own, the one before put back\n");
+}
+
+/*
  * b67 262144: the SPMI buses' pending interrupt statuses, which Linux leaves set where it masks them (every bus
  * read under Linux held some: nub-spmi0 +0x78, nub-spmi1 three words, nub-spmi-a0 four), acked after the commit
  * as Aurora's T6031 post_timer does (sleep-t6031.h, 55c3e0b382a3): nub-spmi0, nub-spmi1 and nub-spmi-a0, and
  * nub-spmi-a1, which Linux drives. Words 0-7 (+0x60) and the notify word (+0x80) are write-1-to-clear.
+ * Build 97: but for the PMU's own interrupt on nub-spmi0, the alarm: acked in the entry, it was no wake any more, and
+ * at the wake it is rtc-macsmc's. ->enter has acked a stale one.
  */
 #define APPLE_S2RAM_SPMI_BUSES	4
 static const u64 apple_s2ram_spmi_bus_pa[APPLE_S2RAM_SPMI_BUSES] = {
@@ -2106,6 +2261,8 @@ static u64 apple_s2ram_spmi_ack_all(void __iomem *b, unsigned int bus)
 	for (j = 0; j <= 8; j++) {
 		u32 pend = readl(b + 0x60 + 4 * j);
 
+		if (!bus && !j)
+			pend &= ~APPLE_S2RAM_RTC_IRQ;
 		if (!pend)
 			continue;
 		writel(pend, b + 0x60 + 4 * j);
@@ -2166,6 +2323,8 @@ static void apple_s2ram_spmi_quiet(void __iomem *mini)
 		for (j = 0; j <= 8; j++) {
 			u32 pend = readl(b + 0x60 + 4 * j);
 
+			if (!i && !j)	/* an alarm that rang stays a wake */
+				pend &= ~APPLE_S2RAM_RTC_IRQ;
 			if (pend)
 				writel(pend, b + 0x60 + 4 * j);
 		}
@@ -4483,6 +4642,11 @@ static void apple_s2ram_socdpe_quiesce(bool on)
 bool apple_s2ram_ps_hold;
 int (*apple_s2ram_late_notice)(void);
 EXPORT_SYMBOL_GPL(apple_s2ram_late_notice);
+/* build 97: macsmc's mailbox read once more, and the first event that ends a sleep since ->prepare (rtkit.h) */
+void (*apple_s2ram_late_look)(void);
+EXPORT_SYMBOL_GPL(apple_s2ram_late_look);
+u32 apple_s2ram_late_event;
+EXPORT_SYMBOL_GPL(apple_s2ram_late_event);
 bool apple_s2ram_max_waits;	/* the SMC told at the M3 Max's spacings (macsmc's handshake 256) */
 EXPORT_SYMBOL_GPL(apple_s2ram_max_waits);
 static int apple_s2ram_late_ret = 1;
@@ -5412,6 +5576,9 @@ static void apple_s2ram_tell_smc(void)
 	if (!late)
 		return;
 	apple_s2ram_late_ret = late();
+	/* none was there at ->enter's look: read just now, with the answers */
+	if (READ_ONCE(apple_s2ram_late_event))
+		apple_s2ram_alarm_soon();
 	apple_s2ram_smc_told = __arch_counter_get_cntvct();
 }
 
@@ -6918,6 +7085,31 @@ static void apple_s2ram_pins_back(void)
 	pr_info("apple_s2ram: the AP's pins put back, %u of %u changed by the sleep\n", changed, APPLE_S2RAM_PINS_N);
 }
 
+/*
+ * Build 97: the entry's last look, with interrupts off since the PM core's own and everything still up: from the
+ * coprocessors' sleep on it cannot be given up. An event the SMC's mailbox holds is taken here (macsmc makes it a
+ * pm_system_wakeup()), an alarm is left to its driver. Anything later stays pending in its block, and ends the sleep.
+ */
+static bool apple_s2ram_event_pending(void)
+{
+	void (*look)(void) = READ_ONCE(apple_s2ram_late_look);
+	bool rang = false;
+
+	apple_s2ram_wake_look(APPLE_S2RAM_AT_ENTER);
+	if (look)
+		look();
+	/* the PM core's first: an alarm it has been told of is left as it is for its driver */
+	if (!pm_wakeup_pending()) {
+		rang = apple_s2ram_alarm_rang();
+		if (!rang)
+			return false;
+	}
+	pr_info("apple_s2ram: b97: no sleep, an event came during the entry: %s, the SMC's %#x\n",
+		rang ? "the alarm" : "not the alarm", READ_ONCE(apple_s2ram_late_event));
+	apple_s2ram_wake_print(APPLE_S2RAM_AT_ENTER, "pending then");
+	return true;
+}
+
 static int apple_s2ram_enter(suspend_state_t state)
 {
 	unsigned int i;
@@ -6925,6 +7117,8 @@ static int apple_s2ram_enter(suspend_state_t state)
 
 	if (apple_s2ram_sample)
 		return apple_s2ram_sample_run();
+	if (!apple_s2ram_dry() && apple_s2ram_event_pending())
+		return -EBUSY;
 
 	apple_s2ram_socd_vals(0x182);
 	apple_s2ram_late_ret = 1;
@@ -6966,6 +7160,7 @@ static int apple_s2ram_enter(suspend_state_t state)
 		 * writer: 0x37 ->wake, the secondaries back, 0x38 ->finish, after its own 0x30 in the early resume
 		 */
 		apple_s2ram_ps_back();
+		apple_s2ram_wake_look(APPLE_S2RAM_AT_WAKE);	/* before a mark's acks, or a driver, takes what is there */
 		apple_s2ram_stage(0x31);
 		apple_s2ram_pins_back();
 		apple_s2ram_stage(0x32);
@@ -7041,6 +7236,7 @@ static int apple_s2ram_enter(suspend_state_t state)
 			apple_s2ram_pmp_lowered ? ": the deadline stays armed, the Mac resets" : "");
 	apple_s2ram_stage_last = false;
 	apple_s2ram_spmi_unquiet(apple_s2ram_aurw_base[2]);
+	apple_s2ram_alarm_back();
 	apple_s2ram_mcasw_back();
 	if (apple_s2ram_spmi_set) {
 		writel(apple_s2ram_spmi_old, apple_s2ram_spmi + 0x40);
@@ -7133,6 +7329,8 @@ static int apple_s2ram_enter(suspend_state_t state)
 		pr_info("apple_s2ram: the wake mask restored (was %#x...), AIC masks %s\n",
 			apple_s2ram_wake_saved[0], apple_s2ram_aic_set ? "restored" : "not readable, left");
 	}
+	if (!ret)
+		apple_s2ram_wake_print(APPLE_S2RAM_AT_WAKE, "woken by");
 	apple_s2ram_wake_stage(0x39);
 
 	/*
