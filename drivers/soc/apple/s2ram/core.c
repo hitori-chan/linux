@@ -45,7 +45,7 @@ core_param(apple_s2ram, s2r_enabled, bool, 0444);
 
 /*
  * The SoC's watchdog is the way back from an entry or a wake that hangs: armed in
- * ->prepare, stopped right before the commit, and armed again first of all at the
+ * ->begin, stopped right before the commit, and armed again first of all at the
  * wake, by m1n1 and then here. In between the SMC stands in for it, below.
  */
 #define WD0_CTRL		0x0c
@@ -247,6 +247,12 @@ static int s2r_begin(suspend_state_t state)
 	notes = 0;
 	wake_cnt = 0;
 
+	/* ahead of the devices' suspend: one that hangs there is a reset too */
+	wd1_was[0] = readl_relaxed(wdt + WD1_BITE_TIME);
+	wd1_was[1] = readl_relaxed(wdt + WD1_CTRL);
+	wd1_armed = true;
+	wd1_arm();
+
 	if (!s2r_cpus_online()) {
 		pr_err("no suspend to RAM: it needs every CPU online\n");
 		return -EBUSY;
@@ -272,9 +278,7 @@ static int s2r_begin(suspend_state_t state)
 static int s2r_prepare(void)
 {
 	s2r_cpu_prepare();
-	wd1_was[0] = readl_relaxed(wdt + WD1_BITE_TIME);
-	wd1_was[1] = readl_relaxed(wdt + WD1_CTRL);
-	wd1_armed = true;
+	/* its whole time again after the devices' suspend */
 	wd1_arm();
 	return 0;
 }
