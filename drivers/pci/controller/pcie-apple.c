@@ -1495,7 +1495,7 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 	}
 	apple_s2ram_pcie_note();
 	/* [tr] with the bus as an entry wants it; no port interrupt while its registers go away */
-	if (s2r_try || s2r_pwren_off) {
+	if (s2r_try) {
 		struct pci_bus *bus = pci_host_bridge_from_priv(pcie)->bus;
 
 		s2r_try = false;
@@ -1507,21 +1507,27 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 			writel(~0, port->base + PORT_INTMSK);
 			readl(port->base + PORT_INTMSK);
 		}
-		if (!apple_s2ram_pcie_drop()) {
+		if (!apple_s2ram_pcie_drop())
 			dev_warn(dev, "[tr] s2r_try: not all of it went down\n");
-			return 0;
-		}
-		/* macOS's order: AppleSDXC TurnOffPower takes the port down, then the supply, then waits 250 ms */
-		list_for_each_entry(port, &pcie->ports, entry) {
-			if (!(s2r_pwren_off & BIT(port->idx)) || !port->pwren || !list_empty(&bus->devices))
-				continue;
-			gpiod_set_value_cansleep(port->pwren, 0);
-			port->pwren_off = true;
-			dev_info(dev, "[tr] suspend: port %u's device without its supply\n", port->idx);
-		}
-		if (s2r_pwren_off)
-			msleep(250);
 	}
+	/*
+	 * The ports stay to the entry: dropped here, it raises their parents again with no clock generator, and the
+	 * always-on engine waits for good (#1061). The devices alone go: in reset, then without their supply.
+	 */
+	list_for_each_entry(port, &pcie->ports, entry) {
+		if (!(s2r_pwren_off & BIT(port->idx)) || !port->pwren ||
+		    !list_empty(&pci_host_bridge_from_priv(pcie)->bus->devices))
+			continue;
+		writel(~0, port->base + PORT_INTMSK);
+		writel(0, port->base + PORT_LTSSMCTL);
+		for (int i = 0; i < ARRAY_SIZE(port->reset) && port->reset[i]; i++)
+			gpiod_set_value_cansleep(port->reset[i], 1);
+		gpiod_set_value_cansleep(port->pwren, 0);
+		port->pwren_off = true;
+		dev_info(dev, "[tr] suspend: port %u's device without its supply\n", port->idx);
+	}
+	if (s2r_pwren_off)
+		msleep(250);
 	return 0;
 }
 
