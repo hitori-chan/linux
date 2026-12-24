@@ -5840,8 +5840,19 @@ bool apple_s2ram_power_lost(void)
 EXPORT_SYMBOL_GPL(apple_s2ram_power_lost);
 
 /*
- * The GPU's AFR and GFX as they stand, for drm/asahi after a real sleep, before it touches a register of theirs: genpd
- * kept them on through it, and what is on is the AON engine's doing. True when both read on (actual state 0xf).
+ * A PMGR power word that is on: its target 0xf, no reset and no disable bit, and its actual state 0xf or auto-PM set. A
+ * domain under auto-PM that nothing uses reads 0 there and comes on by an access. macOS's _setPSLevel (KC_PMGR_273
+ * 0xfffffe0009be3df0) takes such a word as on too, and does not look at the actual state.
+ */
+static bool apple_s2ram_ps_on(u32 v)
+{
+	return (v & 0xf) == 0xf && !(v & (BIT(31) | BIT(30) | BIT(10))) && ((v & BIT(28)) || (v & 0xf0) == 0xf0);
+}
+
+/*
+ * The GPU's AFR and GFX as they stand, for the PMP's request and for drm/asahi after a real sleep, before either has a
+ * register of theirs touched: genpd kept them on through it, and what is on is the AON engine's doing. True when both
+ * are on. AFR reads 0x1000030f with the GPU idle, awake as after a wake: row 7 puts its auto bit back.
  */
 bool apple_s2ram_gfx_on(u32 *afr, u32 *gfx)
 {
@@ -5849,9 +5860,29 @@ bool apple_s2ram_gfx_on(u32 *afr, u32 *gfx)
 		return false;
 	*afr = readl(apple_s2ram_gpupm + APPLE_S2RAM_GPU_AFR);
 	*gfx = readl(apple_s2ram_gpupm + APPLE_S2RAM_GPU_GFX);
-	return (*afr & 0xf0) == 0xf0 && (*gfx & 0xf0) == 0xf0;
+	return apple_s2ram_ps_on(*afr) && apple_s2ram_ps_on(*gfx);
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_gfx_on);
+
+/*
+ * GFX's auto bit, which the AON engine's wake leaves clear and genpd sets at a power-on alone: without it GFX never
+ * gates. For drm/asahi once the firmware runs, not before: a GFX that gated with its CPU stopped could lose what the
+ * engine and the driver have just put back. pmgr-pwrstate.c's write for a domain on at probe; macOS's
+ * _syncDevicePsStatusV1 does it at every wake. Returns the word.
+ */
+u32 apple_s2ram_gfx_auto(void)
+{
+	void __iomem *r = apple_s2ram_gpupm + APPLE_S2RAM_GPU_GFX;
+	u32 v;
+
+	if (!apple_s2ram_gpupm)
+		return 0;
+	v = readl(r);
+	if (!(v & BIT(28)) && apple_s2ram_ps_on(v))
+		writel((v & ~GENMASK(9, 8)) | BIT(28), r);
+	return readl(r);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_gfx_auto);
 
 /* GFX's word reads off (actual state 0), as apple_pd_cycle() has to have it */
 bool apple_s2ram_gfx_off(void)

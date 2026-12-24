@@ -178,8 +178,9 @@ u32 apple_rtkit_mbox_recv(struct apple_rtkit *rtk, bool on);
 unsigned int apple_s2ram_mem_flags(void);
 /* drm/asahi: the GPU's firmware and CPU stopped in its late suspend (flag 4194304); row 7 may run */
 void apple_s2ram_gpu_stopped(bool stopped);
-/* the GPU's AFR and GFX words, true when both read on; and whether GFX reads off */
+/* the GPU's AFR and GFX words, true when both are on, gated by auto-PM or not; GFX's auto bit; whether GFX reads off */
 bool apple_s2ram_gfx_on(u32 *afr, u32 *gfx);
+u32 apple_s2ram_gfx_auto(void);
 bool apple_s2ram_gfx_off(void);
 extern void (*apple_s2ram_mark_fn)(u8 stage);
 void apple_s2ram_mark(u8 stage);
@@ -204,6 +205,8 @@ void apple_s2ram_pmp_tr(u32 cpu, bool crashed);	/* [tr] */
 void apple_pmp_report_ask(bool slept);
 int apple_pmp_report_online(void);
 void apple_pmp_report_back(void);
+/* GFX's request: true when an online PMP has it and has answered. Not with the PMP lost: its block aborts */
+bool apple_pmp_report_gfx(u64 *req, u64 *ack);
 /* drivers/iommu/apple-dart.c: @master's locked DART, before its own resume: compared, its TLB flushed; 0 or an error */
 int apple_dart_sleep_back(struct device *master);
 /* b46 67108864: true when the boot CPU's last step sleeps the PMP itself, with @sleep, once the requests are withdrawn */

@@ -886,7 +886,8 @@ static int apple_pmp_report_entry_power_off(struct generic_pm_domain *genpd)
  * says what is wanted, not what was written: its noirq resume counts a domain as on though its power-on got -ENODEV
  * from a PMP that is down, and its noirq suspend keeps one on whose power-off a sleeping PMP did not answer; no
  * later use asks again. With @all none is withdrawn, without it all but the always-on ones held are. GFX's only with
- * its PMGR words on, as at a boot: drm/asahi looks at the same words and keeps the GPU down without them.
+ * its PMGR words on, as at a boot, where AFR and GFX are under auto-PM before it: drm/asahi looks at the same words, and
+ * at the answer (apple_pmp_report_gfx()), and keeps the GPU down without them.
  */
 static void apple_pmp_report_again(struct apple_pmp_report *rep, bool all)
 {
@@ -986,6 +987,24 @@ void apple_pmp_report_back(void)
 	}
 	rep->partly = false;
 }
+
+/*
+ * For drm/asahi after a real sleep, before its first access: the PMP has GFX's request and has answered it. macOS's
+ * order at a power-up (KC_PMGR_273 _enableDeviceGated 0xfffffe0009c04418): AFR's word, GFX's, the request, the wait for
+ * its answer, and only then the GPU's driver.
+ */
+bool apple_pmp_report_gfx(u64 *req, u64 *ack)
+{
+	struct apple_pmp_report *rep = apple_pmp_report_own;
+
+	if (!rep)
+		return false;
+	*req = readq(rep->base + rep->offsets->tgt_read);
+	*ack = readq(rep->base + rep->offsets->actual);
+	return (readq(rep->base + rep->offsets->status) & PMP_REPORT_READY) &&
+	       (*req & *ack & BIT_ULL(PMP_REPORT_T6031_GFX));
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_gfx);
 
 /* apple,dvfs-index: the SOC-DEV-DVFS slot less 0x210; apple,dvfs-levels: (own, other) pairs for states 1 and up */
 static int apple_pmp_report_entry_dvfs(struct apple_pmp_report_entry *ent)

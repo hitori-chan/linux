@@ -196,6 +196,12 @@ impl S2r {
             &|| regs::Resources::start_cpu(dev),
             &|| regs::Resources::stop_cpu(dev),
         );
+        if slept && !ctx.gpu.is_crashed() {
+            // SAFETY: GFX's own word in the PMGR, which nothing else writes
+            // while the device's lock is held.
+            let gfx = unsafe { bindings::apple_s2ram_gfx_auto() };
+            dev_info!(dev.as_ref(), "s2r: GFX under auto-PM again: {gfx:#x}\n");
+        }
         // SAFETY: a flag the boot core's last step reads.
         unsafe { bindings::apple_s2ram_gpu_stopped(false) };
     }
@@ -230,11 +236,14 @@ impl S2r {
         let (mut afr, mut gfx) = (0, 0);
         // SAFETY: reads of the PMGR's words, into two locals.
         let on = unsafe { bindings::apple_s2ram_gfx_on(&mut afr, &mut gfx) };
+        let (mut req, mut ack) = (0, 0);
+        // SAFETY: the PMP runs, so its table can be read, into two locals.
+        let asked = unsafe { bindings::apple_pmp_report_gfx(&mut req, &mut ack) };
         dev_info!(
             dev.as_ref(),
-            "s2r: AFR {afr:#x}, GFX {gfx:#x} after the sleep\n"
+            "s2r: AFR {afr:#x}, GFX {gfx:#x} after the sleep; the PMP's requests {req:#x}, its answer {ack:#x}\n"
         );
-        if on {
+        if on && asked {
             Ok(())
         } else {
             Err(EIO)
