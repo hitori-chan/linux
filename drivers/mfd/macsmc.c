@@ -9,6 +9,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/ioport.h>
 #include <linux/math.h>
 #include <linux/mfd/core.h>
@@ -19,6 +20,7 @@
 #include <linux/overflow.h>
 #include <linux/platform_device.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/soc/apple/s2ram.h>
 #include <linux/unaligned.h>
 
 #define SMC_ENDPOINT			0x20
@@ -68,6 +70,9 @@ static int apple_smc_cmd_locked(struct apple_smc *smc, u64 cmd, u64 arg,
 		return -EIO;
 	if (smc->atomic_mode)
 		return -EIO;
+	/* Told the AP sleeps: macOS holds every key command back until the wake */
+	if (smc->asleep)
+		return -EBUSY;
 
 	reinit_completion(&smc->cmd_done);
 
@@ -350,6 +355,50 @@ static int apple_smc_rtkit_shmem_setup(void *cookie, struct apple_rtkit_shmem *b
 	return 0;
 }
 
+/*
+ * The events that end a suspend to RAM, or its entry: what macsmc-input reports
+ * as a wakeup, and the SMC's own word to an AP it was told sleeps, one for
+ * whatever its wake mask lets through; MBSW names it.
+ */
+#define SMC_EV_WAKE	0x7007
+#define SMC_EV_BTN	0x7201
+#define SMC_EV_LID	0x7203
+
+static bool apple_smc_event_wakes(u32 event)
+{
+	u8 what = event >> 8;
+
+	switch (event >> 16) {
+	case SMC_EV_WAKE:
+		return true;
+	case SMC_EV_BTN:	/* the power button or Touch ID's, pressed */
+		return (what == 0x01 || what == 0x06) && (event & 0xff);
+	case SMC_EV_LID:	/* opened */
+		return !what;
+	default:
+		return false;
+	}
+}
+
+/*
+ * In the mailbox's interrupt, or a poll with interrupts off. The SMC sends an
+ * event once, and its handlers run on a workqueue, which the entry's last step
+ * does not wait for: told to the PM core here, so that it cannot be missed.
+ */
+static void apple_smc_sleep_event(struct apple_smc *smc, u32 event)
+{
+	if (!smc->entering)
+		return;
+	if ((smc->asleep || smc->atomic_mode) && !smc->wake_event)
+		WRITE_ONCE(smc->wake_event, event);
+	/*
+	 * Not once the SoC slept: the event that woke it is sent in the resume,
+	 * and an abort raised then stays up until the next suspend.
+	 */
+	if (!apple_s2ram_slept() && apple_smc_event_wakes(event))
+		apple_s2ram_event(event);
+}
+
 static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 {
 	struct apple_smc *smc = cookie;
@@ -374,6 +423,7 @@ static bool apple_smc_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
 		complete(&smc->init_done);
 	} else if (FIELD_GET(SMC_MSG, message) == SMC_MSG_NOTIFICATION) {
 		/* Handle these in the RTKit worker thread */
+		apple_smc_sleep_event(smc, FIELD_GET(SMC_DATA, message));
 		return false;
 	} else {
 		smc->cmd_ret = message;
@@ -505,6 +555,203 @@ static int apple_smc_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * A suspend to RAM, as macOS 27 tells the SMC (AppleSMCPMU, AppleSMC,
+ * AppleSMCKeysEndpoint), in its order:
+ *
+ *  - MBSE = slpw before the drivers sleep, pmVC (the VDD_CIO rail's request) a
+ *    while after it, and WKTP = 2 when the SMC's own turn comes;
+ *  - pmVC again after the SMC's children;
+ *  - in the boot CPU's last step, with interrupts off and after the CPU
+ *    clusters are down: MBSE = slpa, then the AP power state 0x201. From slpa on
+ *    the SMC waits for the AP's power to go, and resets a Mac whose does not
+ *    (seen after 20 to 70 s), so nothing may end the entry after it;
+ *  - at the wake 0x20, MBSE and MBSW (the wake's reasons) read, MBSE = waka and
+ *    pmVC once more.
+ *
+ * The waits are the M3 Max's apple,smc-sleep-policy. The commit's, after the
+ * echo of 0x201, is the core driver's.
+ */
+#define SMC_SLPW_PMVC_US	170000
+#define SMC_PMVC_SLPA_MS	355
+#define SMC_SLPA_IDLE_US	2300
+
+/* An entry's last look before anything goes down */
+static void apple_smc_sleep_poll(void *data)
+{
+	struct apple_smc *smc = data;
+
+	apple_rtkit_poll(smc->rtk);
+}
+
+static int apple_smc_ap_sleeps(void *data)
+{
+	struct apple_smc *smc = data;
+	int ret;
+
+	/* only for its own length: after it, asleep refuses commands until the wake */
+	smc->atomic_mode = true;
+	ret = apple_smc_write_u32_atomic(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
+	if (ret < 0) {
+		smc->atomic_mode = false;
+		return ret;
+	}
+	udelay(SMC_SLPA_IDLE_US);
+	ret = apple_rtkit_ap_sleep_atomic(smc->rtk);
+	smc->asleep = true;
+	smc->atomic_mode = false;
+	return ret;
+}
+
+static const struct apple_s2ram_smc_ops apple_smc_s2ram_ops = {
+	.poll = apple_smc_sleep_poll,
+	.ap_sleeps = apple_smc_ap_sleeps,
+};
+
+static void apple_smc_vdd_cio(struct apple_smc *smc)
+{
+	u32 val = apple_s2ram_vdd_cio();
+	int ret = apple_smc_write_u32(smc, SMC_KEY(pmVC), val);
+
+	if (ret)
+		dev_warn(smc->dev, "pmVC = %#x: %d\n", val, ret);
+}
+
+static int apple_smc_prepare(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+	int ret;
+
+	smc->entering = apple_s2ram_entering();
+	if (!smc->entering)
+		return 0;
+	smc->wake_event = 0;
+	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(slpw));
+	if (ret)
+		dev_warn(dev, "MBSE = slpw: %d\n", ret);
+	smc->sleep_told = true;
+	fsleep(SMC_SLPW_PMVC_US);
+	apple_smc_vdd_cio(smc);
+	return 0;
+}
+
+static int apple_smc_suspend(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+	int ret;
+
+	if (!smc->entering || !apple_smc_key_exists(smc, SMC_KEY(WKTP)))
+		return 0;
+	ret = apple_smc_write_u8(smc, SMC_KEY(WKTP), 2);
+	if (ret)
+		dev_warn(dev, "WKTP = 2: %d\n", ret);
+	return 0;
+}
+
+static int apple_smc_suspend_late(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+
+	if (!smc->entering)
+		return 0;
+	/* the USB blocks' power is as the sleep has it by now */
+	apple_smc_vdd_cio(smc);
+	msleep(SMC_PMVC_SLPA_MS);
+	apple_s2ram_set_smc(&apple_smc_s2ram_ops, smc);
+	return 0;
+}
+
+/*
+ * MBSW, the event that made the SMC wake the AP, latched from slpa to waka: the
+ * ADT's event_name-bitN of smc-pmu. Its default mask lets nearly all of them
+ * through, so nothing has to be armed. The alarm is the PMU's and wakes the AP
+ * itself: no bit here.
+ */
+static void apple_smc_wake_reason(struct apple_smc *smc, u64 mbsw)
+{
+	static const char * const names[64] = {
+		[0] = "the power button", [8] = "the lid", [9] = "the SD slot",
+		[10] = "the headphone jack", [11] = "the charger",
+		[12] = "the keyboard or touchpad", [13] = "Wi-Fi or Bluetooth",
+		[40] = "power attached", [41] = "power detached", [42] = "a USB-C plug",
+		[43] = "a USB 2 plug", [44] = "a USB 2 wakeup", [45] = "aupo", [48] = "rtc",
+	};
+	u32 event = READ_ONCE(smc->wake_event);
+
+	if (!mbsw && !event)
+		dev_info(smc->dev, "woken by no event of the SMC's\n");
+	else
+		dev_info(smc->dev, "woken by %s (MBSW %#llx), first event %#010x\n",
+			 mbsw ? names[__ffs64(mbsw)] ?: "an event with no name" : "no reason",
+			 mbsw, event);
+}
+
+static void apple_smc_wake(struct apple_smc *smc)
+{
+	bool asleep = smc->asleep;
+	u32 mbse = 0;
+	u64 mbsw = 0;
+	int ret, acked;
+
+	/*
+	 * 0x20 only after a 0x201: the SMC panics on the AP power state it already
+	 * holds ("Invalid AP power", then a reset), which an entry that stopped
+	 * before its last step would send it.
+	 */
+	ret = apple_rtkit_send_ap_awake(smc->rtk);
+	if (ret > 0)
+		ret = read_poll_timeout(apple_rtkit_ap_asleep_acked, acked, acked, 1000,
+					SMC_TIMEOUT_MS * USEC_PER_MSEC, false, smc->rtk, false) ?:
+		      min(acked, 0);
+	if (ret < 0)
+		dev_warn(smc->dev, "the AP's wake: %d\n", ret);
+	mutex_lock(&smc->mutex);
+	smc->asleep = false;
+	mutex_unlock(&smc->mutex);
+
+	/* macOS reads both before waka, which clears the reasons */
+	apple_smc_read_u32(smc, SMC_KEY(MBSE), &mbse);
+	ret = apple_smc_read(smc, SMC_KEY(MBSW), &mbsw, sizeof(mbsw));
+	if (asleep && ret >= 0)
+		apple_smc_wake_reason(smc, mbsw);
+	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
+	if (ret)
+		dev_warn(smc->dev, "MBSE = waka: %d (MBSE was %#x)\n", ret, mbse);
+	apple_smc_vdd_cio(smc);
+	smc->sleep_told = false;
+}
+
+static int apple_smc_resume_early(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+
+	if (!smc->entering)
+		return 0;
+	apple_s2ram_set_smc(NULL, NULL);
+	if (smc->asleep)
+		apple_smc_wake(smc);
+	/* nor after an entry that was given up: no event ends anything now */
+	smc->entering = false;
+	return 0;
+}
+
+/* An entry that stopped before its last step still told the SMC slpw */
+static void apple_smc_complete(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+
+	if (smc->sleep_told)
+		apple_smc_wake(smc);
+	smc->entering = false;
+}
+
+static const struct dev_pm_ops apple_smc_pm_ops = {
+	.prepare = apple_smc_prepare,
+	.complete = apple_smc_complete,
+	SYSTEM_SLEEP_PM_OPS(apple_smc_suspend, NULL)
+	LATE_SYSTEM_SLEEP_PM_OPS(apple_smc_suspend_late, apple_smc_resume_early)
+};
+
 static const struct of_device_id apple_smc_of_match[] = {
 	{ .compatible = "apple,t8103-smc" },
 	{ .compatible = "apple,smc" },
@@ -516,6 +763,7 @@ static struct platform_driver apple_smc_driver = {
 	.driver = {
 		.name = "macsmc",
 		.of_match_table = apple_smc_of_match,
+		.pm = pm_sleep_ptr(&apple_smc_pm_ops),
 	},
 	.probe = apple_smc_probe,
 };
