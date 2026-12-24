@@ -23,7 +23,8 @@ static const struct apple_epic_service_ops ibootep_ops[] = {
 int ibootep_init(struct apple_dcp *dcp)
 {
 	dcp->ibootep = afk_init(dcp, DISP0_ENDPOINT, ibootep_ops);
-	afk_start(dcp->ibootep);
+	if (IS_ERR(dcp->ibootep))
+		return PTR_ERR(dcp->ibootep);
 
-	return 0;
+	return afk_start(dcp->ibootep);
 }

@@ -168,7 +168,7 @@ abort_boot:
 
 static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 {
-	int i, ep, ret;
+	int i, ep, ret = 0;
 	u64 reply;
 	unsigned long bitmap = FIELD_GET(APPLE_RTKIT_MGMT_EPMAP_BITMAP, msg);
 	u32 base = FIELD_GET(APPLE_RTKIT_MGMT_EPMAP_BASE, msg);
@@ -209,7 +209,9 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 		case APPLE_RTKIT_EP_TRACEKIT:
 			dev_dbg(rtk->dev,
 				"RTKit: Starting system endpoint 0x%02x\n", ep);
-			apple_rtkit_start_ep(rtk, ep);
+			ret = apple_rtkit_start_ep(rtk, ep);
+			if (ret)
+				goto out;
 			break;
 
 		default:
@@ -228,17 +230,11 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 	 * A warm restart keeps the firmware's count, in its DRAM (the G15 GPU's
 	 * resume path writes none of it): the reference is not taken twice.
 	 */
-	if (rtk->keep_awake && !READ_ONCE(rtk->warm_restart)) {
+	if (rtk->keep_awake && !READ_ONCE(rtk->warm_restart))
 		ret = apple_rtkit_hold_awake(rtk);
-		if (ret)
-			goto error;
-	}
 
-	rtk->boot_result = 0;
-	complete_all(&rtk->epmap_completion);
-	return;
-
-error:
+out:
+	/* a start that was not sent fails the boot here, not at its time-out */
 	rtk->boot_result = ret;
 	complete_all(&rtk->epmap_completion);
 }
@@ -743,15 +739,20 @@ static int apple_rtkit_send_start_ep(struct apple_rtkit *rtk, u8 endpoint)
 
 int apple_rtkit_start_ep(struct apple_rtkit *rtk, u8 endpoint)
 {
+	int ret;
+
 	if (!test_bit(endpoint, rtk->endpoints))
 		return -EINVAL;
 	if (endpoint >= APPLE_RTKIT_APP_ENDPOINT_START &&
 	    !apple_rtkit_is_running(rtk))
 		return -EINVAL;
 
-	set_bit(endpoint, rtk->started);
-	apple_rtkit_send_start_ep(rtk, endpoint);
+	ret = apple_rtkit_send_start_ep(rtk, endpoint);
+	if (ret)
+		return ret;
 
+	/* for a wake, which starts it again */
+	set_bit(endpoint, rtk->started);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_start_ep);
