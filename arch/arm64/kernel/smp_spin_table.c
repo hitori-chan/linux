@@ -22,6 +22,7 @@
 #include <asm/kexec.h>
 #include <asm/mmu_context.h>
 #include <asm/smp_plat.h>
+#include <asm/smp_spin_table.h>
 #include <asm/sysreg.h>
 
 extern void secondary_holding_pen(void);
@@ -60,6 +61,10 @@ static void write_pen_release(u64 val)
  * The core's bit in the PMGR's stopped-cores mask, which macOS sets for a core it takes offline
  * (ApplePMGR::configMiscCores()), stays clear: with it set and SIQ_CFG off, the first IPI to a
  * parked core reset the machine.
+ *
+ * A suspend to RAM (drivers/soc/apple/s2ram/) takes the parked cores' power. Its last step wakes
+ * them into one of its own, which does set that bit, and they come back in reset, where the start
+ * pulse does work.
  */
 
 #define SYS_IMP_APL_SIQ_CFG_EL1		sys_reg(3, 4, 15, 10, 4)
@@ -76,7 +81,9 @@ static void write_pen_release(u64 val)
 #define IPI_SR_PENDING			BIT(0)
 
 static bool apple_parks;
-static cpumask_t apple_cpus_parked, apple_cpus_revive;
+static cpumask_t apple_cpus_parked, apple_cpus_revive, apple_cpus_in_reset;
+static void (*apple_cpu_last)(unsigned int cpu, u64 cyc_ovrd);
+static void (*apple_cpu_start)(unsigned int cpu);
 
 /* The WFI ends with x0 to x30 lost; the stack pointer is kept */
 asm(
@@ -125,6 +132,7 @@ static int smp_spin_table_cpu_disable(unsigned int cpu)
 
 static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 {
+	void (*last)(unsigned int cpu, u64 cyc_ovrd);
 	typeof(cpu_soft_restart) *restart;
 	u64 siq = read_sysreg_s(SYS_IMP_APL_SIQ_CFG_EL1);
 	u64 cyc = read_sysreg_s(SYS_IMP_APL_CYC_OVRD);
@@ -142,6 +150,9 @@ static void __noreturn smp_spin_table_cpu_die(unsigned int cpu)
 		/* Interrupts are masked: nothing else takes the IPI that ended the WFI */
 		write_sysreg_s(IPI_SR_PENDING, SYS_IMP_APL_IPI_SR_EL1);
 		isb();
+		last = smp_load_acquire(&apple_cpu_last);
+		if (last)
+			last(cpu, cyc);
 	} while (!cpumask_test_cpu(cpu, &apple_cpus_revive));
 
 	write_sysreg_s(cyc, SYS_IMP_APL_CYC_OVRD);
@@ -171,19 +182,59 @@ static int smp_spin_table_cpu_kill(unsigned int cpu)
 	return -ETIMEDOUT;
 }
 
-/* Wake a parked core; the pen's release follows as at boot */
-static void apple_cpu_revive(unsigned int cpu)
+/* A fast IPI, which ends a parked core's WFI */
+static void apple_cpu_ipi(unsigned int cpu)
 {
 	u64 mpidr = cpu_logical_map(cpu);
 
-	if (!cpumask_test_cpu(cpu, &apple_cpus_parked))
-		return;
-
-	cpumask_set_cpu(cpu, &apple_cpus_revive);
 	write_sysreg_s(FIELD_PREP(IPI_RR_CPU, MPIDR_AFFINITY_LEVEL(mpidr, 0)) |
 		       FIELD_PREP(IPI_RR_CLUSTER, MPIDR_AFFINITY_LEVEL(mpidr, 1)),
 		       SYS_IMP_APL_IPI_RR_GLOBAL_EL1);
 	isb();
+}
+
+static int smp_spin_table_cpu_prepare(unsigned int cpu);
+
+/* Wake a parked core; the pen's release follows as at boot */
+static void apple_cpu_revive(unsigned int cpu)
+{
+	if (!cpumask_test_cpu(cpu, &apple_cpus_parked))
+		return;
+
+	if (cpumask_test_and_clear_cpu(cpu, &apple_cpus_in_reset)) {
+		/* the bootloader's reset path waits at the release address, as at boot */
+		cpumask_clear_cpu(cpu, &apple_cpus_parked);
+		smp_spin_table_cpu_prepare(cpu);
+		apple_cpu_start(cpu);
+		return;
+	}
+
+	cpumask_set_cpu(cpu, &apple_cpus_revive);
+	apple_cpu_ipi(cpu);
+}
+
+void smp_spin_table_set_last(void (*last)(unsigned int cpu, u64 cyc_ovrd))
+{
+	smp_store_release(&apple_cpu_last, last);
+}
+
+void smp_spin_table_wake_parked(const struct cpumask *cpus)
+{
+	unsigned int cpu;
+
+	/* the function first, then the IPIs */
+	dsb(ish);
+	for_each_cpu_and(cpu, cpus, &apple_cpus_parked)
+		apple_cpu_ipi(cpu);
+}
+
+/* Not from the parked mask: cores whose caches went off wrote it last */
+void smp_spin_table_lost(void (*start)(unsigned int cpu))
+{
+	smp_spin_table_set_last(NULL);
+	apple_cpu_start = start;
+	cpumask_andnot(&apple_cpus_in_reset, cpu_possible_mask, cpumask_of(smp_processor_id()));
+	cpumask_copy(&apple_cpus_parked, &apple_cpus_in_reset);
 }
 
 /* A parked core stays in this kernel's text: no kexec leaves it behind */
