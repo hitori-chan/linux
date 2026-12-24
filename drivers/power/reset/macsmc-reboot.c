@@ -12,6 +12,7 @@
 #include <linux/platform_device.h>
 #include <linux/reboot.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/s2ram.h>
 
 struct macsmc_reboot_nvmem {
 	struct nvmem_cell *shutdown_flag;
@@ -33,6 +34,7 @@ enum boot_stage {
 	BOOT_STAGE_SHUTDOWN		= 0x00, /* Clean shutdown */
 	BOOT_STAGE_IBOOT_DONE		= 0x2f, /* Last stage of bootloader */
 	BOOT_STAGE_KERNEL_STARTED	= 0x30, /* Normal OS booting */
+	BOOT_STAGE_SLEEP		= 0x50, /* Suspended to RAM (macOS's Sleep) */
 };
 
 struct macsmc_reboot {
@@ -293,6 +295,34 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 	return 0;
 }
 
+/*
+ * A suspend to RAM sets the boot stage as macOS does, before the SMC is told,
+ * and the wake puts it back: a reset in between is then named at the next boot.
+ */
+static int macsmc_reboot_set_sleep_stage(struct device *dev, u8 stage)
+{
+	struct macsmc_reboot *reboot = dev_get_drvdata(dev);
+
+	if (apple_s2ram_entering() && reboot->nvm.boot_stage &&
+	    nvmem_cell_set_u8(reboot->nvm.boot_stage, stage) < 0)
+		dev_err(dev, "Failed to write boot_stage\n");
+	return 0;
+}
+
+static int macsmc_reboot_suspend_late(struct device *dev)
+{
+	return macsmc_reboot_set_sleep_stage(dev, BOOT_STAGE_SLEEP);
+}
+
+static int macsmc_reboot_resume_early(struct device *dev)
+{
+	return macsmc_reboot_set_sleep_stage(dev, BOOT_STAGE_KERNEL_STARTED);
+}
+
+static const struct dev_pm_ops macsmc_reboot_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(macsmc_reboot_suspend_late, macsmc_reboot_resume_early)
+};
+
 static const struct of_device_id macsmc_reboot_of_table[] = {
 	{ .compatible = "apple,smc-reboot", },
 	{}
@@ -303,6 +333,7 @@ static struct platform_driver macsmc_reboot_driver = {
 	.driver = {
 		.name = "macsmc-reboot",
 		.of_match_table = macsmc_reboot_of_table,
+		.pm = pm_sleep_ptr(&macsmc_reboot_pm_ops),
 	},
 	.probe = macsmc_reboot_probe,
 };
