@@ -227,6 +227,8 @@ bool apple_s2ram_pcie_lost(void);
 int apple_s2ram_pcie_power(void);
 int apple_s2ram_pcie_phy_sw(void);
 void apple_s2ram_pcie_auto(void);
+/* pcie-apple's suspend: the words as they are, for apple_s2ram_pcie_auto() */
+void apple_s2ram_pcie_note(void);
 void apple_s2ram_pcie_back(void);
 /* [tr] pcie-apple's s2r_try: the ports, the PHY, the clock generator and their power words down, as in a real entry */
 bool apple_s2ram_pcie_drop(void);

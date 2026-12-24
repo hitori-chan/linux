@@ -1459,6 +1459,7 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 		for (int i = 0; i < port->sid_map_sz; i++)
 			port->rid2sid[i] = test_bit(i, port->sid_map) ? readl(port_rid2sid_addr(port, i)) : 0;
 	}
+	apple_s2ram_pcie_note();
 	/* [tr] with the bus empty, as an entry wants it; no port interrupt while its registers go away */
 	if (s2r_try) {
 		struct pci_bus *bus = pci_host_bridge_from_priv(pcie)->bus;

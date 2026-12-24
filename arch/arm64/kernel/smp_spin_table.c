@@ -5364,8 +5364,7 @@ static bool apple_s2ram_pcie_rc_down(void)
 /*
  * [tr] a real entry's steps for PCIe alone, for pcie-apple's s2r_try in a dry run: the words held on, port 1, port 0,
  * the PHY parked, APCIE_PHY_SW off, the clock generator stopped, then the power words off. Whether the registers lose
- * their values with the words is what the resume's look at the tunables tells. True when both ports went down and no
- * wait timed out.
+ * their values with the words is what the resume's look at the tunables tells. True when all of it went down.
  */
 bool apple_s2ram_pcie_drop(void)
 {
@@ -5401,7 +5400,8 @@ bool apple_s2ram_pcie_drop(void)
 	pr_info("apple_s2ram: [tr] the PCIe ports down in a dry run: %#llx %#llx, the park %#llx %#llx, the power %#llx\n",
 		apple_s2ram_pcie_seen[0], apple_s2ram_pcie_seen[1], apple_s2ram_pcie_park_seen[0],
 		apple_s2ram_pcie_park_seen[1], apple_s2ram_aurw_seen[0]);
-	return down && !(apple_s2ram_aurw_seen[0] & (BIT_ULL(28) | BIT_ULL(30)));
+	/* bits 24-27: APCIE_PHY_SW, the generator, SYS_GP, GP off; 28, a wait of 1 ms, was set where all were (#1053) */
+	return down && FIELD_GET(GENMASK_ULL(27, 24), apple_s2ram_aurw_seen[0]) == 0xf;
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pcie_drop);
 
@@ -6203,18 +6203,44 @@ int apple_s2ram_pcie_phy_sw(void)
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pcie_phy_sw);
 
-/* The links are up: the words under auto-gating, as macOS leaves each it raises (one without the feature ignores it) */
+static u32 apple_s2ram_pcie_was[ARRAY_SIZE(apple_s2ram_pcie_words)];
+
+/* pcie-apple's noirq suspend: its words as they are, before an entry holds them on by hand */
+void apple_s2ram_pcie_note(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_s2ram_pcie_words); i++) {
+		void __iomem *r = apple_s2ram_aurw_reg(apple_s2ram_pcie_words[i].word);
+
+		apple_s2ram_pcie_was[i] = r ? readl(r) : 0;
+	}
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_pcie_note);
+
+/*
+ * The links are up: the words as apple_s2ram_pcie_note() found them. The auto-gating first, then SYS_GE and GE, which
+ * rest off under Linux and which no driver holds, off again by the entry's writes, the child first. The ANS's, ST's,
+ * SYS_ST's and SYS_ST1's were off for the sleep alone: genpd raises them for the NVMe driver, by now or soon, so they
+ * stay on, under auto-gating as genpd leaves them.
+ */
 void apple_s2ram_pcie_auto(void)
 {
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(apple_s2ram_pcie_words); i++) {
 		void __iomem *r = apple_s2ram_aurw_reg(apple_s2ram_pcie_words[i].word);
-		u32 v = readl(r);
+		u32 v = readl(r), was = apple_s2ram_pcie_was[i];
 
-		if ((v & 0xf) == 0xf)
+		if ((v & 0xf) == 0xf && ((was & BIT(28)) || (!(was & 0xf) && i > 3)))
 			writel((v & ~GENMASK(12, 8)) | BIT(28), r);
 	}
+	for (i = 3; i >= 2; i--)
+		if (!(apple_s2ram_pcie_was[i] & 0xf) &&
+		    apple_s2ram_aurw_set_off(apple_s2ram_pcie_words[i].word, i == 3 ? 0x0f0000ff : 0,
+					     i == 3 ? 0x0f0003f0 : 0x000003f0) < 0)
+			pr_warn("apple_s2ram: %s stays on after the sleep: %#010x\n", apple_s2ram_pcie_words[i].name,
+				readl(apple_s2ram_aurw_reg(apple_s2ram_pcie_words[i].word)));
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pcie_auto);
 
@@ -6838,7 +6864,7 @@ static void apple_s2ram_ps_back_words(bool clustered)
  * them all again, PHY_SW to clock-gated (0xf000244, +0xbf4). So its own way up is taken once more, +0xac4 to +0xbc8 less
  * its writes to the ANS: each word awaited (5 ms here, no limit there), the root complex's clock generator between
  * SYS_GP and GE, where its block is on. The words' own autos and targets follow in apple_s2ram_ps_back_words(); GE and
- * SYS_GE, off before the sleep, stay on: a later entry raises them itself (b81 16384) and lowers them.
+ * SYS_GE, off before the sleep, go off again in apple_s2ram_pcie_auto(), once the PCI driver has its links up.
  */
 static const u32 apple_s2ram_phy_sw_up[][2] = {
 	{ APPLE_S2RAM_AURW_GP, 0x0000024f }, { APPLE_S2RAM_AURW_SYS_GP, 0x0f00030f },
