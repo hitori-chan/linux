@@ -127,6 +127,7 @@
 
 #define PCI_GLI_9755_PECONF   0x44
 #define   PCI_GLI_9755_LFCLK    GENMASK(14, 12)
+#define   PCI_GLI_9755_CD_DEBOUNCE   GENMASK(17, 16)
 #define   PCI_GLI_9755_DMACLK   BIT(29)
 #define   PCI_GLI_9755_INVERT_CD  BIT(30)
 #define   PCI_GLI_9755_INVERT_WP  BIT(31)
@@ -826,8 +827,39 @@ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
 	sdhci_enable_clk(host, clk);
 }
 
+struct gl9755_slot {
+	int (*get_cd)(struct mmc_host *mmc);
+	unsigned long cd_settles;	/* no card is not believed before, in jiffies; 0: it is */
+	u32 power_delay_ms;		/* the core's, for a card it knows */
+	bool card_known;		/* what the core was last told */
+};
+
+/*
+ * How long the card's switch has to stand still before the slot's state
+ * follows it (0 to 3; 2 is about 0.5 s): macOS's 2 for a card that goes in and 0
+ * for one that comes out (AppleSDXC_273 0xfffffe0009d678d0).
+ */
+#define GL9755_DEBOUNCE_INSERT	2
+#define GL9755_DEBOUNCE_EJECT	0
+
+static u32 gl9755_debounce(u32 peconf, bool card)
+{
+	FIELD_MODIFY(PCI_GLI_9755_CD_DEBOUNCE, &peconf,
+		     card ? GL9755_DEBOUNCE_EJECT : GL9755_DEBOUNCE_INSERT);
+	return peconf;
+}
+
+/*
+ * A card just put in may not have all its contacts yet: commands without an
+ * answer, or an init that fell back to a slower mode and then I/O errors, both
+ * seen with a card that woke the Mac. macOS gives it 1 s with its power on
+ * (AppleSDXC_273 0xfffffe0009d72d3c); the core waits this long twice.
+ */
+#define GL9755_NEW_CARD_MS	500
+
 static void gl9755_hw_setting(struct sdhci_pci_slot *slot)
 {
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
 	struct pci_dev *pdev = slot->chip->pdev;
 	u32 value;
 
@@ -844,6 +876,8 @@ static void gl9755_hw_setting(struct sdhci_pci_slot *slot)
 		value |= PCI_GLI_9755_INVERT_WP;
 	value &= ~PCI_GLI_9755_LFCLK;
 	value &= ~PCI_GLI_9755_DMACLK;
+	/* after a power loss the slot's state is not to be read yet */
+	value = gl9755_debounce(value, READ_ONCE(gs->card_known));
 	pci_write_config_dword(pdev, PCI_GLI_9755_PECONF, value);
 
 	/* enable short circuit protection */
@@ -956,7 +990,22 @@ static void sdhci_gli_overcurrent_event_enable(struct sdhci_host *host, bool ena
 static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
 			     unsigned short vdd)
 {
+	struct sdhci_pci_slot *slot = sdhci_priv(host);
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
+	struct pci_dev *pdev = slot->chip->pdev;
+	struct mmc_host *mmc = host->mmc;
+	u32 peconf;
 	u8 pwr = 0;
+
+	if (mode != MMC_POWER_ON) {
+		gl9755_wt_on(pdev);
+		pci_read_config_dword(pdev, PCI_GLI_9755_PECONF, &peconf);
+		peconf = gl9755_debounce(peconf, gs->get_cd(mmc) > 0);
+		pci_write_config_dword(pdev, PCI_GLI_9755_PECONF, peconf);
+		gl9755_wt_off(pdev);
+	}
+	if (mode == MMC_POWER_UP)
+		mmc->ios.power_delay_ms = mmc->card ? gs->power_delay_ms : GL9755_NEW_CARD_MS;
 
 	if (mode != MMC_POWER_OFF) {
 		pwr = sdhci_get_vdd_value(vdd);
@@ -1609,9 +1658,40 @@ static int gli_probe_slot_gl9750(struct sdhci_pci_slot *slot)
 	return 0;
 }
 
+/*
+ * After its power was lost the chip reads "no card, stable" with one in the slot
+ * until its debounce is over: 0.42 s to 1.2 s. The core's scan after a suspend to
+ * RAM comes earlier and would remove the card from under a mounted filesystem. So
+ * whoever asks for the card in that time waits for it; the resume itself does not.
+ */
+#define GL9755_CD_SETTLE_MS	1500
+
+static int gl9755_get_cd(struct mmc_host *mmc)
+{
+	struct sdhci_pci_slot *slot = sdhci_priv(mmc_priv(mmc));
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
+	int cd;
+
+	while (!(cd = gs->get_cd(mmc))) {
+		unsigned long settles = READ_ONCE(gs->cd_settles);
+
+		if (!settles || time_after(jiffies, settles))
+			break;
+		msleep(10);
+	}
+	WRITE_ONCE(gs->cd_settles, 0);
+	WRITE_ONCE(gs->card_known, cd > 0);
+	return cd;
+}
+
 static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
 {
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
 	struct sdhci_host *host = slot->host;
+
+	gs->power_delay_ms = host->mmc->ios.power_delay_ms;
+	gs->get_cd = host->mmc_host_ops.get_cd;
+	host->mmc_host_ops.get_cd = gl9755_get_cd;
 
 	gl9755_hw_setting(slot);
 	gli_pcie_enable_msi(slot);
@@ -1958,6 +2038,7 @@ static int sdhci_pci_gli_resume(struct sdhci_pci_chip *chip)
 static int gl9755_resume(struct sdhci_pci_chip *chip)
 {
 	struct sdhci_pci_slot *slot = chip->slots[0];
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
 
 	/* no link: the MMC core's scan after the resume stays off the BAR */
 	if (pci_dev_is_disconnected(chip->pdev)) {
@@ -1972,6 +2053,7 @@ static int gl9755_resume(struct sdhci_pci_chip *chip)
 	if (pm_resume_via_firmware()) {
 		gl9755_hw_setting(slot);
 		gl9755_vendor_init(slot->host);
+		WRITE_ONCE(gs->cd_settles, (jiffies + msecs_to_jiffies(GL9755_CD_SETTLE_MS)) | 1);
 	}
 
 	return sdhci_pci_gli_resume(chip);
@@ -2097,6 +2179,7 @@ static const struct sdhci_ops sdhci_gl9755_ops = {
 const struct sdhci_pci_fixes sdhci_gl9755 = {
 	.quirks		= SDHCI_QUIRK_NO_ENDATTR_IN_NOPDESC,
 	.quirks2	= SDHCI_QUIRK2_BROKEN_DDR50,
+	.priv_size	= sizeof(struct gl9755_slot),
 	.probe_slot	= gli_probe_slot_gl9755,
 	.add_host	= sdhci_pci_uhs2_add_host,
 	.remove_host	= sdhci_pci_uhs2_remove_host,
