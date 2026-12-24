@@ -7,6 +7,7 @@
 
 #include <linux/bitops.h>
 #include <linux/bitfield.h>
+#include <linux/delay.h>
 #include <linux/err.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
@@ -16,6 +17,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/reset-controller.h>
 #include <linux/module.h>
+#include <linux/soc/apple/s2ram.h>
 
 #define APPLE_PMGR_RESET        BIT(31)
 #define APPLE_PMGR_AUTO_ENABLE  BIT(28)
@@ -227,6 +229,14 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 			genpd->name, pstate, reg);
 	else if (pstate == APPLE_PMGR_PS_ACTIVE)
 		apple_pmgr_ps_retention(ps, true);
+	else if (pstate == APPLE_PMGR_PS_PWRGATE)
+		/*
+		 * The actual state reads 0 before the gate has closed, and the gate
+		 * closes only while the parent runs, which genpd may turn off next.
+		 */
+		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
+						!(cur & APPLE_PMGR_BUSY), 1,
+						APPLE_PMGR_PS_SET_TIMEOUT);
 
 	/* read again at each power-on, so a property added at runtime holds from the next one */
 	if (auto_enable && !ps->no_auto_pm &&
@@ -261,10 +271,86 @@ static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 	return apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE, true);
 }
 
+/*
+ * A suspend to RAM lowers these itself, after PCIe's PHY and clocks and with
+ * the ANS's CPU idle (drivers/soc/apple/s2ram/).
+ */
+static bool apple_pmgr_ps_held(struct generic_pm_domain *genpd)
+{
+	static const char * const held[] = { "ans", "apcie_st", "apcie_sys_st", "apcie_sys_st1" };
+
+	return apple_s2ram_entering() &&
+	       match_string(held, ARRAY_SIZE(held), genpd->name) >= 0;
+}
+
 static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 {
+	if (apple_pmgr_ps_held(genpd))
+		return 0;
 	return apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false);
 }
+
+#ifdef CONFIG_APPLE_S2RAM
+#define APPLE_PMGR_CYCLE_MAX 4
+
+/**
+ * apple_pmgr_ps_cycle() - a device's power states off and on again beneath genpd
+ * @dev: a device with one power domain, this driver's
+ *
+ * For a coprocessor that parked its CPU for a suspend to RAM that was then
+ * given up: only its power's return starts it again, and genpd turns nothing
+ * off before the system sleep has completed, later than the display's resume
+ * wants it. The words and their order are genpd's own at a runtime power-off
+ * and power-on: the device's domain, then each parent that only this chain
+ * holds on.
+ *
+ * The caller sees to it that nothing uses the blocks: in the early resume,
+ * where the drivers of the others in the domain have still to resume.
+ *
+ * Return: 0 once every state was off and is on again, or a negative error.
+ */
+int apple_pmgr_ps_cycle(struct device *dev)
+{
+	struct generic_pm_domain *chain[APPLE_PMGR_CYCLE_MAX], *genpd;
+	struct gpd_link *link;
+	unsigned long flags;
+	int i, n = 0, off, on, ret = 0;
+
+	if (IS_ERR_OR_NULL(dev->pm_domain))
+		return -ENODEV;
+
+	for (genpd = pd_to_genpd(dev->pm_domain); genpd && n < APPLE_PMGR_CYCLE_MAX;
+	     genpd = link ? link->parent : NULL) {
+		if (genpd->power_off != apple_pmgr_ps_power_off ||
+		    (genpd->flags & GENPD_FLAG_ALWAYS_ON) || genpd->status != GENPD_STATE_ON ||
+		    atomic_read(&genpd->sd_count) != (n ? 1 : 0) || (n && genpd->device_count))
+			break;
+		chain[n++] = genpd;
+		link = list_is_singular(&genpd->child_links) ?
+		       list_first_entry(&genpd->child_links, struct gpd_link, child_node) : NULL;
+	}
+	if (!n)
+		return -EBUSY;
+
+	for (off = 0; off < n && !ret; off++) {
+		spin_lock_irqsave(&chain[off]->slock, flags);
+		ret = apple_pmgr_ps_set(chain[off], APPLE_PMGR_PS_PWRGATE, false);
+		spin_unlock_irqrestore(&chain[off]->slock, flags);
+	}
+	usleep_range(1000, 2000);
+	for (i = off - 1; i >= 0; i--) {
+		spin_lock_irqsave(&chain[i]->slock, flags);
+		on = apple_pmgr_ps_set(chain[i], APPLE_PMGR_PS_ACTIVE, true);
+		spin_unlock_irqrestore(&chain[i]->slock, flags);
+		if (on && !ret)
+			ret = on;
+	}
+	dev_dbg(dev, "%d power states from %s off and on again: %d\n", off, chain[0]->name, ret);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_pmgr_ps_cycle);
+#endif
 
 static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned long id)
 {

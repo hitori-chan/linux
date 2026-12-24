@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/soc/apple/s2ram.h>
 
 #define APPLE_CLKGEN_PSTATE 0
 #define APPLE_CLKGEN_PSTATE_DESIRED GENMASK(3, 0)
@@ -126,7 +127,12 @@ static int __maybe_unused apple_pmgr_misc_suspend_noirq(struct device *dev)
 	struct apple_pmgr_misc *misc = dev_get_drvdata(dev);
 	int i;
 
-	apple_pmgr_misc_set_tvm(misc, false);
+	/*
+	 * A suspend to RAM takes them down later, between the CPU clusters'
+	 * quiesce and the fabric's (drivers/soc/apple/s2ram/).
+	 */
+	if (!apple_s2ram_entering())
+		apple_pmgr_misc_set_tvm(misc, false);
 
 	for (i = 0; i < DEV_MAX; i++)
 		apple_pmgr_sys_dev_set_pstate(misc, i, false);

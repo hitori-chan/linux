@@ -47,6 +47,19 @@ void apple_aic_save(void);
 void apple_aic_restore(void);
 void apple_aic_mask_all(void);
 
+/*
+ * drivers/pmdomain/apple/pmgr-pwrstate.c: a device's power states off and on
+ * again beneath genpd, for a CPU parked for a sleep that was then given up
+ */
+int apple_pmgr_ps_cycle(struct device *dev);
+
+#else
+
+static inline int apple_pmgr_ps_cycle(struct device *dev)
+{
+	return -ENODEV;
+}
+
 #endif
 
 #endif /* _LINUX_SOC_APPLE_S2RAM_H_ */
