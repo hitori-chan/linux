@@ -71,6 +71,17 @@ void apple_s2ram_event(u32 event);
 u32 apple_s2ram_vdd_cio(void);
 
 /*
+ * Blocks that a sleep took and that are not back, not to be touched: the PMP's
+ * (its table, DART and ASC), from the wake until its driver has it back, or
+ * until a reboot; PCIe's, from the last step until pcie-apple's resume
+ */
+bool apple_s2ram_pmp_lost(void);
+bool apple_s2ram_pcie_lost(void);
+
+/* drivers/iommu/apple-dart.c: @master's locked DART, before its own resume */
+int apple_dart_sleep_back(struct device *master);
+
+/*
  * drivers/irqchip/irq-apple-aic.c, for the boot CPU with interrupts off: its
  * state saved, every line masked, and all of it back after a loss of power,
  * before any syscore op resumes. apple_aic_sleep_init() makes room for it.
@@ -109,6 +120,21 @@ static inline void apple_s2ram_event(u32 event) {}
 static inline u32 apple_s2ram_vdd_cio(void)
 {
 	return 0;
+}
+
+static inline bool apple_s2ram_pmp_lost(void)
+{
+	return false;
+}
+
+static inline bool apple_s2ram_pcie_lost(void)
+{
+	return false;
+}
+
+static inline int apple_dart_sleep_back(struct device *master)
+{
+	return -ENODEV;
 }
 
 static inline int apple_pmgr_ps_cycle(struct device *dev)
