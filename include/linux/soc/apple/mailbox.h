@@ -22,8 +22,8 @@ struct apple_mbox {
 	void __iomem *regs;
 	const struct apple_mbox_hw *hw;
 	bool active;
-	/* the receive FIFO's enable, bit 0, was seen set by a previous stage */
-	bool recv_enabled;
+	/* the receive FIFO has an enable: its variant's, or seen set at a start */
+	bool has_recv_enable;
 
 	int irq_recv_not_empty;
 	int irq_send_empty;
