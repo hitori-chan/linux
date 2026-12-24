@@ -19,6 +19,7 @@ struct apple_sleep_end {
 	struct notifier_block nb;
 	struct device *dev;
 	void (*back)(void *data);
+	void (*lost)(void *data);
 	void *data;
 	bool due;
 };
@@ -36,6 +37,7 @@ static int apple_sleep_end_notify(struct notifier_block *nb, unsigned long actio
 	for (i = 0; !device_trylock(e->dev); i++) {
 		if (i == 100) {
 			dev_err(e->dev, "s2r: not started again: the device is busy\n");
+			e->lost(e->data);
 			return NOTIFY_DONE;
 		}
 		msleep(20);
@@ -46,7 +48,12 @@ static int apple_sleep_end_notify(struct notifier_block *nb, unsigned long actio
 	return NOTIFY_OK;
 }
 
-struct apple_sleep_end *apple_sleep_end_register(struct device *dev, void (*back)(void *data), void *data)
+/*
+ * @back runs at the end of a system sleep that apple_sleep_end_due() marked, under the device's lock. When that lock is not
+ * to be had, @lost runs without it instead: it touches no hardware, and lets go whoever waits for @back, an unbind too.
+ */
+struct apple_sleep_end *apple_sleep_end_register(struct device *dev, void (*back)(void *data), void (*lost)(void *data),
+						 void *data)
 {
 	struct apple_sleep_end *e;
 	int ret;
@@ -57,6 +64,7 @@ struct apple_sleep_end *apple_sleep_end_register(struct device *dev, void (*back
 	e->nb.notifier_call = apple_sleep_end_notify;
 	e->dev = dev;
 	e->back = back;
+	e->lost = lost;
 	e->data = data;
 
 	ret = register_pm_notifier(&e->nb);

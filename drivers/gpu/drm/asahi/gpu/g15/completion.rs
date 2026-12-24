@@ -710,7 +710,11 @@ impl GpuManager::ver {
     /// count the error raised and wakes the data master's scheduler. Runs in
     /// the poller.
     pub(super) fn g15_chan_errs_pending(&self) {
-        let errs = core::mem::take(&mut *self.g15.chan_errs.lock());
+        let errs = {
+            let mut errs = self.g15.chan_errs.lock();
+            self.g15.answering.store(true, Ordering::Relaxed);
+            core::mem::take(&mut *errs)
+        };
         for e in errs.iter() {
             let err = match e.kind {
                 0 => ENOMEM,
@@ -761,6 +765,7 @@ impl GpuManager::ver {
                 );
             }
         }
+        self.g15.answering.store(false, Ordering::Release);
     }
 
     /// One pass of the completion poller: retire what completed, advance the

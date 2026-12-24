@@ -444,6 +444,9 @@ pub(crate) trait GpuManager: Send + Sync {
         start_cpu: &dyn Fn() -> Result,
         stop_cpu: &dyn Fn() -> Result<(u32, bool)>,
     );
+    /// G15: that end could not have the device: the GPU is lost, its jobs
+    /// fail. Touches no register.
+    fn s2r_lost(&self);
     /// Prints the last retired jobs' times (debugfs `asahi/jobs`).
     fn jobs_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
     /// Prints the hardware counters' session (debugfs `asahi/perfctr`).
@@ -2126,6 +2129,10 @@ impl GpuManager for GpuManager::ver {
         stop_cpu: &dyn Fn() -> Result<(u32, bool)>,
     ) {
         self.g15_s2r_back(slept, reset, start_cpu, stop_cpu)
+    }
+
+    fn s2r_lost(&self) {
+        self.g15_s2r_lost()
     }
 
     fn jobs_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result {

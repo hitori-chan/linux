@@ -173,7 +173,7 @@ impl S2r {
         // SAFETY: `dev` is bound until this is dropped, and `data` lives in
         // `ctx`, which outlives the registration.
         let handle = kernel::error::from_err_ptr(unsafe {
-            bindings::apple_sleep_end_register(dev, Some(Self::back), data)
+            bindings::apple_sleep_end_register(dev, Some(Self::back), Some(Self::lost), data)
         })?;
         Ok(Self { handle, ctx })
     }
@@ -196,6 +196,18 @@ impl S2r {
             &|| regs::Resources::start_cpu(dev),
             &|| regs::Resources::stop_cpu(dev),
         );
+        // SAFETY: a flag the boot core's last step reads.
+        unsafe { bindings::apple_s2ram_gpu_stopped(false) };
+    }
+
+    /// # Safety
+    ///
+    /// `data` is the registered [`S2rCtx`].
+    unsafe extern "C" fn lost(data: *mut core::ffi::c_void) {
+        // SAFETY: the context lives until the unregistration, which waits for
+        // this.
+        let ctx = unsafe { &*data.cast::<S2rCtx>() };
+        ctx.gpu.s2r_lost();
         // SAFETY: a flag the boot core's last step reads.
         unsafe { bindings::apple_s2ram_gpu_stopped(false) };
     }

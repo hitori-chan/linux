@@ -332,7 +332,8 @@ bool apple_rtkit_has_endpoint(struct apple_rtkit *rtk, u8 ep);
  */
 struct apple_sleep_end;
 
-struct apple_sleep_end *apple_sleep_end_register(struct device *dev, void (*back)(void *data), void *data);
+struct apple_sleep_end *apple_sleep_end_register(struct device *dev, void (*back)(void *data), void (*lost)(void *data),
+						 void *data);
 void apple_sleep_end_unregister(struct apple_sleep_end *e);
 void apple_sleep_end_due(struct apple_sleep_end *e);
 int apple_pd_cycle(struct device *dev, bool (*off)(void));

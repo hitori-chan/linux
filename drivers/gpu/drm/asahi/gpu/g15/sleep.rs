@@ -112,10 +112,10 @@ impl GpuManager::ver {
     /// Nothing left for the firmware: no run in progress, no job in transit,
     /// pending or held back, no answer owed, no host stop, every ring
     /// consumed. Jobs still waiting for their fences in the scheduler are not
-    /// the firmware's: their runs wait at the gate.
+    /// the firmware's: their runs wait at the gate. The control ring last: an
+    /// answer the poller was sending is in it by then.
     fn g15_sleep_idle(&self) -> bool {
-        let ctl_next = *self.g15.ctl_next.lock();
-        self.g15.running.load(Ordering::SeqCst) == 0
+        let idle = self.g15.running.load(Ordering::SeqCst) == 0
             && self.g15.transit.load(Ordering::Acquire) == 0
             && self.g15_pending().is_empty()
             && {
@@ -128,7 +128,13 @@ impl GpuManager::ver {
             && self.g15.chan_errs.lock().is_empty()
             && !self.g15_fw_stopped()
             && (0..fw::g15::RINGS).all(|k| self.g15_ring_unconsumed(k).is_none())
-            && self.g15_ctl_consumed(Some(ctl_next))
+            // After both lists: each is emptied with this set.
+            && !self.g15.answering.load(Ordering::Acquire);
+        if !idle {
+            return false;
+        }
+        let ctl_next = *self.g15.ctl_next.lock();
+        self.g15_ctl_consumed(Some(ctl_next))
     }
 
     /// Waits for the GPU's idle, closes the control ring to the host's own
@@ -261,6 +267,14 @@ impl GpuManager::ver {
             "s2r: GPU asleep: {saved} scratch words in DRAM, I2A control {ctl:#x}, CPU status and idle {cpu:x?}\n"
         );
         Ok(cpu.is_ok())
+    }
+
+    /// The end of that sleep with the device not to be had: the GPU is lost,
+    /// and the jobs at the gate go on to fail. The registers stay closed.
+    pub(crate) fn g15_s2r_lost(&self) {
+        if self.g15.fw_asleep.load(Ordering::Acquire) {
+            self.g15_sleep_lost();
+        }
     }
 
     /// The end of a system sleep in which `g15_s2r_stop` ran: the firmware
