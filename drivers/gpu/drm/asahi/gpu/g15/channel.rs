@@ -1042,13 +1042,15 @@ impl GpuManager::ver {
             self.g15_chans_retire(d);
         }
         // A channel is released once its last job is post-processed, and
-        // goes once the firmware has consumed the release.
+        // goes once the firmware has consumed the release. None is sent from
+        // a suspend to RAM's idle to its end.
         let mut rel = self.g15.releasing.lock();
+        let quiet = self.g15.ctl_quiet.load(Ordering::Relaxed);
         let mut i = 0;
         while i < rel.len() {
             let (d, end) = &mut rel[i];
             match end {
-                None if d.chans().all(|c| self.g15_chan_drained(&c.lock())) => {
+                None if !quiet && d.chans().all(|c| self.g15_chan_drained(&c.lock())) => {
                     // 27.2: a killed channel waits until every kill sent has
                     // posted its event, as the firmware's worker writes the
                     // job-slot object until then (`g15_kill_queue`). The
@@ -1615,14 +1617,28 @@ impl GpuManager::ver {
     /// counter (channel table +0x18), as
     /// `incrementSchedulerGPUCorePwrAssertCounter`. The firmware consumes it
     /// at its own pace; returns the write index past it, for
-    /// `g15_ctl_consumed`.
+    /// `g15_ctl_consumed`. EBUSY for a full ring, or from a suspend to RAM's
+    /// idle to its end.
     pub(super) fn g15_ctl_send(&self, words: &[u32; CTL::ver.words]) -> Result<u32> {
+        self.g15_ctl_put(words, false)
+    }
+
+    /// Sends an answer the firmware waits for (`g15_ctl_send`): into the ring
+    /// in a suspend to RAM too, for the doorbell at its end (`g15_ctl_ring`).
+    pub(super) fn g15_ctl_answer(&self, words: &[u32; CTL::ver.words]) -> Result<u32> {
+        self.g15_ctl_put(words, true)
+    }
+
+    fn g15_ctl_put(&self, words: &[u32; CTL::ver.words], answer: bool) -> Result<u32> {
         let storage = self.initdata.special_ring.raw_ptr();
         let ring = self.initdata.ring_area.raw_ptr();
         let rp = ring
             .wrapping_add(fw::g15::RING_REGION2_OFF + 0xC0)
             .cast_const();
         let mut next = self.g15.ctl_next.lock();
+        if !answer && self.g15.ctl_quiet.load(Ordering::Relaxed) {
+            return Err(EBUSY);
+        }
         crate::mem::dc_civac(rp, 4);
         // SAFETY: an in-bounds u32 read of the ring region.
         let read = unsafe { rp.cast::<u32>().read_volatile() };
@@ -1658,6 +1674,14 @@ impl GpuManager::ver {
         drop(next);
         self.g15_send(EP_DOORBELL, CTL::ver.bell)?;
         Ok(end)
+    }
+
+    /// Rings the device-control doorbell if the ring holds entries.
+    pub(super) fn g15_ctl_ring(&self) {
+        let next = *self.g15.ctl_next.lock();
+        if !self.g15_ctl_consumed(Some(next)) {
+            let _ = self.g15_send(EP_DOORBELL, CTL::ver.bell);
+        }
     }
 
     /// Whether the firmware has consumed the device-control entry before
