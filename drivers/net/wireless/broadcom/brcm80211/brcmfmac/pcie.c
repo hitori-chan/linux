@@ -3058,6 +3058,10 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	bus = dev_get_drvdata(dev);
 	devinfo = bus->bus_priv.pcie->devinfo;
 
+	/* its link did not come back from an earlier sleep: down since */
+	if (pci_dev_is_disconnected(devinfo->pdev))
+		return 0;
+
 	brcmf_pcie_fwcon_timer(devinfo, false);
 	/*
 	 * Handle the firmware's events so far with the bus still up: the link
@@ -3099,8 +3103,16 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	devinfo = bus->bus_priv.pcie->devinfo;
 	brcmf_dbg(PCIE, "Enter, dev=%p, bus=%p\n", dev, bus);
 
-	/* Check if device is still up and running, if so we are ready */
-	if (brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask) != 0) {
+	if (pci_dev_is_disconnected(devinfo->pdev))
+		return -ENODEV;
+
+	/*
+	 * Check if device is still up and running, if so we are ready. After a
+	 * sleep that took its power the firmware is gone, whatever the reset
+	 * value of the mask says.
+	 */
+	if (!pm_resume_via_firmware() &&
+	    brcmf_pcie_read_pcie32(devinfo, devinfo->reginfo->intmask) != 0) {
 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
 		/* Set the device up, so we can write the MB data message in ring mode */
 		devinfo->state = BRCMFMAC_PCIE_STATE_UP;
