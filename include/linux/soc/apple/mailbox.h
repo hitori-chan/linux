@@ -22,6 +22,8 @@ struct apple_mbox {
 	void __iomem *regs;
 	const struct apple_mbox_hw *hw;
 	bool active;
+	/* the receive FIFO's enable, bit 0, was seen set by a previous stage */
+	bool recv_enabled;
 
 	int irq_recv_not_empty;
 	int irq_send_empty;
@@ -43,6 +45,8 @@ struct apple_mbox *apple_mbox_get_byname(struct device *dev, const char *name);
 
 int apple_mbox_start(struct apple_mbox *mbox);
 void apple_mbox_stop(struct apple_mbox *mbox);
+void apple_mbox_recv_disable(struct apple_mbox *mbox);
+void apple_mbox_recv_enable(struct apple_mbox *mbox);
 int apple_mbox_poll(struct apple_mbox *mbox);
 int apple_mbox_send(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 		    bool atomic);
