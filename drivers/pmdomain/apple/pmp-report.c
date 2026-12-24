@@ -50,9 +50,13 @@ struct apple_pmp_report {
 	spinlock_t lock;
 	struct apple_pmp_floor *floor;
 	struct list_head entries;	/* grows at their probes, none in a system sleep */
+	struct work_struct tr;	/* [tr] when the answer comes, and the domains' levels meanwhile */
+	u64 tr_ns;
 	u64 asked;	/* what the PMP has to answer after its way back */
 	bool partly;	/* back after a real sleep without apple_pmp_report_back(): the floor stays down */
 };
+
+static void apple_pmp_report_tr(struct work_struct *work);
 
 /* the one whose PMP the kernel boots, and starts again after a suspend to RAM */
 static struct apple_pmp_report *apple_pmp_report_own;
@@ -641,6 +645,7 @@ static int apple_pmp_report_probe(struct platform_device *pdev)
 
 	spin_lock_init(&rep->lock);
 	INIT_LIST_HEAD(&rep->entries);
+	INIT_WORK(&rep->tr, apple_pmp_report_tr);
 	rep->dev = dev;
 	rep->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(rep->base))
@@ -724,6 +729,7 @@ static int apple_pmp_report_suspend(struct device *dev)
 	struct apple_pmp_report *rep = dev_get_drvdata(dev);
 	struct apple_pmp_floor *fl = rep->floor;
 
+	cancel_work_sync(&rep->tr);
 	apple_pmp_report_mark(rep);
 	if (fl) {
 		mutex_lock(&fl->lock);
@@ -1015,6 +1021,22 @@ int apple_pmp_report_online(void)
 	return ret;
 }
 
+/* [tr] DVFS-STATE is the PTD's entries 8 (the levels) and 9 (their targets): bits 19:16 DISP_INT, 23:20 DISP_EXT */
+static void apple_pmp_report_tr(struct work_struct *work)
+{
+	struct apple_pmp_report *rep = container_of(work, struct apple_pmp_report, tr);
+	u64 lv = readq(rep->base + 0x80), to = readq(rep->base + 0x90), val, us;
+
+	do {
+		usleep_range(200, 300);
+		val = readq(rep->base + rep->offsets->actual);
+		us = div_u64(ktime_get_ns() - rep->tr_ns, NSEC_PER_USEC);
+	} while ((val & rep->asked) != rep->asked && us < USEC_PER_SEC);
+
+	dev_info(rep->dev, "s2r: [tr] the PMP's answer %#llx to %#llx after %llu us, DVFS-STATE %#llx to %#llx, then %#llx to %#llx\n",
+		 val, rep->asked, us, lv, to, readq(rep->base + 0x80), readq(rep->base + 0x90));
+}
+
 /*
  * After a real sleep, once apple_s2ram_pmp_lost() is false: the request of every domain in use, its answer not waited
  * for (apple_pmp_report_check(), apple_pmp_report_gfx()). Then the CPU's floors, which the entry left at no demand: no
@@ -1028,6 +1050,8 @@ void apple_pmp_report_back(void)
 	if (!rep)
 		return;
 	apple_pmp_report_again(rep, true);
+	rep->tr_ns = ktime_get_ns();
+	queue_work(system_dfl_wq, &rep->tr);
 
 	if (rep->floor) {
 		mutex_lock(&rep->floor->lock);
