@@ -219,8 +219,13 @@ bool apple_s2ram_power_lost(void);
 int apple_pmgr_ps_cycle(struct device *dev);
 /* the PCIe ports went down for a suspend to RAM, this one or an earlier: no access until pcie-apple has them back */
 bool apple_s2ram_pcie_lost(void);
-/* pcie-apple's resume: the root complex's power words on, else an error; then the ports are back */
+/*
+ * pcie-apple's resume: the root complex's power words on and its clock generator stopped, else an error; the PHY's word
+ * on, with the generator started; the words under auto-gating; then the ports are back
+ */
 int apple_s2ram_pcie_power(void);
+int apple_s2ram_pcie_phy_sw(void);
+void apple_s2ram_pcie_auto(void);
 void apple_s2ram_pcie_back(void);
 /* [tr] pcie-apple's s2r_try: the ports down and the PHY parked, the power left */
 bool apple_s2ram_pcie_drop(void);

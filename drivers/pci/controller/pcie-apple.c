@@ -1520,6 +1520,9 @@ static int apple_pcie_restore_rc(struct apple_pcie *pcie)
 	if (ret)
 		return ret;
 	apple_pcie_rmw(clkgen + CLKGEN_CTL, 0, CLKGEN_CTL_RUN);
+	ret = apple_s2ram_pcie_phy_sw();
+	if (ret)
+		return ret;
 
 	apple_pcie_tune(pcie, apple_pcie_rc_sets[RC_SET_COMMON].prop, &pcie->sets[RC_SET_COMMON]);
 	writel(0, pcie->base + CORE_T6031_LANE_CFG);	/* the ADT's lane-cfg */
@@ -1720,6 +1723,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 	}
 
 	apple_s2ram_socd(0x1b3, 0, 0);	/* [tr] */
+	apple_s2ram_pcie_auto();
 	apple_s2ram_pcie_back();
 	list_for_each_entry(port, &pcie->ports, entry) {
 		bool dropped;
