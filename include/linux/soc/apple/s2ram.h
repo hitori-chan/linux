@@ -45,7 +45,23 @@ struct apple_s2ram_smc_ops {
 	int (*ap_sleeps)(void *smc);
 };
 
+/* Blocks whose drivers stop them before the last step takes their power */
+enum apple_s2ram_block {
+	APPLE_S2RAM_ANS,
+	APPLE_S2RAM_DCP,
+	APPLE_S2RAM_GPU,
+	APPLE_S2RAM_PCIE,
+	APPLE_S2RAM_SEP,
+	APPLE_S2RAM_NR_BLOCKS
+};
+
 #ifdef CONFIG_APPLE_S2RAM
+
+/*
+ * Said in each entry by the late suspend at the latest: @block is stopped and
+ * its power may go. An entry with one that was not said is given up.
+ */
+void apple_s2ram_stopped(enum apple_s2ram_block block);
 
 /* the operations of an SMC ready for the last step, or NULL */
 void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc);
@@ -84,6 +100,8 @@ void apple_sleep_end_due(struct apple_sleep_end *e);
 int apple_pd_cycle(struct device *dev, bool (*off)(void));
 
 #else
+
+static inline void apple_s2ram_stopped(enum apple_s2ram_block block) {}
 
 static inline void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc) {}
 static inline void apple_s2ram_event(u32 event) {}
