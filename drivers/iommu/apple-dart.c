@@ -1526,6 +1526,8 @@ static void apple_dart_apf_save(struct apple_dart *dart, const struct resource *
 			break;
 	}
 	dart->apf_slices = i;
+	dev_info(dart->dev, "[tr] apf: %u of %u slices set, the first 0x%08x%08x\n", i, slices,
+		 dart->save_apf[0][1], dart->save_apf[0][0]);
 }
 
 /*
@@ -1543,8 +1545,18 @@ static void apple_dart_apf_restore(struct apple_dart *dart)
 				lost++;
 				break;
 			}
+	if (dart->apf_slices)
+		dev_info(dart->dev, "[tr] apf: %u of %u slices changed, protect 0x%x lock 0x%x\n",
+			 lost, dart->apf_slices, readl(dart->regs + DART_T8110_PROTECT),
+			 readl(dart->regs + DART_T8110_PROTECT_LOCK));
 	if (!lost)
 		return;
+	for (i = 0; i < dart->apf_slices; i++)
+		dev_info(dart->dev, "[tr] apf: slice %u: %08x %08x%08x..%08x%08x sids %08x, was %08x\n", i,
+			 readl(apple_dart_apf_reg(dart, i, 5)), readl(apple_dart_apf_reg(dart, i, 1)),
+			 readl(apple_dart_apf_reg(dart, i, 0)), readl(apple_dart_apf_reg(dart, i, 3)),
+			 readl(apple_dart_apf_reg(dart, i, 2)), readl(apple_dart_apf_reg(dart, i, 4)),
+			 dart->save_apf[i][5]);
 
 	if (readl(dart->regs + DART_T8110_PROTECT) & readl(dart->regs + DART_T8110_PROTECT_LOCK) &
 	    DART_T8110_PROTECT_APF) {
