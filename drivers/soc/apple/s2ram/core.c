@@ -45,9 +45,8 @@ core_param(apple_s2ram, s2r_enabled, bool, 0444);
 
 /*
  * The SoC's watchdog is the way back from an entry or a wake that hangs: armed in
- * ->prepare, stopped right before the commit, as the engine has one of its own
- * from there on, and armed again first of all at the wake. The deadline word,
- * macOS's own for the sleep (the ADT's wdt, reg 2), stays 0.
+ * ->prepare, stopped right before the commit, and armed again first of all at the
+ * wake, by m1n1 and then here. In between the SMC stands in for it, below.
  */
 #define WD0_CTRL		0x0c
 #define WD1_CUR_TIME		0x10
@@ -59,6 +58,36 @@ core_param(apple_s2ram, s2r_enabled, bool, 0444);
 static void __iomem *wdt;
 static u32 wd1_bite, wd1_was[2];
 static bool wd1_armed;
+
+/*
+ * The SMC's watchdog of the AP (the ADT's wdt, reg 2 and 3). Once a second the SMC
+ * resets the SoC if the system counter's seconds have reached the deadline word
+ * (rda t603xsmc_273 0x1c150), whatever state the SoC is in. 0 is no deadline.
+ *
+ * With APWD_ENGINES it also hears the engines: each of their programs sets the
+ * deadline 10 s ahead as it starts and 0 as it ends (0x1c1c4). That is macOS's way
+ * (AppleARMWatchdogTimer's enableReconfigWatchdogMonitoring, 0xfffffe0008d18aa4):
+ * the deadline of the commit ends with the engine's first program, and none runs
+ * while the SoC sleeps, however long that is.
+ *
+ * A sleep that an alarm ends soon needs no such limit: there the engines are not
+ * heard, and one deadline after the alarm stands until the wake takes it back. It
+ * covers what macOS's way leaves open too, a sleep that its alarm does not end and
+ * the time from the engine's last program to m1n1's watchdog.
+ */
+#define APWD_DEADLINE		0x0
+#define APWD_CONFIG		0x4
+#define APWD_CONFIG_BYTE	GENMASK(7, 0)
+#define APWD_ENGINES		BIT(2)
+/* else the SMC reads the PMGR's words for its log first, off as they may be */
+#define APWD_NO_LOG		BIT(3)
+#define APWD_COMMIT_S		10
+/* over the 60 s that WD2 gives a program of the wake: the boot stage tells them apart */
+#define APWD_ALARM_S		90
+#define APWD_ALARM_MAX_S	3600
+
+static u32 apwd_was;
+static u32 alarm_at;	/* in the counter's seconds, 0 for none that is soon */
 
 /* The least time from the SMC's answer to the commit: macOS's on this SoC */
 #define SMC_SLEEP_US		50000
@@ -168,6 +197,40 @@ static void wd1_give_back(void)
 	writel(wd1_was[0], wdt + WD1_BITE_TIME);
 }
 
+/* The clock of the SMC's deadline */
+static u32 cnt_seconds(void)
+{
+	return div_u64(__arch_counter_get_cntvct(), cntfrq);
+}
+
+static void alarm_look(void)
+{
+	u32 in = s2r_alarm_in();
+
+	alarm_at = in && in <= APWD_ALARM_MAX_S ? cnt_seconds() + in : 0;
+}
+
+static void apwd_arm(void)
+{
+	void __iomem *config = s2r_reg(S2R_APWD, APWD_CONFIG);
+
+	apwd_was = readl(config);
+	if (alarm_at) {
+		s2r_rmw(config, APWD_CONFIG_BYTE, APWD_NO_LOG);
+		writel(alarm_at + APWD_ALARM_S, s2r_reg(S2R_APWD, APWD_DEADLINE));
+	} else {
+		s2r_rmw(config, APWD_CONFIG_BYTE, APWD_NO_LOG | APWD_ENGINES);
+		writel(cnt_seconds() + APWD_COMMIT_S, s2r_reg(S2R_APWD, APWD_DEADLINE));
+	}
+}
+
+/* The engines unheard first: the clusters' run again before the wake is over */
+static void apwd_stop(void)
+{
+	writel(apwd_was, s2r_reg(S2R_APWD, APWD_CONFIG));
+	writel(0, s2r_reg(S2R_APWD, APWD_DEADLINE));
+}
+
 static int s2r_valid(suspend_state_t state)
 {
 	return state == PM_SUSPEND_MEM;
@@ -244,9 +307,9 @@ static int s2r_down(unsigned long unused)
 	s2r_spmi_ack();
 	s2r_cpu_boot_slot();
 	writel(0, wdt + WD1_CUR_TIME);
-	writel(0, s2r_reg(S2R_DEADLINE, 0));
 	s2r_clusters_save();
 	s2r_alarm_keep();
+	alarm_look();
 
 	/* what needs the PMP's answer, then the PMP */
 	s2r_autos_on();
@@ -262,8 +325,10 @@ static int s2r_down(unsigned long unused)
 	/* the SMC: an event since ->enter's look is in its mailbox now */
 	if (smc_ops->ap_sleeps(smc_data))
 		s2r_note("the SMC");
-	if (READ_ONCE(smc_event))
+	if (READ_ONCE(smc_event)) {
 		s2r_alarm_soon();
+		alarm_look();
+	}
 	smc_told = __arch_counter_get_cntvct();
 
 	/* the other CPUs and all that is left of the blocks */
@@ -293,6 +358,7 @@ static int s2r_down(unsigned long unused)
 	s2r_wake_mask_set();
 	apple_aic_mask_all();
 	s2r_spmi_ack();
+	apwd_arm();
 	writel(0, wdt + WD1_CTRL);
 	s2r_commit();
 }
@@ -305,7 +371,7 @@ static void s2r_up(void)
 	s2r_pmp_taken();
 	s2r_pcie_taken();
 	wd1_arm();
-	writel(0, s2r_reg(S2R_DEADLINE, 0));
+	apwd_stop();
 
 	s2r_ps_back();
 	s2r_wake_look();
