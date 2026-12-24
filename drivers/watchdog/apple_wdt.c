@@ -69,11 +69,24 @@ static struct apple_wdt *to_apple_wdt(struct watchdog_device *wdd)
 	return container_of(wdd, struct apple_wdt, wdd);
 }
 
+/* The counter first: a running watchdog must not meet a bite time it is already past */
+static void apple_wdt_set_bite(struct apple_wdt *wdt, unsigned int s)
+{
+	u32 actual = min(s, wdt->wdd.max_hw_heartbeat_ms / 1000);
+
+	writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+	writel_relaxed(wdt->clk_rate * actual, wdt->regs + APPLE_WDT_WD1_BITE_TIME);
+}
+
+/*
+ * The bite time too: a suspend to RAM leaves its own there, or the
+ * bootloader's when the CPU came back through its reset vector.
+ */
 static int apple_wdt_start(struct watchdog_device *wdd)
 {
 	struct apple_wdt *wdt = to_apple_wdt(wdd);
 
-	writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
+	apple_wdt_set_bite(wdt, wdd->timeout);
 	writel_relaxed(APPLE_WDT_CTRL_RESET_EN, wdt->regs + APPLE_WDT_WD1_CTRL);
 
 	return 0;
@@ -99,14 +112,7 @@ static int apple_wdt_ping(struct watchdog_device *wdd)
 
 static int apple_wdt_set_timeout(struct watchdog_device *wdd, unsigned int s)
 {
-	struct apple_wdt *wdt = to_apple_wdt(wdd);
-	u32 actual;
-
-	writel_relaxed(0, wdt->regs + APPLE_WDT_WD1_CUR_TIME);
-
-	actual = min(s, wdd->max_hw_heartbeat_ms / 1000);
-	writel_relaxed(wdt->clk_rate * actual, wdt->regs + APPLE_WDT_WD1_BITE_TIME);
-
+	apple_wdt_set_bite(to_apple_wdt(wdd), s);
 	wdd->timeout = s;
 
 	return 0;
