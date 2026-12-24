@@ -1272,11 +1272,12 @@ static void apple_nvme_reset_work(struct work_struct *work)
 		if (ret)
 			goto out;
 
-		ret = apple_rtkit_reinit(anv->rtk);
+		ret = reset_control_deassert(anv->reset);
 		if (ret)
 			goto out;
 
-		ret = reset_control_deassert(anv->reset);
+		/* starts the mailbox, whose registers do not answer in reset */
+		ret = apple_rtkit_reinit(anv->rtk);
 		if (ret)
 			goto out;
 
