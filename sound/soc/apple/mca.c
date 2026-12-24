@@ -30,6 +30,7 @@
 #include <linux/of_clk.h>
 #include <linux/of_dma.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_domain.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
@@ -127,6 +128,34 @@
 			   SNDRV_PCM_FMTBIT_S24_LE | \
 			   SNDRV_PCM_FMTBIT_S32_LE)
 
+/*
+ * What a stream or the card's making sets in a cluster and nothing sets again,
+ * in the order it is written back: the units and the port, then the clocks.
+ * The SERDES enables are not among them: they are the triggers'.
+ */
+static const u16 mca_saved_regs[] = {
+	CLUSTER_TX_OFF + REG_TX_SERDES_CONF,
+	CLUSTER_TX_OFF + REG_TX_SERDES_BITSTART,
+	CLUSTER_TX_OFF + REG_TX_SERDES_SLOTMASK,
+	CLUSTER_TX_OFF + REG_TX_SERDES_SLOTMASK + 0x4,
+	CLUSTER_TX_OFF + REG_TX_SERDES_SLOTMASK + 0x8,
+	CLUSTER_TX_OFF + REG_TX_SERDES_SLOTMASK + 0xc,
+	CLUSTER_RX_OFF + REG_RX_SERDES_PORT,
+	CLUSTER_RX_OFF + REG_RX_SERDES_CONF,
+	CLUSTER_RX_OFF + REG_RX_SERDES_BITSTART,
+	CLUSTER_RX_OFF + REG_RX_SERDES_SLOTMASK,
+	CLUSTER_RX_OFF + REG_RX_SERDES_SLOTMASK + 0x4,
+	REG_PORT_CLOCK_SEL,
+	REG_PORT_DATA_SEL,
+	REG_PORT_ENABLES,
+	REG_MCLK_CONF,
+	REG_SYNCGEN_MCLK_SEL,
+	REG_SYNCGEN_HI_PERIOD,
+	REG_SYNCGEN_LO_PERIOD,
+	REG_SYNCGEN_STATUS,
+	REG_STATUS,
+};
+
 struct mca_cluster {
 	int no;
 	__iomem void *base;
@@ -153,6 +182,11 @@ struct mca_cluster {
 	int tdm_slot_width;
 	unsigned int tdm_tx_mask;
 	unsigned int tdm_rx_mask;
+
+	/* Over a system sleep, for a cluster the driver has set up */
+	bool set_up;
+	u32 saved[ARRAY_SIZE(mca_saved_regs)];
+	u32 saved_adapter[2];
 };
 
 struct mca_data {
@@ -569,6 +603,8 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	u32 serdes_conf = 0;
 	u32 bitstart;
 
+	cl->set_up = true;
+
 	switch (fmt & SND_SOC_DAIFMT_CLOCK_PROVIDER_MASK) {
 	case SND_SOC_DAIFMT_BP_FP:
 		cl->clk_provider = true;
@@ -860,6 +896,7 @@ static int mca_be_startup(struct snd_pcm_substream *substream,
 	if (!fe)
 		return -EINVAL;
 	fe_cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(fe, 0));
+	cl->set_up = true;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 		writel_relaxed(PORT_DATA_SEL_TXA(fe_cl->no),
@@ -968,6 +1005,12 @@ static int mca_set_runtime_hwparams(struct snd_soc_component *component,
 	if (ret)
 		return ret;
 
+	/*
+	 * A system sleep may take the DMA channel's descriptors, so a stream
+	 * does not go on where it was: it is prepared again.
+	 */
+	hw.info &= ~SNDRV_PCM_INFO_RESUME;
+
 	return snd_soc_set_runtime_hwparams(substream, &hw);
 }
 
@@ -1028,6 +1071,21 @@ static int mca_close(struct snd_soc_component *component,
 	return snd_dmaengine_pcm_close(substream);
 }
 
+/*
+ * A stream paused before a system sleep got no trigger from it, nor from the
+ * prepare that follows: its transfer is still the channel's current one.
+ */
+static int mca_pcm_prepare(struct snd_soc_component *component,
+			   struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+
+	if (rtd->dai_link->no_pcm)
+		return 0;
+
+	return dmaengine_terminate_sync(snd_dmaengine_pcm_get_chan(substream));
+}
+
 static int mca_trigger(struct snd_soc_component *component,
 		       struct snd_pcm_substream *substream, int cmd)
 {
@@ -1041,6 +1099,10 @@ static int mca_trigger(struct snd_soc_component *component,
 	 * to reset the frontend's SERDES.
 	 */
 	mca_fe_early_trigger(substream, cmd, snd_soc_rtd_to_cpu(rtd, 0));
+
+	/* Not paused, as snd_dmaengine_pcm_trigger() has it: see the hwparams */
+	if (cmd == SNDRV_PCM_TRIGGER_SUSPEND)
+		cmd = SNDRV_PCM_TRIGGER_STOP;
 
 	return snd_dmaengine_pcm_trigger(substream, cmd);
 }
@@ -1140,6 +1202,7 @@ static const struct snd_soc_component_driver mca_component = {
 	.open = mca_pcm_open,
 	.close = mca_close,
 	.hw_params = mca_hw_params,
+	.prepare = mca_pcm_prepare,
 	.trigger = mca_trigger,
 	.pointer = mca_pointer,
 	.pcm_new = mca_pcm_new,
@@ -1332,6 +1395,69 @@ static void apple_mca_remove(struct platform_device *pdev)
 	apple_mca_release(mca);
 }
 
+/*
+ * The registers answer with a cluster's own domain off, as they do when a
+ * stream is opened: the first domain, on since the probe, is what they need.
+ */
+static int apple_mca_suspend_late(struct device *dev)
+{
+	struct mca_data *mca = dev_get_drvdata(dev);
+	int i, k;
+
+	for (i = 0; i < mca->nclusters; i++) {
+		struct mca_cluster *cl = &mca->clusters[i];
+
+		if (!cl->set_up)
+			continue;
+
+		for (k = 0; k < ARRAY_SIZE(mca_saved_regs); k++)
+			cl->saved[k] = readl_relaxed(cl->base + mca_saved_regs[k]);
+		cl->saved_adapter[0] =
+			readl_relaxed(mca->switch_base + REG_DMA_ADAPTER_A(i));
+		cl->saved_adapter[1] =
+			readl_relaxed(mca->switch_base + REG_DMA_ADAPTER_B(i));
+	}
+
+	return 0;
+}
+
+static void mca_write_back(void __iomem *reg, u32 val)
+{
+	if (readl_relaxed(reg) != val)
+		writel_relaxed(val, reg);
+}
+
+/*
+ * A suspend to RAM takes the SoC's power. The format is only set when the card
+ * is made, and a stream that stayed open is prepared again without its
+ * hw_params, its port and its clocks counted as set up.
+ */
+static int apple_mca_resume_early(struct device *dev)
+{
+	struct mca_data *mca = dev_get_drvdata(dev);
+	int i, k;
+
+	for (i = 0; i < mca->nclusters; i++) {
+		struct mca_cluster *cl = &mca->clusters[i];
+
+		if (!cl->set_up)
+			continue;
+
+		mca_write_back(mca->switch_base + REG_DMA_ADAPTER_A(i),
+			       cl->saved_adapter[0]);
+		mca_write_back(mca->switch_base + REG_DMA_ADAPTER_B(i),
+			       cl->saved_adapter[1]);
+		for (k = 0; k < ARRAY_SIZE(mca_saved_regs); k++)
+			mca_write_back(cl->base + mca_saved_regs[k], cl->saved[k]);
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops apple_mca_pm_ops = {
+	LATE_SYSTEM_SLEEP_PM_OPS(apple_mca_suspend_late, apple_mca_resume_early)
+};
+
 static const struct of_device_id apple_mca_of_match[] = {
 	{ .compatible = "apple,t8103-mca", },
 	{ .compatible = "apple,mca", },
@@ -1343,6 +1469,7 @@ static struct platform_driver apple_mca_driver = {
 	.driver = {
 		.name = "apple-mca",
 		.of_match_table = apple_mca_of_match,
+		.pm = pm_sleep_ptr(&apple_mca_pm_ops),
 	},
 	.probe = apple_mca_probe,
 	.remove = apple_mca_remove,
