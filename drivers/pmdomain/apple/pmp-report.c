@@ -274,6 +274,11 @@ static int apple_pmp_mstall_on(unsigned int cpu)
 	return 0;
 }
 
+static void apple_pmp_mstall_again(void *unused)
+{
+	apple_pmp_mstall_on(smp_processor_id());
+}
+
 static void apple_pmp_mstall_read(void *info)
 {
 	struct apple_pmp_mstall *st = info;
@@ -729,6 +734,10 @@ static int apple_pmp_report_suspend(struct device *dev)
 static int apple_pmp_report_resume(struct device *dev)
 {
 	struct apple_pmp_floor *fl = ((struct apple_pmp_report *)dev_get_drvdata(dev))->floor;
+
+	/* a suspend to RAM takes the counters' setup, and the boot CPU has no hotplug callback to write it again */
+	if (fl)
+		on_each_cpu(apple_pmp_mstall_again, NULL, 1);
 
 	/* the PTD is in the PMP's power domain: with that off the floor stays down */
 	if (fl && !apple_s2ram_pmp_lost() && !fl->rep->partly) {
