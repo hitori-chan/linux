@@ -183,6 +183,29 @@ static int macsmc_input_pm_prepare(struct device *dev)
 	return 0;
 }
 
+/*
+ * The lid as it is now, which macOS reads at every wake too
+ * (AppleSMCPMU::_sendCurrentLidStateToRootDomainGated, rda AppleSMC_273
+ * 0xfffffe0009e0dacc): the SMC reports a move in a suspend to RAM late, or as a
+ * wake only, and logind would suspend again for a lid it still holds closed. The
+ * input core drops a state that is no news.
+ */
+static int macsmc_input_pm_resume(struct device *dev)
+{
+	struct macsmc_input *smcin = dev_get_drvdata(dev);
+	u8 val;
+
+	if (!test_bit(SW_LID, smcin->input->swbit))
+		return 0;
+	if (apple_smc_read_u8(smcin->smc, SMC_KEY(MSLD), &val) < 0) {
+		dev_warn(dev, "Failed to read the lid state after a sleep\n");
+		return 0;
+	}
+	input_report_switch(smcin->input, SW_LID, val);
+	input_sync(smcin->input);
+	return 0;
+}
+
 static void macsmc_input_pm_complete(struct device *dev)
 {
 	struct macsmc_input *smcin = dev_get_drvdata(dev);
@@ -192,6 +215,7 @@ static void macsmc_input_pm_complete(struct device *dev)
 
 static const struct dev_pm_ops macsmc_input_pm_ops = {
 	.prepare = macsmc_input_pm_prepare,
+	.resume = macsmc_input_pm_resume,
 	.complete = macsmc_input_pm_complete,
 };
 
