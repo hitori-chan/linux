@@ -2925,6 +2925,14 @@ int hci_resume_dev(struct hci_dev *hdev)
 
 	bt_dev_dbg(hdev, "");
 
+	/* A driver whose controller lost its firmware in the sleep has asked for
+	 * a reset in its own resume (hci_reset_dev()). Until that has closed and
+	 * opened the device it is not powered, and it would stay marked as
+	 * suspended, with its scanning paused.
+	 */
+	flush_work(&hdev->rx_work);
+	flush_work(&hdev->error_reset);
+
 	/* Resume should only act on when powered. */
 	if (!hdev_is_powered(hdev) ||
 	    hci_dev_test_flag(hdev, HCI_UNREGISTER))
