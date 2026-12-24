@@ -1079,6 +1079,13 @@ static void apple_pmp_report_tr(struct work_struct *work)
 }
 
 /*
+ * [tr] The floors' zeros after the requests: the entry wrote them, and the PMP has them in the data that comes back.
+ * Written here they land in the same word of written flags as the request, right behind it.
+ */
+static bool back_votes;
+module_param(back_votes, bool, 0644);
+
+/*
  * After a real sleep, once apple_s2ram_pmp_lost() is false: the request of every domain in use, its answer not waited
  * for (apple_pmp_report_check(), apple_pmp_report_gfx()). Then the CPU's floors, which the entry left at no demand: no
  * floor, and the suspended worker goes on in the devices' resume.
@@ -1100,7 +1107,7 @@ void apple_pmp_report_back(void)
 			struct apple_pmp_floor_side *sd = &rep->floor->side[s];
 
 			sd->cur = 0;
-			for (i = 0; i < sd->ndev; i++)
+			for (i = 0; back_votes && i < sd->ndev; i++)
 				writeq(0, rep->base + rep->offsets->dvfs_write + 8 * sd->dev[i]);
 		}
 		mutex_unlock(&rep->floor->lock);
