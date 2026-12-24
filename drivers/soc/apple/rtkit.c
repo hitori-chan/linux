@@ -200,7 +200,15 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 		case APPLE_RTKIT_EP_MGMT:
 			break;
 
-		/* without starting these RTKit refuses to boot */
+		/*
+		 * without starting these RTKit refuses to boot
+		 *
+		 * The debug endpoint (kdebug) gets no more than its start. The
+		 * firmware asks for trace buffers only in answer to macOS's
+		 * "host ready" (type 8), and registers new ones at each, never
+		 * freed: its 192 slots gone, it panics ("!kb reg:80000005",
+		 * t603xdcp_273 sub_244C4). Nothing here reads the traces.
+		 */
 		case APPLE_RTKIT_EP_SYSLOG:
 		case APPLE_RTKIT_EP_CRASHLOG:
 		case APPLE_RTKIT_EP_DEBUG:
