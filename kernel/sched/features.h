@@ -156,3 +156,9 @@ SCHED_FEAT(EAS_IDLE, true)
  */
 SCHED_FEAT(GROUP_REC, true)
 SCHED_FEAT(GROUP_LEVEL, true)
+
+/*
+ * Of several equal domains of big CPUs, all but one are kept out of a light
+ * load's wake-ups and balancing: a powered cluster costs more than its CPUs do.
+ */
+SCHED_FEAT(PD_WIDTH, true)
