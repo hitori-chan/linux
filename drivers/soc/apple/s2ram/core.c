@@ -368,18 +368,29 @@ static bool s2r_event_pending(void)
 
 /*
  * The SEP's SLEEP, after the last look for a wakeup: with the SoC awake there is
- * no way back from it. It gates its own power once it has answered. One that does
- * not has saved itself all the same, and s2r_sep_disable() notes it.
+ * no way back from it. It gates its own power once it has answered. With one that
+ * does not the always-on engine never gets through its program, so the entry ends
+ * here: the SEP is lost until a reboot, the Mac is not.
  */
 static int s2r_sep_sleep(void)
 {
+	u64 start = __arch_counter_get_cntvct();
 	int ret = sep_sleep(sep_data);
+	u32 v;
 
 	if (ret) {
 		pr_err("no suspend to RAM: the SEP does not sleep\n");
 		return ret;
 	}
-	s2r_poll(s2r_word(PS_SEP), PS_ACTUAL, 0, SEP_GATE_US);
+	pr_info("SLEEP answered in %llu us\n",
+		div_u64((__arch_counter_get_cntvct() - start) * USEC_PER_SEC, cntfrq));
+
+	/* the disable bit is the SEP's own; an idle one that is awake reads off too */
+	v = s2r_poll(s2r_word(PS_SEP), PS_ACTUAL | PS_DEV_DISABLE, PS_DEV_DISABLE, SEP_GATE_US);
+	if ((v & (PS_ACTUAL | PS_DEV_DISABLE)) != PS_DEV_DISABLE) {
+		pr_err("no suspend to RAM: the SEP slept and did not gate itself: %#010x\n", v);
+		return -EBUSY;
+	}
 	return 0;
 }
 
