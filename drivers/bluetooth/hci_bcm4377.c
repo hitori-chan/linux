@@ -17,6 +17,7 @@
 #include <linux/of.h>
 #include <linux/pci.h>
 #include <linux/printk.h>
+#include <linux/suspend.h>
 
 #include <linux/unaligned.h>
 
@@ -576,6 +577,7 @@ static const struct dmi_system_id bcm4377_dmi_board_table[];
  * stepping: Chip stepping read from OTP; used for firmware selection
  * vendor: Antenna vendor read from OTP; used for firmware selection
  * board_type: Board type from FDT or DMI match; used for firmware selection
+ * fw_lost: A system sleep took the firmware; the next open starts it again
  * event: Event for changed bootstage or rti_status; used for booting firmware
  * ctx: "Converged IPC" context
  * ctx_dma: "Converged IPC" context DMA address
@@ -609,6 +611,8 @@ struct bcm4377_data {
 	char stepping[BCM4377_OTP_MAX_PARAM_LEN];
 	char vendor[BCM4377_OTP_MAX_PARAM_LEN];
 	const char *board_type;
+
+	bool fw_lost;
 
 	struct completion event;
 
@@ -1341,10 +1345,18 @@ static int bcm4378_send_ptb(struct bcm4377_data *bcm4377,
 	return 0;
 }
 
+static int bcm4377_restart(struct bcm4377_data *bcm4377);
+
 static int bcm4377_hci_open(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 	int ret;
+
+	if (READ_ONCE(bcm4377->fw_lost)) {
+		ret = bcm4377_restart(bcm4377);
+		if (ret)
+			return ret;
+	}
 
 	dev_dbg(&bcm4377->pdev->dev, "creating rings\n");
 
@@ -1414,6 +1426,10 @@ destroy_hci_acl_ack:
 static int bcm4377_hci_close(struct hci_dev *hdev)
 {
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
+
+	/* the rings went with the firmware that had them */
+	if (READ_ONCE(bcm4377->fw_lost))
+		return 0;
 
 	dev_dbg(&bcm4377->pdev->dev, "destroying rings in hci_close\n");
 
@@ -1501,7 +1517,10 @@ static int bcm4377_hci_setup(struct hci_dev *hdev)
 	if (ret)
 		return ret;
 
-	return bcm4377_check_bdaddr(bcm4377);
+	ret = bcm4377_check_bdaddr(bcm4377);
+	if (!ret)
+		hci_clear_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
+	return ret;
 }
 
 static int bcm4377_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
@@ -1509,6 +1528,9 @@ static int bcm4377_hci_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 	struct bcm4377_data *bcm4377 = hci_get_drvdata(hdev);
 	struct bcm4377_transfer_ring *ring;
 	int ret;
+
+	if (READ_ONCE(bcm4377->fw_lost))
+		return -ENODEV;
 
 	switch (hci_skb_pkt_type(skb)) {
 	case HCI_COMMAND_PKT:
@@ -2230,6 +2252,55 @@ static int bcm4377_init_cfg(struct bcm4377_data *bcm4377)
 				      BCM4377_PCIECFG_SUBSYSTEM_CTRL, ctrl);
 }
 
+/*
+ * The function comes from a reset: the probe's steps from the configuration
+ * space on, with the rings, the context and the interrupt the probe set up.
+ */
+static int bcm4377_restart(struct bcm4377_data *bcm4377)
+{
+	struct bcm4377_transfer_ring *h2d_rings[] = {
+		&bcm4377->control_h2d_ring, &bcm4377->hci_h2d_ring,
+		&bcm4377->sco_h2d_ring, &bcm4377->acl_h2d_ring,
+	};
+	struct bcm4377_completion_ring *ack_ring = &bcm4377->control_ack_ring;
+	int ret;
+
+	/* its link did not come back from the sleep */
+	if (pci_dev_is_disconnected(bcm4377->pdev))
+		return -ENODEV;
+
+	/* the wait the probe has between the reset and the first BAR access */
+	msleep(100);
+
+	ret = bcm4377_init_cfg(bcm4377);
+	if (ret)
+		return ret;
+
+	/* what the last firmware left in the memory it shares with the host */
+	memset(bcm4377->ring_state, 0, sizeof(*bcm4377->ring_state));
+	memset(bcm4377->peripheral_info, 0, sizeof(*bcm4377->peripheral_info));
+	memset(ack_ring->ring, 0,
+	       ack_ring->n_entries * (sizeof(struct bcm4377_completion_ring_entry) +
+				      ack_ring->payload_size));
+	for (int i = 0; i < ARRAY_SIZE(h2d_rings); i++)
+		bitmap_zero(h2d_rings[i]->msgids, BCM4377_MAX_RING_SIZE);
+	bcm4377->bootstage = 0;
+	bcm4377->rti_status = 0;
+	reinit_completion(&bcm4377->event);
+
+	ret = bcm4377_boot(bcm4377);
+	if (!ret)
+		ret = bcm4377_setup_rti(bcm4377);
+	if (ret) {
+		dev_err(&bcm4377->pdev->dev,
+			"the firmware does not start after the sleep: %d\n", ret);
+		return ret;
+	}
+
+	WRITE_ONCE(bcm4377->fw_lost, false);
+	return 0;
+}
+
 static int bcm4377_probe_dmi(struct bcm4377_data *bcm4377)
 {
 	const struct dmi_system_id *board_type_dmi_id;
@@ -2502,6 +2573,10 @@ static int bcm4377_suspend(struct device *dev)
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
 
+	/* closed since a sleep that took its firmware: nothing to quiesce */
+	if (READ_ONCE(bcm4377->fw_lost))
+		return 0;
+
 	/*
 	 * The HCI core's PM notifier suspends the HCI device before the devices
 	 * suspend and resumes it after they resume.
@@ -2513,10 +2588,49 @@ static int bcm4377_suspend(struct device *dev)
 	return 0;
 }
 
+/*
+ * A sleep that took the chip's power took the firmware with it. The HCI core
+ * closes the device and opens it again, as after a hardware error: the open
+ * starts the firmware and the setup sends the calibration and PTB data again,
+ * while hci0, its keys and its settings stay. A closed device waits for its
+ * next open. The device's lock is held here, as in the probe.
+ */
+static int bcm4377_fw_lost(struct bcm4377_data *bcm4377)
+{
+	struct pci_dev *pdev = bcm4377->pdev;
+	struct hci_dev *hdev = bcm4377->hdev;
+	int ret;
+
+	/* before anything else: from here on nothing touches the BARs */
+	WRITE_ONCE(bcm4377->fw_lost, true);
+	bcm4377->control_ack_ring.enabled = false;
+	bcm4377->hci_acl_ack_ring.enabled = false;
+	bcm4377->hci_acl_event_ring.enabled = false;
+	bcm4377->sco_ack_ring.enabled = false;
+	bcm4377->sco_event_ring.enabled = false;
+	hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
+	if (pci_dev_is_disconnected(pdev))
+		return -ENODEV;
+
+	ret = pci_reset_function_locked(pdev);
+	if (ret)
+		dev_warn(&pdev->dev, "function level reset failed with %d after the sleep\n",
+			 ret);
+
+	if (test_bit(HCI_UP, &hdev->flags))
+		hci_reset_dev(hdev);
+	return 0;
+}
+
 static int bcm4377_resume(struct device *dev)
 {
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
+
+	if (pm_resume_via_firmware() || pci_dev_is_disconnected(pdev))
+		return bcm4377_fw_lost(bcm4377);
+	if (READ_ONCE(bcm4377->fw_lost))
+		return 0;
 
 	iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
 		  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
