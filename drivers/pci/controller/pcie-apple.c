@@ -48,6 +48,10 @@ MODULE_PARM_DESC(link_up_timeout, "PCIe link training timeout in milliseconds");
 static bool s2r_try;
 module_param(s2r_try, bool, 0644);
 MODULE_PARM_DESC(s2r_try, "[tr] suspend to RAM: the ports, the PHY and their power down in the noirq suspend, once");
+/* [tr] a bit for each port: 1 the radios, 2 the SD reader */
+static uint s2r_pwren_off;
+module_param(s2r_pwren_off, uint, 0644);
+MODULE_PARM_DESC(s2r_pwren_off, "[tr] suspend to RAM: these ports' devices without their supply, the ports down before it");
 
 /* T8103 (original M1) and related SoCs */
 #define CORE_RC_PHYIF_CTL		0x00024
@@ -338,6 +342,8 @@ struct apple_pcie_port {
 	u32			intmsk;
 	u32			lnkcap, lnkcap2, link_ctl, width_speed;
 	u16			lnkctl2;
+	struct gpio_desc	*pwren;
+	bool			pwren_off;
 };
 
 static void rmw_set(u32 set, void __iomem *addr)
@@ -771,6 +777,8 @@ static int apple_pcie_setup_link(struct apple_pcie *pcie,
 		else
 			return PTR_ERR(pwren);
 	}
+
+	port->pwren = pwren;
 
 	rmw_set(PORT_APPCLK_EN, port->base + PORT_APPCLK);
 
@@ -1374,6 +1382,30 @@ static void apple_pcie_rescan(struct work_struct *work)
 {
 	struct apple_pcie *pcie = container_of(work, struct apple_pcie, rescan);
 	struct pci_bus *bus = pci_host_bridge_from_priv(pcie)->bus;
+	struct apple_pcie_port *port;
+
+	/* [tr] s2r_pwren_off: the supply again, now that the SMC takes keys, and the link from the start */
+	list_for_each_entry(port, &pcie->ports, entry) {
+		u32 stat;
+
+		if (!port->pwren_off)
+			continue;
+		port->pwren_off = false;
+		writel(0, port->base + PORT_LTSSMCTL);
+		for (int i = 0; i < ARRAY_SIZE(port->reset) && port->reset[i]; i++)
+			gpiod_set_value_cansleep(port->reset[i], 1);
+		gpiod_set_value_cansleep(port->pwren, 1);
+		msleep(250);
+		for (int i = 0; i < ARRAY_SIZE(port->reset) && port->reset[i]; i++)
+			gpiod_set_value_cansleep(port->reset[i], 0);
+		msleep(100);
+		writel(PORT_LTSSMCTL_START, port->base + PORT_LTSSMCTL);
+		if (readl_poll_timeout(port->base + PORT_LINKSTS, stat, stat & PORT_LINKSTS_UP, 1000,
+				       link_up_timeout * USEC_PER_MSEC))
+			dev_warn(pcie->dev, "[tr] port %u: no link with its supply back (%#x)\n", port->idx, stat);
+		else
+			dev_info(pcie->dev, "[tr] port %u: its supply and its link are back\n", port->idx);
+	}
 
 	pci_lock_rescan_remove();
 	if (bus && list_empty(&bus->devices))
@@ -1463,7 +1495,7 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 	}
 	apple_s2ram_pcie_note();
 	/* [tr] with the bus as an entry wants it; no port interrupt while its registers go away */
-	if (s2r_try) {
+	if (s2r_try || s2r_pwren_off) {
 		struct pci_bus *bus = pci_host_bridge_from_priv(pcie)->bus;
 
 		s2r_try = false;
@@ -1475,8 +1507,20 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 			writel(~0, port->base + PORT_INTMSK);
 			readl(port->base + PORT_INTMSK);
 		}
-		if (!apple_s2ram_pcie_drop())
+		if (!apple_s2ram_pcie_drop()) {
 			dev_warn(dev, "[tr] s2r_try: not all of it went down\n");
+			return 0;
+		}
+		/* macOS's order: AppleSDXC TurnOffPower takes the port down, then the supply, then waits 250 ms */
+		list_for_each_entry(port, &pcie->ports, entry) {
+			if (!(s2r_pwren_off & BIT(port->idx)) || !port->pwren || !list_empty(&bus->devices))
+				continue;
+			gpiod_set_value_cansleep(port->pwren, 0);
+			port->pwren_off = true;
+			dev_info(dev, "[tr] suspend: port %u's device without its supply\n", port->idx);
+		}
+		if (s2r_pwren_off)
+			msleep(250);
 	}
 	return 0;
 }
