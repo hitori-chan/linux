@@ -272,9 +272,16 @@ impl<T: Operations> RtKit<T> {
     /// Leaves the PMP's sleep to the boot CPU's last step of a suspend to RAM: true when it takes it.
     pub fn s2r_later(self: Pin<&mut Self>) -> bool {
         // SAFETY: `rtk` is valid per the type invariant and outlives the suspend: its driver is
-        // bound and suspended until the resume.
+        // bound and suspended until the resume. A PMP that comes back is told the AP's state too.
         unsafe {
-            bindings::apple_s2ram_pmp_later(self.rtk, Some(bindings::apple_rtkit_iop_sleep_atomic))
+            if bindings::apple_s2ram_pmp_way() != 0 {
+                bindings::apple_s2ram_pmp_later(self.rtk, Some(bindings::apple_rtkit_sleep_atomic))
+            } else {
+                bindings::apple_s2ram_pmp_later(
+                    self.rtk,
+                    Some(bindings::apple_rtkit_iop_sleep_atomic),
+                )
+            }
         }
     }
 
@@ -329,6 +336,15 @@ impl<T: Operations> RtKit<T> {
     pub fn ap_asleep_acked(self: Pin<&mut Self>, asleep: bool) -> Result<bool> {
         // SAFETY: `rtk` is valid per the type invariant.
         let ret = unsafe { bindings::apple_rtkit_ap_asleep_acked(self.rtk, asleep) };
+        to_result(ret)?;
+        Ok(ret > 0)
+    }
+
+    /// The AP's 0x20 to a co-processor that [`RtKit::s2r_later`]'s sleep told 0x201, once it is on
+    /// again; false when none is due. [`RtKit::ap_asleep_acked`] looks for the echo.
+    pub fn send_ap_awake(self: Pin<&mut Self>) -> Result<bool> {
+        // SAFETY: `rtk` is valid per the type invariant.
+        let ret = unsafe { bindings::apple_rtkit_send_ap_awake(self.rtk) };
         to_result(ret)?;
         Ok(ret > 0)
     }

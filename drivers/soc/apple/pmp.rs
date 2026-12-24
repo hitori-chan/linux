@@ -525,12 +525,35 @@ impl PmpData {
             "s2r: the PMP's firmware is on, {} a hello\n",
             if hello { "after" } else { "without" }
         );
+        self.ap_awake()
+            .map_err(|e| (c"no echo of the AP's 0x20".as_char_ptr(), e))?;
         if !slept {
             return Ok(());
         }
         // SAFETY: the PTD's power is on.
         to_result(unsafe { bindings::apple_pmp_report_online() })
             .map_err(|e| (c"no answer to the requests".as_char_ptr(), e))
+    }
+
+    /// The AP's 0x20, where the sleep sent its 0x201. The firmware brings its dashboard up on that
+    /// change alone and echoes it once PMP-STATUS is set (t6031pmp_273 sub_103DCAC, sub_1031368,
+    /// pmp_pm_state_step 0x1008ce8): its own 0x20 says only that its RTKit runs.
+    fn ap_awake(&self) -> Result {
+        for i in 0..PMP_WARM_MS {
+            {
+                let mut guard = self.rtkit.lock();
+                let mut rtk = guard.as_mut().as_pin_mut().ok_or(EINVAL)?;
+                if i == 0 && !rtk.as_mut().send_ap_awake()? {
+                    return Ok(());
+                }
+                if rtk.ap_asleep_acked(false)? {
+                    dev_info!(self.dev, "s2r: the PMP echoed the AP's 0x20, {} ms\n", i);
+                    return Ok(());
+                }
+            }
+            fsleep(Delta::from_millis(1));
+        }
+        Err(ETIMEDOUT)
     }
 }
 
@@ -638,8 +661,9 @@ impl platform::Driver for PmpDriver {
 
     /*
      * Suspend to RAM, experimental (SLEEP.md, apple_s2ram flag 512): macOS's PMP driver sleeps
-     * the PMP (SetIOPPower 0x201, its ack) before the SMC's slpa and stops its CPU; the wake
-     * reloads its text only, and `warm_start()` does the rest where apple_s2ram_pmp_up asks for it.
+     * the PMP (the AP's 0x201 and its echo, SetIOPPower 0x201 and its ack) before the SMC's slpa
+     * and stops its CPU; the wake reloads its text only, and `warm_start()` does the rest where
+     * apple_s2ram_pmp_up asks for it. The AP's 0x201 goes only then.
      */
     const HAS_SLEEP_LATE: bool = true;
 
@@ -776,9 +800,10 @@ impl platform::Driver for PmpDriver {
         };
         dev_info!(
             pdev.as_ref(),
-            "s2r: IOP 0x220: {:?}, I2A control before on {:x?}\n",
+            "s2r: IOP 0x220: {:?}, I2A control before on {:x?}, the AP's 0x20: {:?}\n",
             r,
-            ctl
+            ctl,
+            this.0.ap_awake()
         );
         Ok(())
     }

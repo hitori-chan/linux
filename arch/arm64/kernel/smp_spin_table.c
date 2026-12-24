@@ -979,7 +979,8 @@ bool apple_s2ram_pcie_lost(void);
  *  4  the fabric's and DCS's states by hand, the always-on device requests, __DATA back, the DART, RUN, the 0x20, its
  *     answer to the requests; then apple_s2ram_pmp_lost() is false
  *  5  the request of every other domain genpd holds on, the GPU's if AFR and GFX are on, and the CPU's floors
- * With 2 to 5 an entry that came back with the power kept takes 1's way.
+ * With 2 to 5 an entry that came back with the power kept takes 1's way. But with 0, a PMP put to sleep in the last step
+ * is told the AP's 0x201 first, and the AP's 0x20 after its own: its dashboard and PMP-STATUS hang on those.
  */
 #define APPLE_S2RAM_PMP_UP_DRY		1
 #define APPLE_S2RAM_PMP_UP_TEXT		3
@@ -4216,6 +4217,7 @@ static bool apple_s2ram_pmp_saved;
 static struct {
 	u32 warm, text_bad, text_first, data_bad, copy_us;
 	u32 text_crc[2];
+	u64 status;	/* PMP-STATUS once it sleeps: 0 if it took the AP's 0x201 (macOS's reads 0 there) */
 } apple_s2ram_pmp_facts;
 
 /* The value of apple_s2ram_pmp_up while a suspend to RAM is under way, 0 otherwise */
@@ -4253,6 +4255,7 @@ void apple_s2ram_pmp_save(void)
 		apple_s2ram_pmp_copy[o / 4] = readl_relaxed(apple_s2ram_pmp_sram + o);
 	apple_s2ram_pmp_facts.copy_us = div_u64((read_sysreg(cntvct_el0) - t) * USEC_PER_SEC, read_sysreg(cntfrq_el0));
 	apple_s2ram_pmp_facts.warm = apple_s2ram_pmp_copy[(APPLE_S2RAM_PMP_TEXT_SZ + APPLE_S2RAM_PMP_WARM_OFF) / 4];
+	apple_s2ram_pmp_facts.status = apple_s2ram_ptd ? readq(apple_s2ram_ptd + APPLE_S2RAM_PTD_STATUS) : ~0ULL;
 	apple_s2ram_pmp_saved = true;
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_pmp_save);
@@ -4305,9 +4308,10 @@ EXPORT_SYMBOL_GPL(apple_s2ram_pmp_restore);
 void apple_s2ram_pmp_end(const char *why, int err)
 {
 	WRITE_ONCE(apple_s2ram_pmp_gone, why);
-	pr_info("apple_s2ram: the PMP %s, apple_s2ram_pmp_up %u: %s (%d); warm word %#x, the copy %u us, __TEXT %u words changed (the first +%#x, CRC %#x, %#x), __DATA %u not taken\n",
+	pr_info("apple_s2ram: the PMP %s, apple_s2ram_pmp_up %u: %s (%d); PMP-STATUS %#llx asleep, warm word %#x, the copy %u us, __TEXT %u words changed (the first +%#x, CRC %#x, %#x), __DATA %u not taken\n",
 		why ? "stays down" : "is back", apple_s2ram_pmp_up, why ?: "its firmware answers", err,
-		apple_s2ram_pmp_facts.warm, apple_s2ram_pmp_facts.copy_us, apple_s2ram_pmp_facts.text_bad,
+		apple_s2ram_pmp_facts.status, apple_s2ram_pmp_facts.warm, apple_s2ram_pmp_facts.copy_us,
+		apple_s2ram_pmp_facts.text_bad,
 		apple_s2ram_pmp_facts.text_first, apple_s2ram_pmp_facts.text_crc[0], apple_s2ram_pmp_facts.text_crc[1],
 		apple_s2ram_pmp_facts.data_bad);
 }

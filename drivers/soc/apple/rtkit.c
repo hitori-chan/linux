@@ -1673,6 +1673,55 @@ int apple_rtkit_iop_sleep_atomic(struct apple_rtkit *rtk)
 EXPORT_SYMBOL_GPL(apple_rtkit_iop_sleep_atomic);
 
 /*
+ * macOS's whole sleep of a co-processor with interrupts off: the AP's 0x201 and
+ * its echo, 100 ms at most, then apple_rtkit_iop_sleep_atomic(). A firmware may
+ * hang its own sleep and wake on the AP's state alone: the PMP's takes its
+ * dashboard down at 0x20 -> 0x201 and brings it up again, its status word last,
+ * only at 0x201 -> 0x20 (rda t6031pmp_273 sub_103DCAC, which its power thread
+ * sub_104D974 calls before it echoes). What was sent counts, echoed or not:
+ * apple_rtkit_send_ap_awake() is due from then on.
+ */
+int apple_rtkit_sleep_atomic(struct apple_rtkit *rtk)
+{
+	unsigned int i;
+	int ret;
+
+	ret = apple_rtkit_send_ap_asleep_atomic(rtk);
+	if (ret < 0)
+		return ret;
+	for (i = 0, ret = 0; i < 10000 && !ret; i++) {
+		ret = apple_rtkit_ap_asleep_acked(rtk, true);
+		if (!ret)
+			udelay(10);
+	}
+	apple_rtkit_ap_ack_inline(rtk, false);
+	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_IDLE;
+	if (ret <= 0)
+		return ret ? ret : -ETIME;
+	return apple_rtkit_iop_sleep_atomic(rtk);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_sleep_atomic);
+
+/*
+ * The AP's 0x20 after apple_rtkit_sleep_atomic(), once the IOP is on and its
+ * endpoints are started, as apple_rtkit_resume() has it, the state on from here
+ * and not from the echo; apple_rtkit_ap_asleep_acked(rtk, false) looks for that.
+ * Only where the 0x201 was sent: a state sent twice panics the firmware
+ * ("Invalid AP power", t6031pmp_273 0x104afa8). 1 sent, 0 not due, or an error.
+ */
+int apple_rtkit_send_ap_awake(struct apple_rtkit *rtk)
+{
+	int ret;
+
+	if (rtk->ap_power_state != APPLE_RTKIT_PWR_STATE_IDLE)
+		return 0;
+	rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
+	ret = apple_rtkit_send_ap_power_state(rtk, APPLE_RTKIT_PWR_STATE_ON);
+	return ret < 0 ? ret : 1;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_send_ap_awake);
+
+/*
  * The way back from apple_rtkit_iop_sleep() with the CPU left running, as
  * macOS's RTBuddyManagementEndpoint::wakeQuiesced (0xfffffe000b3fa40c) does:
  * SetIOPPower(0x220), and the firmware acks ON (0x20, its state byte). Not
