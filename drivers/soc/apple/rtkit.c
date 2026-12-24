@@ -1416,8 +1416,7 @@ EXPORT_SYMBOL_GPL(apple_rtkit_send_ap_asleep);
 /*
  * Whether the echo of apple_rtkit_send_ap_asleep()'s request came: 1 once it
  * did with the state asked, 0 while it has not, -EINVAL when it came with
- * another; the mailbox is polled first, as apple_rtkit_set_ap_asleep()'s
- * wait polls it.
+ * another. The mailbox is polled first, for a caller with interrupts off.
  */
 int apple_rtkit_ap_asleep_acked(struct apple_rtkit *rtk, bool asleep)
 {
