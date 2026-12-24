@@ -937,7 +937,7 @@ core_param(apple_s2ram_wdoff_s, apple_s2ram_wdoff_s, uint, 0644);
  * [tr] build 98: WD1 counts on through the boot core's last step and stops right before the commit; 0: as that step
  * begins, from where nothing covered it until the engine arms its own watchdog
  */
-static bool apple_s2ram_wd1_late;
+static bool apple_s2ram_wd1_late = true;
 core_param(apple_s2ram_wd1_late, apple_s2ram_wd1_late, bool, 0644);
 static void __iomem *apple_s2ram_dl;
 /* The SMC's AP watchdog configuration, the ADT wdt's reg[3] (flag 134217728); +0x10 the engines' word to the SMC */
@@ -2452,7 +2452,7 @@ bool apple_s2ram_waking(void)
  * [tr] The devices of a real sleep's wake one after another, so that 0xa2fc names the last whose resume began. 0: in
  * parallel, as every other resume (with apple_s2ram_dbg 16 clear too, which makes the normal phase serial).
  */
-static bool apple_s2ram_serial = true;
+static bool apple_s2ram_serial;
 core_param(apple_s2ram_serial, apple_s2ram_serial, bool, 0644);
 
 bool apple_s2ram_wake_serial(void)

@@ -788,7 +788,7 @@ static struct platform_driver apple_pmp_report_driver = {
  * the DCP runs (KC_PMGR_273 _enableDeviceGated 0xfffffe0009c04418; at the wake restoreACC asks for the CPU clusters
  * alone). Off, it goes out before the PMP runs, as at a boot, where the panel is lit already.
  */
-static bool wake_disp;
+static bool wake_disp = true;
 module_param(wake_disp, bool, 0644);
 MODULE_PARM_DESC(wake_disp, "after a real sleep the display is requested as the DCP wakes, not with the PMP's start");
 
@@ -1007,7 +1007,7 @@ static void apple_pmp_report_check(struct apple_pmp_report *rep)
 static bool back_votes;
 module_param(back_votes, bool, 0644);
 /* [tr] 1: every request in the word the PMP reads as it starts; else the rest this long after its start's answer */
-static bool back_ask;
+static bool back_ask = true;
 module_param(back_ask, bool, 0644);
 static uint back_delay_us;
 module_param(back_delay_us, uint, 0644);
