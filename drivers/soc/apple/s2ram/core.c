@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Suspend to RAM on Apple's T6034
+ *
+ * The drivers stop their blocks in their sleep callbacks, and the CPU hotplug
+ * parks every CPU but the boot one. What is left is here, in one order: what no
+ * driver has goes down, the PMP and the SMC are told, the power words, the
+ * clusters and the clocks go, and one register (the S2R timer) starts the
+ * always-on engine, which takes the SoC's power and leaves the memory in
+ * self-refresh.
+ *
+ * A wake source brings the boot CPU back through its reset vector to m1n1, which
+ * jumps to cpu_resume. The engine and iBoot's code have the fabric and the
+ * memory up by then, and nothing else: here all that was on is on again before
+ * the first driver runs. The drivers see pm_resume_via_firmware().
+ *
+ * The order is macOS's (IOCPUSleepKernel and _PE_cpu_machine_quiesce, rda
+ * KC_PMGR_273). The entry can be given up until s2r_down() begins, never after.
+ */
+
+#define pr_fmt(fmt) "apple_s2ram: " fmt
+
+#include <linux/bitops.h>
+#include <linux/clk.h>
+#include <linux/device.h>
+#include <linux/init.h>
+#include <linux/math64.h>
+#include <linux/moduleparam.h>
+#include <linux/of.h>
+#include <linux/of_address.h>
+#include <linux/of_clk.h>
+#include <linux/of_platform.h>
+#include <linux/platform_device.h>
+#include <linux/printk.h>
+#include <linux/suspend.h>
+
+#include <asm/arch_timer.h>
+#include <asm/suspend.h>
+
+#include "internal.h"
+
+/* apple_s2ram=off: only s2idle, as on every other Apple SoC */
+static bool s2r_enabled = true;
+core_param(apple_s2ram, s2r_enabled, bool, 0444);
+
+/*
+ * The SoC's watchdog is the way back from an entry or a wake that hangs: armed in
+ * ->prepare, stopped right before the commit, as the engine has one of its own
+ * from there on, and armed again first of all at the wake. The deadline word,
+ * macOS's own for the sleep (the ADT's wdt, reg 2), stays 0.
+ */
+#define WD0_CTRL		0x0c
+#define WD1_CUR_TIME		0x10
+#define WD1_BITE_TIME		0x14
+#define WD1_CTRL		0x1c
+#define WD1_CTRL_RESET_EN	BIT(2)
+#define WD1_SECONDS		170
+
+static void __iomem *wdt;
+static u32 wd1_bite, wd1_was[2];
+static bool wd1_armed;
+
+/* The least time from the SMC's answer to the commit: macOS's on this SoC */
+#define SMC_SLEEP_US		50000
+
+static const char * const block_names[] = {
+	[APPLE_S2RAM_ANS] = "the ANS",
+	[APPLE_S2RAM_DCP] = "the DCP",
+	[APPLE_S2RAM_GPU] = "the GPU",
+	[APPLE_S2RAM_PCIE] = "PCIe",
+	[APPLE_S2RAM_SEP] = "the SEP",
+};
+
+static unsigned long blocks_stopped;
+static const struct apple_s2ram_smc_ops *smc_ops;
+static void *smc_data;
+static u32 smc_event;
+static bool last_step;
+
+static const char *note_first;
+static unsigned int notes;
+
+static u32 cntfrq;
+static u64 wake_cnt;
+
+/* CNTFRQ may not be back at the wake */
+u64 s2r_ticks(unsigned int us)
+{
+	return div_u64((u64)us * cntfrq, USEC_PER_SEC);
+}
+
+/* Until (@r & @mask) == @val, @us at most. The last value read */
+u32 s2r_poll(void __iomem *r, u32 mask, u32 val, unsigned int us)
+{
+	u64 start = __arch_counter_get_cntvct(), ticks = s2r_ticks(us);
+	bool late;
+	u32 v;
+
+	do {
+		late = __arch_counter_get_cntvct() - start >= ticks;
+		v = readl(r);
+	} while ((v & mask) != val && !late);
+	return v;
+}
+
+/*
+ * A step of the way down that got no answer. Nothing can be given up there and no
+ * console has a line out before the power goes, so the wake's log has the first.
+ */
+void s2r_note(const char *what)
+{
+	if (!notes++)
+		note_first = what;
+}
+
+void apple_s2ram_stopped(enum apple_s2ram_block block)
+{
+	set_bit(block, &blocks_stopped);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_stopped);
+
+void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc)
+{
+	smc_data = smc;
+	smc_ops = ops;
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_set_smc);
+
+/* In the last step nobody looks for a wakeup any more: an alarm of ours ends the sleep */
+void apple_s2ram_event(u32 event)
+{
+	if (!READ_ONCE(smc_event))
+		WRITE_ONCE(smc_event, event);
+	if (!READ_ONCE(last_step))
+		pm_system_wakeup();
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_event);
+
+unsigned int apple_s2ram_awake_ms(void)
+{
+	if (!wake_cnt)
+		return UINT_MAX;
+	return min_t(u64, div_u64((__arch_counter_get_cntvct() - wake_cnt) * MSEC_PER_SEC, cntfrq),
+		     UINT_MAX);
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_awake_ms);
+
+static void wd1_arm(void)
+{
+	writel_relaxed(0, wdt + WD1_CUR_TIME);
+	writel_relaxed(wd1_bite, wdt + WD1_BITE_TIME);
+	writel(WD1_CTRL_RESET_EN, wdt + WD1_CTRL);
+}
+
+/*
+ * To its driver, after its resume. One in use that has started it with its own
+ * time, and it is not ours any more: the bite time tells. Else as it was.
+ */
+static void wd1_give_back(void)
+{
+	if (!wd1_armed)
+		return;
+	wd1_armed = false;
+	if (readl(wdt + WD1_BITE_TIME) != wd1_bite)
+		return;
+	writel_relaxed(wd1_was[1], wdt + WD1_CTRL);
+	writel_relaxed(0, wdt + WD1_CUR_TIME);
+	writel(wd1_was[0], wdt + WD1_BITE_TIME);
+}
+
+static int s2r_valid(suspend_state_t state)
+{
+	return state == PM_SUSPEND_MEM;
+}
+
+/* Before anything sleeps: what would hang the last step or the wake refuses the sleep */
+static int s2r_begin(suspend_state_t state)
+{
+	int ret;
+
+	blocks_stopped = 0;
+	smc_event = 0;
+	last_step = false;
+	notes = 0;
+	wake_cnt = 0;
+
+	if (!s2r_cpus_online()) {
+		pr_err("no suspend to RAM: it needs every CPU online\n");
+		return -EBUSY;
+	}
+	if (apple_s2ram_pmp_lost() || apple_s2ram_pcie_lost()) {
+		pr_err("no suspend to RAM: the last one took %s, which did not come back\n",
+		       apple_s2ram_pmp_lost() ? "the PMP" : "PCIe");
+		return -EBUSY;
+	}
+	ret = s2r_pmp_begin();
+	if (ret)
+		return ret;
+	s2r_pwrgate_on();
+	ret = s2r_pins_save();
+	if (ret) {
+		pr_err("no suspend to RAM: the pins' power domain is off\n");
+		return ret;
+	}
+	pm_set_suspend_via_firmware();
+	return 0;
+}
+
+static int s2r_prepare(void)
+{
+	s2r_cpu_prepare();
+	wd1_was[0] = readl_relaxed(wdt + WD1_BITE_TIME);
+	wd1_was[1] = readl_relaxed(wdt + WD1_CTRL);
+	wd1_armed = true;
+	wd1_arm();
+	return 0;
+}
+
+/* The last place that can give it up for a driver's sake, the CPUs still up */
+static int s2r_prepare_late(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < APPLE_S2RAM_NR_BLOCKS; i++) {
+		if (!test_bit(i, &blocks_stopped)) {
+			pr_err("no suspend to RAM: %s was not stopped\n", block_names[i]);
+			return -EBUSY;
+		}
+	}
+	if (!smc_ops || !s2r_pmp_ready()) {
+		pr_err("no suspend to RAM: %s is not ready for it\n",
+		       smc_ops ? "the PMP" : "the SMC");
+		return -EBUSY;
+	}
+	return 0;
+}
+
+/* The way down, on the boot CPU alone. Nothing returns from it */
+static int s2r_down(unsigned long unused)
+{
+	u64 smc_told;
+
+	WRITE_ONCE(last_step, true);
+	s2r_spmi_ack();
+	s2r_cpu_boot_slot();
+	writel(0, wdt + WD1_CUR_TIME);
+	writel(0, s2r_reg(S2R_DEADLINE, 0));
+	s2r_clusters_save();
+	s2r_alarm_keep();
+
+	/* what needs the PMP's answer, then the PMP */
+	s2r_autos_on();
+	s2r_spmi_quiet();
+	s2r_panel_off();
+	s2r_volman_ack();
+	s2r_audio_clocks_park();
+	s2r_display_off();
+	s2r_pmp_withdraw();
+	s2r_sio_stop();
+	s2r_pmp_sleep();
+
+	/* the SMC: an event since ->enter's look is in its mailbox now */
+	if (smc_ops->ap_sleeps(smc_data))
+		s2r_note("the SMC");
+	if (READ_ONCE(smc_event))
+		s2r_alarm_soon();
+	smc_told = __arch_counter_get_cntvct();
+
+	/* the other CPUs and all that is left of the blocks */
+	s2r_clusters_cut();
+	s2r_pcie_off();
+	writel(0, wdt + WD0_CTRL);
+	s2r_cache_off();
+	s2r_sep_disable();
+	s2r_pmp_request(0);
+	s2r_acc_quiet(S2R_CLUSTER_P0);
+	s2r_pmp_request(0);
+	s2r_tvms_off();
+	s2r_perf_low();
+	s2r_afr_off();
+	s2r_clusters_off();
+	s2r_display_clusters_off();
+	s2r_dpe_off();
+	s2r_clocks_park();
+	s2r_keepalive_off();
+
+	while (__arch_counter_get_cntvct() - smc_told < s2r_ticks(SMC_SLEEP_US))
+		cpu_relax();
+
+	/* only what is always on is touched from here */
+	s2r_errors_mask();
+	s2r_last_words_off();
+	s2r_wake_mask_set();
+	apple_aic_mask_all();
+	s2r_spmi_ack();
+	writel(0, wdt + WD1_CTRL);
+	s2r_commit();
+}
+
+/* The way up, still alone and with interrupts off, before any syscore op's resume */
+static void s2r_up(void)
+{
+	wake_cnt = __arch_counter_get_cntvct();
+	pm_set_resume_via_firmware();
+	s2r_pmp_taken();
+	s2r_pcie_taken();
+	wd1_arm();
+	writel(0, s2r_reg(S2R_DEADLINE, 0));
+
+	s2r_ps_back();
+	s2r_wake_look();
+	s2r_spmi_ack();
+	s2r_pins_back();
+	apple_aic_restore();
+	s2r_clocks_back();
+	s2r_afr_back();
+	s2r_sep_enable();
+	s2r_dpe_back();
+	if (s2r_pmp_powered())
+		s2r_perf_back();
+	s2r_keepalive_back();
+	s2r_spmi_back();
+	s2r_alarm_back();
+	s2r_audio_clocks_back();
+	s2r_cache_counters_back();
+	s2r_clusters_back();
+	s2r_cache_on();
+	s2r_wake_mask_back();
+	s2r_cpus_lost();
+}
+
+/*
+ * The last look for an event, with interrupts off and everything still up. The
+ * SMC's mailbox is read, which makes one of its events a wakeup; an alarm is left
+ * to its driver. Anything later stays pending in its block and ends the sleep.
+ */
+static bool s2r_event_pending(void)
+{
+	bool rang = false;
+
+	s2r_wake_look();
+	smc_ops->poll(smc_data);
+	if (!pm_wakeup_pending()) {
+		rang = s2r_alarm_rang();
+		if (!rang)
+			return false;
+	}
+	if (smc_event)
+		pr_info("no suspend to RAM: an event came first, %#x from the SMC\n", smc_event);
+	else
+		pr_info("no suspend to RAM: %s came first\n", rang ? "an alarm" : "a wakeup");
+	s2r_wake_print("up at that time:");
+	return true;
+}
+
+static int s2r_enter(suspend_state_t state)
+{
+	int ret;
+
+	if (s2r_event_pending())
+		return -EBUSY;
+	s2r_ps_save();
+	apple_aic_save();
+	ret = cpu_suspend(0, s2r_down);
+	if (ret)
+		return ret;
+	s2r_up();
+	s2r_wake_print("woken by");
+	if (notes)
+		pr_warn("%u steps of the last sleep got no answer, the first: %s\n", notes,
+			note_first);
+	return 0;
+}
+
+/* The CPUs are up: the watchdog's whole time again for the devices' resume */
+static void s2r_finish(void)
+{
+	if (wd1_armed)
+		wd1_arm();
+}
+
+static void s2r_end(void)
+{
+	wd1_give_back();
+}
+
+static const struct platform_suspend_ops s2r_ops = {
+	.valid = s2r_valid,
+	.begin = s2r_begin,
+	.prepare = s2r_prepare,
+	.prepare_late = s2r_prepare_late,
+	.enter = s2r_enter,
+	.finish = s2r_finish,
+	.end = s2r_end,
+};
+
+static int __init s2r_wdt_init(void)
+{
+	struct device_node *dn = of_find_compatible_node(NULL, NULL, "apple,t8103-wdt");
+	unsigned long rate = 0;
+	struct clk *clk;
+
+	if (!dn)
+		return -ENODEV;
+	clk = of_clk_get(dn, 0);
+	if (!IS_ERR(clk)) {
+		rate = clk_get_rate(clk);
+		clk_put(clk);
+	}
+	if (rate)
+		wdt = of_iomap(dn, 0);
+	of_node_put(dn);
+	if (!wdt)
+		return -ENODEV;
+	/* odd, as no whole number of seconds is: another's bite time tells itself apart */
+	wd1_bite = min_t(u64, (u64)rate * WD1_SECONDS, U32_MAX) | 1;
+	return 0;
+}
+
+/*
+ * The SMC on before the PMP's CPU runs, and after it on the way down, as macOS
+ * has them (Wake 800 and 610). Both sleep in the same phases and no other link
+ * joins them. Nothing of runtime PM.
+ */
+static int __init s2r_link_init(void)
+{
+	static const char * const nodes[] = { "apple,t6000-pmp-v2", "apple,t8103-smc" };
+	struct platform_device *pdev[2] = {};
+	unsigned int i;
+	int ret = -ENODEV;
+
+	for (i = 0; i < ARRAY_SIZE(nodes); i++) {
+		struct device_node *dn = of_find_compatible_node(NULL, NULL, nodes[i]);
+
+		pdev[i] = dn ? of_find_device_by_node(dn) : NULL;
+		of_node_put(dn);
+	}
+	if (pdev[0] && pdev[1] &&
+	    device_link_add(&pdev[0]->dev, &pdev[1]->dev, DL_FLAG_STATELESS))
+		ret = 0;
+	for (i = 0; i < ARRAY_SIZE(pdev); i++)
+		if (pdev[i])
+			platform_device_put(pdev[i]);
+	return ret;
+}
+
+static int __init s2r_init(void)
+{
+	const char *missing;
+
+	if (!s2r_enabled || !of_machine_is_compatible("apple,t6034"))
+		return 0;
+
+	cntfrq = arch_timer_get_cntfrq();
+	if (s2r_wdt_init())
+		missing = "watchdog";
+	else if (s2r_cpu_init())
+		missing = "release address of the boot CPU from m1n1";
+	else if (s2r_link_init())
+		missing = "PMP or SMC";
+	else if (s2r_map() || s2r_ps_init() || apple_aic_sleep_init())
+		missing = "memory or interrupt controller";
+	else
+		missing = NULL;
+	if (missing) {
+		pr_info("no suspend to RAM: no %s\n", missing);
+		return 0;
+	}
+	suspend_set_ops(&s2r_ops);
+	return 0;
+}
+late_initcall(s2r_init);
