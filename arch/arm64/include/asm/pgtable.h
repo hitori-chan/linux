@@ -319,7 +319,7 @@ static inline pte_t pte_mkcont(pte_t pte)
 
 static inline pte_t pte_mknoncont(pte_t pte)
 {
-	return clear_pte_bit(pte, __pgprot(PTE_CONT));
+	return clear_pte_bit(pte, __pgprot(PTE_CONT | PTE_P3S_BLOCK));
 }
 
 static inline pte_t pte_mkvalid_k(pte_t pte)
@@ -838,6 +838,8 @@ static inline void set_pmd(pmd_t *pmdp, pmd_t pmd)
 
 static inline void pmd_clear(pmd_t *pmdp)
 {
+	if (pmd_val(READ_ONCE(*pmdp)) & PMD_TABLE_P3S)
+		p3s_pmd_clear_hw(pmdp);
 	set_pmd(pmdp, __pmd(0));
 }
 
@@ -907,7 +909,11 @@ static inline void pud_clear(pud_t *pudp)
 
 static inline phys_addr_t pud_page_paddr(pud_t pud)
 {
-	return __pud_to_phys(pud);
+	/*
+	 * A PMD table is a kernel page. A 4KB process's PUD entry names the
+	 * hardware's copy, 4KB into it (arch/arm64/mm/p3s_block.c).
+	 */
+	return __pud_to_phys(pud) & PAGE_MASK_KERNEL;
 }
 
 static inline pmd_t *pud_pgtable(pud_t pud)
@@ -1713,7 +1719,8 @@ static __always_inline void contpte_try_unfold(struct mm_struct *mm,
 #define pte_batch_hint pte_batch_hint
 static inline unsigned int pte_batch_hint(pte_t *ptep, pte_t pte)
 {
-	if (!pte_valid_cont(pte))
+	/* The pages under a 4KB process's block are folios of their own */
+	if (!pte_valid_cont(pte) || (pte_val(pte) & PTE_P3S_BLOCK))
 		return 1;
 
 	return CONT_PTES - (((unsigned long)ptep >> 3) & (CONT_PTES - 1));

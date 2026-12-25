@@ -250,6 +250,165 @@ unlock:
 	return true;
 }
 
+#if defined(CONFIG_ARM64_P3S_BLOCK) && defined(CONFIG_TRANSPARENT_HUGEPAGE)
+#define P3S_BLOCK_ORDER		(PMD_SHIFT_4KB - PAGE_SHIFT_KERNEL)
+#define P3S_BLOCK_FOLIOS	(1 << P3S_BLOCK_ORDER)
+#define P3S_BLOCK_PTES		(P3S_BLOCK_FOLIOS * P3S_SLICES_PER_PAGE)
+
+/* The policy that alloc_anon_folio() follows for a folio of this size */
+static inline bool p3s_anon_block_allowed(struct vm_area_struct *vma)
+{
+	unsigned long orders = READ_ONCE(huge_anon_orders_always);
+	bool advised = vma->vm_flags & VM_HUGEPAGE;
+
+	if (advised)
+		orders |= READ_ONCE(huge_anon_orders_madvise);
+	if (hugepage_global_always() || (advised && hugepage_global_enabled()))
+		orders |= READ_ONCE(huge_anon_orders_inherit);
+
+	return (orders & BIT(P3S_BLOCK_ORDER)) &&
+	       !(vma->vm_flags & (VM_NOHUGEPAGE | VM_MTE)) &&
+	       !mm_flags_test(MMF_DISABLE_THP_COMPLETELY, vma->vm_mm) &&
+	       (advised || !mm_flags_test(MMF_DISABLE_THP_EXCEPT_ADVISED, vma->vm_mm)) &&
+	       !vma_is_temporary_stack(vma);
+}
+
+static inline bool p3s_pte_table_none(pte_t *table)
+{
+	int i;
+
+	for (i = 0; i < P3S_BLOCK_PTES; i++)
+		if (!pte_none(ptep_get_lockless(table + i)))
+			return false;
+	return true;
+}
+
+/*
+ * p3s_anon_alloc_block - Allocate 2MB in a row, as folios of 16KB
+ * @vmf: Fault information
+ * @start: First address of the 2MB
+ *
+ * Nothing but the PTEs needs the memory in one piece, so each page is a folio
+ * of its own from the start: rmap, COW, reclaim and swap see what they see in
+ * any 4KB VMA, and nothing is ever split.
+ */
+static inline struct page *p3s_anon_alloc_block(struct vm_fault *vmf,
+						unsigned long start)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	gfp_t gfp = vma_thp_gfp_mask(vma);
+	struct page *page;
+	int i;
+
+	page = alloc_pages(gfp & ~__GFP_COMP, P3S_BLOCK_ORDER);
+	if (!page) {
+		count_mthp_stat(P3S_BLOCK_ORDER, MTHP_STAT_ANON_FAULT_FALLBACK);
+		return NULL;
+	}
+	split_page(page, P3S_BLOCK_ORDER);
+
+	for (i = 0; i < P3S_BLOCK_FOLIOS; i++) {
+		struct folio *folio = page_folio(page + i);
+
+		if (mem_cgroup_charge(folio, vma->vm_mm, gfp))
+			goto free;
+		if (user_alloc_needs_zeroing())
+			clear_user_highpage(page + i,
+					    start + i * PAGE_SIZE_KERNEL);
+		__folio_mark_uptodate(folio);
+	}
+	folio_throttle_swaprate(page_folio(page), gfp);
+	return page;
+
+free:
+	for (i = 0; i < P3S_BLOCK_FOLIOS; i++)
+		folio_put(page_folio(page + i));
+	count_mthp_stat(P3S_BLOCK_ORDER, MTHP_STAT_ANON_FAULT_FALLBACK_CHARGE);
+	return NULL;
+}
+
+/*
+ * p3s_anon_map_block - Map the 2MB around an anonymous write fault at once
+ * @vmf: Fault information (pte not mapped, not locked)
+ * @ret: Fault result if the fault was handled
+ *
+ * If the VMA covers the whole PTE table and nothing is mapped there yet, fill
+ * the table with 2MB of memory in a row, which the architecture then maps as
+ * one block. Returns true if the fault was handled.
+ */
+static inline bool p3s_anon_map_block(struct vm_fault *vmf, vm_fault_t *ret)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	unsigned long start = ALIGN_DOWN(vmf->address, PMD_SIZE_4KB);
+	struct page *page;
+	bool none;
+	pte_t *pte;
+	int i, j;
+
+	*ret = 0;
+	if (!vma_is_p3s_4k(vma) || userfaultfd_armed(vma) ||
+	    start < vma->vm_start || vma->vm_end - start < PMD_SIZE_4KB ||
+	    vma_slice_offset(vma, start) || !p3s_anon_block_allowed(vma))
+		return false;
+
+	pte = pte_offset_map(vmf->pmd, start);
+	if (!pte)
+		return true;
+	none = p3s_pte_table_none(pte);
+	pte_unmap(pte);
+	if (!none)
+		return false;
+
+	page = p3s_anon_alloc_block(vmf, start);
+	if (!page)
+		return false;
+
+	vmf->pte = pte_offset_map_lock(vma->vm_mm, vmf->pmd, start, &vmf->ptl);
+	if (!vmf->pte)
+		goto free;
+	if (!p3s_pte_table_none(vmf->pte))
+		goto unlock;
+	*ret = check_stable_address_space(vma->vm_mm);
+	if (*ret)
+		goto unlock;
+
+	lazy_mmu_mode_enable();
+	for (i = 0; i < P3S_BLOCK_FOLIOS; i++) {
+		unsigned long addr = start + i * PAGE_SIZE_KERNEL;
+		struct folio *folio = page_folio(page + i);
+		pte_t entry = folio_mk_pte(folio, vma->vm_page_prot);
+
+		entry = maybe_mkwrite(pte_mkdirty(pte_sw_mkyoung(entry)), vma);
+		folio_ref_add(folio, P3S_SLICES_PER_PAGE - 1);
+		folio_add_new_anon_rmap(folio, vma, addr, RMAP_EXCLUSIVE);
+		for (j = 1; j < P3S_SLICES_PER_PAGE; j++)
+			folio_add_anon_rmap_pte(folio, &folio->page, vma,
+						addr + j * PAGE_SIZE_4KB,
+						RMAP_NONE);
+		folio_add_lru_vma(folio, vma);
+		set_ptes(vma->vm_mm, addr, vmf->pte + i * P3S_SLICES_PER_PAGE,
+			 entry, P3S_SLICES_PER_PAGE);
+	}
+	lazy_mmu_mode_disable();
+	add_mm_counter(vma->vm_mm, MM_ANONPAGES, P3S_BLOCK_PTES);
+	count_mthp_stat(P3S_BLOCK_ORDER, MTHP_STAT_ANON_FAULT_ALLOC);
+	pte_unmap_unlock(vmf->pte, vmf->ptl);
+	return true;
+
+unlock:
+	pte_unmap_unlock(vmf->pte, vmf->ptl);
+free:
+	for (i = 0; i < P3S_BLOCK_FOLIOS; i++)
+		folio_put(page_folio(page + i));
+	return true;
+}
+#else
+static inline bool p3s_anon_map_block(struct vm_fault *vmf, vm_fault_t *ret)
+{
+	return false;
+}
+#endif /* CONFIG_ARM64_P3S_BLOCK && CONFIG_TRANSPARENT_HUGEPAGE */
+
 /*
  * p3s_anon_reuse_racing_sibling - Map a sibling folio instead of a new one
  * @vmf: Fault information; page table lock held, faulting slice not mapped

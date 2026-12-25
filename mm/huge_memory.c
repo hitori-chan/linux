@@ -3620,6 +3620,10 @@ void vma_adjust_trans_huge(struct vm_area_struct *vma,
 			   unsigned long end,
 			   struct vm_area_struct *next)
 {
+	/* No huge leaf in a 4KB address space, whose tables this file cannot walk */
+	if (vma_is_p3s_4k(vma))
+		return;
+
 	/* Check if we need to split start first. */
 	split_huge_leaf(vma, start);
 

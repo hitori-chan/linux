@@ -1590,6 +1590,14 @@ config ARM64_PER_PROCESS_PAGE_SIZE
 
 	  If unsure, say N.
 
+config ARM64_P3S_BLOCK
+	def_bool y
+	depends on ARM64_PER_PROCESS_PAGE_SIZE && ARM64_CONTPTE
+	help
+	  Lets the hardware walk a 4KB process's PTE table as one 2MB block when
+	  its entries map 2MB of physical memory in a row. Anonymous memory is
+	  allocated so where transparent huge pages of 2MB are enabled.
+
 choice
 	prompt "Virtual address space size"
 	default ARM64_VA_BITS_52

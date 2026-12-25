@@ -2124,6 +2124,10 @@ void collapse_pte_mapped_thp(struct mm_struct *mm, unsigned long addr,
 /* Can we retract page tables for this file-backed VMA? */
 static bool file_backed_vma_is_retractable(struct vm_area_struct *vma)
 {
+	/* A PTE table of a 4KB address space spans 2MB, not the huge page */
+	if (vma_is_p3s_4k(vma))
+		return false;
+
 	/*
 	 * Check vma->anon_vma to exclude MAP_PRIVATE mappings that
 	 * got written to. These VMAs are likely not worth removing
