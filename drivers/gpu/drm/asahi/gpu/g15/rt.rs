@@ -6,7 +6,7 @@
 //! Spec: parameter-buffer.md.
 
 use super::*;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize};
 use kernel::sync::SetOnce;
 
 /// The GPU's clusters and the tiling segments
@@ -20,9 +20,13 @@ pub(super) const RT_SEGMENTS: usize = 64;
 const RT_LAYERMETA: usize = 0x100;
 const RT_HEAPMETA: usize = 0x200;
 
-/// Instances in a queue's ring of target memory (macOS's resource A is a
-/// ring of at least 16 instances, `AGXRenderTargetMemoryG15`).
+/// Instances in a chunk of a queue's ring of target memory (macOS's resource
+/// A is a ring of at least 16 instances, `AGXRenderTargetMemoryG15`).
 const RT_RING: usize = 16;
+
+/// The most chunks a ring has. A ring grows to the passes its queue has ahead
+/// of the GPU, some two frames' of a game.
+const RT_CHUNKS: usize = 16;
 
 /// The alignment of the target memory and the TA-only buffers: 16 KiB, the
 /// GPU's page. With the ring 0x80 past a 16 KiB boundary, the 3D job of a
@@ -37,13 +41,21 @@ const RT_ALIGN: usize = crate::mmu::UAT_PGSZ;
 /// (the channel's `+0x1D8`, from the ID registers).
 pub(super) const MESHPAY_SLICE_KIB: usize = 512;
 
-/// An array of `len` bytes from the render scratch heap, [`RT_ALIGN`]-aligned.
-fn rt_array(
+/// Memory of `len` bytes from the render scratch heap, [`RT_ALIGN`]-aligned.
+fn rt_alloc(
     g: &mut crate::alloc::DefaultAllocator,
     len: usize,
     tag: &[u8; 4],
+) -> Result<crate::alloc::GenericAlloc<u8, crate::alloc::DefaultAllocation>> {
+    g.alloc_generic::<u8>(len, RT_ALIGN, Some(u32::from_le_bytes(*tag)))
+}
+
+/// `a` as an array of `len` bytes, zeroed. It needs no lock, and with the
+/// allocators' held every other queue's submission would wait for it.
+fn rt_zeroed(
+    a: crate::alloc::GenericAlloc<u8, crate::alloc::DefaultAllocation>,
+    len: usize,
 ) -> Result<fw::types::GpuArray<u8>> {
-    let a = g.alloc_generic::<u8>(len, RT_ALIGN, Some(u32::from_le_bytes(*tag)))?;
     let a = fw::types::GpuArray::empty(a, len)?;
     // The zeroing cleaned out of this CPU's caches: the GPU writes these
     // buffers and reads them back, a ring's instances pass after pass, and a
@@ -55,12 +67,21 @@ fn rt_array(
     Ok(a)
 }
 
+/// An array of `len` bytes from the render scratch heap, zeroed.
+fn rt_array(
+    g: &mut crate::alloc::DefaultAllocator,
+    len: usize,
+    tag: &[u8; 4],
+) -> Result<fw::types::GpuArray<u8>> {
+    rt_zeroed(rt_alloc(g, len, tag)?, len)
+}
+
 /// A render pass's target memory: its tilemap, layer metadata and heap
 /// metadata in one instance of the queue's ring (macOS's resource A), and
 /// the queue's TA-only buffers ([`G15RtShared`], through `Deref`).
 ///
 /// An instance is followed by the next one, or by an instance's size of
-/// slack at the ring's end, 16 KiB at least: the 3D job reads past these
+/// slack at its chunk's end, 16 KiB at least: the 3D job reads past these
 /// buffers (dIPP faults 0x1C0 and 0x1480 bytes into the guard page after
 /// one), and on macOS such a read lands in the ring. The firmware or the GPU
 /// writes to an instance after its pass retired, so one is reused only after
@@ -76,7 +97,7 @@ pub(crate) struct G15Rt {
 enum RtMem {
     /// Instance `i` of the shared ring.
     Ring(usize),
-    /// A block of its own, when the ring's next instance is still in use.
+    /// A block of its own, when all of a full-grown ring is in use.
     Own(fw::types::GpuArray<u8>),
 }
 
@@ -84,7 +105,10 @@ impl G15Rt {
     /// The instance's VA.
     pub(super) fn base(&self) -> u64 {
         match &self.mem {
-            RtMem::Ring(i) => va(&self.shared.ring) + (i * self.shared.stride) as u64,
+            RtMem::Ring(i) => {
+                let sh = &self.shared;
+                va(&sh.chunk(*i).mem) + (i % RT_RING * sh.stride) as u64
+            }
             RtMem::Own(a) => va(a),
         }
     }
@@ -105,13 +129,13 @@ impl G15Rt {
         }
     }
 
-    /// The queue's ring and the buffers it shares, as (name, VA, size), for
-    /// the recovery dump.
+    /// The pass's chunk of the queue's ring and the buffers the queue's passes
+    /// share, as (name, VA, size), for the recovery dump.
     pub(super) fn shared_spans(&self) -> [(&'static str, u64, usize); 16] {
         let sh = &self.shared;
         let s = |n, a: &fw::types::GpuArray<u8>| (n, va(a), a.len());
         [
-            s("ring", &sh.ring),
+            s("ring", &sh.chunk(self.ring_index().unwrap_or(0)).mem),
             s("TPC", &sh.tpc),
             s("cluster tilemaps", &sh.cl_tilemaps),
             s("cluster layermeta", &sh.cl_layermeta),
@@ -149,7 +173,7 @@ impl G15Rt {
 impl Drop for G15Rt {
     fn drop(&mut self) {
         if let RtMem::Ring(i) = self.mem {
-            self.shared.taken[i].store(false, Ordering::Release);
+            self.shared.chunk(i).taken[i % RT_RING].store(false, Ordering::Release);
         }
     }
 }
@@ -161,6 +185,33 @@ impl core::ops::Deref for G15Rt {
     }
 }
 
+/// A chunk of a queue's ring: [`RT_RING`] instances (tilemap, layer metadata,
+/// heap metadata), which of them a pass has, and the instance that each one's
+/// use is followed by.
+struct RtChunk {
+    mem: fw::types::GpuArray<u8>,
+    taken: [AtomicBool; RT_RING],
+    next: [AtomicU16; RT_RING],
+}
+
+impl RtChunk {
+    /// The bytes of a chunk of instances of `stride` bytes, with the slack
+    /// after the last.
+    fn len(stride: usize) -> usize {
+        stride * RT_RING + stride.max(0x4000)
+    }
+
+    /// Chunk `k` of a ring in `mem`, its last instance followed by `then`.
+    fn new(k: usize, mem: fw::types::GpuArray<u8>, then: usize) -> RtChunk {
+        let after = |j| if j < RT_RING { k * RT_RING + j } else { then };
+        RtChunk {
+            mem,
+            taken: [const { AtomicBool::new(false) }; RT_RING],
+            next: core::array::from_fn(|j| AtomicU16::new(after(j + 1) as u16)),
+        }
+    }
+}
+
 /// The buffers only TA jobs use (macOS's resource B,
 /// `AGXRenderTargetMemory::updateGtpOnlyBuffers`), shared by the passes of a
 /// queue, whose TA jobs run one at a time on its TA channel. As on macOS,
@@ -169,12 +220,13 @@ impl core::ops::Deref for G15Rt {
 pub(crate) struct G15RtShared {
     /// The per-pass tilemap size the cluster tilemaps hold.
     pub(super) tilemap_size: usize,
-    /// The ring of instances (tilemap, layer metadata, heap metadata), each
-    /// `stride` bytes, and which are in use by a pass.
-    ring: fw::types::GpuArray<u8>,
+    /// The ring of instances, each `stride` bytes: its first chunk and those
+    /// it grew by, how many it has, and the instance used last.
+    first: RtChunk,
+    more: [SetOnce<KBox<RtChunk>>; RT_CHUNKS - 1],
+    chunks: AtomicUsize,
+    last: AtomicUsize,
     stride: usize,
-    taken: [AtomicBool; RT_RING],
-    next: AtomicUsize,
     pub(super) tpc: fw::types::GpuArray<u8>,
     pub(super) cl_tilemaps: fw::types::GpuArray<u8>,
     /// The cluster layer metadata: 0x100 bytes per segment, as macOS sizes
@@ -212,6 +264,14 @@ pub(crate) struct G15RtShared {
 }
 
 impl G15RtShared {
+    /// The chunk of instance `i` of the ring.
+    fn chunk(&self, i: usize) -> &RtChunk {
+        (i / RT_RING)
+            .checked_sub(1)
+            .and_then(|k| self.more.get(k)?.as_ref())
+            .map_or(&self.first, |c| c)
+    }
+
     /// Zeroes the TA-only buffers once for recovery generation `epoch`: the
     /// tail-pointer cache, the cluster tilemaps and layer metadata, and
     /// meta1 to meta4, as macOS's `AGXCommandQueue::affectedByHardwareReset`
@@ -273,33 +333,50 @@ impl GpuManager::ver {
         };
         if mesh_payload && shared.meshpay.as_ref().is_none() {
             // The queue's lock is held: no other pass of it populates it.
-            shared.meshpay.populate(rt_array(
-                &mut self.alloc.lock().rt,
-                MESHPAY_SLICE_KIB * 1024 * RT_CLUSTERS as usize,
-                b"MPAY",
-            )?);
+            let len = MESHPAY_SLICE_KIB * 1024 * RT_CLUSTERS as usize;
+            let a = rt_alloc(&mut self.alloc.lock().rt, len, b"MPAY")?;
+            shared.meshpay.populate(rt_zeroed(a, len)?);
         }
         let tilemap_4k = tilemap_size.next_multiple_of(0x1000);
         let instance = tilemap_4k + RT_LAYERMETA + RT_HEAPMETA;
-        // The next instance of the ring, unless a pass still uses it. A ring
-        // that has gone round with a pass in flight is a queue far ahead of
-        // its GPU: that pass's instance is a block of its own.
-        let i = shared.next.fetch_add(1, Ordering::Relaxed) % RT_RING;
-        let mem = if shared.taken[i].swap(true, Ordering::Acquire) {
-            self.g15.perf.rt_own.fetch_add(1, Ordering::Relaxed);
-            RtMem::Own(rt_array(
-                &mut self.alloc.lock().rt,
-                instance + instance.max(0x4000),
-                b"RTMA",
-            )?)
-        } else {
-            // The instance as the last pass in it left it, as on macOS: its
-            // ring (resource A) is zero only when allocated, and no CPU or
-            // firmware store reaches it after (27.3: `updateRenderTarget`
-            // 0xfffffe0008bf0c04 computes offsets only), while instances of
-            // different sizes overlap the earlier ones' metadata in its byte
-            // ring. The CPU holds no line of it (`rt_array`).
+        // The next instance of the ring, that of the longest ago, unless a
+        // pass still uses it. A ring that has gone round with a pass in
+        // flight is a queue far ahead of its GPU: it gets a chunk more there,
+        // and past the most of them the pass gets a block of its own. The
+        // queue's lock is held: no other pass of it takes one meanwhile.
+        //
+        // The instance is as the last pass in it left it, as on macOS: its
+        // ring (resource A) is zero only when allocated, and no CPU or
+        // firmware store reaches it after (27.3: `updateRenderTarget`
+        // 0xfffffe0008bf0c04 computes offsets only), while instances of
+        // different sizes overlap the earlier ones' metadata in its byte
+        // ring. The CPU holds no line of it (`rt_zeroed`).
+        let last = shared.last.load(Ordering::Relaxed);
+        let after = &shared.chunk(last).next[last % RT_RING];
+        let mut i = usize::from(after.load(Ordering::Relaxed));
+        let mut free = !shared.chunk(i).taken[i % RT_RING].swap(true, Ordering::Acquire);
+        let k = shared.chunks.load(Ordering::Relaxed);
+        if let (false, Some(slot)) = (free, shared.more.get(k - 1)) {
+            let len = RtChunk::len(shared.stride);
+            let a = rt_alloc(&mut self.alloc.lock().rt, len, b"RTMA")?;
+            // The new chunk is used now, and `i` after it.
+            let chunk = RtChunk::new(k, rt_zeroed(a, len)?, i);
+            chunk.taken[0].store(true, Ordering::Relaxed);
+            slot.populate(KBox::new(chunk, GFP_KERNEL)?);
+            i = k * RT_RING;
+            after.store(i as u16, Ordering::Relaxed);
+            shared.chunks.store(k + 1, Ordering::Relaxed);
+            self.g15.perf.rt_grown.fetch_add(1, Ordering::Relaxed);
+            free = true;
+        }
+        let mem = if free {
+            shared.last.store(i, Ordering::Relaxed);
             RtMem::Ring(i)
+        } else {
+            self.g15.perf.rt_own.fetch_add(1, Ordering::Relaxed);
+            let len = instance + instance.max(0x4000);
+            let a = rt_alloc(&mut self.alloc.lock().rt, len, b"RTMA")?;
+            RtMem::Own(rt_zeroed(a, len)?)
         };
         Ok(G15Rt {
             mem,
@@ -321,10 +398,12 @@ impl GpuManager::ver {
             .next_multiple_of(0x1000);
         let sh = G15RtShared {
             tilemap_size,
-            ring: rt_array(g, stride * RT_RING + stride.max(0x4000), b"RTMA")?,
+            first: RtChunk::new(0, rt_array(g, RtChunk::len(stride), b"RTMA")?, 0),
+            more: [const { SetOnce::new() }; RT_CHUNKS - 1],
+            chunks: AtomicUsize::new(1),
+            // The first pass gets instance 0.
+            last: AtomicUsize::new(RT_RING - 1),
             stride,
-            taken: [const { AtomicBool::new(false) }; RT_RING],
-            next: AtomicUsize::new(0),
             tpc: rt_array(g, tpc_size, b"TPC ")?,
             cl_tilemaps: rt_array(g, tilemap_size * RT_SEGMENTS, b"CTMP")?,
             cl_layermeta: rt_array(g, 0x100 * RT_SEGMENTS, b"CLMT")?,
