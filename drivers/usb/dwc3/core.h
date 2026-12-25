@@ -1003,10 +1003,15 @@ struct dwc3_scratchpad_array {
  *				need to be passed on to glue layer
  * @pre_set_role: Notify glue of role switch notifications
  * @pre_run_stop: Notify run stop enable/disable information to glue
+ * @host_suspend: The xHC is about to suspend and still runs
+ * @host_resume: The xHC is about to resume, @power_lost says that its state is gone; an error leaves
+ *		it suspended and untouched
  */
 struct dwc3_glue_ops {
 	void	(*pre_set_role)(struct dwc3 *dwc, enum usb_role role);
 	void	(*pre_run_stop)(struct dwc3 *dwc, bool is_on);
+	int	(*host_suspend)(struct dwc3 *dwc);
+	int	(*host_resume)(struct dwc3 *dwc, bool *power_lost);
 };
 
 /**
