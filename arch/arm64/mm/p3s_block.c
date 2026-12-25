@@ -32,9 +32,26 @@
  * that are young, and dirty if they can be written, are folded: the hardware
  * then has nothing to record in the block, and the PTEs hold all there is.
  */
+#include <linux/debugfs.h> /* [tr] */
+#include <linux/seq_file.h> /* [tr] */
 #include <linux/mm.h>
 #include <asm/pgtable.h>
 #include <asm/tlbflush.h>
+
+static atomic_long_t tr_folds, tr_unfolds, tr_moved; /* [tr] */
+static int tr_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "folds %ld\nunfolds %ld\nmoved %ld\n", atomic_long_read(&tr_folds),
+		   atomic_long_read(&tr_unfolds), atomic_long_read(&tr_moved));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(tr);
+static int __init tr_init(void)
+{
+	debugfs_create_file("p3s_block", 0444, NULL, NULL, &tr_fops);
+	return 0;
+}
+late_initcall(tr_init);
 
 static pte_t *p3s_pte_table(pte_t *ptep)
 {
@@ -105,6 +122,7 @@ void p3s_block_try_fold(struct mm_struct *mm, unsigned long addr, pte_t *ptep,
 					   PTE_CONT | PTE_P3S_BLOCK));
 
 	WRITE_ONCE(*hw, __pmd((first & ~PMD_TYPE_MASK) | PMD_TYPE_SECT));
+	atomic_long_inc(&tr_folds); /* [tr] */
 	queue_pte_barriers();
 }
 
@@ -121,6 +139,7 @@ void p3s_block_unfold(struct mm_struct *mm, unsigned long addr, pte_t *ptep)
 	pmd_t *hw = p3s_hw_pmdp(mm, addr);
 
 	VM_WARN_ON_ONCE(pmd_table(READ_ONCE(*hw)));
+	atomic_long_inc(&tr_unfolds); /* [tr] */
 
 	/* The marks may only go once no walk can reach the PTEs, and before one can */
 	WRITE_ONCE(*hw, __pmd(0));
@@ -149,6 +168,7 @@ void p3s_pmd_clear_hw(pmd_t *pmdp)
 
 	WRITE_ONCE(*hw, __pmd(0));
 	if (!pmd_none(old) && !pmd_table(old)) {
+		atomic_long_inc(&tr_moved); /* [tr] */
 		p3s_unmark_ptes((pte_t *)__va(pmd_page_paddr(READ_ONCE(*pmdp))));
 		/* Before the new entry makes the PTEs reachable */
 		dsb(ishst);
