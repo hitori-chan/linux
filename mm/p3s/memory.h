@@ -325,4 +325,69 @@ static inline void p3s_fork_widen_range(const struct vm_area_struct *src_vma,
 	*end += PAGE_SIZE_KERNEL - PAGE_SIZE_4KB - off;
 }
 
+/*
+ * p3s_map_folio_around - Map the slices around a file read fault as well
+ * @vmf: Fault information; page table lock held, faulting slice mapped
+ * @folio: The folio it was mapped from, locked
+ * @nr_pages: Native pages to map at most, fault_around_pages
+ *
+ * vm_ops->map_pages() maps native pages, so a 4KB VMA does without
+ * do_fault_around() and would fault on every 4KB of a file. Its fault has the
+ * folio at hand though, which holds the slices next to the faulting one: map
+ * those in the naturally aligned window of @nr_pages, as far as @folio, the
+ * VMA and the file reach.
+ *
+ *  window       │ slice 0 │  @vmf   │ slice 2 │ slice 3 │ slice 4 │  ...
+ *               ├─────────┴─────────┴─────────┴─────────┼─────────┴──
+ *  @folio       │                page 0                 │   page 1
+ *               └───────────────────────────────────────┴────────────
+ *
+ * The folio lock holds off truncation and reclaim.
+ *
+ * Return: Number of slices mapped, for the caller's MM counter.
+ */
+static inline unsigned int p3s_map_folio_around(struct vm_fault *vmf,
+						struct folio *folio,
+						unsigned long nr_pages)
+{
+	struct vm_area_struct *vma = vmf->vma;
+	pte_t *fault_pte = vmf->pte;
+	unsigned long size, start, end, addr;
+	unsigned int nr = 0;
+
+	if (!vma_is_p3s_4k(vma) || nr_pages <= 1 ||
+	    (vmf->flags & FAULT_FLAG_WRITE) || (vma->vm_flags & VM_LOCKED) ||
+	    !vma->vm_ops->map_pages || uffd_disable_fault_around(vma))
+		return 0;
+
+	size = min(nr_pages, PMD_SIZE_4KB / PAGE_SIZE_KERNEL) * PAGE_SIZE_KERNEL;
+	start = ALIGN_DOWN(vmf->address, size);
+	end = min(start + size, vma->vm_end);
+	start = max(start, vma->vm_start);
+
+	for (addr = start; addr < end; addr += PAGE_SIZE_4KB) {
+		pgoff_t index = vma_file_offset_at(vma, addr) >> PAGE_SHIFT_KERNEL;
+		struct page *page;
+
+		if (!folio_contains(folio, index))
+			continue;
+		if (vma_slice_past_eof(vma, addr, vma->vm_file->f_mapping->host))
+			break;
+		page = folio_file_page(folio, index);
+		if (PageHWPoison(page))
+			continue;
+
+		vmf->pte = fault_pte + (addr >> PAGE_SHIFT_4KB) -
+			   (vmf->address >> PAGE_SHIFT_4KB);
+		if (!pte_none(ptep_get(vmf->pte)))
+			continue;
+		set_pte_range(vmf, folio, page, 1, addr);
+		nr++;
+	}
+	vmf->pte = fault_pte;
+	folio_ref_add(folio, nr);
+
+	return nr;
+}
+
 #endif /* __MM_P3S_MEMORY_H */
