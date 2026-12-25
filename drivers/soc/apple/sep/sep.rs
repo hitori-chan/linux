@@ -2694,6 +2694,38 @@ impl SepData {
         Ok(())
     }
 
+    /// [tr] PANIC_TEST with `lab_tests` 2, `arg` its argument. The low byte, if any: a new media key of that class asked
+    /// of the key store as APFS asks for one (fs_new_media_key_wrapped_to_class, rda AppleSEPKeyStore_273
+    /// 0xfffffe0009dc07bc: struct version 1, u64 1, the handle -1, the class 14: KC_APFS_273 `_wrapping_key_set`
+    /// 0xfffffe000b992530), its answer's status and length logged, never its bytes. 0x100: the class D key made anew
+    /// before it, as macOS's selector 0x12 does (com.apple.keystore.obliterate-d-key: effaceable_init(true)
+    /// 0xfffffe0009d95eec): set_env with 6 for 4, then null_d_key.
+    pub(crate) fn dkey_test(&self, arg: usize) -> Result {
+        let (make, class) = (arg & 0x100 != 0, (arg & 0xff) as u32);
+        let v = self.state.lock().sks.version;
+        if v == 0 || !self.sep_up() {
+            return Err(ENODEV);
+        }
+        let ask = |cmd: u8, body: &sks::Body| -> Result {
+            let Some((w, _)) = self.sks_call("tr", cmd, self.sks_seq(), v, body) else {
+                dev_err!(self.dev, "[tr] key store command {:#04x}: no answer\n", cmd);
+                return Err(EIO);
+            };
+            dev_info!(self.dev, "[tr] key store command {:#04x}: status {}, {:#x} bytes\n", cmd, w.status, w.len);
+            Ok(())
+        };
+        if make {
+            let mut e = sks::set_env_blob(self.cpx_mode);
+            e[8] = 6;
+            ask(sks::CMD_SET_ENV, &sks::body_start()?.blob(&e)?)?;
+            ask(sks::CMD_NULL_D_KEY, &sks::body_start()?)?;
+        }
+        if class == 0 {
+            return Ok(());
+        }
+        ask(sks::CMD_NEW_MEDIA_KEY, &sks::Body::new().word(1)?.lword(1)?.word(u32::MAX)?.word(class)?)
+    }
+
     /// CHANGE_SECRET (bio.rs): the session's secret replaced, as macOS's AKSIdentityChangePasscode reaches
     /// identity_change_secret (rda AppleSEPKeyStore_273 0xfffffe0009dc6680): change_secret v3 on the session's
     /// designated bag, then copy_keybag of the session for the rewrapped bag, which replaces the kept one. `old` is
@@ -5860,6 +5892,11 @@ module_platform_driver! {
             description: "The FIDO2 authenticator, its keys in the SEP and user presence by a Touch ID touch (1, the default; 0 off)",
         },
     },
+}
+
+/// [tr] The `lab_tests` parameter itself.
+pub(crate) fn lab_value() -> u32 {
+    module_parameters::lab_tests.value()
 }
 
 /// Whether `/dev/apple-sep-bio`'s tests may run (the `lab_tests` parameter, set at boot).

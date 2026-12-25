@@ -33,6 +33,8 @@ use kernel::soc::apple::mailbox::Message;
 use crate::proto::EP_SKS;
 
 pub(crate) const CMD_NULL_D_KEY: u8 = 0x0a;
+/// [tr] new_media_key (rda AppleSEPKeyStore_273 `__ipc_new_media_key_v1` 0xfffffe0009dcb460), the lab_tests 2 to 4 only
+pub(crate) const CMD_NEW_MEDIA_KEY: u8 = 0x31;
 pub(crate) const CMD_SET_ENV: u8 = 0x2a;
 pub(crate) const CMD_GET_CAPABILITIES: u8 = 0x4d;
 // The identity key bag as macOS 27.2's AppleKeyStore::identity_create, identity_open and identity_load make
@@ -167,7 +169,8 @@ pub(crate) fn request_allowed(msg: &Message) -> bool {
                 | CMD_GET_DEVICE_STATE
                 | CMD_CHANGE_SECRET
                 | CMD_VERIFY_SECRET
-        ) || keys)
+        ) || keys
+            || (w.cmd == CMD_NEW_MEDIA_KEY && super::lab_value() >= 2))
         && w.status == 0
         && w.flags == 0
         && usize::from(w.len) > BODY_OFF

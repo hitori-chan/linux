@@ -215,6 +215,7 @@ impl MiscDevice for Bio {
             PRESENCE => presence_op(&data, user),
             CHANGE_SECRET => change_secret(&data, user),
             SESSIONS => sessions(&data, user),
+            PANIC_TEST if super::lab_value() == 2 => data.dkey_test(arg).map(|()| 0),
             PANIC_TEST => data.request_panic("PANIC_TEST").map(|()| 0),
             SLEEP_TEST => data.sleep_test().map(|()| 0),
             CANCEL => {
