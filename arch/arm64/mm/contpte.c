@@ -54,8 +54,13 @@ static void contpte_try_unfold_partial(struct mm_struct *mm, unsigned long addr,
 {
 	/*
 	 * Unfold any partially covered contpte block at the beginning and end
-	 * of the range.
+	 * of the range. A 4KB process's block is unfolded whatever is covered:
+	 * its marks may not outlive it.
 	 */
+	if (mm_is_p3s_4k(mm)) {
+		contpte_try_unfold(mm, addr, ptep, __ptep_get(ptep));
+		return;
+	}
 
 	if (ptep != contpte_align_down(ptep) || nr < CONT_PTES)
 		contpte_try_unfold(mm, addr, ptep, __ptep_get(ptep));
@@ -261,6 +266,11 @@ void __contpte_try_fold(struct mm_struct *mm, unsigned long addr,
 
 	int i;
 
+	if (mm_is_p3s_4k(mm)) {
+		p3s_block_try_fold(mm, addr, ptep, pte);
+		return;
+	}
+
 	if (!mm_is_user(mm))
 		return;
 
@@ -300,6 +310,11 @@ void __contpte_try_unfold(struct mm_struct *mm, unsigned long addr,
 	 * We have already checked that the ptes are contiguous in
 	 * contpte_try_unfold(), so just check that the mm is user space.
 	 */
+	if (mm_is_p3s_4k(mm)) {
+		p3s_block_unfold(mm, addr, ptep);
+		return;
+	}
+
 	if (!mm_is_user(mm))
 		return;
 
@@ -319,6 +334,10 @@ pte_t contpte_ptep_get(pte_t *ptep, pte_t orig_pte)
 
 	pte_t pte;
 	int i;
+
+	/* The hardware records nothing in a 4KB process's block */
+	if (pte_val(orig_pte) & PTE_P3S_BLOCK)
+		return orig_pte;
 
 	ptep = contpte_align_down(ptep);
 
@@ -394,7 +413,7 @@ pte_t contpte_ptep_get_lockless(pte_t *orig_ptep)
 retry:
 	orig_pte = __ptep_get(orig_ptep);
 
-	if (!pte_valid_cont(orig_pte))
+	if (!pte_valid_cont(orig_pte) || (pte_val(orig_pte) & PTE_P3S_BLOCK))
 		return orig_pte;
 
 	orig_prot = pte_pgprot(pte_mkold(pte_mkclean(orig_pte)));
@@ -465,7 +484,12 @@ void contpte_set_ptes(struct mm_struct *mm, unsigned long addr,
 
 	if (!mm_is_user(mm) || !pte_valid(pte)) {
 		VM_WARN_ON_ONCE(!pte_valid(pte) && pte_cont(pte));
-		return __set_ptes(mm, addr, ptep, pte, nr);
+		__set_ptes(mm, addr, ptep, pte, nr);
+		if (mm_is_p3s_4k(mm) && pte_valid(pte))
+			p3s_block_try_fold(mm, addr + (nr - 1) * PAGE_SIZE_4KB,
+					   ptep + nr - 1,
+					   __ptep_get(ptep + nr - 1));
+		return;
 	}
 
 	end = addr + (nr << PAGE_SHIFT);
@@ -524,11 +548,16 @@ bool contpte_test_and_clear_young_ptes(struct vm_area_struct *vma,
 	 * of the same large folio in a single VMA and a single page table.
 	 */
 
-	unsigned long end = addr + nr * PAGE_SIZE;
+	unsigned long size = mm_pte_size(vma->vm_mm);
+	unsigned long end = addr + nr * size;
 	bool young = false;
 
+	/* The pages of a 4KB process's block are folios of their own */
+	if (mm_is_p3s_4k(vma->vm_mm))
+		contpte_try_unfold(vma->vm_mm, addr, ptep, __ptep_get(ptep));
+
 	ptep = contpte_align_addr_ptep(&addr, &end, ptep, nr);
-	for (; addr != end; ptep++, addr += PAGE_SIZE)
+	for (; addr != end; ptep++, addr += size)
 		young |= __ptep_test_and_clear_young(vma, addr, ptep);
 
 	return young;
@@ -543,14 +572,15 @@ bool contpte_clear_flush_young_ptes(struct vm_area_struct *vma,
 	young = contpte_test_and_clear_young_ptes(vma, addr, ptep, nr);
 
 	if (young) {
-		unsigned long end = addr + nr * PAGE_SIZE;
+		unsigned long size = mm_pte_size(vma->vm_mm);
+		unsigned long end = addr + nr * size;
 
 		contpte_align_addr_ptep(&addr, &end, ptep, nr);
 		/*
 		 * See comment in __ptep_clear_flush_young(); same rationale for
 		 * eliding the trailing DSB applies here.
 		 */
-		__flush_tlb_range(vma, addr, end, PAGE_SIZE, 3,
+		__flush_tlb_range(vma, addr, end, size, 3,
 				  TLBF_NOWALKCACHE | TLBF_NOSYNC);
 	}
 
@@ -593,6 +623,13 @@ void contpte_clear_young_dirty_ptes(struct vm_area_struct *vma,
 	unsigned long start = addr;
 	unsigned long end = start + nr * PAGE_SIZE;
 
+	/* The pages of a 4KB process's block are folios of their own */
+	if (mm_is_p3s_4k(vma->vm_mm)) {
+		contpte_try_unfold(vma->vm_mm, addr, ptep, __ptep_get(ptep));
+		__clear_young_dirty_ptes(vma, addr, ptep, nr, flags);
+		return;
+	}
+
 	ptep = contpte_align_addr_ptep(&start, &end, ptep, nr);
 	__clear_young_dirty_ptes(vma, start, ptep, (end - start) / PAGE_SIZE, flags);
 }
@@ -626,6 +663,16 @@ int contpte_ptep_set_access_flags(struct vm_area_struct *vma,
 	unsigned long start_addr;
 	pte_t orig_pte;
 	int i;
+
+	/* Any change to a 4KB process's block unfolds it */
+	if (mm_is_p3s_4k(vma->vm_mm)) {
+		const pteval_t flags = PTE_RDONLY | PTE_AF | PTE_WRITE | PTE_DIRTY;
+
+		if (!((pte_val(__ptep_get(ptep)) ^ pte_val(entry)) & flags))
+			return 0;
+		p3s_block_unfold(vma->vm_mm, addr, ptep);
+		return __ptep_set_access_flags(vma, addr, ptep, entry, dirty);
+	}
 
 	/*
 	 * Check whether all sub-PTEs in the CONT block already match the

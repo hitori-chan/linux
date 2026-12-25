@@ -97,12 +97,30 @@ static inline pte_t *mm_pte_offset_kernel(const struct mm_struct *mm,
 	       mm_pte_index(mm, addr);
 }
 
+#define P3S_PTRS_PER_PTE	(PAGE_SIZE_4KB / sizeof(pte_t))
+#define P3S_PTRS_PER_PMD	(PAGE_SIZE_4KB / sizeof(pmd_t))
+
+/* 2MB blocks in 4KB address spaces: arch/arm64/mm/p3s_block.c */
+#ifdef CONFIG_ARM64_P3S_BLOCK
+void p3s_block_try_fold(struct mm_struct *mm, unsigned long addr, pte_t *ptep,
+			pte_t pte);
+void p3s_block_unfold(struct mm_struct *mm, unsigned long addr, pte_t *ptep);
+void p3s_pmd_clear_hw(pmd_t *pmdp);
+#else
+static inline void p3s_block_try_fold(struct mm_struct *mm, unsigned long addr,
+				      pte_t *ptep, pte_t pte) { }
+static inline void p3s_block_unfold(struct mm_struct *mm, unsigned long addr,
+				    pte_t *ptep) { }
+static inline void p3s_pmd_clear_hw(pmd_t *pmdp) { }
+#endif /* CONFIG_ARM64_P3S_BLOCK */
+
 /*
  * contpte_is_enabled - Check if ContPTE contiguous PTEs are supported
  * @mm: Pointer to struct mm_struct
  *
  * ContPTE folding requires uniform native hardware translation granules and is
- * disabled for 4KB P3S compatibility address spaces.
+ * disabled for 4KB P3S compatibility address spaces, where whole PTE tables are
+ * folded into 2MB blocks instead.
  */
 static inline bool contpte_is_enabled(const struct mm_struct *mm)
 {

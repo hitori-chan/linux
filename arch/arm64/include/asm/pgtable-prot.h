@@ -17,6 +17,13 @@
 #define PTE_SWP_EXCLUSIVE	(_AT(pteval_t, 1) << 2)	 /* only for swp ptes */
 #define PTE_DIRTY		(_AT(pteval_t, 1) << 55)
 #define PTE_SPECIAL		(_AT(pteval_t, 1) << 56)
+#ifdef CONFIG_ARM64_P3S_BLOCK
+#define PTE_P3S_BLOCK		(_AT(pteval_t, 1) << 63) /* with PTE_CONT: the table is mapped as a block */
+#define PMD_TABLE_P3S		(_AT(pmdval_t, 1) << 57) /* the hardware has a copy of this entry */
+#else
+#define PTE_P3S_BLOCK		(_AT(pteval_t, 0))
+#define PMD_TABLE_P3S		(_AT(pmdval_t, 0))
+#endif /* CONFIG_ARM64_P3S_BLOCK */
 
 /*
  * PTE_PRESENT_INVALID=1 & PTE_VALID=0 indicates that the pte's fields should be

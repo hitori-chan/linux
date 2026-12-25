@@ -31,6 +31,8 @@ static inline void pud_populate(struct mm_struct *mm, pud_t *pudp, pmd_t *pmdp)
 	pudval_t pudval = PUD_TYPE_TABLE | PUD_TABLE_AF;
 
 	pudval |= (mm == &init_mm) ? PUD_TABLE_UXN : PUD_TABLE_PXN;
+	if (IS_ENABLED(CONFIG_ARM64_P3S_BLOCK) && mm && mm_is_p3s_4k(mm))
+		pmdp += P3S_PTRS_PER_PMD;
 	__pud_populate(pudp, __pa(pmdp), pudval);
 }
 #else
@@ -116,9 +118,14 @@ pmd_populate_kernel(struct mm_struct *mm, pmd_t *pmdp, pte_t *ptep)
 static inline void
 pmd_populate(struct mm_struct *mm, pmd_t *pmdp, pgtable_t ptep)
 {
+	pmdval_t prot = PMD_TYPE_TABLE | PMD_TABLE_AF | PMD_TABLE_PXN;
+
 	VM_BUG_ON(mm == &init_mm);
-	__pmd_populate(pmdp, page_to_phys(ptep),
-		       PMD_TYPE_TABLE | PMD_TABLE_AF | PMD_TABLE_PXN);
+	if (IS_ENABLED(CONFIG_ARM64_P3S_BLOCK) && mm_is_p3s_4k(mm)) {
+		__pmd_populate(pmdp, page_to_phys(ptep), prot | PMD_TABLE_P3S);
+		pmdp += P3S_PTRS_PER_PMD;
+	}
+	__pmd_populate(pmdp, page_to_phys(ptep), prot);
 }
 
 #endif

@@ -5621,7 +5621,8 @@ static vm_fault_t do_anonymous_page(struct vm_fault *vmf)
 	ret = vmf_anon_prepare(vmf);
 	if (ret)
 		return ret;
-	if (p3s_anon_reuse_sibling_slice(vmf, &ret))
+	if (p3s_anon_reuse_sibling_slice(vmf, &ret) ||
+	    p3s_anon_map_block(vmf, &ret))
 		return ret;
 	/* Returns NULL on OOM or ERR_PTR(-EAGAIN) if we must retry the fault */
 	folio = alloc_anon_folio(vmf);
