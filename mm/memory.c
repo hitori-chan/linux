@@ -5899,6 +5899,9 @@ void set_pte_range(struct vm_fault *vmf, struct folio *folio,
 	update_mmu_cache_range(vmf, vma, addr, vmf->pte, nr);
 }
 
+static unsigned long fault_around_pages __read_mostly =
+	65536 >> PAGE_SHIFT_KERNEL;
+
 static bool vmf_pte_changed(struct vm_fault *vmf)
 {
 	if (vmf->flags & FAULT_FLAG_ORIG_PTE_VALID)
@@ -6040,6 +6043,8 @@ fallback:
 	}
 	folio_ref_add(folio, nr_pages - 1);
 	set_pte_range(vmf, folio, page, nr_pages, addr);
+	if (!is_cow)
+		nr_pages += p3s_map_folio_around(vmf, folio, READ_ONCE(fault_around_pages));
 	type = is_cow ? MM_ANONPAGES : mm_counter_file(folio);
 	add_mm_counter(vma->vm_mm, type, nr_pages);
 	ret = 0;
@@ -6048,9 +6053,6 @@ unlock:
 	pte_unmap_unlock(vmf->pte, vmf->ptl);
 	return ret;
 }
-
-static unsigned long fault_around_pages __read_mostly =
-	65536 >> PAGE_SHIFT_KERNEL;
 
 #ifdef CONFIG_DEBUG_FS
 static int fault_around_bytes_get(void *data, u64 *val)

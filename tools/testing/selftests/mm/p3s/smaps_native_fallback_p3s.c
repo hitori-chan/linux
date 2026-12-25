@@ -145,7 +145,7 @@ static int worker_main(int fd, int input, int output, int slice, int nr,
 		       bool cow, bool native)
 {
 	size_t length = native ? NATIVE_PAGE_SIZE :
-		(cow ? 2 * NATIVE_PAGE_SIZE : nr * PROCESS_PAGE_SIZE);
+		(nr + cow) * PROCESS_PAGE_SIZE;
 	unsigned char *map;
 	struct view view;
 	int release = -1, status;
@@ -169,7 +169,7 @@ static int worker_main(int fd, int input, int output, int slice, int nr,
 			       "owned data");
 	/* Force vma_needs_copy(): clean file PTEs must be copied on fork. */
 	if (cow)
-		map[NATIVE_PAGE_SIZE] = 0xee;
+		map[nr * PROCESS_PAGE_SIZE] = 0xee;
 	view = (struct view) { getpid(), (uintptr_t)map };
 	worker_require(write_full(output, &view, sizeof(view)), "worker ready");
 	while (read_full(input, &cmd, 1)) {
@@ -411,13 +411,17 @@ static bool four_peers_on_slices(int fd, unsigned char *base, bool disjoint)
 	return ok;
 }
 
+/*
+ * A read fault maps every slice of the page its VMA covers: @nr is that number,
+ * the page's last ones, with the next page's first slice behind them to write.
+ */
 static bool forked_private_file_pte(int fd, unsigned char *base, int nr)
 {
 	struct worker w;
 	int count = nr + 1;
 	bool ok = true;
 
-	if (!start_worker(fd, 0, nr, true, &w))
+	if (!start_worker(fd, NATIVE_PAGE_SIZE / PROCESS_PAGE_SIZE - nr, nr, true, &w))
 		return false;
 	ok &= native_matches(base, native_pss(count), native_shared(count));
 	ok &= command_worker(&w, 'F');
