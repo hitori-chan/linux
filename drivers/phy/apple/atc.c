@@ -37,6 +37,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/reset-controller.h>
 #include <linux/soc/apple/tunable.h>
+#include <linux/suspend.h>
 #include <linux/types.h>
 #include <linux/usb/pd.h>
 #include <linux/usb/typec.h>
@@ -618,11 +619,13 @@ struct atcphy_hw {
  * @tunables.lane_dp: DisplayPort lane-specific tunables
  * @tunables.lane_usb4: USB4 lane-specific tunables
  * @mode: Current PHY operating mode
+ * @wake_mode: The mode to come back to from a suspend to RAM
  * @swap_lanes: True if lanes must be swapped due to cable orientation
  * @dp_link_rate: DisplayPort link rate
  * @pipehandler_up: True if the PIPE mux ("pipehandler") is set to USB3 or USB4 mode
  * @dwc3_running: True if dwc3 is out of reset (the reset controller is deasserted)
  * @pm_held: True if the PHY holds a runtime PM reference because it needs power
+ * @power_lost: True from a suspend to RAM's cut of the port's power to its resume
  * @regs: Memory-mapped registers
  * @regs.core: Core registers
  * @regs.axi2af: AXI to Apple Fabric interface registers
@@ -656,11 +659,13 @@ struct apple_atcphy {
 
 	const struct atcphy_hw *hw;
 	enum atcphy_mode mode;
+	enum atcphy_mode wake_mode;
 	int dp_link_rate;
 	bool swap_lanes;
 	bool pipehandler_up;
 	bool dwc3_running;
 	bool pm_held;
+	bool power_lost;
 
 	struct {
 		void __iomem *core;
@@ -2053,7 +2058,66 @@ static int atcphy_runtime_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * A suspend to RAM cuts the port's power. The mode to come back to is the one from before the sleep:
+ * dwc3 powers the PHY off as it suspends, and the Type-C mux sets it only at a plug event, which moves
+ * wake_mode where it comes before the resume.
+ */
+static int atcphy_prepare(struct device *dev)
+{
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+
+	guard(mutex)(&atcphy->lock);
+	atcphy->wake_mode = atcphy->mode;
+
+	return 0;
+}
+
+static int atcphy_suspend(struct device *dev)
+{
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+
+	if (!pm_suspend_via_firmware())
+		return 0;
+
+	guard(mutex)(&atcphy->lock);
+	/* The PHY of a port with no dwc3 on it, as a DisplayPort's */
+	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF)
+		atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
+	atcphy->power_lost = true;
+
+	return 0;
+}
+
+static int atcphy_resume(struct device *dev)
+{
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+	int ret;
+
+	if (!atcphy->power_lost)
+		return 0;
+	atcphy->power_lost = false;
+
+	/* Runtime suspended, its resume puts the state back when the PHY is next needed */
+	if (pm_runtime_suspended(dev))
+		return 0;
+
+	ret = atcphy_pm_get(atcphy);
+	if (ret)
+		return ret;
+	scoped_guard(mutex, &atcphy->lock) {
+		atcphy_reset_state(atcphy);
+		if (atcphy->wake_mode != APPLE_ATCPHY_MODE_OFF)
+			ret = atcphy_configure(atcphy, atcphy->wake_mode);
+	}
+	atcphy_pm_put(atcphy);
+
+	return ret;
+}
+
 static const struct dev_pm_ops atcphy_pm_ops = {
+	.prepare = pm_sleep_ptr(atcphy_prepare),
+	SYSTEM_SLEEP_PM_OPS(atcphy_suspend, atcphy_resume)
 	RUNTIME_PM_OPS(atcphy_runtime_suspend, atcphy_runtime_resume, NULL)
 };
 
@@ -2499,6 +2563,7 @@ static int __atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *s
 		target_mode = APPLE_ATCPHY_MODE_OFF;
 	}
 
+	atcphy->wake_mode = target_mode;
 	if (atcphy->mode == target_mode)
 		return 0;
 
@@ -2615,7 +2680,7 @@ static int atcphy_map_resources(struct platform_device *pdev, struct apple_atcph
 	return 0;
 }
 
-/* The state probe leaves the hardware in, restored by runtime resume after a power cycle */
+/* The state probe leaves the hardware in, restored by either resume after a power cycle */
 static void atcphy_reset_state(struct apple_atcphy *atcphy)
 {
 	lockdep_assert_held(&atcphy->lock);

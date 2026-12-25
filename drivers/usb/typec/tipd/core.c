@@ -992,10 +992,12 @@ static int cd321x_connect(struct tps6598x *tps, u32 status)
 	/*
 	 * Cancel pending work if not already running, then requeue after CD321X_DEBOUNCE_DELAY_MS
 	 * regardless since the work function will check for any plug or altmodes changes since
-	 * its last run anyway.
+	 * its last run anyway. Freezable: it removes and adds the port's USB controller and devices,
+	 * and switches the PHY under them, which a system sleep suspends and resumes.
 	 */
 	cancel_delayed_work(&cd321x->update_work);
-	schedule_delayed_work(&cd321x->update_work, msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
+	queue_delayed_work(system_freezable_wq, &cd321x->update_work,
+			   msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
 
 	return 0;
 }

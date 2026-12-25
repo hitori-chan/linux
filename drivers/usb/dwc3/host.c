@@ -14,9 +14,7 @@
 #include <linux/usb/hcd.h>
 #include <linux/bitfield.h>
 
-#include "../host/xhci-port.h"
-#include "../host/xhci-ext-caps.h"
-#include "../host/xhci-caps.h"
+#include "../host/xhci.h"
 #include "../host/xhci-plat.h"
 #include "core.h"
 
@@ -78,8 +76,37 @@ static void dwc3_xhci_plat_start(struct usb_hcd *hcd)
 	dwc3_enable_susphy(dwc, true);
 }
 
+static struct dwc3 *dwc3_xhci_plat_to_dwc(struct usb_hcd *hcd)
+{
+	return dev_get_drvdata(hcd->self.controller->parent);
+}
+
+/* The xHC still runs, its root hubs are suspended */
+static int dwc3_xhci_plat_suspend(struct usb_hcd *hcd)
+{
+	struct dwc3 *dwc = dwc3_xhci_plat_to_dwc(hcd);
+
+	if (!dwc->glue_ops || !dwc->glue_ops->host_suspend)
+		return 0;
+
+	return dwc->glue_ops->host_suspend(dwc);
+}
+
+/* Before anything of the xHC is touched: an error leaves it alone, suspended */
+static int dwc3_xhci_plat_resume(struct usb_hcd *hcd)
+{
+	struct dwc3 *dwc = dwc3_xhci_plat_to_dwc(hcd);
+
+	if (!dwc->glue_ops || !dwc->glue_ops->host_resume)
+		return 0;
+
+	return dwc->glue_ops->host_resume(dwc, &hcd_to_xhci_priv(hcd)->power_lost);
+}
+
 static const struct xhci_plat_priv dwc3_xhci_plat_quirk = {
 	.plat_start = dwc3_xhci_plat_start,
+	.suspend_quirk = dwc3_xhci_plat_suspend,
+	.resume_quirk = dwc3_xhci_plat_resume,
 };
 
 static void dwc3_host_fill_xhci_irq_res(struct dwc3 *dwc,

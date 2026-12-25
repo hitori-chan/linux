@@ -5057,6 +5057,7 @@ int dwc3_gadget_suspend(struct dwc3 *dwc)
 
 	return 0;
 }
+EXPORT_SYMBOL_GPL(dwc3_gadget_suspend);
 
 int dwc3_gadget_resume(struct dwc3 *dwc)
 {
@@ -5065,3 +5066,4 @@ int dwc3_gadget_resume(struct dwc3 *dwc)
 
 	return dwc3_gadget_soft_connect(dwc);
 }
+EXPORT_SYMBOL_GPL(dwc3_gadget_resume);
