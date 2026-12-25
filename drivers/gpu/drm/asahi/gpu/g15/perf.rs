@@ -200,8 +200,10 @@ pub(crate) struct G15Perf {
     /// waits for (`G15Hold`).
     pub(super) held: [AtomicU64; 2],
     /// Render passes whose target memory was a block of its own, the
-    /// queue's ring having no free instance.
+    /// queue's ring full-grown and without a free instance, and the times
+    /// that a ring grew.
     pub(super) rt_own: AtomicU64,
+    pub(super) rt_grown: AtomicU64,
     /// GPU interrupts taken.
     pub(crate) irqs: AtomicU64,
     #[pin]
@@ -245,6 +247,7 @@ impl G15Perf {
             poll_first: AtomicU64::new(0),
             held: [const { AtomicU64::new(0) }; 2],
             rt_own: AtomicU64::new(0),
+            rt_grown: AtomicU64::new(0),
             irqs: AtomicU64::new(0),
             fw <- new_mutex!(G15FwStats::default(), "g15_perf_fw"),
             clients <- new_mutex!(KVec::new(), "g15_perf_clients"),
@@ -623,7 +626,12 @@ impl GpuManager::ver {
         )?;
         let h = |i: usize| g.perf.held[i].load(Ordering::Relaxed);
         writeln!(f, "held res {} behind {}", h(0), h(1))?;
-        writeln!(f, "rt_own {}", g.perf.rt_own.load(Ordering::Relaxed))?;
+        writeln!(
+            f,
+            "rt_own {} grown {}",
+            g.perf.rt_own.load(Ordering::Relaxed),
+            g.perf.rt_grown.load(Ordering::Relaxed)
+        )?;
         let s = |i: usize| g.perf.ring_stalls[i].load(Ordering::Relaxed);
         writeln!(
             f,
