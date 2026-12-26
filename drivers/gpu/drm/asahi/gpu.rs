@@ -234,8 +234,9 @@ pub(crate) struct KernelAllocators {
     /// post-process (spec job-graph.md). As in macOS's pools, whose cursor
     /// comes back to an element 240 jobs later, a freed record waits for
     /// newer ones (`G15_JOB_HOLD_*`): reused at once, the firmware crashed.
-    /// Nothing else lives here: a line of a freed record can only meet
-    /// another record, which the firmware invalidates.
+    /// Nothing else lives here but the self-test's two CDM streams, made
+    /// before the first job is freed and kept: a line of a freed record can
+    /// only meet another record, which the firmware invalidates.
     pub(crate) job: alloc::DefaultAllocator,
     /// The same for what only the firmware reads: the streams (macOS's SKU
     /// encoder buffers), the barrier and parameter buffer records.

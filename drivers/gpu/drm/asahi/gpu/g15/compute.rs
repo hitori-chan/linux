@@ -190,7 +190,8 @@ pub(crate) struct G15ClJob {
     /// The notifier's kicks with this job's.
     pub(crate) kicks: u32,
     /// The CDM control stream when the kernel provides one (a single Stream
-    /// Terminate block, for a job without a launch). Only held: the job's
+    /// Terminate block, for the self-test's jobs, which launch nothing), which
+    /// the GPU reads. Only held: the job's
     /// register list points the CDM at it.
     pub(super) _cdm_stream: Option<fw::types::GpuArray<u8>>,
     /// The job's number on its channel (from 1; 0 until submitted).
@@ -245,7 +246,7 @@ impl GpuManager::ver {
             let times = guard.fw_nc.array_empty_tagged::<u8>(TIMES_SIZE, b"TIMS")?;
             let cdm_stream = match cdm {
                 Some(_) => None,
-                None => Some(guard.gpu.array_empty_tagged::<u8>(0x80, b"CDMS")?),
+                None => Some(guard.job.array_empty_tagged::<u8>(0x80, b"CDMS")?),
             };
             // The stream, and the stamp barriers ahead of the job
             // (`g15_cl_submit`): on its queue's last render pass, on its
