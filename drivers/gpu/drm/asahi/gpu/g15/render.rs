@@ -315,7 +315,7 @@ const G15_RD_STEAL_MS: u32 = 100;
 
 /// The jiffies now: a load of the tick count, where a clock read is a
 /// counter read behind an ISB, for what is timed in milliseconds.
-fn g15_jiffies() -> u64 {
+pub(crate) fn g15_jiffies() -> u64 {
     // SAFETY: the kernel's tick count, a naturally aligned word that only
     // the tick writes.
     unsafe { core::ptr::read_volatile(&raw const kernel::bindings::jiffies) as u64 }

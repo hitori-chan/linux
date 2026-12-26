@@ -71,7 +71,7 @@ pub(crate) use self::{
     },
     pb::{G15_PB_AHEAD, G15_PB_AHEAD_SET, G15_PB_FULL},
     perf::G15Hold,
-    render::{G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
+    render::{g15_jiffies, G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
     rt::G15Rt,
     uma::{G15Uma, G15UmaMem, G15_UMA_DEVICE_BLOCKS, G15_UMA_POOLS, G15_UMA_V27_2},
 };
@@ -609,6 +609,9 @@ const G15_CL_WAIT_MS: i64 = 1000;
 /// How long after the firmware stamp word a host stamp word still behind
 /// counts as late (`asahi/perf`).
 const G15_HOST_STAMP_LATE_MS: i64 = 5;
+
+/// The scheduler's timeout of a job (`Queue::new`).
+pub(crate) const G15_TIMEOUT_MS: u32 = 10_000;
 
 /// How long a job may stay unfinished with the firmware's progress word
 /// unmoved before the host stops the firmware: the kext's progress timer,

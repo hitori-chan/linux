@@ -251,6 +251,10 @@ pub(crate) struct JobFence {
     /// job left on its channels, for other queues' jobs (`G15_XQ`).
     g15_vm: usize,
     g15_marks: G15XqMarks,
+    /// G15: the job's commands not rung yet, and the jiffies when the last was
+    /// rung (`g15_not_hung`).
+    g15_left: AtomicU64,
+    g15_rung: AtomicU64,
 }
 
 #[versions(AGX)]
@@ -561,6 +565,9 @@ impl sched::JobImpl for QueueJob::ver {
     }
 
     fn timed_out(job: &mut sched::Job<Self>) -> sched::Status {
+        // A job that waits on the host for its queue's channels is no hang
+        // (`g15_not_hung`): it gets its time again.
+        //
         // Log the pending G15 jobs at the first timeout only (the dump takes
         // every channel's lock), and stop the firmware: the hung job fails
         // with every other in flight. The job goes back on the scheduler's
@@ -574,7 +581,7 @@ impl sched::JobImpl for QueueJob::ver {
             {
                 // Its run waits for the end of a suspend to RAM, while the
                 // other devices resume: it gets its time again.
-                if gpu.g15_sleeping() {
+                if gpu.g15_sleeping() || job.g15_not_hung() {
                     return sched::Status::NoHang;
                 }
                 dev_err!(
@@ -670,7 +677,7 @@ impl Queue::ver {
         // every other queue's work waits behind it: the scheduler's timeout is
         // the only bound, and the same 10 s.
         #[ver(G == G15)]
-        let timeout_ms = 10_000;
+        let timeout_ms = gpu::G15_TIMEOUT_MS;
         #[ver(G != G15)]
         let timeout_ms = 100_000;
 
@@ -935,6 +942,8 @@ impl Queue for Queue::ver {
                     order: None,
                     g15_vm: 0,
                     g15_marks: Default::default(),
+                    g15_left: Default::default(),
+                    g15_rung: Default::default(),
                 },
             )?
             .into();
