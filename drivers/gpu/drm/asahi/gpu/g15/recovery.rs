@@ -384,7 +384,16 @@ impl GpuManager::ver {
                 fi.address
             };
             if let Some(a) = self.alloc.try_lock() {
-                for (name, h) in [("rt", &a.rt), ("gpu", &a.gpu), ("shared", &a.shared)] {
+                for (name, h) in [
+                    ("rt", &a.rt),
+                    ("gpu", &a.gpu),
+                    ("shared", &a.shared),
+                    ("job", &a.job),
+                    ("job_fw", &a.job_fw),
+                    ("stamp", &a.stamp),
+                    ("fw_nc", &a.fw_nc),
+                    ("gpu_fw_nc", &a.gpu_fw_nc),
+                ] {
                     match h.locate(kva) {
                         Some((b, l, None)) => dev_err!(
                             dev,
