@@ -86,6 +86,15 @@ static bool wd1_armed;
 #define APWD_ALARM_S		90
 #define APWD_ALARM_MAX_S	3600
 
+/*
+ * [tr] apple_s2ram_dead, for the next sleep alone, whole or refused:
+ *  4 as if no alarm were set: the engines move the deadline, as in a lid's sleep
+ *  8 WD1 left armed over the commit, 30 s from there: a reset if it counts while the SoC is off
+ * 32 the wake hangs once WD1 is armed again, with 20 s: a reset
+ */
+static unsigned int s2r_dead;
+core_param(apple_s2ram_dead, s2r_dead, uint, 0644);
+
 static u32 apwd_was;
 static u32 alarm_at;	/* in the counter's seconds, 0 for none that is soon */
 
@@ -235,6 +244,25 @@ static void wd1_give_back(void)
 	writel(wd1_was[0], wdt + WD1_BITE_TIME);
 }
 
+/* [tr] WD0 to WD2's counts, the system counter in ms, WD1's control and bite time */
+static u32 tr_wd[2][6];
+
+static void tr_wd_look(u32 *v)
+{
+	unsigned int i;
+
+	for (i = 0; i < 3; i++)
+		v[i] = readl(wdt + 0x10 * i);
+	v[3] = div_u64(__arch_counter_get_cntvct() * MSEC_PER_SEC, cntfrq);
+	v[4] = readl(wdt + WD1_CTRL);
+	v[5] = readl(wdt + WD1_BITE_TIME);
+}
+
+static u32 tr_wd1_bite(unsigned int seconds)
+{
+	return wd1_bite / WD1_SECONDS * seconds;
+}
+
 /* The clock of the SMC's deadline */
 static u32 cnt_seconds(void)
 {
@@ -246,6 +274,8 @@ static void alarm_look(void)
 	u32 in = s2r_alarm_in();
 
 	alarm_at = in && in <= APWD_ALARM_MAX_S ? cnt_seconds() + in : 0;
+	if (s2r_dead & 4) /* [tr] */
+		alarm_at = 0;
 }
 
 static void apwd_arm(void)
@@ -412,7 +442,13 @@ static int s2r_down(unsigned long unused)
 	apple_aic_mask_all();
 	s2r_spmi_ack();
 	apwd_arm();
-	writel(0, wdt + WD1_CTRL);
+	tr_wd_look(tr_wd[0]); /* [tr] */
+	if (s2r_dead & 8) { /* [tr] */
+		writel(0, wdt + WD1_CUR_TIME);
+		writel(tr_wd1_bite(30), wdt + WD1_BITE_TIME);
+	} else {
+		writel(0, wdt + WD1_CTRL);
+	}
 	s2r_commit();
 }
 
@@ -420,11 +456,17 @@ static int s2r_down(unsigned long unused)
 static void s2r_up(void)
 {
 	wake_cnt = __arch_counter_get_cntvct();
+	tr_wd_look(tr_wd[1]); /* [tr] */
 	pm_set_resume_via_firmware();
 	s2r_pmp_taken();
 	s2r_pcie_taken();
 	wd1_arm();
 	apwd_stop();
+	if (s2r_dead & 32) { /* [tr] */
+		writel(tr_wd1_bite(20), wdt + WD1_BITE_TIME);
+		for (;;)
+			cpu_relax();
+	}
 
 	s2r_ps_back();
 	s2r_wake_look();
@@ -478,6 +520,8 @@ static int s2r_enter(suspend_state_t state)
 
 	if (s2r_event_pending())
 		return -EBUSY;
+	if (s2r_dead) /* [tr] */
+		pr_warn("[tr] dead %u, the alarm in %u s\n", s2r_dead, s2r_alarm_in());
 	s2r_ps_save();
 	apple_aic_save();
 	ret = cpu_suspend(0, s2r_down);
@@ -485,6 +529,10 @@ static int s2r_enter(suspend_state_t state)
 		return ret;
 	s2r_up();
 	s2r_wake_print("woken by");
+	pr_info("[tr] apwd: config %#x before, %s; WD0 %u -> %u, WD1 %u -> %u, WD2 %u -> %u ticks in %u ms; WD1 woke with control %#x, bite %u\n",
+		apwd_was, alarm_at ? "one deadline" : "the engines'", tr_wd[0][0], tr_wd[1][0],
+		tr_wd[0][1], tr_wd[1][1], tr_wd[0][2], tr_wd[1][2], tr_wd[1][3] - tr_wd[0][3],
+		tr_wd[1][4], tr_wd[1][5]);
 	if (notes)
 		pr_warn("%u steps of the last sleep got no answer, the first: %s\n", notes,
 			note_first);
@@ -501,6 +549,7 @@ static void s2r_finish(void)
 static void s2r_end(void)
 {
 	wd1_give_back();
+	s2r_dead = 0;	/* [tr] */
 }
 
 static const struct platform_suspend_ops s2r_ops = {
