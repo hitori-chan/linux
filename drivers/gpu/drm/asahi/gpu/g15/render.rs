@@ -342,6 +342,14 @@ impl G15RdQueue {
         self.res.as_ref().map(|r| &r.d3)
     }
 
+    /// Whether its channels have room for a pass, as one without them has
+    /// (`G15Chan::stamp_room`).
+    pub(crate) fn stamp_room(&self) -> bool {
+        self.res
+            .as_ref()
+            .is_none_or(|r| r.ta.stamp_room() && r.d3.stamp_room())
+    }
+
     /// Moves the queue's passes not yet rung to the render pool `uma`,
     /// returning the one it had: a larger pool for a ray query's SCS. Rung
     /// passes keep the pool their jobs registered (`G15RdJob::uma`).
@@ -1045,8 +1053,9 @@ impl GpuManager::ver {
     /// waits for `after`, the queue's last compute job, on a second barrier,
     /// and for `xq`, other queues' jobs (`queue::G15_XQ`), on more.
     ///
-    /// Rings the TA class's doorbell when `bell`; returns the row whose
-    /// doorbell the caller owes otherwise.
+    /// Rings the TA class's doorbell when `bell`; returns that doorbell, which
+    /// the caller owes otherwise. A firmware stop is waited out when `wait`,
+    /// else `rt` and `done` come back.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn g15_rd_pass_run(
         &self,
@@ -1057,9 +1066,10 @@ impl GpuManager::ver {
         after: Option<G15After>,
         xq: &[G15After],
         join: bool,
-        done: KBox<dyn FnMut(Option<Error>) + Send>,
+        done: G15Done,
         bell: bool,
-    ) -> Result<usize> {
+        wait: bool,
+    ) -> Result<G15Rung<(G15Rt, G15Done)>> {
         let ctx = vm.slot();
         self.g15_rd_res_get(q)?;
         // The pending entry's age, read before the pass can wait.
@@ -1131,7 +1141,6 @@ impl GpuManager::ver {
                 }
             };
             let key = ntf.key.load(Ordering::Relaxed);
-            self.g15_wait_stamp_room(&[&tac, &d3c])?;
             let mut ta = tac.lock();
             let mut d3 = d3c.lock();
             self.g15_chan_fresh(&mut ta);
@@ -1234,6 +1243,9 @@ impl GpuManager::ver {
             let (kicks, transit) = match r {
                 Err(e) if e == EAGAIN => {
                     drop((ta, d3, dj, tj, ntf));
+                    if !wait {
+                        return Ok(G15Rung::Stopped((rt, done)));
+                    }
                     self.g15_wait_resume()?;
                     continue;
                 }
@@ -1294,6 +1306,6 @@ impl GpuManager::ver {
         };
         self.g15_track(pending, epoch, transit);
         drop(old_ntf);
-        Ok(row)
+        Ok(G15Rung::Rung(row, 0))
     }
 }

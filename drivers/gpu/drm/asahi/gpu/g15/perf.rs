@@ -198,7 +198,7 @@ pub(crate) struct G15Perf {
     pub(super) poll_first: AtomicU64,
     /// Submissions held back on the host, by what their first held command
     /// waits for (`G15Hold`).
-    pub(super) held: [AtomicU64; 2],
+    pub(super) held: [AtomicU64; 3],
     /// The render pairs busy queues gave up to those in line (`G15Line`), and
     /// the longest a queue was in line for one.
     pub(super) line_given: AtomicU64,
@@ -249,7 +249,7 @@ impl G15Perf {
             host_stamp_after_max_us: AtomicU64::new(0),
             completed_by: [const { AtomicU64::new(0) }; 3],
             poll_first: AtomicU64::new(0),
-            held: [const { AtomicU64::new(0) }; 2],
+            held: [const { AtomicU64::new(0) }; 3],
             line_given: AtomicU64::new(0),
             line_max_us: AtomicU64::new(0),
             rt_own: AtomicU64::new(0),
@@ -519,12 +519,13 @@ impl G15Perf {
 }
 
 /// What a submission held back on the host waits for: its render queue's
-/// channels and parameter buffer, or an earlier held-back submission of its
-/// queue.
+/// channels and parameter buffer, an earlier held-back submission of its
+/// queue, or room in a channel's stamp table.
 #[derive(Clone, Copy)]
 pub(crate) enum G15Hold {
     Res,
     Behind,
+    Table,
 }
 
 #[versions(AGX)]
@@ -633,9 +634,10 @@ impl GpuManager::ver {
         let h = |i: usize| g.perf.held[i].load(Ordering::Relaxed);
         writeln!(
             f,
-            "held res {} behind {} given {} line_max_us {}",
+            "held res {} behind {} table {} given {} line_max_us {}",
             h(0),
             h(1),
+            h(2),
             g.perf.line_given.load(Ordering::Relaxed),
             g.perf.line_max_us.load(Ordering::Relaxed)
         )?;

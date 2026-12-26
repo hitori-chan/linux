@@ -759,8 +759,8 @@ impl GpuManager::ver {
                 );
                 return Err(ETIMEDOUT);
             }
-            // Called from the scheduler's and the poller's workers, which
-            // take no signals.
+            // Called from the scheduler's workers, which take no signals. The
+            // poller's never comes here: it is what ends some stops.
             let _ = self.g15.resume_cv.wait_interruptible_timeout(
                 &mut resumes,
                 kernel::time::msecs_to_jiffies(left as u32),
