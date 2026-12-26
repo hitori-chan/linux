@@ -8,12 +8,12 @@ use crate::{
     alloc::flags::*,
     bindings,
     error::{to_result, Result},
-    sync::{new_mutex, Arc, Mutex, UniqueArc},
+    sync::{new_mutex, Arc, Mutex},
     types::Opaque,
 };
 
 use crate::init::InPlaceInit;
-use crate::prelude::KBox;
+use crate::prelude::{pin_data, pin_init, pinned_drop, KBox};
 
 use core::{
     marker::{PhantomData, PhantomPinned},
@@ -36,7 +36,14 @@ impl<T> AllocInner<T> for () {}
 ///
 /// # Invariants
 /// The `drm_mm` struct is valid and initialized.
-struct MmInner<A: AllocInner<T>, T>(Opaque<bindings::drm_mm>, A, PhantomData<T>);
+#[pin_data(PinnedDrop)]
+struct MmInner<A: AllocInner<T>, T> {
+    /// Initialized in place: its list heads point into it.
+    #[pin]
+    mm: Opaque<bindings::drm_mm>,
+    inner: A,
+    _p: PhantomData<T>,
+}
 
 /// Represents a single allocated node in the MM allocator
 pub struct NodeData<A: AllocInner<T>, T> {
@@ -96,7 +103,7 @@ impl<A: AllocInner<T>, T> InnerRef<A, T> {
     /// Operate on the user `AllocInner<T>` implementation, taking the lock.
     pub fn with<RetVal>(&self, cb: impl FnOnce(&mut A) -> RetVal) -> RetVal {
         let mut l = self.0.lock();
-        cb(&mut l.1)
+        cb(l.as_mut().project().inner)
     }
 }
 
@@ -122,7 +129,7 @@ impl<A: AllocInner<T>, T> NodeData<A, T> {
     /// Operate on the user `AllocInner<T>` implementation associated with this node's allocator.
     pub fn with_inner<RetVal>(&self, cb: impl FnOnce(&mut A) -> RetVal) -> RetVal {
         let mut l = self.mm.lock();
-        cb(&mut l.1)
+        cb(l.as_mut().project().inner)
     }
 
     /// Return a clonable, detached reference to the allocator inner data.
@@ -151,9 +158,12 @@ impl<A: AllocInner<T>, T> Drop for NodeData<A, T> {
             let mut guard = self.mm.lock();
 
             // Inform the user allocator that a node is being dropped.
-            guard
-                .1
-                .drop_object(self.start(), self.size(), self.color(), &mut self.inner);
+            guard.as_mut().project().inner.drop_object(
+                self.start(),
+                self.size(),
+                self.color(),
+                &mut self.inner,
+            );
             // SAFETY: The MM lock is still taken, so we can safely remove the node.
             unsafe { bindings::drm_mm_remove_node(self.node.get()) };
         }
@@ -173,20 +183,19 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
     /// be protected by the same lock. If not required, `()` can be used.
     #[track_caller]
     pub fn new(start: u64, size: u64, inner: A) -> Result<Allocator<A, T>> {
-        // SAFETY: We call `Mutex::init_lock` below.
-        let mm = UniqueArc::pin_init(
-            new_mutex!(MmInner(Opaque::uninit(), inner, PhantomData)),
+        let mm = Arc::pin_init(
+            new_mutex!(pin_init!(MmInner {
+                // INVARIANT: Nothing drops the MmInner before this ran.
+                // SAFETY: `mm` is memory for a `drm_mm` at its final place.
+                mm <- Opaque::ffi_init(|mm| unsafe { bindings::drm_mm_init(mm, start, size) }),
+                inner,
+                _p: PhantomData,
+            })),
             GFP_KERNEL,
         )?;
 
-        // SAFETY: The Opaque instance provides a valid pointer, and it is initialized after
-        // this call.
-        unsafe {
-            bindings::drm_mm_init(mm.lock().0.get(), start, size);
-        }
-
         Ok(Allocator {
-            mm: mm.into(),
+            mm,
             _p: PhantomData,
         })
     }
@@ -243,7 +252,7 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
         // SAFETY: We hold the lock and all pointers are valid.
         to_result(unsafe {
             bindings::drm_mm_insert_node_in_range(
-                guard.0.get(),
+                guard.mm.get(),
                 mm_node.node.get(),
                 size,
                 alignment,
@@ -287,7 +296,7 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
 
         let guard = self.mm.lock();
         // SAFETY: We hold the lock and all pointers are valid.
-        to_result(unsafe { bindings::drm_mm_reserve_node(guard.0.get(), mm_node.node.get()) })?;
+        to_result(unsafe { bindings::drm_mm_reserve_node(guard.mm.get(), mm_node.node.get()) })?;
 
         mm_node.valid = true;
 
@@ -297,17 +306,16 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
     /// Operate on the inner user type `A`, taking the allocator lock
     pub fn with_inner<RetVal>(&self, cb: impl FnOnce(&mut A) -> RetVal) -> RetVal {
         let mut guard = self.mm.lock();
-        cb(&mut guard.1)
+        cb(guard.as_mut().project().inner)
     }
 }
 
-impl<A: AllocInner<T>, T> Drop for MmInner<A, T> {
-    fn drop(&mut self) {
-        // SAFETY: If the MmInner is dropped then all nodes are gone (since they hold references),
-        // so it is safe to tear down the allocator.
-        unsafe {
-            bindings::drm_mm_takedown(self.0.get());
-        }
+#[pinned_drop]
+impl<A: AllocInner<T>, T> PinnedDrop for MmInner<A, T> {
+    fn drop(self: Pin<&mut Self>) {
+        // SAFETY: The `drm_mm` is initialized by the type invariant. If the MmInner is dropped then
+        // all nodes are gone (since they hold references), so it is safe to tear down the allocator.
+        unsafe { bindings::drm_mm_takedown(self.mm.get()) };
     }
 }
 
