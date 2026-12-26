@@ -129,7 +129,8 @@ static int apple_pmgr_cluster_set(struct apple_pmgr_ps *ps, u32 pstate)
 			return ret;
 	}
 
-	ret = regmap_update_bits(ps->regmap, ps->offset, APPLE_PMGR_CLUSTER_STATE, pstate);
+	/* always written: the bits read as the state, which a target still pending has not changed */
+	ret = regmap_write_bits(ps->regmap, ps->offset, APPLE_PMGR_CLUSTER_STATE, pstate);
 	if (ret < 0)
 		return ret;
 
@@ -179,8 +180,13 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
 	u32 reg, cur = 0;
 
-	if (ps->cluster)
-		return apple_pmgr_cluster_set(ps, pstate);
+	if (ps->cluster) {
+		ret = apple_pmgr_cluster_set(ps, pstate);
+		/* as a domain below: one that did not go off goes back to on, its rail's TVM too */
+		if (ret < 0 && pstate != APPLE_PMGR_PS_ACTIVE)
+			apple_pmgr_cluster_set(ps, APPLE_PMGR_PS_ACTIVE);
+		return ret;
+	}
 
 	ret = regmap_read(ps->regmap, ps->offset, &reg);
 	if (ret < 0)
