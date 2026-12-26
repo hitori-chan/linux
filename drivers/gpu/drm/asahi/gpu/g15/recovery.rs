@@ -98,11 +98,18 @@ impl GpuManager::ver {
         // The firmware's last trace records before the stop.
         self.g15_trace_dump(160);
         crate::mem::dc_civac(e.wrapping_add(ev.jobs).cast_const(), ev.dump_len);
-        let mut caught: KVec<(u32, u32, u32)> = KVec::new();
-        // The TA jobs the table lists: every registered one (flags & 9 = 9),
-        // anywhere in its 128 entries (27.2: 448), as macOS's
-        // processFirmwareTACommandsRecovery walks them.
-        let mut tas: KVec<(u32, u32)> = KVec::new();
+        // The job table's entry `i`: flags, with the stamp index in bits
+        // 4-10, and stamp. Read in place, which no lack of memory fails: the
+        // firmware is stopped until `g15_resume_272`.
+        let entry = |i: usize| {
+            let p = e.wrapping_add(ev.jobs + i * 8) as *const u32;
+            // SAFETY: in-bounds u32 reads of the event page, `i` below
+            // `ev.jobs_n`.
+            unsafe { (p.read_volatile(), p.add(1).read_volatile()) }
+        };
+        let index = |w: u32| (w >> 4) & 0x7F;
+        // The caught jobs lead the table (flags bit 0): so many.
+        let lead = (0..ev.jobs_n).take_while(|&i| entry(i).0 & 1 != 0).count();
         // The job table's non-empty entries (slot, flags and stamp), the
         // first few.
         let (mut n, mut first) = (0, [(0u32, 0u32, 0u32); 6]);
@@ -124,30 +131,23 @@ impl GpuManager::ver {
                 r32(ev.stopped),
                 r32(ev.host_req)
             );
-            // The caught jobs lead the table (flags bit 0).
-            let mut leading = true;
-            for i in 0..ev.jobs_n {
-                let (w, v) = (r32(ev.jobs + i * 8), r32(ev.jobs + 4 + i * 8));
-                leading &= w & 1 != 0;
-                if leading {
-                    dev_err!(
-                        dev,
-                        "G15:   caught: stamp index {}, stamp {:#x}, flags {:#x}\n",
-                        (w >> 4) & 0x7F,
-                        v,
-                        w & 0xE
-                    );
-                    let _ = caught.push(((w >> 4) & 0x7F, v, w), GFP_ATOMIC);
+        }
+        for i in 0..ev.jobs_n {
+            let (w, v) = entry(i);
+            if i < lead {
+                dev_err!(
+                    dev,
+                    "G15:   caught: stamp index {}, stamp {:#x}, flags {:#x}\n",
+                    index(w),
+                    v,
+                    w & 0xE
+                );
+            }
+            if w != 0 {
+                if n < first.len() {
+                    first[n] = (i as u32, w, v);
                 }
-                if w & 9 == 9 {
-                    let _ = tas.push(((w >> 4) & 0x7F, v), GFP_ATOMIC);
-                }
-                if w != 0 {
-                    if n < first.len() {
-                        first[n] = (i as u32, w, v);
-                    }
-                    n += 1;
-                }
+                n += 1;
             }
         }
         dev_err!(
@@ -254,10 +254,10 @@ impl GpuManager::ver {
             }
             let idx = p.chan.lock().stamp_index;
             let ta = p.ta.as_ref().map(|(c, st)| (c.lock().stamp_index, *st));
-            let hit = caught
-                .iter()
-                .find(|c| (c.0 == idx && c.1 == p.stamp) || ta == Some((c.0, c.1)))
-                .map(|c| c.2);
+            let hit = (0..lead)
+                .map(entry)
+                .find(|&(w, v)| (index(w) == idx && v == p.stamp) || ta == Some((index(w), v)))
+                .map(|(w, _)| w);
             // The first four, and every caught one.
             if (shown < 4 || hit.is_some()) && !p.signaled {
                 shown += 1;
@@ -325,9 +325,14 @@ impl GpuManager::ver {
             // job would draw a tilemap that was never written. A TA job that
             // kicks again clears the mark. Its tail-pointer cache is zeroed
             // with the rest of its queue's TA-only buffers before the resume.
+            // The table lists every registered TA job (flags & 9 = 9),
+            // anywhere in its 128 entries (27.2: 448), as macOS's
+            // processFirmwareTACommandsRecovery walks them.
             if let (Some((tc, st)), G15Work::Rd(pass)) = (p.ta.as_ref(), &p.work) {
                 let tc = tc.lock();
-                if tas.iter().any(|&(i, v)| i == tc.stamp_index && v == *st)
+                if (0..ev.jobs_n)
+                    .map(entry)
+                    .any(|(w, v)| w & 9 == 9 && index(w) == tc.stamp_index && v == *st)
                     && !self.g15_cl_done(&tc, *st)
                 {
                     pass.abort_scene();
