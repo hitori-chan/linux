@@ -163,6 +163,22 @@ impl<T: DriverObject> Object<T> {
         unsafe { Device::from_raw((*self.as_raw()).dev) }
     }
 
+    /// Counts the object's pages in the RSS of the task that opens its first handle.
+    ///
+    /// To be called from [`DriverObject::open`], with [`Self::rss_close`] called from
+    /// [`DriverObject::close`]. See `drm_gem_shmem_object_rss_open()`.
+    pub fn rss_open(&self, file: &gem::DriverFile<T>) -> Result {
+        // SAFETY: `self` is a valid shmem object and `file` an open DRM file, by their type
+        // invariants. The object keeps the pointer for a comparison alone.
+        to_result(unsafe { bindings::drm_gem_shmem_object_rss_open(self.as_raw(), file.as_raw()) })
+    }
+
+    /// Ends what [`Self::rss_open`] began, if it was for this `file`.
+    pub fn rss_close(&self, file: &gem::DriverFile<T>) {
+        // SAFETY: As in `rss_open()`.
+        unsafe { bindings::drm_gem_shmem_object_rss_close(self.as_raw(), file.as_raw()) };
+    }
+
     extern "C" fn free_callback(obj: *mut bindings::drm_gem_object) {
         // SAFETY:
         // - DRM always passes a valid gem object here
