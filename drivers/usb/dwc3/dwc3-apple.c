@@ -685,6 +685,7 @@ static int dwc3_apple_setup_role_switch(struct dwc3_apple *appledwc)
 	dwc3_role_switch.set = dwc3_usb_role_switch_set;
 	dwc3_role_switch.get = dwc3_usb_role_switch_get;
 	dwc3_role_switch.driver_data = appledwc;
+	dwc3_role_switch.allow_userspace_control = true; /* [tr] */
 	appledwc->role_sw = usb_role_switch_register(appledwc->dev, &dwc3_role_switch);
 	if (IS_ERR(appledwc->role_sw))
 		return PTR_ERR(appledwc->role_sw);
