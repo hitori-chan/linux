@@ -8299,6 +8299,7 @@ static int active_load_balance_cpu_stop(void *data);
 #define PD_WIDTH_SAMPLE_NS	NSEC_PER_MSEC
 #define PD_WIDTH_UP_NS		(8 * NSEC_PER_MSEC)
 #define PD_WIDTH_DOWN_NS	(200 * NSEC_PER_MSEC)
+#define PD_WIDTH_APART_MS	200
 
 /* Whether a CPU's tasks leave it next to no rest */
 static bool cpu_full(int cpu)
@@ -8346,10 +8347,97 @@ static unsigned long pd_width(struct root_domain *rd, struct perf_domain *home)
 }
 
 /*
+ * PD_WIDTH: what the CPUs that run beside the one that asks for the most would
+ * save now at a clock of their own, in uW. In one cluster they do their work at
+ * that CPU's clock, however little they ask for. Only what runs is counted: an
+ * idle CPU still has the utilisation of tasks that left or exited, and not the
+ * clamp its tasks will ask for. The domains are equal, so the home's table
+ * serves them all.
+ */
+static unsigned long pd_apart(struct root_domain *rd, struct perf_domain *home)
+{
+	unsigned long top = 0, next = 0, sum = 0, top_work = 0, cap, shared, apart;
+	struct perf_domain *pd;
+	int cpu;
+
+	for (pd = rcu_dereference_all(rd->pd); pd; pd = pd->next) {
+		if (pd != home && pd->home != home)
+			continue;
+		for_each_cpu_and(cpu, perf_domain_span(pd), cpu_active_mask) {
+			unsigned long util, perf, min, max, work;
+
+			if (available_idle_cpu(cpu))
+				continue;
+
+			util = effective_cpu_util(cpu, cpu_util_cfs_boost(cpu), &min, &max);
+			perf = sugov_effective_cpu_perf(cpu, util, min, max);
+			work = cap_scale(arch_scale_cpu_capacity(cpu), arch_scale_freq_capacity(cpu));
+			sum += work;
+			if (perf > top) {
+				next = top;
+				top = perf;
+				top_work = work;
+			} else {
+				next = max(next, perf);
+			}
+		}
+	}
+
+	cap = get_actual_cpu_capacity(cpumask_first(perf_domain_span(home)));
+	shared = em_cpu_energy(home->em_pd, top, sum - top_work, cap);
+	apart = em_cpu_energy(home->em_pd, next, sum - top_work, cap);
+
+	/* em_compute_costs() keeps tenths of a uW */
+	return shared > apart ? (shared - apart) / 10 : 0;
+}
+
+/*
+ * PD_WIDTH: from the tick, which comes at even times and not with the wake-ups,
+ * the average over 200 ms of what a second clock would save. The first CPU to
+ * see a jiffy counts it; jiffies that no tick saw were idle, and count as
+ * nothing. Over what a second cluster costs it opens, under half of that it
+ * closes.
+ */
+static void pd_weigh(struct rq *rq)
+{
+	unsigned long stamp = READ_ONCE(rq->rd->width_jiffies), now = jiffies;
+	long window = msecs_to_jiffies(PD_WIDTH_APART_MS), gone, apart, cost;
+	struct root_domain *rd = rq->rd;
+	struct perf_domain *pd;
+
+	if (!sched_feat(PD_WIDTH) || !sched_energy_enabled() || !time_after(now, stamp))
+		return;
+
+	for (pd = rcu_dereference_all(rd->pd); pd; pd = pd->next) {
+		if (pd->home)
+			break;
+	}
+	if (!pd || !try_cmpxchg(&rd->width_jiffies, &stamp, now))
+		return;
+
+	gone = min_t(unsigned long, now - stamp, window);
+	apart = READ_ONCE(rd->width_apart);
+	apart += ((long)pd_apart(rd, pd->home) - apart * gone) / window;
+	WRITE_ONCE(rd->width_apart, apart);
+	cost = pd->em_pd->shared_power;
+	if (apart > cost)
+		WRITE_ONCE(rd->width_open, true);
+	else if (apart < cost / 2)
+		WRITE_ONCE(rd->width_open, false);
+}
+
+/* No tick for as long as the average is idleness, and closes */
+static bool pd_opened(struct root_domain *rd)
+{
+	return READ_ONCE(rd->width_open) &&
+	       time_before(jiffies, READ_ONCE(rd->width_jiffies) + msecs_to_jiffies(PD_WIDTH_APART_MS));
+}
+
+/*
  * PD_WIDTH: whether a domain is kept out of the present load: fewer than three
- * quarters of its home's CPUs were busy of late, and the home has an idle one
- * among @allowed. A powered cluster costs more than its CPUs do, which the
- * energy model does not know.
+ * quarters of its home's CPUs were busy of late, a second clock would save the
+ * load less than a second cluster costs, and the home has an idle CPU among
+ * @allowed.
  */
 static bool pd_closed(struct root_domain *rd, struct perf_domain *pd, const struct cpumask *allowed)
 {
@@ -8359,8 +8447,8 @@ static bool pd_closed(struct root_domain *rd, struct perf_domain *pd, const stru
 	if (!home || !sched_feat(PD_WIDTH))
 		return false;
 
-	if (pd_width(rd, home) >= cpumask_weight_and(perf_domain_span(home), cpu_active_mask) *
-				  SCHED_CAPACITY_SCALE * 3 / 4)
+	if (pd_opened(rd) || pd_width(rd, home) >= cpumask_weight_and(perf_domain_span(home), cpu_active_mask) *
+						   SCHED_CAPACITY_SCALE * 3 / 4)
 		return false;
 
 	for_each_cpu_and(cpu, perf_domain_span(home), allowed) {
@@ -8463,6 +8551,7 @@ static void pd_spread(struct rq *rq)
 		stop_one_cpu_nowait(cpu, active_load_balance_cpu_stop, rq, &rq->active_balance_work);
 }
 #else
+static inline void pd_weigh(struct rq *rq) { }
 static inline void pd_spread(struct rq *rq) { }
 static inline bool pd_closed(struct root_domain *rd, struct perf_domain *pd, const struct cpumask *allowed) { return false; }
 static inline bool cpu_closed(int cpu, const struct cpumask *allowed) { return false; }
@@ -15500,6 +15589,7 @@ void sched_balance_trigger(struct rq *rq)
 		raise_softirq(SCHED_SOFTIRQ);
 
 	nohz_balancer_kick(rq);
+	pd_weigh(rq);
 	pd_spread(rq);
 }
 

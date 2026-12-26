@@ -1106,6 +1106,13 @@ struct root_domain {
 	/* PD_WIDTH: the big CPUs that were busy of late, in 1024ths, and when they were counted */
 	unsigned long		width;
 	u64			width_stamp;
+	/*
+	 * PD_WIDTH: what a second clock would save the running load of late, in
+	 * uW, the jiffy it was last counted at, and whether it opens the others
+	 */
+	unsigned long		width_apart;
+	unsigned long		width_jiffies;
+	bool			width_open;
 };
 
 extern void init_defrootdomain(void);
