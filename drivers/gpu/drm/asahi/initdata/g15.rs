@@ -53,12 +53,17 @@ fn top_pstate_x100(pw: &hw::PwrConfig) -> u32 {
     100 * (pw.perf_states.len() as u32).saturating_sub(1)
 }
 
+/// The longest the GPU stays on after its last job for one the firmware
+/// expects, in us. The ADT's 1500 held it through most gaps of a light load
+/// for nothing: at 100 a submit-and-wait loop runs as fast, at 0 half as fast.
+const G15_IDLEOFF_STANDBY_US: u32 = 100;
+
 /// The idle-off predictor (PB table +0x7a8, 27.2 +0x7c8):
 /// `configurePowerAndPerformanceController`'s defaults with the ADT's
-/// gpu-idleoff-* overrides.
+/// gpu-idleoff-* overrides, the standby timer cut to ours.
 fn g15_idleoff(pw: &hw::PwrConfig) -> [u32; 10] {
     [
-        pw.idle_off_standby_timer,
+        pw.idle_off_standby_timer.min(G15_IDLEOFF_STANDBY_US),
         0x3f80_0000, // prob-init-val 1.0
         0x3f4c_cccd, // fn-hit 0.8
         0x3e4c_cccd, // fi-hit 0.2
