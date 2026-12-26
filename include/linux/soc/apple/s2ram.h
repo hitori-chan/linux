@@ -41,11 +41,12 @@ static inline bool apple_s2ram_slept(void)
 /*
  * drivers/mfd/macsmc.c, with interrupts off: @poll reads the SMC's mailbox
  * before anything goes down, for an event that ends the entry; @ap_sleeps tells
- * the SMC that the AP sleeps, after which nothing may end it.
+ * the SMC that the AP sleeps, after which nothing may end it, and first asks for
+ * the VDD_CIO rail as in @vdd_cio, if that is not 0.
  */
 struct apple_s2ram_smc_ops {
 	void (*poll)(void *smc);
-	int (*ap_sleeps)(void *smc);
+	int (*ap_sleeps)(void *smc, u32 vdd_cio);
 };
 
 /* Blocks whose drivers stop them before the last step takes their power */

@@ -171,6 +171,18 @@ const u32 s2r_panel_words[] = {
 	0
 };
 
+/*
+ * Those of the words below that are the USB-C ports', each port in the order genpd
+ * and macOS take it down. ATC0's are not among them: if they are on, VDD_CIO stays.
+ */
+const u32 s2r_usb_words[] = {
+	MINI(0xc0), MINI(0xb8), MINI(0xb0),		/* ATC3 to 1_COMMON_DP */
+	MINI(0x158), PMGR1(0x460), MINI(0xe8),		/* ATC3_USB, _COMMON, _USB_AON */
+	MINI(0x150), PMGR1(0x458), MINI(0xe0),		/* ATC2's */
+	MINI(0x148), PMGR1(0x450), MINI(0xd8),		/* ATC1's */
+	0
+};
+
 /* What is still up right before the commit and has to be off for it: children first */
 const u32 s2r_off_words[] = {
 	PMGR1(0x428), PMGR1(0x438),			/* SCODEC, PRORES */

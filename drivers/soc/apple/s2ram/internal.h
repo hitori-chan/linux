@@ -117,6 +117,7 @@ struct s2r_words {
 extern const struct s2r_words s2r_ps_words[];
 extern const u32 s2r_auto_words[];
 extern const u32 s2r_off_words[];
+extern const u32 s2r_usb_words[];
 extern const u32 s2r_panel_words[];
 
 /* power words of their own steps */
@@ -178,6 +179,7 @@ void s2r_panel_off(void);
 void s2r_display_off(void);
 void s2r_display_clusters_off(void);
 void s2r_last_words_off(void);
+void s2r_usb_off(void);
 
 /* soc.c */
 void s2r_volman_ack(void);

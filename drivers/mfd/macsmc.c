@@ -584,13 +584,22 @@ static void apple_smc_sleep_poll(void *data)
 	apple_rtkit_poll(smc->rtk);
 }
 
-static int apple_smc_ap_sleeps(void *data)
+static int apple_smc_ap_sleeps(void *data, u32 vdd_cio)
 {
 	struct apple_smc *smc = data;
 	int ret;
 
 	/* only for its own length: after it, asleep refuses commands until the wake */
 	smc->atomic_mode = true;
+	/*
+	 * The SMC keeps pmVC's last value and acts on it at slpa alone (rda
+	 * t603xsmc_273 0x30f70, 0xeb00), so nothing has to pass between the two.
+	 */
+	if (vdd_cio && vdd_cio != smc->vdd_cio) {
+		ret = apple_smc_write_u32_atomic(smc, SMC_KEY(pmVC), vdd_cio);
+		if (!ret)
+			smc->vdd_cio = vdd_cio;
+	}
 	ret = apple_smc_write_u32_atomic(smc, SMC_KEY(MBSE), SMC_KEY(slpa));
 	if (ret < 0) {
 		smc->atomic_mode = false;
@@ -615,6 +624,8 @@ static void apple_smc_vdd_cio(struct apple_smc *smc)
 
 	if (ret)
 		dev_warn(smc->dev, "pmVC = %#x: %d\n", val, ret);
+	else
+		smc->vdd_cio = val;
 }
 
 static int apple_smc_prepare(struct device *dev)
@@ -714,6 +725,9 @@ static void apple_smc_wake(struct apple_smc *smc)
 	ret = apple_smc_read(smc, SMC_KEY(MBSW), &mbsw, sizeof(mbsw));
 	if (asleep && ret >= 0)
 		apple_smc_wake_reason(smc, mbsw);
+	if (asleep)
+		dev_info(smc->dev, "VDD_CIO was asked %s for the sleep (%#x)\n",
+			 smc->vdd_cio & 1 ? "on" : "off", smc->vdd_cio);
 	ret = apple_smc_write_u32(smc, SMC_KEY(MBSE), SMC_KEY(waka));
 	if (ret)
 		dev_warn(smc->dev, "MBSE = waka: %d (MBSE was %#x)\n", ret, mbse);

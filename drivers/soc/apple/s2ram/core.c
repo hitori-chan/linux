@@ -44,6 +44,15 @@ static bool s2r_enabled = true;
 core_param(apple_s2ram, s2r_enabled, bool, 0444);
 
 /*
+ * macOS lets VDD_CIO go for a sleep unless a USB-C port's always-on part is on at
+ * slpa (syncVddCioState, rda AppleT6031PMGR_273 0xfffffe0009fb9c64). Here a port
+ * with a cable is on when pmVC is computed, in the late suspend, and off at the
+ * commit. With this the ports go off first and pmVC is what they then ask for.
+ */
+static bool cio_off;
+core_param(apple_s2ram_cio_off, cio_off, bool, 0644);
+
+/*
  * The SoC's watchdog is the way back from an entry or a wake that hangs: armed in
  * ->begin, stopped right before the commit, and armed again first of all at the
  * wake, by m1n1 and then here. In between the SMC stands in for it, below.
@@ -384,6 +393,7 @@ static int s2r_prepare_late(void)
 /* The way down, on the boot CPU alone. Nothing returns from it */
 static int s2r_down(unsigned long unused)
 {
+	u32 vdd_cio = 0;
 	u64 smc_told;
 
 	WRITE_ONCE(last_step, true);
@@ -406,7 +416,11 @@ static int s2r_down(unsigned long unused)
 	s2r_pmp_sleep();
 
 	/* the SMC: an event since ->enter's look is in its mailbox now */
-	if (smc_ops->ap_sleeps(smc_data))
+	if (cio_off) {
+		s2r_usb_off();
+		vdd_cio = apple_s2ram_vdd_cio();
+	}
+	if (smc_ops->ap_sleeps(smc_data, vdd_cio))
 		s2r_note("the SMC");
 	if (READ_ONCE(smc_event)) {
 		s2r_alarm_soon();

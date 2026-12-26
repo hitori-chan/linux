@@ -235,6 +235,20 @@ void s2r_last_words_off(void)
 			s2r_note("one of the last power words");
 }
 
+/*
+ * The USB-C ports that a cable keeps on, before the SMC is told of the sleep, so
+ * that none of them holds VDD_CIO through it: s2r_last_words_off() would take the
+ * same words down after it.
+ */
+void s2r_usb_off(void)
+{
+	const u32 *w;
+
+	for (w = s2r_usb_words; *w; w++)
+		if (!s2r_ps_lower(*w))
+			s2r_note("a USB-C port's power word");
+}
+
 /* ->enter: every word as the wake is to find it, genpd's own changes made */
 void s2r_ps_save(void)
 {

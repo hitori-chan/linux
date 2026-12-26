@@ -100,6 +100,7 @@ enum apple_smc_boot_stage {
  * @sleep_told: MBSE = slpw was sent, waka is due
  * @asleep: MBSE = slpa was sent: no key command until the wake
  * @wake_event: The first event since slpa, 0 for none
+ * @vdd_cio: pmVC as last written, the VDD_CIO rail's request for a sleep
  * @cmd_done: Completion for command execution in non-atomic mode
  * @cmd_ret: Return value from SMC for last command
  * @mutex: Mutex for non-atomic mode
@@ -131,6 +132,7 @@ struct apple_smc {
 	bool sleep_told;
 	bool asleep;
 	u32 wake_event;
+	u32 vdd_cio;
 	struct completion cmd_done;
 	u64 cmd_ret;
 
