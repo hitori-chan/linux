@@ -298,6 +298,8 @@ impl SepData {
                 self.dev,
                 "[sep2] sleep: the SEP cannot sleep (its bring-up not done or stopped, or lost at an earlier wake)\n"
             );
+            // SAFETY: no arguments; it writes one word.
+            unsafe { bindings::apple_s2ram_fall_back() };
             return Err(EBUSY);
         }
         let ps = PsSep::map()?;
@@ -387,6 +389,8 @@ impl SepData {
 
     fn lost(&self, why: &str) {
         self.sep_power.store(PWR_LOST, CR);
+        // SAFETY: no arguments; it writes one word.
+        unsafe { bindings::apple_s2ram_fall_back() };
         dev_err!(
             self.dev,
             "[sep2] sleep: {}: Touch ID and the SEP's keys are off until a reboot\n",

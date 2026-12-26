@@ -66,6 +66,13 @@ enum apple_s2ram_block {
  */
 void apple_s2ram_stopped(enum apple_s2ram_block block);
 
+/*
+ * No suspend to RAM can work until a restart, by what a driver knows of its
+ * block: "mem" is s2idle from the next try on, unless user space chooses "deep"
+ * again
+ */
+void apple_s2ram_fall_back(void);
+
 /* the operations of an SMC ready for the last step, or NULL */
 void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc);
 /* an event that ends the entry, or the sleep; the first is kept for the log */
@@ -158,6 +165,7 @@ int apple_pd_cycle(struct device *dev, bool (*off)(void));
 #else
 
 static inline void apple_s2ram_stopped(enum apple_s2ram_block block) {}
+static inline void apple_s2ram_fall_back(void) {}
 
 static inline void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc) {}
 static inline void apple_s2ram_event(u32 event) {}

@@ -1415,6 +1415,7 @@ static int apple_pcie_suspend_noirq(struct device *dev)
 		return 0;
 	if (!pcie->can_restore || apple_s2ram_pcie_lost()) {
 		dev_warn(dev, "no way back from a loss of power\n");
+		apple_s2ram_fall_back();
 		return -EBUSY;
 	}
 	list_for_each_entry(port, &pcie->ports, entry) {
@@ -1662,7 +1663,7 @@ static void apple_pcie_disconnect(struct apple_pcie *pcie, int idx)
  * substates, LTR, AER and MSI included); the DARTs follow in their own resume,
  * before the drivers', which learn from pm_resume_via_firmware() that their
  * devices were reset. On an error the ports stay lost, and nothing touches
- * them.
+ * them: an s2idle later on does not try again.
  */
 static int apple_pcie_resume_noirq(struct device *dev)
 {
@@ -1671,7 +1672,7 @@ static int apple_pcie_resume_noirq(struct device *dev)
 	unsigned int awake;
 	int ret;
 
-	if (!apple_s2ram_pcie_lost())
+	if (!apple_s2ram_pcie_lost() || !apple_s2ram_slept())
 		return 0;
 
 	ret = apple_pcie_restore_rc(pcie);

@@ -236,6 +236,28 @@ static int s2r_valid(suspend_state_t state)
 	return state == PM_SUSPEND_MEM;
 }
 
+/*
+ * systemd-sleep tries "mem" and nothing after it, and logind tries again for as
+ * long as the lid is closed. For a reason that lasts until a restart, the next
+ * "mem" has to be s2idle, or a Mac in a bag stays awake. The default is for a
+ * driver that knows before s2r_init().
+ */
+void apple_s2ram_fall_back(void)
+{
+	mem_sleep_default = PM_SUSPEND_TO_IDLE;
+	if (READ_ONCE(mem_sleep_current) != PM_SUSPEND_MEM)
+		return;
+	WRITE_ONCE(mem_sleep_current, PM_SUSPEND_TO_IDLE);
+	pr_err("the next sleeps are s2idle; for suspend to RAM: echo deep > /sys/power/mem_sleep\n");
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_fall_back);
+
+static int s2r_refuse(void)
+{
+	apple_s2ram_fall_back();
+	return -EBUSY;
+}
+
 /* Before anything sleeps: what would hang the last step or the wake refuses the sleep */
 static int s2r_begin(suspend_state_t state)
 {
@@ -254,13 +276,14 @@ static int s2r_begin(suspend_state_t state)
 	wd1_arm();
 
 	if (!s2r_cpus_online()) {
+		/* it may be back by the next try */
 		pr_err("no suspend to RAM: it needs every CPU online\n");
 		return -EBUSY;
 	}
 	if (apple_s2ram_pmp_lost() || apple_s2ram_pcie_lost()) {
 		pr_err("no suspend to RAM: the last one took %s, which did not come back\n",
 		       apple_s2ram_pmp_lost() ? "the PMP" : "PCIe");
-		return -EBUSY;
+		return s2r_refuse();
 	}
 	ret = s2r_pmp_begin();
 	if (ret)
@@ -269,7 +292,7 @@ static int s2r_begin(suspend_state_t state)
 	ret = s2r_pins_save();
 	if (ret) {
 		pr_err("no suspend to RAM: the pins' power domain is off\n");
-		return ret;
+		return s2r_refuse();
 	}
 	pm_set_suspend_via_firmware();
 	return 0;
@@ -291,13 +314,13 @@ static int s2r_prepare_late(void)
 	for (i = 0; i < APPLE_S2RAM_NR_BLOCKS; i++) {
 		if (!test_bit(i, &blocks_stopped)) {
 			pr_err("no suspend to RAM: %s was not stopped\n", block_names[i]);
-			return -EBUSY;
+			return s2r_refuse();
 		}
 	}
 	if (!smc_ops || !s2r_pmp_ready()) {
 		pr_err("no suspend to RAM: %s is not ready for it\n",
 		       smc_ops ? "the PMP" : "the SMC");
-		return -EBUSY;
+		return s2r_refuse();
 	}
 	return 0;
 }

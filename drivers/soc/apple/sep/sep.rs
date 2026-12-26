@@ -5444,13 +5444,15 @@ impl SepData {
     }
 
     /// The bring-up's end for bio.rs's WAIT, ready or stopped. Set under `state`'s lock, which WAIT holds from its
-    /// check until it sleeps, so its wake is not lost.
+    /// check until it sleeps, so its wake is not lost. An SEP whose bring-up stopped does not sleep.
     fn bio_settle(&self, ready: bool) {
         let st = self.state.lock();
         if ready {
             self.bio_ready.store(true, Relaxed);
         } else {
             self.bio_stopped.store(true, Relaxed);
+            // SAFETY: no arguments; it writes one word.
+            unsafe { bindings::apple_s2ram_fall_back() };
         }
         drop(st);
         self.wq.notify_all();

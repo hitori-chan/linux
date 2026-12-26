@@ -1861,7 +1861,8 @@ static int dcp_platform_suspend_late(struct device *dev)
 	}
 	if (!dcp_can_sleep(dcp) || !dcp->active) {
 		dev_warn(dev, "this DCP cannot sleep\n");
-		return -EBUSY;
+		ret = -EBUSY;
+		goto refused;
 	}
 
 	/* no CRTC was ever on: the pipe is as the boot left it */
@@ -1878,10 +1879,16 @@ static int dcp_platform_suspend_late(struct device *dev)
 	}
 	if (ret) {
 		dev_err(dev, "not stopped for the suspend: %d\n", ret);
-		return ret;
+		goto refused;
 	}
 	apple_s2ram_stopped(APPLE_S2RAM_DCP);
 	return 0;
+
+refused:
+	/* nothing makes one that crashed or did not sleep try again */
+	if (!dcp_can_sleep(dcp))
+		apple_s2ram_fall_back();
+	return ret;
 }
 
 static int dcp_platform_resume_early(struct device *dev)
