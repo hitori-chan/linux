@@ -215,6 +215,46 @@ pub(crate) fn new_kernel_object_in(
     Ok(ObjectRef::new(gem))
 }
 
+/// As [`new_kernel_object_in`], with the object's pages, cleared, and its
+/// mappings for the device and the CPU made here.
+///
+/// They are made under a reservation of the object's own, before it shares the
+/// VM's: every map and unmap in the VM takes that one, and would wait for the
+/// clearing of a large object.
+pub(crate) fn new_ready_object_in(
+    dev: &AsahiDrmDevice,
+    size: usize,
+    vm: &crate::mmu::Vm,
+) -> Result<ObjectRef> {
+    let resv = vm.get_resv_obj();
+    let mut vmap = None;
+    // SAFETY: The closure uses the object in this thread alone, and each call
+    // in it lets go of the reservation it takes.
+    let gem = unsafe {
+        shmem::Object::<AsahiObject>::new_with(
+            dev,
+            align(size, mmu::UAT_PGSZ),
+            shmem::ObjectConfig::<AsahiObject> {
+                map_wc: false,
+                parent_resv_obj: Some(&*resv),
+            },
+            AsahiObjConfig {
+                flags: uapi::drm_asahi_gem_flags_DRM_ASAHI_GEM_VM_PRIVATE,
+                exportable: false,
+                kernel: true,
+            },
+            |gem| {
+                vm.populate(gem)?;
+                vmap = Some(gem.owned_vmap::<0>()?);
+                Ok(())
+            },
+        )
+    }?;
+
+    mod_pr_debug!("AsahiObject new kernel object id={} (ready)\n", gem.id);
+    Ok(ObjectRef { gem, vmap })
+}
+
 /// Create a new user-owned GEM object with the given flags.
 pub(crate) fn new_object(
     dev: &AsahiDrmDevice,

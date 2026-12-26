@@ -334,6 +334,46 @@ impl G15RtShared {
 
 #[versions(AGX)]
 impl GpuManager::ver {
+    /// [`rt_alloc`] for an array that grows with the target. A new block it
+    /// needs of the heap is made with the allocators' lock dropped, its pages
+    /// got and cleared: they can be hundreds of MiB, and every other queue's
+    /// submission would wait for them.
+    fn g15_rt_alloc(
+        &self,
+        len: usize,
+        tag: &[u8; 4],
+    ) -> Result<crate::alloc::GenericAlloc<u8, crate::alloc::DefaultAllocation>> {
+        let mut block: Option<crate::gem::ObjectRef> = None;
+        // Another queue can take the place meanwhile, and another size be
+        // needed then. After a few of those the heap makes its block itself.
+        let mut tries = 3;
+        loop {
+            let mut guard = self.alloc.lock();
+            let g = &mut guard.rt;
+            let need = g
+                .needs_block(len, RT_ALIGN)
+                .filter(|&n| tries > 0 && block.as_ref().is_none_or(|b| b.size() != n));
+            let Some(size) = need else {
+                g.lend(block);
+                let a = rt_alloc(g, len, tag);
+                // One not taken is freed with the lock dropped.
+                let left = g.lend(None);
+                drop(guard);
+                drop(left);
+                return a;
+            };
+            drop(guard);
+            tries -= 1;
+            // The one of another size goes first.
+            drop(block.take());
+            block = Some(crate::gem::new_ready_object_in(
+                &self.dev,
+                size,
+                self.uat.kernel_vm(),
+            )?);
+        }
+    }
+
     /// Allocates a render pass's target memory for geometry `geo`. `cache`
     /// is the queue's TA-only set: used when it is large enough, otherwise
     /// replaced by one large enough for this pass and the earlier ones. A
@@ -366,7 +406,7 @@ impl GpuManager::ver {
         if mesh_payload && shared.meshpay.as_ref().is_none() {
             // The queue's lock is held: no other pass of it populates it.
             let len = MESHPAY_SLICE_KIB * 1024 * RT_CLUSTERS as usize;
-            let a = rt_alloc(&mut self.alloc.lock().rt, len, b"MPAY")?;
+            let a = self.g15_rt_alloc(len, b"MPAY")?;
             shared.meshpay.populate(rt_zeroed(a, len)?);
         }
         let tilemap_4k = tilemap_size.next_multiple_of(0x1000);
@@ -406,7 +446,7 @@ impl GpuManager::ver {
         } else {
             self.g15.perf.rt_own.fetch_add(1, Ordering::Relaxed);
             let len = instance + instance.max(0x4000);
-            let a = rt_alloc(&mut self.alloc.lock().rt, len, b"RTMA")?;
+            let a = self.g15_rt_alloc(len, b"RTMA")?;
             RtMem::Own(rt_zeroed(a, len)?)
         };
         Ok(G15Rt {
@@ -419,7 +459,7 @@ impl GpuManager::ver {
     /// Chunk `k` of `shared`'s ring, its last instance followed by `then`.
     fn g15_rt_chunk(&self, shared: &G15RtShared, k: usize, then: usize) -> Result<KBox<RtChunk>> {
         let len = RtChunk::len(shared.stride);
-        let a = rt_alloc(&mut self.alloc.lock().rt, len, b"RTMA")?;
+        let a = self.g15_rt_alloc(len, b"RTMA")?;
         Ok(KBox::new(
             RtChunk::new(k, rt_zeroed(a, len)?, then),
             GFP_KERNEL,
@@ -434,17 +474,13 @@ impl GpuManager::ver {
         tpc_size: usize,
     ) -> Result<G15RtShared> {
         let stride = rt_stride(tilemap_size);
-        // The arrays that grow with the target: zeroed with the lock dropped.
+        // The arrays that grow with the target: got and zeroed with the lock
+        // dropped.
         let [ring_len, tpc_len, tm_len] = rt_set_lens(tilemap_size, tpc_size);
-        let mut guard = self.alloc.lock();
-        let g = &mut guard.rt;
-        let ring = rt_alloc(g, ring_len, b"RTMA")?;
-        let tpc = rt_alloc(g, tpc_len, b"TPC ")?;
-        let tilemaps = rt_alloc(g, tm_len, b"CTMP")?;
-        drop(guard);
+        let ring = self.g15_rt_alloc(ring_len, b"RTMA")?;
         let first = RtChunk::new(0, rt_zeroed(ring, ring_len)?, 0);
-        let tpc = rt_zeroed(tpc, tpc_len)?;
-        let cl_tilemaps = rt_zeroed(tilemaps, tm_len)?;
+        let tpc = rt_zeroed(self.g15_rt_alloc(tpc_len, b"TPC ")?, tpc_len)?;
+        let cl_tilemaps = rt_zeroed(self.g15_rt_alloc(tm_len, b"CTMP")?, tm_len)?;
         let mut guard = self.alloc.lock();
         let g = &mut guard.rt;
         let sh = G15RtShared {

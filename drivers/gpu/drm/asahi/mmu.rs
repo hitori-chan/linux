@@ -1504,6 +1504,14 @@ impl Vm {
         Ok(KernelMapping(ret?, owner))
     }
 
+    /// Gets a GEM object's pages and maps them for the device, as mapping it
+    /// into this Vm would first.
+    pub(crate) fn populate(&self, gem: &gem::Object) -> Result {
+        // SAFETY: as in map_in_range().
+        let dev = unsafe { self.dev.as_bound() };
+        gem.sg_table(dev).map(|_| ())
+    }
+
     /// Map a GEM object into this Vm at a specific address.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn map_at(
