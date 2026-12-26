@@ -54,6 +54,8 @@
 #include <linux/irqdomain.h>
 #include <linux/jump_label.h>
 #include <linux/limits.h>
+#include <linux/moduleparam.h>
+#include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/s2ram.h>
@@ -203,6 +205,16 @@
 /* Uncore PMC status register */
 #define SYS_IMP_APL_UPMSR_EL1		sys_reg(3, 7, 15, 6, 4)
 #define UPMSR_IACT			BIT(0)
+
+/*
+ * How the AIC offers its IRQs to this core (v2 and later, which have no target
+ * register for a CPU). macOS runs every core at 0, and at 3, the boot core at 2,
+ * while a real-time thread runs on it.
+ */
+#define SYS_IMP_APL_SIQ_CFG_EL1		sys_reg(3, 4, 15, 10, 4)
+#define SIQ_CFG_MODE			GENMASK_ULL(1, 0)
+#define SIQ_CFG_MODE_ANY		0
+#define SIQ_CFG_MODE_LAST		2 /* m1n1's, on every core */
 
 /* MPIDR fields */
 #define MPIDR_CPU(x)			MPIDR_AFFINITY_LEVEL(x, 0)
@@ -857,6 +869,150 @@ static int __init aic_init_smp(struct aic_irq_chip *irqc, struct device_node *no
 	return 0;
 }
 
+/*
+ * Which CPUs the AIC wakes for a device's IRQ. m1n1 leaves every core in
+ * SIQ_CFG's mode 2, and there one IRQ wakes nearly every sleeping CPU: one takes
+ * the event, the others find none and sleep again.
+ *
+ * 0: as the bootloader left it
+ * 1: mode 0 on every CPU, as macOS
+ * 2: mode 0 on the E cores, 2 on the others
+ * 3: mode 0 on the first E core, 2 on the others
+ *
+ * No CPU is ever shut out (mode 3): with the chosen ones offline or busy, the
+ * others are still there to take the IRQ.
+ */
+enum aic_siq_policy {
+	AIC_SIQ_BOOT,
+	AIC_SIQ_ALL,
+	AIC_SIQ_ECORES,
+	AIC_SIQ_ONE,
+	AIC_SIQ_NR
+};
+
+static unsigned int aic_siq;
+static bool aic_siq_usable __ro_after_init;
+static cpumask_t aic_siq_ecores __ro_after_init;
+static DEFINE_PER_CPU(u64, aic_siq_boot);
+static DEFINE_PER_CPU(bool, aic_siq_saved);
+static DEFINE_PER_CPU(u64, aic_siq_now);
+
+/* On the CPU itself, interrupts off */
+static void aic_siq_apply(void *unused)
+{
+	unsigned int cpu = smp_processor_id();
+	u64 val = read_sysreg_s(SYS_IMP_APL_SIQ_CFG_EL1);
+	u64 mode = SIQ_CFG_MODE_LAST;
+
+	/* Once: a CPU back from offline may still hold a policy's value */
+	if (!__this_cpu_read(aic_siq_saved)) {
+		__this_cpu_write(aic_siq_boot, val);
+		__this_cpu_write(aic_siq_saved, true);
+	}
+
+	switch (aic_siq) {
+	case AIC_SIQ_ALL:
+		mode = SIQ_CFG_MODE_ANY;
+		break;
+	case AIC_SIQ_ECORES:
+		if (cpumask_test_cpu(cpu, &aic_siq_ecores))
+			mode = SIQ_CFG_MODE_ANY;
+		break;
+	case AIC_SIQ_ONE:
+		if (cpu == cpumask_first(&aic_siq_ecores))
+			mode = SIQ_CFG_MODE_ANY;
+		break;
+	default:
+		mode = FIELD_GET(SIQ_CFG_MODE, __this_cpu_read(aic_siq_boot));
+		break;
+	}
+
+	if (FIELD_GET(SIQ_CFG_MODE, val) != mode) {
+		val = (val & ~SIQ_CFG_MODE) | FIELD_PREP(SIQ_CFG_MODE, mode);
+		write_sysreg_s(val, SYS_IMP_APL_SIQ_CFG_EL1);
+		isb();
+	}
+}
+
+static void aic_siq_read(void *unused)
+{
+	__this_cpu_write(aic_siq_now, read_sysreg_s(SYS_IMP_APL_SIQ_CFG_EL1));
+}
+
+static int aic_siq_set(const char *str, const struct kernel_param *kp)
+{
+	unsigned int val;
+	int ret = kstrtouint(str, 0, &val);
+
+	if (ret)
+		return ret;
+	if (val >= AIC_SIQ_NR)
+		return -EINVAL;
+
+	/* On the command line: each CPU takes it as it starts */
+	if (!aic_irqc) {
+		aic_siq = val;
+		return 0;
+	}
+	if (!aic_siq_usable)
+		return -ENODEV;
+
+	/* A CPU that comes up meanwhile reads the new policy in aic_init_cpu() */
+	cpus_read_lock();
+	aic_siq = val;
+	on_each_cpu(aic_siq_apply, NULL, 1);
+	cpus_read_unlock();
+
+	return 0;
+}
+
+/* The policy, then each online CPU's mode as its register holds it */
+static int aic_siq_get(char *buf, const struct kernel_param *kp)
+{
+	unsigned int cpu;
+	int len;
+
+	if (!aic_siq_usable)
+		return sysfs_emit(buf, "%u\n", aic_siq);
+
+	cpus_read_lock();
+	on_each_cpu(aic_siq_read, NULL, 1);
+	len = sysfs_emit(buf, "%u:", aic_siq);
+	for_each_online_cpu(cpu)
+		len += sysfs_emit_at(buf, len, " %llu",
+				     FIELD_GET(SIQ_CFG_MODE, per_cpu(aic_siq_now, cpu)));
+	cpus_read_unlock();
+	len += sysfs_emit_at(buf, len, "\n");
+
+	return len;
+}
+
+static const struct kernel_param_ops aic_siq_ops = {
+	.set = aic_siq_set,
+	.get = aic_siq_get,
+};
+module_param_cb(siq, &aic_siq_ops, NULL, 0644);
+MODULE_PARM_DESC(siq, "CPUs woken for an IRQ: 0 as booted (default), 1 the AIC's choice, 2 E cores first, 3 one E core first");
+
+/* Only where the register is known: elsewhere its access may be undefined */
+static void __init aic_siq_init(struct aic_irq_chip *irqc)
+{
+	struct device_node *dn;
+	unsigned int cpu;
+
+	if (irqc->info.version < 2 || !is_kernel_in_hyp_mode() ||
+	    !(of_machine_is_compatible("apple,t6034") || of_machine_is_compatible("apple,t6031")))
+		return;
+
+	for_each_possible_cpu(cpu) {
+		dn = of_get_cpu_node(cpu, NULL);
+		if (of_device_is_compatible(dn, "apple,sawtooth"))
+			cpumask_set_cpu(cpu, &aic_siq_ecores);
+		of_node_put(dn);
+	}
+	aic_siq_usable = true;
+}
+
 static int aic_init_cpu(unsigned int cpu)
 {
 	/* Mask all hard-wired per-CPU IRQ/FIQ sources */
@@ -891,6 +1047,9 @@ static int aic_init_cpu(unsigned int cpu)
 
 	/* Commit all of the above */
 	isb();
+
+	if (aic_siq_usable)
+		aic_siq_apply(NULL);
 
 	if (aic_irqc->info.version == 1) {
 		/*
@@ -1095,6 +1254,8 @@ static int __init aic_of_ic_init(struct device_node *node, struct device_node *p
 
 	if (static_branch_likely(&use_fast_ipi))
 		pr_info("Using Fast IPIs");
+
+	aic_siq_init(irqc);
 
 	cpuhp_setup_state(CPUHP_AP_IRQ_APPLE_AIC_STARTING,
 			  "irqchip/apple-aic/ipi:starting",
