@@ -40,7 +40,10 @@ struct MmInner<A: AllocInner<T>, T>(Opaque<bindings::drm_mm>, A, PhantomData<T>)
 
 /// Represents a single allocated node in the MM allocator
 pub struct NodeData<A: AllocInner<T>, T> {
-    node: bindings::drm_mm_node,
+    /// Opaque, as the C side writes its links and its hole when a neighbour of it is inserted or
+    /// removed, on any CPU and with a reference to this node alive. Its start, size and color stay
+    /// as they were once it is inserted.
+    node: Opaque<bindings::drm_mm_node>,
     mm: Arc<Mutex<MmInner<A, T>>>,
     valid: bool,
     /// A drm_mm_node needs to be pinned because nodes reference each other in a linked list.
@@ -100,17 +103,20 @@ impl<A: AllocInner<T>, T> InnerRef<A, T> {
 impl<A: AllocInner<T>, T> NodeData<A, T> {
     /// Returns the color of the node (an opaque value)
     pub fn color(&self) -> usize {
-        self.node.color as usize
+        // SAFETY: The node is initialized, and no one writes its color once it is inserted.
+        unsafe { (*self.node.get()).color as usize }
     }
 
     /// Returns the start address of the node
     pub fn start(&self) -> u64 {
-        self.node.start
+        // SAFETY: The node is initialized, and no one writes its start once it is inserted.
+        unsafe { (*self.node.get()).start }
     }
 
     /// Returns the size of the node in bytes
     pub fn size(&self) -> u64 {
-        self.node.size
+        // SAFETY: The node is initialized, and no one writes its size once it is inserted.
+        unsafe { (*self.node.get()).size }
     }
 
     /// Operate on the user `AllocInner<T>` implementation associated with this node's allocator.
@@ -149,7 +155,7 @@ impl<A: AllocInner<T>, T> Drop for NodeData<A, T> {
                 .1
                 .drop_object(self.start(), self.size(), self.color(), &mut self.inner);
             // SAFETY: The MM lock is still taken, so we can safely remove the node.
-            unsafe { bindings::drm_mm_remove_node(&mut self.node) };
+            unsafe { bindings::drm_mm_remove_node(self.node.get()) };
         }
     }
 }
@@ -224,8 +230,7 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
     ) -> Result<Node<A, T>> {
         let mut mm_node = KBox::new(
             NodeData {
-                // SAFETY: This C struct should be zero-initialized.
-                node: unsafe { core::mem::zeroed() },
+                node: Opaque::new(pin_init::zeroed()),
                 valid: false,
                 inner: node,
                 mm: self.mm.clone(),
@@ -239,7 +244,7 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
         to_result(unsafe {
             bindings::drm_mm_insert_node_in_range(
                 guard.0.get(),
-                &mut mm_node.node,
+                mm_node.node.get(),
                 size,
                 alignment,
                 color,
@@ -266,8 +271,12 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
     ) -> Result<Node<A, T>> {
         let mut mm_node = KBox::new(
             NodeData {
-                // SAFETY: This C struct should be zero-initialized.
-                node: unsafe { core::mem::zeroed() },
+                node: Opaque::new(bindings::drm_mm_node {
+                    start,
+                    size,
+                    color: color as crate::ffi::c_ulong,
+                    ..pin_init::zeroed()
+                }),
                 valid: false,
                 inner: node,
                 mm: self.mm.clone(),
@@ -276,13 +285,9 @@ impl<A: AllocInner<T>, T> Allocator<A, T> {
             GFP_KERNEL,
         )?;
 
-        mm_node.node.start = start;
-        mm_node.node.size = size;
-        mm_node.node.color = color as crate::ffi::c_ulong;
-
         let guard = self.mm.lock();
         // SAFETY: We hold the lock and all pointers are valid.
-        to_result(unsafe { bindings::drm_mm_reserve_node(guard.0.get(), &mut mm_node.node) })?;
+        to_result(unsafe { bindings::drm_mm_reserve_node(guard.0.get(), mm_node.node.get()) })?;
 
         mm_node.valid = true;
 
