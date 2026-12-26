@@ -871,29 +871,32 @@ impl Clone for VmBind {
 }
 
 /// Inner data required for an object mapping into a [`Vm`].
+///
+/// A node that cannot be inserted drops it under the exec lock, so its drop takes no reservation:
+/// the GpuVmBo only goes on the VM's list of those to free, for a [`MappingOwner`].
 pub(crate) struct KernelMappingInner {
-    // Drop order matters:
-    // - Drop the GpuVmBo first, which resv locks its BO and drops a GpuVm reference
-    // - Drop the GEM BO next, since BO free can take the resv lock itself
-    // - Drop the owner GpuVm last, since that again can take resv locks when the refcount drops to 0
-    owner: ARef<gpuvm::GpuVm<VmInner>>,
-    _gem: Option<ARef<gem::Object>>,
     bo: Option<ARef<gpuvm::GpuVmBo<VmInner>>>,
+    _gem: Option<ARef<gem::Object>>,
     uat_inner: Arc<UatInner>,
     prot: Prot,
     offset: usize,
     mapped_size: usize,
 }
 
-impl Drop for KernelMappingInner {
+/// The GpuVm of a mapping, whose drop frees the GpuVmBos on the VM's list, this mapping's and any
+/// other thread's. That takes the VM's reservation: never drop it under the exec lock.
+struct MappingOwner(ARef<gpuvm::GpuVm<VmInner>>);
+
+impl Drop for MappingOwner {
     fn drop(&mut self) {
-        self.bo = None;
-        self.owner.deferred_cleanup();
+        self.0.deferred_cleanup();
     }
 }
 
 /// An object mapping into a [`Vm`], which reserves the address range from use by other mappings.
-pub(crate) struct KernelMapping(mm::Node<(), KernelMappingInner>);
+///
+/// The node drops first, so that its GpuVmBo is on the list the owner's drop frees.
+pub(crate) struct KernelMapping(mm::Node<(), KernelMappingInner>, MappingOwner);
 
 impl KernelMapping {
     /// Returns the IOVA base of this mapping
@@ -1065,8 +1068,8 @@ impl Drop for KernelMapping {
         // SAFETY: the owner is a Vm's GPUVM, and Vm::new() drops the UniqueRefGpuVm
         // GpuVm::new() returns, so none exists.
         let mut vm_exec = unsafe {
-            self.0
-                .owner
+            self.1
+                 .0
                 .exec_lock(None, false)
                 .expect("exec_lock failed in KernelMapping::drop")
         };
@@ -1424,6 +1427,12 @@ impl Vm {
         self.binding.lock().ttb
     }
 
+    /// The mapping of a node, or its error, once the exec lock is dropped (`MappingOwner`).
+    fn mapped(&self, node: Result<mm::Node<(), KernelMappingInner>>) -> Result<KernelMapping> {
+        let owner = MappingOwner(self.gpuvm.clone());
+        Ok(KernelMapping(node?, owner))
+    }
+
     /// Map a GEM object (using its `SGTable`) into this Vm at a free address in a given range.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn map_in_range(
@@ -1467,13 +1476,12 @@ impl Vm {
         core::mem::drop(vm_bo_guard);
 
         let uat_inner = inner.uat_inner.clone();
-        let node = inner.mm.insert_node_in_range(
+        let ret = inner.mm.insert_node_in_range(
             KernelMappingInner {
-                owner: self.gpuvm.clone(),
-                uat_inner,
-                prot,
                 bo: Some(vm_bo),
                 _gem: Some(gem.into()),
+                uat_inner,
+                prot,
                 offset: object_range.start,
                 mapped_size: size,
             },
@@ -1483,14 +1491,10 @@ impl Vm {
             range.start,
             range.end,
             mm::InsertMode::Best,
-        )?;
-
-        let ret = inner.map_node(&node, prot);
-        // Drop the exec_lock first, so that if map_node failed the
-        // KernelMappingInner destructur does not deadlock.
+        );
+        let ret = ret.and_then(|node| inner.map_node(&node, prot).map(|()| node));
         core::mem::drop(vm_exec);
-        ret?;
-        Ok(KernelMapping(node))
+        self.mapped(ret)
     }
 
     /// Map a GEM object into this Vm at a specific address.
@@ -1534,27 +1538,22 @@ impl Vm {
         core::mem::drop(vm_bo_guard);
 
         let uat_inner = inner.uat_inner.clone();
-        let node = inner.mm.reserve_node(
+        let ret = inner.mm.reserve_node(
             KernelMappingInner {
-                owner: self.gpuvm.clone(),
-                uat_inner,
-                prot,
                 bo: Some(vm_bo),
                 _gem: Some(gem.into()),
+                uat_inner,
+                prot,
                 offset: 0,
                 mapped_size: size,
             },
             addr,
             (size + if guard { UAT_PGSZ } else { 0 }) as u64, // Add guard page
             0,
-        )?;
-
-        let ret = inner.map_node(&node, prot);
-        // Drop the exec_lock first, so that if map_node failed the
-        // KernelMappingInner destructur does not deadlock.
+        );
+        let ret = ret.and_then(|node| inner.map_node(&node, prot).map(|()| node));
         core::mem::drop(vm_exec);
-        ret?;
-        Ok(KernelMapping(node))
+        self.mapped(ret)
     }
 
     /// Map a range of a GEM object into this Vm using GPUVM.
@@ -1686,32 +1685,28 @@ impl Vm {
 
         let inner = vm_exec.unique_gpuvm.data();
         let uat_inner = inner.uat_inner.clone();
-        let node = inner.mm.reserve_node(
+        let ret = inner.mm.reserve_node(
             KernelMappingInner {
-                owner: self.gpuvm.clone(),
-                uat_inner,
-                prot,
                 bo: None,
                 _gem: None,
+                uat_inner,
+                prot,
                 offset: 0,
                 mapped_size: size,
             },
             iova,
             size as u64,
             0,
-        )?;
-
-        let ret = inner.page_table.map_pages(
-            iova..(iova + size as u64),
-            phys as PhysicalAddr,
-            prot,
-            false,
         );
-        // Drop the exec_lock first, so that if map_node failed the
-        // KernelMappingInner destructur does not deadlock.
-        let _ = inner;
-        ret?;
-        Ok(KernelMapping(node))
+        let ret = ret.and_then(|node| {
+            let range = iova..(iova + size as u64);
+            inner
+                .page_table
+                .map_pages(range, phys as PhysicalAddr, prot, false)
+                .map(|()| node)
+        });
+        core::mem::drop(vm_exec);
+        self.mapped(ret)
     }
 
     /// Unmap everything in an address range.
