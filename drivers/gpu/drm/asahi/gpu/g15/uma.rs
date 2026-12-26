@@ -520,13 +520,14 @@ impl GpuManager::ver {
     /// compute pool until the kicks it stored are picked again, and a
     /// REALTIME job, which stores every other running slot at its
     /// registration and marks them, would wait on a pool whose stored kick
-    /// is never picked while it waits (hangs.md). With 0, or no memory or
-    /// slot left, None: its jobs take the device's pools.
+    /// is never picked while it waits (hangs.md). With 0, None: its jobs
+    /// take the device's pools.
     ///
     /// No other client's jobs may share the pool: the device's 3D pool lists
     /// pages twice under load, and two jobs handed one page share their
     /// imageblock and stack storage, so one process's tile words and stack
-    /// land in another's (uma.md). With `G15_UMA_MAX_POOLS` held, the queue
+    /// land in another's (uma.md): with no memory or table slot for one of
+    /// its own, `ENOMEM`. With `G15_UMA_MAX_POOLS` held, the queue
     /// frees a gone queue's pool the firmware is done with, else waits for
     /// one, and goes past the bound when no queue has gone or after
     /// `2 * G15_DEAD_MS` (a gone queue's job still running).
@@ -536,14 +537,14 @@ impl GpuManager::ver {
         cl: bool,
         class: u8,
         blocks: usize,
-    ) -> Option<Arc<G15Uma>> {
+    ) -> Result<Option<Arc<G15Uma>>> {
         let blocks = blocks.max(G15_UMA_QUEUE_BLOCKS);
         let mode = match crate::module_parameters::g15_uma_pools.value() {
             m if cl && m != 0 => 2,
             m => m,
         };
         if mode == 0 {
-            return None;
+            return Ok(None);
         }
         let mut pools = self.g15.uma_pools.lock();
         Self::g15_uma_sweep(&mut pools);
@@ -553,7 +554,7 @@ impl GpuManager::ver {
             }) {
                 e.users += 1;
                 e.gone = None;
-                return Some(e.uma.clone());
+                return Ok(Some(e.uma.clone()));
             }
         }
         // A gone queue's pool kept for its VM's next queue makes room at
@@ -588,14 +589,14 @@ impl GpuManager::ver {
         else {
             dev_warn!(
                 self.dev.as_ref(),
-                "G15: no UMA pool for a queue (all {n} table slots held): it uses the device's\n"
+                "G15: no UMA pool for a queue (all {n} table slots held): its submission fails\n"
             );
-            return None;
+            return Err(ENOMEM);
         };
         self.g15
             .uma_slot_next
             .store((slot - G15_UMA_POOLS + 1) % n, Ordering::Relaxed);
-        pools.reserve(1, GFP_KERNEL).ok()?;
+        pools.reserve(1, GFP_KERNEL)?;
         // One allocator lock at a time.
         let mem = G15UmaMem::new(&mut vm.lock(), blocks);
         let uma_lay = &G15_UMA_V27_2;
@@ -612,15 +613,15 @@ impl GpuManager::ver {
                     cl,
                     class,
                 };
-                pools.push(e, GFP_KERNEL).ok()?;
-                Some(u)
+                pools.push(e, GFP_KERNEL)?;
+                Ok(Some(u))
             }
             Err(e) => {
                 dev_warn!(
                     self.dev.as_ref(),
-                    "G15: no UMA pool for a queue ({e:?}): it uses the device's\n"
+                    "G15: no UMA pool for a queue ({e:?}): its submission fails\n"
                 );
-                None
+                Err(ENOMEM)
             }
         }
     }
