@@ -280,6 +280,7 @@ enum {
 	ISP_STATE_STREAMING,
 	ISP_STATE_LOGGING,
 	ISP_STATE_SLEEPING,
+	ISP_STATE_DEAD, /* the firmware missed an answer: no command until its next boot */
 };
 
 #ifdef APPLE_ISP_DEBUG
