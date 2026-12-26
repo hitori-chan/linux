@@ -108,9 +108,17 @@ pub(crate) struct G15GrowReq {
     pub(crate) stops: u64,
 }
 
-/// The scene records (80, as on macOS) and the per-slot array's slots (36,
-/// with a 0x100-byte stride: enough for any cluster configuration).
-pub(super) const PB_SCENES: usize = 80;
+/// The scene records, one for each pass that may be in flight
+/// (`G15_STAMP_JOBS_MAX`): a pass takes the next and the host lets go of it at
+/// its stamp. The kext has as many as its work queue holds commands, 80, from
+/// one field (chip `+0x6D8`: `AGXParameterManagement::init` 0xfffffe0008be10e8,
+/// `processRenderSetup` 0xfffffe0008b817ac). The firmware is told no count: a
+/// job names its scene, the trailer behind them and the scene's metrics word
+/// by address.
+pub(super) const PB_SCENES: usize = 128;
+const _: () = assert!(PB_SCENES > G15_STAMP_JOBS_MAX as usize);
+/// The per-slot array's slots (36, with a 0x100-byte stride: enough for any
+/// cluster configuration).
 pub(super) const PB_SLOTS: usize = 36;
 pub(super) const PB_SLOT_STRIDE: usize = 0x100;
 
@@ -187,7 +195,7 @@ pub(crate) struct G15PbState {
     pub(crate) block_list: fw::types::GpuArray<u8>,
     /// The page list: 4 bytes per 32 KiB page, 4 pages per block.
     pub(crate) page_list: fw::types::GpuArray<u8>,
-    /// The 80 scene records of 0x80 bytes, then a 0x40-byte trailer.
+    /// The scene records (`PB_SCENES`) of 0x80 bytes, then a 0x40-byte trailer.
     pub(crate) scenes: fw::types::GpuArray<u8>,
     /// The page-metrics words, one u32 per scene, which the TA writes and
     /// the firmware reads and zeroes at the TA's end with no cache

@@ -279,8 +279,8 @@ pub(crate) struct G15RdQueue {
     /// for the device's TA and 3D pools.
     pub(super) uma: Option<Arc<G15Uma>>,
     pub(super) res: Option<G15RdRes>,
-    /// The passes since the queue took its parameter buffer: a u64, as
-    /// the scene index (`PB_SCENES`, 80) would jump at a u32's wrap.
+    /// The passes since the queue took its parameter buffer, which the scene
+    /// index follows (`PB_SCENES`).
     pub(super) passes: u64,
     /// The VM's allocator, which parameter buffers come from.
     pub(super) valloc: Arc<Mutex<alloc::DefaultAllocator>>,
