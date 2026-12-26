@@ -329,6 +329,15 @@ impl DriverObject for AsahiObject {
         })
     }
 
+    /// Callback for a new handle: the pages count in the RSS of the client that opens the first
+    /// one, so that the OOM killer sees who filled the RAM with buffers.
+    fn open(
+        obj: &<Self::Driver as drm::Driver>::Object,
+        file: &drm::gem::DriverFile<Self>,
+    ) -> Result {
+        obj.rss_open(file)
+    }
+
     /// Callback to drop all mappings for a GEM object owned by a given `File`
     fn close(obj: &<Self::Driver as drm::Driver>::Object, file: &drm::gem::DriverFile<Self>) {
         // fn close(obj: &Object, file: &DrmFile) {
@@ -346,6 +355,7 @@ impl DriverObject for AsahiObject {
                 );
             }
         }
+        obj.rss_close(file);
     }
 
     /// Optional handle for exporting a gem object.
