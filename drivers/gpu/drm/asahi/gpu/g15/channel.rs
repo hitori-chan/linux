@@ -899,9 +899,11 @@ impl GpuManager::ver {
     /// render pair of that priority (`g15_cl_from_pair`), else, with every
     /// stamp index taken, a kept channel or idle pair of another priority
     /// that may serve it (`G15Prio::serves`). With none of them, the
-    /// submission waits up to `G15_CL_WAIT_MS` for a pair to go idle.
+    /// submission waits up to `G15_CL_WAIT_MS`, in line for a pair
+    /// (`G15Line`) while the compute channels have less than their share.
     pub(crate) fn g15_cl_channel_get(&self, prio: G15Prio) -> Result<Arc<G15Chan>> {
         let start = Instant::<Monotonic>::now();
+        let mut place = None;
         loop {
             if let Some(ch) = self.g15_cl_pooled(|p| p == prio) {
                 Self::g15_chan_own(&ch.lock());
@@ -921,19 +923,34 @@ impl GpuManager::ver {
                 Err(e) if e == EBUSY => {}
                 Err(e) => return Err(e),
             }
-            let r = match self.g15_cl_from_pair(|p| p == prio) {
+            // A pair only in its turn.
+            let first = self.g15.line.first(place.as_ref(), prio);
+            let pair = |any: bool| {
+                if !first {
+                    return Err(EBUSY);
+                }
+                self.g15_cl_from_pair(|p| p == prio || (any && p.serves(prio)))
+            };
+            let r = match pair(false) {
                 Err(e) if e == EBUSY => match self.g15_cl_pooled(|p| p.serves(prio)) {
                     Some(ch) => {
                         Self::g15_chan_own(&ch.lock());
                         Ok(ch)
                     }
-                    None => self.g15_cl_from_pair(|p| p.serves(prio)),
+                    None => pair(true),
                 },
                 r => r,
             };
             match r {
                 Err(e) if e == EBUSY && start.elapsed() < Delta::from_millis(G15_CL_WAIT_MS) => {
-                    kernel::time::delay::fsleep(Delta::from_millis(10));
+                    // Out of the line once others took the last of the
+                    // share: it could take no pair, and holds up those behind.
+                    if !self.g15.stamp_ids.lock().cl_room(2) {
+                        place = None;
+                    } else if place.is_none() {
+                        place = self.g15.line.join(prio, None).ok();
+                    }
+                    kernel::time::delay::fsleep(Delta::from_millis(2));
                 }
                 r => return r,
             }

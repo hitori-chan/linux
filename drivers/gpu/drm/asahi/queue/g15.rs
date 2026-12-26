@@ -137,13 +137,18 @@ impl Drop for G15Run::ver {
 impl G15Run::ver {
     /// Takes what `step` needs, for a render pass its queue's channels and
     /// parameter buffer (`g15_rd_res_get`); returns what it still waits for.
+    /// The queue gives them up only before the run's first pass
+    /// (`g15_rd_gives`).
     fn acquire(&self, step: &G15Step) -> Option<gpu::G15Hold> {
         let G15Step::Rd { .. } = step else {
             return None;
         };
         let free = self.rd.as_ref().is_none_or(|rd| {
-            let res = self.gpu.g15_rd_res_get(&mut rd.lock());
-            !matches!(res, Err(e) if e == EBUSY)
+            let mut rd = rd.lock();
+            if !self.xq_rd && self.gpu.g15_rd_gives(&mut rd) {
+                return false;
+            }
+            !matches!(self.gpu.g15_rd_res_get(&mut rd), Err(e) if e == EBUSY)
         });
         (!free).then_some(gpu::G15Hold::Res)
     }
@@ -240,6 +245,9 @@ impl G15Run::ver {
     /// Fails the commands not submitted yet.
     pub(super) fn cancel(&mut self, err: Error) {
         self.cancelled = true;
+        if let Some(rd) = self.rd.as_ref() {
+            self.gpu.g15_rd_leave(&mut rd.lock());
+        }
         for _ in self.next..self.steps.len() {
             self.fence.set_error(err);
             self.fence.command_complete();

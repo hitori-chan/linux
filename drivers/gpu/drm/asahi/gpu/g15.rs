@@ -37,6 +37,7 @@ mod compute;
 mod debug;
 mod fragment;
 mod fw_rings;
+mod line;
 mod pb;
 mod perf;
 mod perfctr;
@@ -50,9 +51,11 @@ mod uma;
 
 use abi::*;
 use channel::{
-    reached, G15ChanShared, G15Notifier, G15Recs, G15_CL_ORDER_MAX, G15_CL_PREEMPT_SLOTS,
+    reached, G15ChanShared, G15Notifier, G15Recs, G15StampIds, G15_CL_ORDER_MAX,
+    G15_CL_PREEMPT_SLOTS,
 };
 use completion::*;
+use line::*;
 use pb::*;
 use perf::*;
 use perfctr::*;
@@ -226,6 +229,8 @@ pub(crate) struct G15State {
     /// and parameter buffer to a queue short of them (`g15_rd_steal`).
     #[pin]
     rd_live: Mutex<KVec<Arc<Mutex<G15RdQueue>>>>,
+    /// Those short of a render pair, once all are busy.
+    line: Arc<G15Line>,
     /// Starts the driver's completion poller (set at probe), and with true
     /// brings a queued pass forward to the next jiffy (`g15_kick`). A job's
     /// stamps and event record can trail the interrupt that announces them,
@@ -532,6 +537,7 @@ impl G15State {
             ntf_keys: AtomicU32::new(0x23),
             free_rd_chans <- new_mutex!(KVec::new(), "g15_free_rd_chans"),
             rd_live <- new_mutex!(KVec::new(), "g15_rd_live"),
+            line: G15Line::new()?,
             kick <- new_mutex!(None, "g15_kick"),
             deferred <- new_mutex!(KVec::new(), "g15_deferred"),
             deferred_out: AtomicUsize::new(0),
@@ -606,7 +612,8 @@ const G15_RESUME_WAIT_MS: i64 = 5000;
 
 /// How long a queue's first compute submission waits for a channel when
 /// every stamp index is taken and every render pair is in use: a render
-/// queue gives its pair up `G15_RD_STEAL_MS` after its last pass.
+/// queue gives its pair up `G15_RD_STEAL_MS` after its last pass, or in its
+/// turn (`G15Line`).
 const G15_CL_WAIT_MS: i64 = 1000;
 
 /// How long after the firmware stamp word a host stamp word still behind

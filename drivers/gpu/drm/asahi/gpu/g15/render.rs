@@ -306,7 +306,18 @@ pub(crate) struct G15RdQueue {
     dead: bool,
     /// The queue's priority: its channels' form and ring row.
     prio: G15Prio,
+    /// When it last took its resources, in jiffies.
+    since: u64,
+    /// Its place in line while its pass waits for a pair (`G15Line`), and
+    /// whether it still has one, which it gives up.
+    place: Option<G15Place>,
+    gives: bool,
 }
+
+/// How long a render queue keeps its pair before it gives it up to one in
+/// line (`G15Line`), busy or not. The taker starts a parameter buffer anew, so
+/// turns are not to follow each other pass by pass.
+const G15_RD_TURN_MS: u32 = 20;
 
 /// How long a render queue keeps its resources after it last used them, its
 /// passes done or not: no queue loses them between taking them and running
@@ -701,6 +712,9 @@ impl GpuManager::ver {
             owner: kernel::current!().group_leader().pid() as u32,
             dead: false,
             prio,
+            since: 0,
+            place: None,
+            gives: false,
         }
     }
 
@@ -737,7 +751,8 @@ impl GpuManager::ver {
     }
 
     /// Takes the channel pair of a live queue that has not used it for
-    /// `G15_RD_STEAL_MS` and whose jobs have all retired and completed (as
+    /// `G15_RD_STEAL_MS`, or gives it up to those in line (`g15_rd_gives`),
+    /// and whose jobs have all retired and completed (as
     /// their fences saw it: the queue's next compute command after a render
     /// one waits for nothing once the pair has gone); that queue takes
     /// a set again at its next pass. Its parameter buffer goes, and the
@@ -756,8 +771,9 @@ impl GpuManager::ver {
                 let Some(r) = q.res.as_ref() else {
                     continue;
                 };
-                if g15_jiffies().wrapping_sub(q.used)
-                    < kernel::time::msecs_to_jiffies(G15_RD_STEAL_MS) as u64
+                if !q.gives
+                    && g15_jiffies().wrapping_sub(q.used)
+                        < kernel::time::msecs_to_jiffies(G15_RD_STEAL_MS) as u64
                     || !{
                         let ta = r.ta.lock();
                         Self::g15_chan_idle(&ta) && !ta.kill_unsure && ok(ta.prio)
@@ -772,6 +788,12 @@ impl GpuManager::ver {
                 }
                 self.g15_pb_unregister(&q);
                 res = q.res.take();
+                if core::mem::take(&mut q.gives) {
+                    if let Some(p) = q.place.as_ref() {
+                        p.gave();
+                    }
+                    self.g15.perf.line_given.fetch_add(1, Ordering::Relaxed);
+                }
                 break;
             }
             res
@@ -792,11 +814,49 @@ impl GpuManager::ver {
         Ok(i)
     }
 
-    /// Gives queue `q` a channel pair and a parameter buffer if it has none:
-    /// a destroyed queue's pair or a new one, else an idle queue's
-    /// (`g15_rd_steal`), and a buffer with a free ID, its blocks from the
-    /// queue's VM. `EBUSY` while every set is in use: the pass waits for one
-    /// (`G15Run::acquire`). `ECANCELED` once the queue is destroyed.
+    /// Whether queue `q`, about to run a submission's first pass, is to hold
+    /// it back and give its pair up to one in line: it had it for
+    /// `G15_RD_TURN_MS` and one more is owed (`G15Line::owed`). It gets in line
+    /// behind them; `g15_rd_steal` takes the pair once its passes are done.
+    /// Served by another pair meanwhile, they leave it its own.
+    pub(crate) fn g15_rd_gives(&self, q: &mut G15RdQueue) -> bool {
+        // None in line, itself included: the rule.
+        if self.g15.line.is_empty() {
+            return false;
+        }
+        let Some(pair) = q.res.as_ref().map(|r| r.ta.lock().prio) else {
+            return false;
+        };
+        if !q.gives
+            && g15_jiffies().wrapping_sub(q.since)
+                < kernel::time::msecs_to_jiffies(G15_RD_TURN_MS) as u64
+        {
+            return false;
+        }
+        let gives = self.g15.line.owed(q.place.as_ref(), pair);
+        if gives && !q.gives {
+            // With no memory for a place it runs on.
+            let Ok(p) = self.g15.line.join(q.prio, Some(pair)) else {
+                return false;
+            };
+            q.place = Some(p);
+        } else if !gives {
+            q.place = None;
+        }
+        q.gives = gives;
+        gives
+    }
+
+    /// Takes queue `q` out of the line: its held-back submission failed.
+    pub(crate) fn g15_rd_leave(&self, q: &mut G15RdQueue) {
+        q.gives = false;
+        q.place = None;
+    }
+
+    /// Gives queue `q` a channel pair and a parameter buffer if it has none
+    /// (`g15_rd_res_take`). `EBUSY` while every set is in use, or for those in
+    /// line before it (`G15Line`), where it gets its place: the pass waits for
+    /// one (`G15Run::acquire`). `ECANCELED` once the queue is destroyed.
     pub(crate) fn g15_rd_res_get(&self, q: &mut G15RdQueue) -> Result {
         q.used = g15_jiffies();
         if q.res.is_some() {
@@ -805,6 +865,36 @@ impl GpuManager::ver {
         if q.dead {
             return Err(ECANCELED);
         }
+        let r = if self.g15.line.first(q.place.as_ref(), q.prio) {
+            self.g15_rd_res_take(q)
+        } else {
+            Err(EBUSY)
+        };
+        match r {
+            Err(e) if e == EBUSY => {
+                // With no memory for a place, at a later try.
+                if q.place.is_none() {
+                    q.place = self.g15.line.join(q.prio, None).ok();
+                }
+            }
+            _ => {
+                q.since = g15_jiffies();
+                if let Some(p) = q.place.take() {
+                    self.g15
+                        .perf
+                        .line_max_us
+                        .fetch_max(p.waited().as_micros_ceil() as u64, Ordering::Relaxed);
+                }
+            }
+        }
+        r
+    }
+
+    /// Takes a channel pair for queue `q`, which has none: a destroyed
+    /// queue's or a new one, else one of kept compute channels
+    /// (`g15_rd_from_cl`) or an idle queue's (`g15_rd_steal`), and a
+    /// parameter buffer with a free ID, its blocks from the queue's VM.
+    fn g15_rd_res_take(&self, q: &mut G15RdQueue) -> Result {
         // A kept pair of the queue's priority, the most recent first, taken
         // with the pool's lock dropped at once: channel creation takes it
         // when the stamp indices run out. A pooled pair is idle, so its lock
@@ -917,7 +1007,9 @@ impl GpuManager::ver {
                 live.swap_remove(i);
             }
         }
-        rd.lock().dead = true;
+        let mut q = rd.lock();
+        q.dead = true;
+        self.g15_rd_leave(&mut q);
     }
 
     /// Takes a destroyed queue's render state off the live ones and returns
