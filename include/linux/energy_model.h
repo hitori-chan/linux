@@ -60,6 +60,9 @@ struct em_perf_table {
  * @min_perf_state:	Minimum allowed Performance State index
  * @max_perf_state:	Maximum allowed Performance State index
  * @flags:		See "em_perf_domain flags"
+ * @shared_power:	What the domain in use draws beyond its CPUs' states, in
+ *			micro-Watts: a cluster's cache, its port to the fabric.
+ *			Given by the platform's driver, 0 where not known.
  * @cpus:		Cpumask covering the CPUs of the domain. It's here
  *			for performance reasons to avoid potential cache
  *			misses during energy calculations in the scheduler
@@ -79,6 +82,7 @@ struct em_perf_domain {
 	int min_perf_state;
 	int max_perf_state;
 	unsigned long flags;
+	unsigned long shared_power;
 	unsigned long cpus[];
 };
 

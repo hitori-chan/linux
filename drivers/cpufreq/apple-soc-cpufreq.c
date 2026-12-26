@@ -13,6 +13,7 @@
 #include <linux/cpufreq.h>
 #include <linux/cpumask.h>
 #include <linux/delay.h>
+#include <linux/energy_model.h>
 #include <linux/err.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -339,6 +340,37 @@ static void apple_soc_cpufreq_exit(struct cpufreq_policy *policy)
 	kfree(priv);
 }
 
+/*
+ * What a cluster of the big cores in use draws beyond its CPUs' OPP powers, in
+ * uW: its L2, its port to the fabric. The scheduler keeps a light load in one
+ * cluster by it. An SoC without an entry has none, and its clusters stay equal.
+ *
+ * T6034: by the clusters' energy counters the second one, awake 12 to 30 % of
+ * the time for a game's small threads, took 0.35 to 0.41 W more than its CPUs'
+ * share by the OPP table, and 0.02 W unused. Awake 75 % of the time it was 0.87
+ * to 0.91 W, an upper value: the table is a spinner's and reads low for others.
+ *
+ * T6031 and T6032 have the same clusters with a sixth CPU, and take T6034's
+ * value: it was not measured on them.
+ */
+static const struct of_device_id apple_soc_cpufreq_shared_power[] __maybe_unused = {
+	{ .compatible = "apple,t6031", .data = (void *)400000 },
+	{ .compatible = "apple,t6032", .data = (void *)400000 },
+	{ .compatible = "apple,t6034", .data = (void *)400000 },
+	{}
+};
+
+static void apple_soc_cpufreq_register_em(struct cpufreq_policy *policy)
+{
+	struct em_perf_domain *pd;
+
+	cpufreq_register_em_with_opp(policy);
+
+	pd = em_cpu_get(policy->cpu);
+	if (pd && of_device_is_compatible(get_cpu_device(policy->cpu)->of_node, "apple,everest"))
+		pd->shared_power = (unsigned long)of_machine_get_match_data(apple_soc_cpufreq_shared_power);
+}
+
 static struct cpufreq_driver apple_soc_cpufreq_driver = {
 	.name		= "apple-cpufreq",
 	.flags		= CPUFREQ_HAVE_GOVERNOR_PER_POLICY |
@@ -349,7 +381,7 @@ static struct cpufreq_driver apple_soc_cpufreq_driver = {
 	.exit		= apple_soc_cpufreq_exit,
 	.target_index	= apple_soc_cpufreq_set_target,
 	.fast_switch	= apple_soc_cpufreq_fast_switch,
-	.register_em	= cpufreq_register_em_with_opp,
+	.register_em	= apple_soc_cpufreq_register_em,
 	.set_boost	= cpufreq_boost_set_sw,
 	.suspend	= cpufreq_generic_suspend,
 };

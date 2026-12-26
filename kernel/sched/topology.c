@@ -402,7 +402,8 @@ static void sched_energy_set(bool has_eas)
 
 /*
  * PD_WIDTH: of several domains of the biggest CPUs, the one with the lowest CPU
- * is the others' home: they stay out of light loads until it is filled.
+ * is the others' home: they stay out of light loads until it is filled. Only
+ * where the platform says what such a domain costs beyond its CPUs.
  */
 static void set_pd_homes(struct perf_domain *pds)
 {
@@ -421,7 +422,7 @@ static void set_pd_homes(struct perf_domain *pds)
 
 	for (pd = pds; pd; pd = pd->next) {
 		cap = arch_scale_cpu_capacity(cpumask_first(perf_domain_span(pd)));
-		pd->home = pd != home && cap == max_cap ? home : NULL;
+		pd->home = pd != home && cap == max_cap && pd->em_pd->shared_power ? home : NULL;
 	}
 }
 
