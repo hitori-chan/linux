@@ -191,7 +191,22 @@ static void isp_disable_irq(struct apple_isp *isp)
 {
 	isp_mbox_write32(isp, isp->hw->mbox_irq_enable, 0x0);
 	free_irq(isp->irq, isp);
-	isp_gpio_write32(isp, ISP_GPIO_1, 0xfeedbabe); /* real funny */
+}
+
+/*
+ * The firmware did not answer: whatever it still does, it may be reading the command buffer, so nothing more is sent
+ * until it is booted again, which the next start of the camera does. The stream's client gets -EIO, not a wait for good.
+ */
+void apple_isp_firmware_dead(struct apple_isp *isp)
+{
+	if (test_and_set_bit(ISP_STATE_DEAD, &isp->state))
+		return;
+
+	/* macOS looks at word 6 on a timeout too (27.3 HandleFirmwareTimeout), 0x8042007 apart: inferred, its own panic */
+	dev_err(isp->dev, "the firmware does not answer (0x%x), it is booted again at the camera's next start\n",
+		isp_gpio_read32(isp, ISP_GPIO_6));
+	if (test_bit(ISP_STATE_STREAMING, &isp->state))
+		vb2_queue_error(&isp->vbq);
 }
 
 static int isp_enable_irq(struct apple_isp *isp)
@@ -304,8 +319,10 @@ wfi:
 	return 0;
 }
 
+/* Before any of the firmware's memory is unmapped: one that did not suspend may still run on it. */
 static void isp_firmware_shutdown_stage1(struct apple_isp *isp)
 {
+	isp_gpio_write32(isp, ISP_GPIO_1, 0xfeedbabe); /* real funny */
 	isp_coproc_write32(isp, ISP_COPROC_CONTROL, 0x0);
 
 	apple_isp_power_down_domains(isp);
@@ -397,7 +414,9 @@ void apple_isp_free_firmware_surface(struct apple_isp *isp)
 
 static void isp_firmware_shutdown_stage2(struct apple_isp *isp)
 {
-	isp_free_surface(isp, isp->extra_surf);
+	if (isp->extra_surf)
+		isp_free_surface(isp, isp->extra_surf);
+	isp->extra_surf = NULL;
 }
 
 static int isp_firmware_boot_stage2(struct apple_isp *isp)
@@ -405,7 +424,7 @@ static int isp_firmware_boot_stage2(struct apple_isp *isp)
 	struct isp_firmware_bootargs args;
 	dma_addr_t args_iova;
 	void *args_virt;
-	int err, retries;
+	int retries;
 
 	u32 num_ipc_chans = isp_gpio_read32(isp, ISP_GPIO_0);
 	u32 args_offset = isp_gpio_read32(isp, ISP_GPIO_1);
@@ -470,15 +489,10 @@ static int isp_firmware_boot_stage2(struct apple_isp *isp)
 	if (retries >= ISP_FIRMWARE_MAX_TRIES) {
 		isp_err(isp,
 			"never received second magic number from firmware\n");
-		err = -ENODEV;
-		goto free_extra;
+		return -ENODEV;
 	}
 
 	return 0;
-
-free_extra:
-	isp_free_surface(isp, isp->extra_surf);
-	return err;
 }
 
 static inline struct isp_channel *isp_get_chan_index(struct apple_isp *isp,
@@ -493,6 +507,9 @@ static inline struct isp_channel *isp_get_chan_index(struct apple_isp *isp,
 
 static void isp_free_channel_info(struct apple_isp *isp)
 {
+	if (!isp->ipc_chans)
+		return;
+
 	for (int i = 0; i < isp->num_ipc_chans; i++) {
 		struct isp_channel *chan = isp->ipc_chans[i];
 		if (!chan)
@@ -632,7 +649,6 @@ static int isp_firmware_boot_stage3(struct apple_isp *isp)
 	if (retries >= ISP_FIRMWARE_MAX_TRIES) {
 		isp_err(isp,
 			"never received third magic number from firmware\n");
-		isp_free_channel_info(isp);
 		return -ENODEV;
 	}
 
@@ -657,6 +673,9 @@ static int isp_stop_command_processor(struct apple_isp *isp)
 
 	isp_cmd_power_down(isp);
 #else
+	if (test_bit(ISP_STATE_DEAD, &isp->state))
+		return -EIO;
+
 	isp_gpio_write32(isp, ISP_GPIO_0, 0xf7fbdff9);
 
 	int res = isp_cmd_suspend(isp);
@@ -747,6 +766,8 @@ static int isp_firmware_boot(struct apple_isp *isp)
 {
 	int err;
 
+	clear_bit(ISP_STATE_DEAD, &isp->state);
+
 	err = apple_isp_power_up_domains(isp);
 	if (err < 0)
 		return err;
@@ -766,13 +787,13 @@ static int isp_firmware_boot(struct apple_isp *isp)
 	err = isp_firmware_boot_stage3(isp);
 	if (err < 0) {
 		isp_err(isp, "failed firmware boot stage 3: %d\n", err);
-		goto shutdown_stage2;
+		goto shutdown_stage1;
 	}
 
 	err = isp_enable_irq(isp);
 	if (err < 0) {
 		isp_err(isp, "failed to enable interrupts: %d\n", err);
-		goto shutdown_stage3;
+		goto shutdown_stage1;
 	}
 
 	err = isp_start_command_processor(isp);
@@ -787,12 +808,10 @@ static int isp_firmware_boot(struct apple_isp *isp)
 
 disable_irqs:
 	isp_disable_irq(isp);
-shutdown_stage3:
-	isp_firmware_shutdown_stage3(isp);
-shutdown_stage2:
-	isp_firmware_shutdown_stage2(isp);
 shutdown_stage1:
 	isp_firmware_shutdown_stage1(isp);
+	isp_firmware_shutdown_stage3(isp);
+	isp_firmware_shutdown_stage2(isp);
 	isp_collect_gc_surface(isp);
 	return err;
 }
@@ -802,10 +821,18 @@ static void isp_firmware_shutdown(struct apple_isp *isp)
 	flush_workqueue(isp->wq);
 	isp_stop_command_processor(isp);
 	isp_disable_irq(isp);
+	isp_firmware_shutdown_stage1(isp);
 	isp_firmware_shutdown_stage3(isp);
 	isp_firmware_shutdown_stage2(isp);
-	isp_firmware_shutdown_stage1(isp);
 	isp_collect_gc_surface(isp);
+}
+
+/* The processor's own domain goes off in an idle request: now, or a start right after finds it not power cycled. */
+static void isp_power_put(struct apple_isp *isp)
+{
+	pm_runtime_put_sync(isp->dev);
+	if (isp->pd_dev)
+		pm_runtime_suspend(isp->pd_dev[0]);
 }
 
 int apple_isp_firmware_boot(struct apple_isp *isp)
@@ -822,7 +849,7 @@ int apple_isp_firmware_boot(struct apple_isp *isp)
 	err = isp_firmware_boot(isp);
 	if (err) {
 		dev_err(isp->dev, "failed to boot firmware: %d\n", err);
-		pm_runtime_put_sync(isp->dev);
+		isp_power_put(isp);
 		return err;
 	}
 
@@ -832,5 +859,5 @@ int apple_isp_firmware_boot(struct apple_isp *isp)
 void apple_isp_firmware_shutdown(struct apple_isp *isp)
 {
 	isp_firmware_shutdown(isp);
-	pm_runtime_put_sync(isp->dev);
+	isp_power_put(isp);
 }

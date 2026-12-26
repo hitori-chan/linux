@@ -135,6 +135,9 @@ static int isp_submit_buffers(struct apple_isp *isp)
 	struct isp_buflist *bl = isp->cmd_virt;
 	struct isp_buflist_buffer *bufd = &bl->buffers[0];
 
+	if (test_bit(ISP_STATE_DEAD, &isp->state))
+		return -EIO;
+
 	bl->type = 1;
 	bl->num_buffers = 0;
 
@@ -224,6 +227,7 @@ static int isp_submit_buffers(struct apple_isp *isp)
 		}
 
 		spin_unlock_irqrestore(&isp->buf_lock, flags);
+		apple_isp_firmware_dead(isp);
 	}
 
 	return err;
@@ -367,6 +371,10 @@ static int apple_isp_start_streaming(struct apple_isp *isp)
 	}
 
 	set_bit(ISP_STATE_STREAMING, &isp->state);
+	/* a firmware found dead just before found no stream to put in error */
+	smp_mb__after_atomic();
+	if (test_bit(ISP_STATE_DEAD, &isp->state))
+		vb2_queue_error(&isp->vbq);
 
 	return 0;
 

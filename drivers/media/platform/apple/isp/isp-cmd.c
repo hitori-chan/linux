@@ -3,6 +3,7 @@
 
 #include "isp-cmd.h"
 #include "isp-drv.h"
+#include "isp-fw.h"
 #include "isp-iommu.h"
 #include "isp-ipc.h"
 
@@ -23,6 +24,9 @@ static int cisp_send(struct apple_isp *isp, void *args, u32 insize, u32 outsize,
 	struct isp_message *req = &chan->req;
 	int err;
 
+	if (test_bit(ISP_STATE_DEAD, &isp->state))
+		return -EIO;
+
 	req->arg0 = isp->cmd_iova;
 	req->arg1 = insize;
 	req->arg2 = outsize;
@@ -36,6 +40,7 @@ static int cisp_send(struct apple_isp *isp, void *args, u32 insize, u32 outsize,
 			"%s: failed to send OPCODE 0x%04llx: [0x%llx, 0x%llx, 0x%llx]\n",
 			chan->name, CISP_OPCODE_GET(opcode), req->arg0,
 			req->arg1, req->arg2);
+		apple_isp_firmware_dead(isp);
 	}
 
 	return err;
