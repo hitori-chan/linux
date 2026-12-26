@@ -6,6 +6,7 @@
 mod alloc;
 mod buffer;
 mod channel;
+mod client;
 mod cooling;
 mod cpuceil;
 mod debug;

@@ -903,6 +903,7 @@ impl Queue::ver {
         in_sync_count: usize,
         cmdbuf_raw: &[u8],
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
+        room: Option<Held>,
     ) -> Result {
         if gpu.is_crashed() {
             return Err(ENODEV);
@@ -1092,6 +1093,10 @@ impl Queue::ver {
                 n_rd
             );
             return Err(EINVAL);
+        }
+
+        if let Some(room) = &room {
+            room.keep(cmds.len());
         }
 
         // Room in the list for this submission: a failure once the job is armed
@@ -1301,7 +1306,12 @@ impl Queue::ver {
                 }
                 Cmd::Rd(cmd, after) => G15Step::Rd {
                     after: after || core::mem::take(&mut rd_first),
-                    rt: gpu.g15_rt_new(&cmd.geom, cmd.mesh_payload, &mut self.g15_rt)?,
+                    rt: gpu.g15_rt_new(
+                        &cmd.geom,
+                        cmd.mesh_payload,
+                        &mut self.g15_rt,
+                        vm_bind.client(),
+                    )?,
                     cmd,
                     join: matches!(steps.last(), Some(Some(G15Step::Rd { .. }))),
                     done,
@@ -1333,6 +1343,7 @@ impl Queue::ver {
                 g15_vm: vm_id,
                 g15_xq: xqs,
                 g15_xq_after: KVec::new(),
+                _room: room,
             },
         )?;
         for fence in deps {

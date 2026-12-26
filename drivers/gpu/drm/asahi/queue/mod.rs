@@ -28,6 +28,7 @@ use kernel::{
 };
 
 use crate::alloc::Allocator;
+use crate::client::Held;
 use crate::debug::*;
 use crate::driver::{AsahiDevRef, AsahiDevice};
 use crate::file::MAX_COMMANDS_PER_SUBMISSION;
@@ -148,6 +149,7 @@ pub(crate) trait Queue: Send + Sync {
         in_sync_count: usize,
         cmdbuf_raw: &[u8],
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
+        room: Option<Held>,
     ) -> Result;
 }
 
@@ -360,6 +362,8 @@ pub(crate) struct QueueJob {
     g15_vm: usize,
     g15_xq: KVec<Fence>,
     g15_xq_after: KVec<gpu::G15After>,
+    /// Its commands in its client's share, until the job is freed.
+    _room: Option<Held>,
 }
 
 #[versions(AGX)]
@@ -895,6 +899,7 @@ impl Queue for Queue::ver {
         in_sync_count: usize,
         cmdbuf_raw: &[u8],
         objects: Pin<&xarray::XArray<KBox<file::Object>>>,
+        room: Option<Held>,
     ) -> Result {
         let gpu = match reg_data
             .gpu
@@ -914,7 +919,7 @@ impl Queue for Queue::ver {
         #[ver(G == G15)]
         if true {
             let t = Instant::<Monotonic>::now();
-            let ret = self.submit_g15(&gpu, id, syncs, in_sync_count, cmdbuf_raw, objects);
+            let ret = self.submit_g15(&gpu, id, syncs, in_sync_count, cmdbuf_raw, objects, room);
             gpu.g15_submitted(t.elapsed());
             return ret;
         }
@@ -1042,6 +1047,7 @@ impl Queue for Queue::ver {
                 g15_vm: 0,
                 g15_xq: KVec::new(),
                 g15_xq_after: KVec::new(),
+                _room: room,
             },
         )?;
 
