@@ -980,18 +980,17 @@ impl File {
             .try_into()?;
         let bo = gem::ObjectRef::new(gem::Object::lookup_handle(file, data.handle)?);
 
+        // The handle first: an insert that fails would drop the mapping, which
+        // takes the VM's lock and sleeps, under the xarray's spinlock.
+        let objects = file.inner().objects();
+        let resv = objects.lock().reserve_limit(1..=u32::MAX, GFP_KERNEL)?;
         let mapping = Arc::new(
             reg_data.gpu.map_timestamp_buffer(bo, offset..end_offset)?,
             GFP_KERNEL,
         )?;
-        let obj = KBox::new(Object::TimestampBuffer(mapping), GFP_KERNEL)?;
-        let handle = file
-            .inner()
-            .objects()
-            .lock()
-            .insert_limit(1..=u32::MAX, obj, GFP_KERNEL)? as u64;
+        data.object_handle = resv.index().try_into()?;
+        resv.fill(KBox::new(Object::TimestampBuffer(mapping), GFP_KERNEL)?)?;
 
-        data.object_handle = handle as u32;
         Ok(0)
     }
 
