@@ -628,15 +628,25 @@ impl<T: DriverObject> Drop for SGTableMap<T> {
 }
 
 impl<T: DriverObject> SGTableMap<T> {
-    fn new(obj: &Object<T>) -> impl Init<Self, Error> {
+    /// The pages and the table are taken as the initializer runs, once the memory for the value is
+    /// there. Were they taken before and that memory not to be had, dropping the value would give
+    /// back the table alone: the next call would take a second reference on the pages, and
+    /// `drm_gem_shmem_release()` gives back one.
+    fn new(obj: &Object<T>) -> impl Init<Self, Error> + '_ {
         // INVARIANT:
         // - We call drm_gem_shmem_get_pages_sgt below and check whether or not it succeeds,
         //   fulfilling the invariant of SGTableMap that the object's `sgt` field is initialized.
-        // SAFETY:
-        // - `obj` is fully initialized, making this function safe to call.
-        from_err_ptr(unsafe { bindings::drm_gem_shmem_get_pages_sgt(obj.as_raw_shmem()) })?;
+        try_init!(Self {
+            obj: {
+                // SAFETY:
+                // - `obj` is fully initialized, making this function safe to call.
+                from_err_ptr(unsafe {
+                    bindings::drm_gem_shmem_get_pages_sgt(obj.as_raw_shmem())
+                })?;
 
-        Ok(Self { obj: obj.into() })
+                obj.into()
+            },
+        })
     }
 }
 
