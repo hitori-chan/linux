@@ -870,7 +870,12 @@ static void cd321x_update_work(struct work_struct *work)
 
 	bool old_connected = !!tps->partner;
 	bool new_connected = st.status & TPS_STATUS_PLUG_PRESENT;
-	bool was_disconnected = st.status_changed & TPS_STATUS_PLUG_PRESENT;
+	/*
+	 * A plug that is in as before but the other way up was out in between, in a system sleep:
+	 * the PHY's lanes are set up for the way it was, and only its next start swaps them.
+	 */
+	bool was_disconnected = st.status_changed &
+				(TPS_STATUS_PLUG_PRESENT | TPS_STATUS_PLUG_UPSIDE_DOWN);
 
 	bool usb_connection = st.data_status &
 			      (TPS_DATA_STATUS_USB2_CONNECTION | TPS_DATA_STATUS_USB3_CONNECTION);
@@ -1002,33 +1007,38 @@ static int cd321x_connect(struct tps6598x *tps, u32 status)
 	return 0;
 }
 
-static irqreturn_t cd321x_interrupt(int irq, void *data)
+/* The controller's events, taken from it. Zero with none, or on an error */
+static u64 cd321x_take_events(struct tps6598x *tps)
 {
-	struct tps6598x *tps = data;
 	u64 event = 0;
-	u32 status;
 	int ret;
-
-	mutex_lock(&tps->lock);
 
 	ret = tps6598x_read64(tps, TPS_REG_INT_EVENT1, &event);
 	if (ret) {
 		dev_err(tps->dev, "%s: failed to read events\n", __func__);
-		goto err_unlock;
+		return 0;
 	}
 	trace_cd321x_irq(event);
 
-	if (!event)
-		goto err_unlock;
+	if (event)
+		tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
 
-	tps6598x_write64(tps, TPS_REG_INT_CLEAR1, event);
+	return event;
+}
+
+/* What @event says has changed is read and acted on. False if a register gave no answer */
+static bool cd321x_handle_events(struct tps6598x *tps, u64 event)
+{
+	u32 status;
+
+	lockdep_assert_held(&tps->lock);
 
 	if (!tps6598x_read_status(tps, &status))
-		goto err_unlock;
+		return false;
 
 	if (event & APPLE_CD_REG_INT_POWER_STATUS_UPDATE) {
 		if (!tps->data->read_power_status(tps))
-			goto err_unlock;
+			return false;
 		if (TPS_POWER_STATUS_PWROPMODE(tps->pwr_status) == TYPEC_PWR_MODE_PD) {
 			if (tps6598x_read_partner_identity(tps)) {
 				dev_err(tps->dev, "failed to read partner identity\n");
@@ -1039,18 +1049,49 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 
 	if (event & APPLE_CD_REG_INT_DATA_STATUS_UPDATE)
 		if (!tps->data->read_data_status(tps))
-			goto err_unlock;
+			return false;
 
 	/* Can be called uncondtionally since it will check for any changes itself */
 	cd321x_connect(tps, status);
 
-err_unlock:
-	mutex_unlock(&tps->lock);
-
-	if (event)
-		return IRQ_HANDLED;
-	return IRQ_NONE;
+	return true;
 }
+
+static irqreturn_t cd321x_interrupt(int irq, void *data)
+{
+	struct tps6598x *tps = data;
+	u64 event;
+
+	guard(mutex)(&tps->lock);
+
+	event = cd321x_take_events(tps);
+	if (!event)
+		return IRQ_NONE;
+
+	cd321x_handle_events(tps, event);
+
+	return IRQ_HANDLED;
+}
+
+/*
+ * After a suspend to RAM, for a plug pulled or put in while the controller's bus slept: an
+ * interrupt raised then may be lost. As macOS's AppleHPMInterface::forcePortEvaluation() at each
+ * wake: the events are taken, and the port looked at as if all of it had changed.
+ */
+void cd321x_look_again(struct tps6598x *tps)
+{
+	u64 event;
+
+	guard(mutex)(&tps->lock);
+
+	event = cd321x_take_events(tps) | APPLE_CD_REG_INT_POWER_STATUS_UPDATE |
+		APPLE_CD_REG_INT_DATA_STATUS_UPDATE | APPLE_CD_REG_INT_PLUG_EVENT;
+
+	/* The events are gone and nothing asks again: once more, if a register did not answer */
+	if (!cd321x_handle_events(tps, event))
+		cd321x_handle_events(tps, event);
+}
+EXPORT_SYMBOL_GPL(cd321x_look_again);
 
 static bool tps6598x_has_role_changed(struct tps6598x *tps, u32 status)
 {
