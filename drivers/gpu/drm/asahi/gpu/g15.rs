@@ -623,6 +623,20 @@ const G15_HOST_STAMP_LATE_MS: i64 = 5;
 /// The scheduler's timeout of a job (`Queue::new`).
 pub(crate) const G15_TIMEOUT_MS: u32 = 10_000;
 
+/// How long the host waits for the firmware to stop, in steps of 1 ms, and
+/// then for its restart after the resume.
+const G15_STOP_MS: u32 = 1000;
+const G15_RESTART_MS: u32 = 2000;
+
+/// How long a submission waits for a context slot while the jobs of 63 other
+/// VMs hold them all: longer than a hang lasts, which gives back its VM's. A
+/// hung job is found `G15_TIMEOUT_MS` after its queue's last job began, or at
+/// the next timeout when it was held back (`g15_not_hung`), then come the stop
+/// and the restart, and the same again for the poller and the steps' own
+/// slack. A VM whose jobs wait for fences or for channels holds its slot as
+/// long as they do: past this, `EBUSY`.
+pub(super) const G15_SLOT_WAIT_MS: u32 = 2 * G15_TIMEOUT_MS + 2 * (G15_STOP_MS + G15_RESTART_MS);
+
 /// How long a job may stay unfinished with the firmware's progress word
 /// unmoved before the host stops the firmware: the kext's progress timer,
 /// IOGPU's `waitForGPUTimeoutSeconds`, which `populateAccelConfig` sets to 5.

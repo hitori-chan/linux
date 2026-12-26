@@ -1114,7 +1114,7 @@ impl GpuManager::ver {
         let mut ring = gem::new_kernel_object(&self.dev, RING_BYTES)?;
         let rp = ring.vmap()?.addr as usize;
         let ring_map = ring.map_at(&vm, RING_VA, mmu::PROT_GPU_SHARED_RW, false)?;
-        let bind = self.uat.bind(&vm)?;
+        let bind = self.uat.bind(&vm, Some(G15_SLOT_WAIT_MS))?;
         let ctx = bind.slot();
         let pc = KBox::new(
             G15PerfCtr {
