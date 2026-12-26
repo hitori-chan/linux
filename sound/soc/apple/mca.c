@@ -29,9 +29,11 @@
 #include <linux/of.h>
 #include <linux/of_clk.h>
 #include <linux/of_dma.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
@@ -198,12 +200,30 @@ struct mca_data {
 	struct reset_control *rstc;
 	struct device_link *pd_link;
 
+	/* The DMA controller, see mca_hold() */
+	struct device *dma_dev;
+
 	/* Mutex for accessing port_clk_driver of foreign clusters */
 	struct mutex port_mutex;
 
 	int nclusters;
 	struct mca_cluster clusters[] __counted_by(nclusters);
 };
+
+/*
+ * The clusters' power domains are children of the DMA controller's as well. That
+ * the registers answer with it off is not known, so it is held wherever they are
+ * touched: while a stream is open, for a format set outside one, over a sleep.
+ */
+static int mca_hold(struct mca_data *mca)
+{
+	return pm_runtime_resume_and_get(mca->dma_dev);
+}
+
+static void mca_release(struct mca_data *mca)
+{
+	pm_runtime_put(mca->dma_dev);
+}
 
 static void mca_modify(struct mca_cluster *cl, int regoffset, u32 mask, u32 val)
 {
@@ -602,6 +622,7 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	bool fpol_inv = false;
 	u32 serdes_conf = 0;
 	u32 bitstart;
+	int ret;
 
 	cl->set_up = true;
 
@@ -648,6 +669,10 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	if (!fpol_inv)
 		goto err;
 
+	ret = mca_hold(mca);
+	if (ret < 0)
+		return ret;
+
 	mca_modify(cl, CLUSTER_TX_OFF + REG_TX_SERDES_CONF,
 		   SERDES_CONF_BCLK_POL, serdes_conf);
 	mca_modify(cl, CLUSTER_RX_OFF + REG_RX_SERDES_CONF,
@@ -656,6 +681,8 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 		       cl->base + CLUSTER_TX_OFF + REG_TX_SERDES_BITSTART);
 	writel_relaxed(bitstart,
 		       cl->base + CLUSTER_RX_OFF + REG_RX_SERDES_BITSTART);
+
+	mca_release(mca);
 
 	return 0;
 
@@ -1022,14 +1049,21 @@ static int mca_pcm_open(struct snd_soc_component *component,
 	struct dma_chan *chan = cl->dma_chans[substream->stream];
 	int ret;
 
+	/* The first of an open's steps, for a port as for a stream */
+	ret = mca_hold(cl->host);
+	if (ret < 0)
+		return ret;
+
 	if (rtd->dai_link->no_pcm)
 		return 0;
 
 	ret = mca_set_runtime_hwparams(component, substream, chan);
+	if (!ret)
+		ret = snd_dmaengine_pcm_open(substream, chan);
 	if (ret)
-		return ret;
+		mca_release(cl->host);
 
-	return snd_dmaengine_pcm_open(substream, chan);
+	return ret;
 }
 
 static int mca_hw_params(struct snd_soc_component *component,
@@ -1064,11 +1098,16 @@ static int mca_close(struct snd_soc_component *component,
 		     struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+	struct mca_cluster *cl = mca_dai_to_cluster(snd_soc_rtd_to_cpu(rtd, 0));
+	int ret = 0;
 
-	if (rtd->dai_link->no_pcm)
-		return 0;
+	if (!rtd->dai_link->no_pcm)
+		ret = snd_dmaengine_pcm_close(substream);
 
-	return snd_dmaengine_pcm_close(substream);
+	/* A close's last step */
+	mca_release(cl->host);
+
+	return ret;
 }
 
 /*
@@ -1234,6 +1273,33 @@ static void apple_mca_release(struct mca_data *mca)
 	reset_control_rearm(mca->rstc);
 }
 
+static void mca_put_dma_dev(void *dev)
+{
+	put_device(dev);
+}
+
+static int mca_get_dma_dev(struct mca_data *mca)
+{
+	struct device_node *np __free(device_node) =
+		of_parse_phandle(mca->dev->of_node, "dmas", 0);
+	struct platform_device *pdev;
+
+	if (!np)
+		return -EINVAL;
+
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return -EPROBE_DEFER;
+
+	mca->dma_dev = &pdev->dev;
+	if (!device_is_bound(mca->dma_dev)) {
+		put_device(mca->dma_dev);
+		return -EPROBE_DEFER;
+	}
+
+	return devm_add_action_or_reset(mca->dev, mca_put_dma_dev, mca->dma_dev);
+}
+
 static int apple_mca_probe(struct platform_device *pdev)
 {
 	struct mca_data *mca;
@@ -1261,6 +1327,10 @@ static int apple_mca_probe(struct platform_device *pdev)
 	mutex_init(&mca->port_mutex);
 	platform_set_drvdata(pdev, mca);
 	clusters = mca->clusters;
+
+	ret = mca_get_dma_dev(mca);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "no DMA controller\n");
 
 	mca->switch_base =
 		devm_platform_ioremap_resource(pdev, 1);
@@ -1395,9 +1465,24 @@ static void apple_mca_remove(struct platform_device *pdev)
 	apple_mca_release(mca);
 }
 
+static int apple_mca_suspend(struct device *dev)
+{
+	int ret = mca_hold(dev_get_drvdata(dev));
+
+	return ret < 0 ? ret : 0;
+}
+
+static int apple_mca_resume(struct device *dev)
+{
+	mca_release(dev_get_drvdata(dev));
+
+	return 0;
+}
+
 /*
  * The registers answer with a cluster's own domain off, as they do when a
- * stream is opened: the first domain, on since the probe, is what they need.
+ * stream is opened: the first domain, on since the probe, and the DMA
+ * controller's are on here.
  */
 static int apple_mca_suspend_late(struct device *dev)
 {
@@ -1455,6 +1540,7 @@ static int apple_mca_resume_early(struct device *dev)
 }
 
 static const struct dev_pm_ops apple_mca_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(apple_mca_suspend, apple_mca_resume)
 	LATE_SYSTEM_SLEEP_PM_OPS(apple_mca_suspend_late, apple_mca_resume_early)
 };
 
