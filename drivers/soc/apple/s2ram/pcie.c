@@ -118,7 +118,6 @@ static bool port_down(unsigned int p)
 	if (!(readl(port + PORT_APPCLK) & PORT_APPCLK_EN))
 		return false;
 
-	s2r_rmw(lane, PHY_LANE_REFCLKCGEN, 0);
 	s2r_rmw(port + PORT_INTMSK, 0, PORT_INT_AER);
 	writel(PORT_INT_AER, port + PORT_INTSTAT);
 	s2r_rmw(port + PORT_APPCLK, 0, PORT_APPCLK_AUTO_DIS);
@@ -130,6 +129,11 @@ static bool port_down(unsigned int p)
 
 	/* setEndpointReset: the pin is an output already */
 	s2r_rmw(s2r_reg(S2R_PINS, PIN_PERST(p)), BIT(0), 0);
+	/*
+	 * Not before: the devices are in D3hot, their links in L1.2 with no reference
+	 * clock, and the message has to wake them by way of the gating's CLKREQ#.
+	 */
+	s2r_rmw(lane, PHY_LANE_REFCLKCGEN, 0);
 
 	s2r_rmw(axi2af, AXI2AF_DYN, 0);
 	start = __arch_counter_get_cntvct();
