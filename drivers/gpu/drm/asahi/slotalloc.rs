@@ -312,11 +312,17 @@ impl<T: SlotItem> SlotAllocator<T> {
             }
         }
 
-        // Else the slot freed longest ago, waiting for one if none is free
+        // Else the slot freed longest ago, waiting for one if none is free. A signal ends the wait
+        // only if there is still none: the wakeup may have come first, and it woke no one else for
+        // the slot it was for.
         let mut first = true;
+        let mut signal = false;
         let slot = loop {
             if let Some(slot) = inner.free.first_below(inner.slot_limit) {
                 break slot;
+            }
+            if signal {
+                return Err(ERESTARTSYS);
             }
             if first && inner.slot_limit == usize::MAX {
                 pr_warn!(
@@ -325,9 +331,7 @@ impl<T: SlotItem> SlotAllocator<T> {
                 );
             }
             first = false;
-            if self.0.cond.wait_interruptible(&mut inner) {
-                return Err(ERESTARTSYS);
-            }
+            signal = self.0.cond.wait_interruptible(&mut inner);
         };
 
         inner.get_count += 1;
