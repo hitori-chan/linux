@@ -506,7 +506,8 @@ impl GpuManager::ver {
     }
 
     /// Completes `p`, whose host stamp word has reached its stamp: its
-    /// channel's completed stamp, then its `done` (the job's fence).
+    /// channel's completed stamp, a render pass's TA channel's with it, then
+    /// its `done` (the job's fence).
     /// `fresh`: this walk is the first to see the job retired.
     fn g15_signal(&self, p: &mut G15ClPending, by: G15Retirer, fresh: bool) {
         mod_dev_dbg!(
@@ -521,6 +522,9 @@ impl GpuManager::ver {
             self.g15.perf.poll_first.fetch_add(1, Ordering::Relaxed);
         }
         p.chan.shared.complete(p.stamp);
+        if let Some((ta, stamp)) = &p.ta {
+            ta.shared.complete(*stamp);
+        }
         (p.done)(p.error.take());
     }
 
