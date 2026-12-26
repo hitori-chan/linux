@@ -1191,8 +1191,18 @@ impl File {
         .reader();
         reader.read_all(&mut vec, GFP_KERNEL)?;
 
+        // With its share of commands in flight the queue takes no more yet. The
+        // wait is interruptible, and so is that of any other thread that submits
+        // to the queue meanwhile: none holds its lock.
+        let mut queue_locked = queue.lock();
+        while let Some(fence) = queue_locked.full() {
+            core::mem::drop(queue_locked);
+            fence.wait_timeout(true, kernel::time::Jiffies::MAX)?;
+            queue_locked = queue.lock();
+        }
+
         let objects = file.inner().objects();
-        let ret = queue.lock().submit(
+        let ret = queue_locked.submit(
             reg_data,
             id,
             syncs,
@@ -1200,6 +1210,7 @@ impl File {
             &vec,
             objects,
         );
+        core::mem::drop(queue_locked);
 
         match ret {
             Err(ERESTARTSYS) => Err(ERESTARTSYS),

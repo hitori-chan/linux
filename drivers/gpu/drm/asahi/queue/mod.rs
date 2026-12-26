@@ -126,8 +126,20 @@ fn reg_gpu(dev: &AsahiDevRef) -> Option<Arc<dyn gpu::GpuManager>> {
     Some(guard.registration_data_with(|d| d.gpu.clone()))
 }
 
+/// The commands a queue may have submitted and not complete: past them a
+/// submission waits. A job's records and stream are allocated at the ioctl,
+/// from heaps every client shares (512 MiB hold some 220,000 compute
+/// commands), long before it runs if it waits for other work. Elden Ring
+/// submits some 230 commands a frame.
+const INFLIGHT_MAX: usize = 4096;
+
 /// Trait implemented by all versioned queues.
 pub(crate) trait Queue: Send + Sync {
+    /// With [`INFLIGHT_MAX`] commands in flight, the oldest submission's fence:
+    /// the caller waits for it before it submits, with the queue unlocked. It is
+    /// submitted already, so it signals with no help of the caller's.
+    fn full(&mut self) -> Option<Fence>;
+
     fn submit(
         &mut self,
         reg_data: &AsahiRegData<'_>,
@@ -212,9 +224,10 @@ pub(crate) struct Queue {
     g15_order: Arc<Mutex<g15::G15Order::ver>>,
     /// The queue's priority: its G15 channels' form and ring row.
     g15_prio: gpu::G15Prio,
-    /// The finished fences of the submissions that may still be running;
-    /// the queue's teardown waits for them.
-    inflight: KVec<Fence>,
+    /// The finished fences of the submissions that may still be running, each
+    /// with its commands: the queue's teardown waits for them, and so does a
+    /// submission past [`INFLIGHT_MAX`].
+    inflight: KVec<(Fence, usize)>,
 }
 
 /// How long a queue's teardown waits for its submissions to finish.
@@ -862,6 +875,14 @@ fn build_attachments(reader: &mut Reader<'_>, size: usize) -> Result<microseq::A
 
 #[versions(AGX)]
 impl Queue for Queue::ver {
+    fn full(&mut self) -> Option<Fence> {
+        self.inflight
+            .retain(|(f, _)| !matches!(f.wait_timeout(false, 0), Ok(1..)));
+        let n: usize = self.inflight.iter().map(|(_, n)| n).sum();
+        let oldest = self.inflight.first().filter(|_| n >= INFLIGHT_MAX);
+        oldest.map(|(f, _)| f.clone())
+    }
+
     fn submit<'drm>(
         &mut self,
         reg_data: &AsahiRegData<'drm>,
@@ -1238,7 +1259,7 @@ impl Drop for Queue::ver {
         let mut grace = Some(msecs_to_jiffies(G15_KILL_GRACE_MS));
         let mut killed = 0;
         let start = Instant::<Monotonic>::now();
-        'wait: for f in self.inflight.drain_all() {
+        'wait: for (f, _) in self.inflight.drain_all() {
             if crashed {
                 break;
             }

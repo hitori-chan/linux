@@ -1038,6 +1038,10 @@ impl Queue::ver {
             return Err(EINVAL);
         }
 
+        // Room in the list for this submission: a failure once the job is armed
+        // would drop it.
+        self.inflight.reserve(1, GFP_KERNEL)?;
+
         // 27.2: no count while the job waits for its in-fences either: the
         // firmware would hold the GPU on through each such wait (`run_g15`),
         // where 14.8.3's held it only above the base performance state.
@@ -1283,9 +1287,10 @@ impl Queue::ver {
         }
         let mut job = job.arm();
         let out_fence = job.fences().finished();
-        self.inflight
-            .retain(|f| !matches!(f.wait_timeout(false, 0), Ok(1..)));
-        self.inflight.push(out_fence.clone(), GFP_KERNEL)?;
+        // In the room reserved above.
+        let _ = self
+            .inflight
+            .push_within_capacity((out_fence.clone(), n_cl + n_rd));
         job.push();
         for mut sync in syncs {
             if let Some(chain) = sync.chain_fence.take() {
