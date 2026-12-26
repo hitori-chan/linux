@@ -20,8 +20,15 @@ use kernel::{
         }, //
     },
     error::Result,
+    page::PAGE_SHIFT,
     prelude::*,
-    sync::aref::ARef,
+    sync::{
+        aref::ARef,
+        atomic::{
+            Atomic,
+            Relaxed, //
+        }, //
+    },
     uapi, //
 };
 
@@ -226,6 +233,14 @@ pub(crate) fn new_object(
         .checked_add(mmu::UAT_PGSZ - 1)
         .ok_or(EINVAL)?
         & !(mmu::UAT_PGSZ - 1);
+    // An object's pages are pinned once it is bound, so one larger than the
+    // RAM is of no use. It would still take its size of the device's mmap
+    // offsets, 1 TiB for all clients and the kernel's own objects.
+    // SAFETY: `_totalram_pages` is always valid and only accessed atomically.
+    let ram = unsafe { Atomic::from_ptr(&raw mut kernel::bindings::_totalram_pages.counter) };
+    if size >> PAGE_SHIFT > ram.load(Relaxed) as usize {
+        return Err(ENOMEM);
+    }
     let gem = shmem::Object::<AsahiObject>::new(
         dev,
         size,
