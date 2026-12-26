@@ -6,6 +6,7 @@
 #include <linux/regmap.h>
 #include <linux/soc/apple/s2ram.h>
 #include <linux/spmi.h>
+#include <linux/suspend.h>
 
 #include "tps6598x.h"
 
@@ -276,7 +277,10 @@ static int __maybe_unused sn201202x_resume(struct device *dev)
 		sn->s3_sent = false;
 		sn201202x_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
 	}
-	return tipd_resume(tps);
+	err = tipd_resume(tps);
+	if (!err && pm_suspend_via_firmware())
+		cd321x_look_again(tps);
+	return err;
 }
 
 static int __maybe_unused sn201202x_suspend(struct device *dev)
