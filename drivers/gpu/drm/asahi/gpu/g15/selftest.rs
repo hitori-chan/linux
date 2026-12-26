@@ -112,7 +112,7 @@ impl GpuManager::ver {
                     break;
                 }
             };
-            if ch.submitted == 0 {
+            if jobs.is_empty() {
                 // Submit 100 ms after the control-ring check, inside the
                 // GPU's idle power-down, where a doorbell can be missed and
                 // the job runs on the doorbell sent again.

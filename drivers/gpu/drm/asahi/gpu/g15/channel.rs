@@ -408,6 +408,24 @@ impl G15ChanShared {
         forward(&self.completed, stamp, Ordering::Release);
     }
 
+    /// Starts a new channel at `stamp` (`g15_chan_start`), its last job done:
+    /// both words, written back to memory, and the host word read. The
+    /// completed stamp is as old as a comparison allows for the channel's
+    /// first jobs, so that one that never moves is wrong soon after.
+    fn start(&self, stamp: u32) {
+        // SAFETY: in-bounds u32 stores into the new channel's two stamp words.
+        unsafe {
+            self.words.raw_ptr().cast::<u32>().write_volatile(stamp);
+            self.fw_word_ptr().write_volatile(stamp);
+        }
+        crate::mem::dc_civac(self.words.raw_ptr().cast_const(), 8);
+        crate::mem::dc_civac(self.fw_word_ptr().cast::<u8>().cast_const(), 4);
+        self.seen.store(stamp, Ordering::Relaxed);
+        let age = (1u32 << 31) - (G15_CHAN_START_SHORT << 8);
+        self.completed
+            .store(stamp.wrapping_sub(age), Ordering::Release);
+    }
+
     /// Sets the completed stamp after a reset of the channel, and raises the
     /// host word read to the stamp the reset wrote to it.
     fn reset(&self, stamp: u32) {
@@ -535,6 +553,29 @@ impl G15Dead {
         Iterator::chain(core::iter::once(a), b)
     }
 }
+
+/// The jobs a new channel counts as run: 0, as macOS starts one. On a debug
+/// kernel, by turns 256 short of 2^23, from where its stamps are past half
+/// their range, and of 2^24, where they pass zero: a channel meets either only
+/// after hours of a game, and a comparison that is wrong there then shows in
+/// the first minutes, as jiffies' does (`INITIAL_JIFFIES`). Multiples of the
+/// 128 the firmware's sequence check counts to. Every other pair turns the
+/// other way: a render queue makes its two channels one after the other.
+fn g15_chan_start() -> u32 {
+    static TURN: AtomicU32 = AtomicU32::new(0);
+    if !cfg!(CONFIG_PROVE_LOCKING) {
+        return 0;
+    }
+    let turn = TURN.fetch_add(1, Ordering::Relaxed);
+    match (turn ^ turn >> 1) % 2 {
+        0 => (1 << 23) - G15_CHAN_START_SHORT,
+        _ => (1 << 24) - G15_CHAN_START_SHORT,
+    }
+}
+
+/// How far short of an edge `g15_chan_start` starts: more jobs than a channel
+/// has in flight.
+const G15_CHAN_START_SHORT: u32 = 256;
 
 /// The capacity of a channel's record slots.
 const G15_CHAN_SLOTS: u32 = 256;
@@ -720,7 +761,7 @@ impl GpuManager::ver {
             list_va,
             shared: G15ChanShared::new(words, fw_word)?,
             preempt,
-            submitted: 0,
+            submitted: g15_chan_start(),
             ta_floor: 0,
             rq_last: 0,
             submitted_records: 0,
@@ -735,6 +776,9 @@ impl GpuManager::ver {
         index.dismiss();
         core::mem::drop(guard);
         Self::g15_chan_init(&ch);
+        if ch.submitted != 0 {
+            ch.shared.start(ch.submitted << 8);
+        }
         Self::g15_chan_own(&ch);
         Ok(ch)
     }
