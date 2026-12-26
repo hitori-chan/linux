@@ -23,6 +23,12 @@ __rust_helper void rust_helper_apple_s2ram_fall_back(void)
 	apple_s2ram_fall_back();
 }
 
+__rust_helper void rust_helper_apple_s2ram_sep_last(int (*sleep)(void *sep),
+						    void *sep)
+{
+	apple_s2ram_sep_last(sleep, sep);
+}
+
 __rust_helper bool rust_helper_apple_s2ram_pmp_lost(void)
 {
 	return apple_s2ram_pmp_lost();

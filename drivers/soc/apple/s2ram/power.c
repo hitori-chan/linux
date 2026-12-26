@@ -114,8 +114,9 @@ bool s2r_ps_set_off(u32 word, u32 on, u32 off)
 }
 
 /*
- * The pins' domain, which genpd has off by then: with it off a read of a pin
- * stalls the core.
+ * The pins' domain, which genpd's noirq phase takes and macOS leaves on through
+ * every sleep: with it off a read of a pin stalls the core, and the SEP does not
+ * answer SLEEP. genpd sets it on again in its own resume, whether it is or not.
  */
 void s2r_gpio_on(void)
 {

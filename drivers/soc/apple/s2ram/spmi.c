@@ -163,13 +163,13 @@ static u32 rtc_read(u16 reg)
  */
 #define ALARM_ENTRY_S		3
 
-static bool alarm_near(void)
+static bool alarm_near(u32 secs)
 {
 	u8 ctrl = pmu_read(RTC_CTRL);
 
 	return (ctrl & RTC_CTRL_ENABLE) &&
 	       ((ctrl & RTC_CTRL_EVENT) ||
-		rtc_read(RTC_ALARM) - rtc_read(RTC_SECS) <= ALARM_ENTRY_S);
+		rtc_read(RTC_ALARM) - rtc_read(RTC_SECS) <= secs);
 }
 
 /*
@@ -187,7 +187,16 @@ bool s2r_alarm_rang(void)
 			return true;
 		writel(SPMI_IRQ_PMU, status);
 	}
-	return alarm_near();
+	return alarm_near(ALARM_ENTRY_S);
+}
+
+/*
+ * The same before the SEP's sleep, as an entry given up after it leaves the SEP
+ * asleep: a second more, so that ->enter's look finds none that this one let pass.
+ */
+bool s2r_alarm_close(void)
+{
+	return alarm_near(ALARM_ENTRY_S + 1);
 }
 
 /* Seconds until the alarm that is set rings, 0 without one. A masked one wakes nothing */
@@ -237,7 +246,7 @@ void s2r_alarm_soon(void)
 /* The same for an alarm that came near, or rang, since ->enter's look */
 void s2r_alarm_keep(void)
 {
-	if (alarm_near())
+	if (alarm_near(ALARM_ENTRY_S))
 		s2r_alarm_soon();
 }
 

@@ -207,6 +207,7 @@ void s2r_spmi_ack(void);
 void s2r_spmi_quiet(void);
 void s2r_spmi_back(void);
 bool s2r_alarm_rang(void);
+bool s2r_alarm_close(void);
 u32 s2r_alarm_in(void);
 void s2r_alarm_keep(void);
 void s2r_alarm_soon(void);

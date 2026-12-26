@@ -97,10 +97,11 @@ static const char * const block_names[] = {
 	[APPLE_S2RAM_DCP] = "the DCP",
 	[APPLE_S2RAM_GPU] = "the GPU",
 	[APPLE_S2RAM_PCIE] = "PCIe",
-	[APPLE_S2RAM_SEP] = "the SEP",
 };
 
 static unsigned long blocks_stopped;
+static int (*sep_sleep)(void *sep);
+static void *sep_data;
 static const struct apple_s2ram_smc_ops *smc_ops;
 static void *smc_data;
 static u32 smc_event;
@@ -147,6 +148,13 @@ void apple_s2ram_stopped(enum apple_s2ram_block block)
 	set_bit(block, &blocks_stopped);
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_stopped);
+
+void apple_s2ram_sep_last(int (*sleep)(void *sep), void *sep)
+{
+	sep_data = sep;
+	sep_sleep = sleep;
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_sep_last);
 
 void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc)
 {
@@ -264,6 +272,7 @@ static int s2r_begin(suspend_state_t state)
 	int ret;
 
 	blocks_stopped = 0;
+	sep_sleep = NULL;
 	smc_event = 0;
 	last_step = false;
 	notes = 0;
@@ -306,7 +315,11 @@ static int s2r_prepare(void)
 	return 0;
 }
 
-/* The last place that can give it up for a driver's sake, the CPUs still up */
+/*
+ * The last place that can give it up for a driver's sake, the CPUs still up. The
+ * SEP last: from its SLEEP on, an entry given up leaves it asleep until a sleep
+ * that takes its power, or a restart.
+ */
 static int s2r_prepare_late(void)
 {
 	unsigned int i;
@@ -322,7 +335,25 @@ static int s2r_prepare_late(void)
 		       smc_ops ? "the PMP" : "the SMC");
 		return s2r_refuse();
 	}
-	return 0;
+	if (!sep_sleep) {
+		pr_err("no suspend to RAM: the SEP's driver is not ready for it\n");
+		return s2r_refuse();
+	}
+	if (pm_wakeup_pending()) {
+		pr_info("no suspend to RAM: a wakeup came before the SEP's sleep\n");
+		return -EBUSY;
+	}
+	if (s2r_alarm_close()) {
+		pr_info("no suspend to RAM: an alarm is due\n");
+		return -EBUSY;
+	}
+	/* the SEP answers no SLEEP without the pins; the way down needs them too */
+	s2r_gpio_on();
+	if (!s2r_ps_is_on(readl(s2r_word(PS_GPIO)))) {
+		pr_err("no suspend to RAM: the pins' power domain does not come on\n");
+		return s2r_refuse();
+	}
+	return sep_sleep(sep_data);
 }
 
 /* The way down, on the boot CPU alone. Nothing returns from it */

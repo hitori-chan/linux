@@ -5727,8 +5727,8 @@ impl platform::Driver for SepDriver {
 
     // Every system sleep (sleep.rs): the clients quiet in the suspend, while the sensor's SPI still runs, and at work again
     // in the resume.
-    // A suspend to RAM: the DART let go before its own suspend, the SEP asleep in the late suspend, both back in the
-    // resume, after the DART's own.
+    // A suspend to RAM: the DART let go before its own suspend, the SEP asleep after every device's, by the call that the
+    // late suspend asks for, both back in the resume, after the DART's own.
     const HAS_SUSPEND: bool = true;
     const HAS_RESUME: bool = true;
     const HAS_SLEEP_LATE: bool = true;
@@ -5753,9 +5753,14 @@ impl platform::Driver for SepDriver {
         if !unsafe { bindings::apple_s2ram_entering() } {
             return Ok(());
         }
-        this.0.sep_sleep()?;
-        // SAFETY: takes no pointer; the SEP is asleep, as it says.
-        unsafe { bindings::apple_s2ram_stopped(bindings::apple_s2ram_block_APPLE_S2RAM_SEP) };
+        // SAFETY: sleep_last's requirement: the one call comes in this entry, before the resume, and until then no task
+        // runs that could unbind the driver.
+        unsafe {
+            bindings::apple_s2ram_sep_last(
+                Some(sleep::sleep_last),
+                core::ptr::from_ref::<SepData>(&this.0).cast_mut().cast(),
+            )
+        };
         Ok(())
     }
 

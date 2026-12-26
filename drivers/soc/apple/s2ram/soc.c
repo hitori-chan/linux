@@ -475,7 +475,7 @@ void s2r_pins_back(void)
 {
 	unsigned int pin, g, w;
 
-	/* genpd had the domain off at ->enter, so it is off still */
+	/* on at ->enter, and so by s2r_ps_back(): only if that failed */
 	s2r_gpio_on();
 	if (!s2r_ps_is_on(readl(s2r_word(PS_GPIO)))) {
 		pr_err("the pins are not put back, their domain is off: the disk may not start\n");

@@ -19,7 +19,8 @@
 //
 // A SEP that cannot sleep ends the suspend. One that slept in an entry that was then given up stays asleep: it has gated
 // its block, only a power loss resumes it, and an access to the block does not end. The next real sleep's wake has it
-// back.
+// back. So SLEEP is the last that any driver does for the entry (apple_s2ram_sep_last), after the noirq phase. It is
+// answered there only with the pins' power domain on, which macOS never takes: with it off, no answer in 15 s.
 
 use crate::{bio, mesa, proto, State, SepData, CR, POLL_MS, SLEEP_REPLY_MS};
 use kernel::{
@@ -121,6 +122,20 @@ mod rpm_ffi {
     /// `enum rpm_status` (pm.h).
     pub(super) const RPM_ACTIVE: core::ffi::c_uint = 0;
     pub(super) const RPM_SUSPENDED: core::ffi::c_uint = 2;
+}
+
+/// `SepData::sep_sleep` for `apple_s2ram_sep_last`.
+///
+/// # Safety
+///
+/// `data` is the `SepData` of a driver that stays bound through the call.
+pub(crate) unsafe extern "C" fn sleep_last(data: *mut core::ffi::c_void) -> core::ffi::c_int {
+    // SAFETY: by this function's own requirement.
+    let this = unsafe { &*data.cast_const().cast::<SepData>() };
+    match this.sep_sleep() {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
 }
 
 impl SepData {
@@ -227,8 +242,8 @@ impl SepData {
         EBUSY
     }
 
-    /// The suspend given up with the SEP awake. Its clients stay quiet until the resume: the sensor's SPI controller may
-    /// be without power by now.
+    /// The suspend given up with the SEP awake. Its clients stay quiet until the resume: the sensor's SPI controller is
+    /// without power by now.
     fn sleep_abort(&self, why: &str) -> Error {
         self.sep_power.store(PWR_QUIESCING, CR);
         dev_err!(self.dev, "[sep2] sleep: {}: the SEP stays awake\n", why);
@@ -281,8 +296,8 @@ impl SepData {
         Ok(())
     }
 
-    /// The SEP put to sleep in the late suspend, its clients quiet since the suspend (quiesce). Nothing here uses the
-    /// sensor:
+    /// The SEP put to sleep, after every device's suspend, its clients quiet since its own (quiesce). Nothing here uses
+    /// the sensor, whose SPI controller has no power by now:
     /// 1. `bio_op` and `sks_serial` taken (held until SLEEP's answer), and no app, key store or control request left in
     ///    flight;
     /// 2. SLEEP type 2 and its answer;

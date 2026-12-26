@@ -54,7 +54,6 @@ enum apple_s2ram_block {
 	APPLE_S2RAM_DCP,
 	APPLE_S2RAM_GPU,
 	APPLE_S2RAM_PCIE,
-	APPLE_S2RAM_SEP,
 	APPLE_S2RAM_NR_BLOCKS
 };
 
@@ -72,6 +71,14 @@ void apple_s2ram_stopped(enum apple_s2ram_block block);
  * again
  */
 void apple_s2ram_fall_back(void);
+
+/*
+ * drivers/soc/apple/sep/, in the late suspend of each entry: @sleep puts the SEP
+ * to sleep, with every other device suspended, and may sleep itself. Only a loss
+ * of power wakes the SEP again, so it is the last that a driver does for the
+ * entry, and an entry that ends before it leaves the SEP awake.
+ */
+void apple_s2ram_sep_last(int (*sleep)(void *sep), void *sep);
 
 /* the operations of an SMC ready for the last step, or NULL */
 void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc);
@@ -166,6 +173,7 @@ int apple_pd_cycle(struct device *dev, bool (*off)(void));
 
 static inline void apple_s2ram_stopped(enum apple_s2ram_block block) {}
 static inline void apple_s2ram_fall_back(void) {}
+static inline void apple_s2ram_sep_last(int (*sleep)(void *sep), void *sep) {}
 
 static inline void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc) {}
 static inline void apple_s2ram_event(u32 event) {}
