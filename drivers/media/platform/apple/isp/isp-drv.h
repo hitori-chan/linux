@@ -127,6 +127,7 @@ struct apple_isp_hw {
 	u32 meta_size;
 	bool scl1;
 	bool lpdp;
+	bool close_fabric; /* the stop as macOS does it, before the power goes */
 };
 
 enum isp_sensor_id {
@@ -193,6 +194,7 @@ struct isp_format {
 struct apple_isp {
 	struct device *dev;
 	const struct apple_isp_hw *hw;
+	bool cpu_force_disable; /* its processor's power domain has apple,force-disable */
 	enum isp_firmware_version fw_compat;
 	u32 platform_id;
 	u32 temporal_filter;

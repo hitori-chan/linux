@@ -4,12 +4,18 @@
 #ifndef __ISP_REGS_H__
 #define __ISP_REGS_H__
 
+#include <linux/bits.h>
+
 #include "isp-drv.h"
 
 #define ISP_COPROC_FABRIC_0    0x738
 #define ISP_COPROC_FABRIC_1    0x798
 #define ISP_COPROC_FABRIC_2    0x7f8
 #define ISP_COPROC_FABRIC_3    0x858
+
+/* t603x's: AppleH13CamIn::ISP_Suspend's for ISP version 0xF on platforms 0x15B-0x15D (27.3 fffffe00097012bc) */
+#define ISP_COPROC_FABRIC_CTRL_T6031 0xc00
+#define ISP_COPROC_FABRIC_CTRL_STOP  GENMASK(20, 19) /* cleared as the fabric's limits close */
 
 #define ISP_COPROC_RVBAR       0x1050000
 #define ISP_COPROC_EDPRCR      0x1010310
@@ -41,6 +47,8 @@
 #define ISP_GPIO_6	       0x18
 #define ISP_GPIO_7	       0x1c
 #define ISP_GPIO_CLOCK_EN      0x20
+#define ISP_GPIO_SIF_T6031     0x34 /* the sensor interface: 0x24c4204 from the coprocessor's base */
+#define ISP_GPIO_SIF_RESET     BIT(14)
 
 static inline u32 isp_mbox_read32(struct apple_isp *isp, u32 reg)
 {
