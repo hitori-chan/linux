@@ -1741,6 +1741,8 @@ static struct platform_driver apple_pcie_driver = {
 	.driver	= {
 		.name			= "pcie-apple",
 		.of_match_table		= apple_pcie_of_match,
+		/* each port's reset takes 0.2 s: not in the boot's way */
+		.probe_type		= PROBE_PREFER_ASYNCHRONOUS,
 		.suppress_bind_attrs	= true,
 		.pm			= pm_sleep_ptr(&apple_pcie_pm_ops),
 	},
