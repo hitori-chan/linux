@@ -526,6 +526,18 @@ static int dwc3_apple_exit(struct dwc3_apple *appledwc)
 
 	lockdep_assert_held(&appledwc->lock);
 
+	/*
+	 * A resume that failed at the reset itself has left the core in it, and what goes now still
+	 * writes to its registers. With no way out of it, the port stays down as it is.
+	 */
+	if (appledwc->down && !appledwc->core_on) {
+		ret = reset_control_deassert(appledwc->reset);
+		if (ret) {
+			dev_err(appledwc->dev, "Failed to deassert reset, err=%d\n", ret);
+			return ret;
+		}
+	}
+
 	switch (appledwc->state) {
 	case DWC3_APPLE_PROBE_PENDING:
 	case DWC3_APPLE_NO_CABLE:
