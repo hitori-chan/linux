@@ -729,8 +729,8 @@ impl GpuManager::ver {
                 }
                 self.g15_host_after(p);
                 let ticks = self.g15.perf.retired(&p.work, p.pid);
-                if let Some(t) = p._vm.gpu_time() {
-                    t.add(&ticks);
+                if let Some(c) = p._vm.client() {
+                    c.time.add(&ticks);
                 }
                 // A mutex: the reserve may sleep, and the job is freed
                 // outside the lock.

@@ -7,6 +7,7 @@
 //! arbitrary number of submission queues and Vm objects, and reporting hardware/driver
 //! information to userspace and accepting submissions.
 
+use crate::client::Client;
 use crate::debug::*;
 use crate::{
     alloc,
@@ -220,9 +221,10 @@ pub(crate) enum Object {
 // #[pin_data]
 pub(crate) struct File {
     id: u64,
-    /// The GPU time of the jobs run in this file's VMs (fdinfo): G15's
-    /// retire path counts it, the other generations have none.
-    gpu_time: Option<Arc<mmu::GpuTime>>,
+    /// The GPU time of the jobs run in this file's VMs (fdinfo), which G15's
+    /// retire path counts, and its share of what all clients use: the other
+    /// generations have none.
+    client: Option<Arc<Client>>,
     // #[pin]
     vms: xarray::XArray<KBox<Vm>>,
     // #[pin]
@@ -280,7 +282,7 @@ impl File {
     ) {
         // SAFETY: `f` is a live file of this driver (the safety contract).
         let file = unsafe { DrmFile::from_raw(f) };
-        let ns = file.inner().gpu_time.as_ref().map(|t| t.ns());
+        let ns = file.inner().client.as_ref().map(|c| c.time.ns());
         for (name, t) in ["vertex", "fragment", "compute"]
             .iter()
             .zip(ns.into_iter().flatten())
@@ -302,17 +304,17 @@ impl File {
 
     fn new(id: u64, times: bool) -> impl PinInit<Self, Error> {
         // SAFETY: the closure initializes every field of `slot` in place and
-        // returns Ok(()): the GPU time's allocation comes first and the XArray
+        // returns Ok(()): the client's allocation comes first and the XArray
         // initializers cannot fail, so no path returns an error with `slot`
         // partly initialized.
         unsafe {
             pin_init::pin_init_from_closure(move |slot: *mut Self| {
                 // First, so that its failure leaves nothing initialized.
-                let gpu_time = match times {
-                    true => Some(Arc::new(mmu::GpuTime::default(), GFP_KERNEL)?),
+                let client = match times {
+                    true => Some(Client::new()?),
                     false => None,
                 };
-                addr_of_mut!((*slot).gpu_time).write(gpu_time);
+                addr_of_mut!((*slot).client).write(client);
 
                 let raw_vms = addr_of_mut!((*slot).vms);
                 xarray::XArray::<KBox<Vm>>::new(xarray::AllocKind::Alloc1).__init(raw_vms)?;
@@ -462,8 +464,8 @@ impl File {
         let gpu = &reg_data.gpu;
         let file_id = file.inner().id;
         let mut vm = gpu.new_vm(kernel_range.clone())?;
-        if let Some(t) = &file.inner().gpu_time {
-            vm = vm.with_gpu_time(t.clone());
+        if let Some(c) = &file.inner().client {
+            vm = vm.with_client(c.clone());
         }
 
         let vm_xa = file.inner().vms();
@@ -1191,6 +1193,14 @@ impl File {
         .reader();
         reader.read_all(&mut vec, GFP_KERNEL)?;
 
+        // With its share of commands in flight the client takes no more yet,
+        // whatever queue they are on. How many these are is known once they are
+        // read: room for the most of them, the rest given back there.
+        let room = match &file.inner().client {
+            Some(c) => Some(c.commands(MAX_COMMANDS_PER_SUBMISSION as usize)?),
+            None => None,
+        };
+
         // With its share of commands in flight the queue takes no more yet. The
         // wait is interruptible, and so is that of any other thread that submits
         // to the queue meanwhile: none holds its lock.
@@ -1209,6 +1219,7 @@ impl File {
             data.in_sync_count as usize,
             &vec,
             objects,
+            room,
         );
         core::mem::drop(queue_locked);
 

@@ -6,6 +6,7 @@
 //! Spec: parameter-buffer.md.
 
 use super::*;
+use crate::client::{Client, Held, Pool};
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize};
 use kernel::{new_mutex, sync::SetOnce};
 
@@ -82,13 +83,19 @@ fn rt_set_lens(tilemap_size: usize, tpc_size: usize) -> [usize; 3] {
     ]
 }
 
-/// Whether a queue's set for `geo` can fit the window every client's come from,
-/// with nothing else in it: 9 layers of 16384x16384 with 16x16 pixel utiles, 37
-/// with 32x32. One that does not fit beside the others' is `ENOMEM`.
+/// The most the arrays of a set that do not grow with the target take: 0.4 MiB.
+const RT_SMALL: usize = 512 * 1024;
+
+/// The bytes of a queue's set: what it counts for in its client's share.
+fn rt_set_size(tilemap_size: usize, tpc_size: usize) -> usize {
+    rt_set_lens(tilemap_size, tpc_size).iter().sum::<usize>() + RT_SMALL
+}
+
+/// Whether a queue's set for `geo` can be had by a client with nothing else,
+/// and no other beside it: 9 layers of 16384x16384 with 16x16 pixel utiles, 37
+/// with 32x32. One over the client's share as it is now is `ENOMEM`.
 pub(super) fn rt_fits(geo: &G15RdGeom) -> bool {
-    let window = crate::gpu::IOVA_KERN_RT_RANGE;
-    let lens = rt_set_lens(geo.tilemap_size(), geo.tpc_size());
-    lens.iter().sum::<usize>() as u64 <= window.end - window.start
+    rt_set_size(geo.tilemap_size(), geo.tpc_size()) <= Pool::Targets.most()
 }
 
 /// An array of `len` bytes from the render scratch heap, zeroed: a small one,
@@ -123,7 +130,7 @@ enum RtMem {
     /// Instance `i` of the shared ring.
     Ring(usize),
     /// A block of its own, when all of a full-grown ring is in use.
-    Own(fw::types::GpuArray<u8>),
+    Own(fw::types::GpuArray<u8>, #[allow(dead_code)] Held),
 }
 
 impl G15Rt {
@@ -134,7 +141,7 @@ impl G15Rt {
                 let sh = &self.shared;
                 va(&sh.chunk(*i).mem) + (i % RT_RING * sh.stride) as u64
             }
-            RtMem::Own(a) => va(a),
+            RtMem::Own(a, _) => va(a),
         }
     }
 
@@ -142,7 +149,7 @@ impl G15Rt {
     pub(super) fn span(&self) -> (u64, usize) {
         match &self.mem {
             RtMem::Ring(_) => (self.base(), self.shared.stride),
-            RtMem::Own(a) => (va(a), a.len()),
+            RtMem::Own(a, _) => (va(a), a.len()),
         }
     }
 
@@ -150,7 +157,7 @@ impl G15Rt {
     pub(super) fn ring_index(&self) -> Option<usize> {
         match self.mem {
             RtMem::Ring(i) => Some(i),
-            RtMem::Own(_) => None,
+            RtMem::Own(..) => None,
         }
     }
 
@@ -286,6 +293,8 @@ pub(crate) struct G15RtShared {
     /// The recovery generation (`G15State::rt_gen`) the TA-only buffers were
     /// last zeroed for. Held while they are.
     epoch: Pin<KBox<Mutex<u32>>>,
+    /// All of it in its client's share.
+    held: Held,
 }
 
 impl G15RtShared {
@@ -378,12 +387,14 @@ impl GpuManager::ver {
     /// is the queue's TA-only set: used when it is large enough, otherwise
     /// replaced by one large enough for this pass and the earlier ones. A
     /// pass with `mesh_payload` gets the set's mesh payload buffer, made at
-    /// the first such pass.
+    /// the first such pass. All of it counts in `client`'s share, which a set
+    /// that would go over it fails with `ENOMEM`.
     pub(crate) fn g15_rt_new(
         &self,
         geo: &G15RdGeom,
         mesh_payload: bool,
         cache: &mut Option<Arc<G15RtShared>>,
+        client: Option<&Arc<Client>>,
     ) -> Result<G15Rt> {
         let tilemap_size = geo.tilemap_size();
         // macOS's size. Allocated eight times over after an overrun (#150),
@@ -398,7 +409,7 @@ impl GpuManager::ver {
                         sh.tpc.len().max(tpc_size),
                     )
                 });
-                let sh = Arc::new(self.g15_rt_shared_new(tm, tpc)?, GFP_KERNEL)?;
+                let sh = Arc::new(self.g15_rt_shared_new(tm, tpc, client)?, GFP_KERNEL)?;
                 *cache = Some(sh.clone());
                 sh
             }
@@ -406,8 +417,9 @@ impl GpuManager::ver {
         if mesh_payload && shared.meshpay.as_ref().is_none() {
             // The queue's lock is held: no other pass of it populates it.
             let len = MESHPAY_SLICE_KIB * 1024 * RT_CLUSTERS as usize;
-            let a = self.g15_rt_alloc(len, b"MPAY")?;
-            shared.meshpay.populate(rt_zeroed(a, len)?);
+            let a = rt_zeroed(self.g15_rt_alloc(len, b"MPAY")?, len)?;
+            shared.held.grow(len)?;
+            shared.meshpay.populate(a);
         }
         let tilemap_4k = tilemap_size.next_multiple_of(0x1000);
         let instance = tilemap_4k + RT_LAYERMETA + RT_HEAPMETA;
@@ -446,8 +458,9 @@ impl GpuManager::ver {
         } else {
             self.g15.perf.rt_own.fetch_add(1, Ordering::Relaxed);
             let len = instance + instance.max(0x4000);
+            let held = Held::targets(client, len)?;
             let a = self.g15_rt_alloc(len, b"RTMA")?;
-            RtMem::Own(rt_zeroed(a, len)?)
+            RtMem::Own(rt_zeroed(a, len)?, held)
         };
         Ok(G15Rt {
             mem,
@@ -460,10 +473,10 @@ impl GpuManager::ver {
     fn g15_rt_chunk(&self, shared: &G15RtShared, k: usize, then: usize) -> Result<KBox<RtChunk>> {
         let len = RtChunk::len(shared.stride);
         let a = self.g15_rt_alloc(len, b"RTMA")?;
-        Ok(KBox::new(
-            RtChunk::new(k, rt_zeroed(a, len)?, then),
-            GFP_KERNEL,
-        )?)
+        let chunk = KBox::new(RtChunk::new(k, rt_zeroed(a, len)?, then), GFP_KERNEL)?;
+        // Last: a chunk that was not to be had counts for nothing.
+        shared.held.grow(len)?;
+        Ok(chunk)
     }
 
     /// Allocates a queue's TA-only buffers for per-pass tilemaps of
@@ -472,7 +485,9 @@ impl GpuManager::ver {
         &self,
         tilemap_size: usize,
         tpc_size: usize,
+        client: Option<&Arc<Client>>,
     ) -> Result<G15RtShared> {
+        let held = Held::targets(client, rt_set_size(tilemap_size, tpc_size))?;
         let stride = rt_stride(tilemap_size);
         // The arrays that grow with the target: got and zeroed with the lock
         // dropped.
@@ -512,6 +527,7 @@ impl GpuManager::ver {
                 new_mutex!(self.g15.rt_gen.load(Ordering::Relaxed), "g15_rt_set"),
                 GFP_KERNEL,
             )?,
+            held,
         };
         W::of(&sh.vdm).u32(0, 0xC000_0000);
         // As `rt_array`'s, the rest cleaned once zeroed and written: the CPU
