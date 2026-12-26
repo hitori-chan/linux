@@ -570,6 +570,43 @@ impl GpuManager::ver {
         crate::mem::dc_civac(bell.cast::<u8>().cast_const(), 4);
     }
 
+    /// The busy share the firmware's utilization controller holds the GPU at, in
+    /// %, set to `v` if given (0: the device tree's), as the kext's
+    /// `overrideControllerValue("perf", "target")` does: the PB table's word,
+    /// then the power-control block's doorbell, which the firmware clears at its
+    /// next power sample. The doorbell shares a line with the energy counter: it
+    /// is taken fresh and goes back at once. Returns the target set, the one the
+    /// firmware runs with and its last sample's busy share.
+    pub(crate) fn g15_util_target(&self, v: Option<u32>) -> [u32; 3] {
+        let set = self.initdata.pb_table.with(|raw, _| {
+            let w = &raw.util_target;
+            if let Some(v) = v {
+                w.store(v, Ordering::Release);
+                crate::mem::dc_civac(core::ptr::from_ref(w).cast(), 4);
+            }
+            w.load(Ordering::Relaxed)
+        });
+        if v.is_some() {
+            let p = self.initdata.pwr_ctl.raw_ptr().cast::<u8>();
+            let bell = p.wrapping_add(PWR_CTL::ver.perf_bell);
+            crate::mem::dc_civac(bell.cast_const(), 1);
+            // SAFETY: The power-control block (0x6a0 bytes), mapped for the device's life.
+            unsafe { bell.write_volatile(1) };
+            crate::mem::dc_civac(bell.cast_const(), 1);
+        }
+        self.initdata.hwdata_a.with(|raw, _| {
+            let base = core::ptr::from_ref(raw).cast::<u8>();
+            let fw = |off: usize| {
+                let q = base.wrapping_add(off);
+                crate::mem::dc_civac(q, 4);
+                // SAFETY: a word of HwDataA, 4-byte aligned, which the firmware updates.
+                unsafe { q.cast::<u32>().read_volatile() }
+            };
+            // The target (+0xb9c) and the sample's busy share (+0x9ae0).
+            [set, fw(0xb9c), fw(0x9ae0)]
+        })
+    }
+
     /// The firmware's energy counter, power-control block +0x1d8 (27.2:
     /// +0x5d0), in nJ, read from memory: the firmware writes it there, and a
     /// line this CPU cached would hold an old count.

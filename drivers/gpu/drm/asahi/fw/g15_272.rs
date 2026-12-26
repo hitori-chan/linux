@@ -390,13 +390,18 @@ pub(crate) struct PBTable {
     pub(crate) chip_0x6bc: U64,
     /// +0xa0/+0xa4 new: 0, 0 (Arm P&P end, T)
     pub(crate) zero_0xa0: [u32; 2],
-    /// +0xa8…+0xe7 the perf-controller block, 0x40 (was 0x38 at +0x90),
-    /// copied from fw-object +0x21b0: the target +0xa8, the new dead zone
+    /// +0xa8 the utilization controller's busy target in %, in place of
+    /// gpu-perf-tgt-utilization when not 0 (`overrideControllerValue("perf",
+    /// "target")`), which the firmware takes at power-control +0x5c8
+    /// (`armfw_g15c_273` sub_FFFFFC0000013030)
+    pub(crate) util_target: AtomicU32,
+    /// +0xac…+0xe7 the rest of the perf-controller block, 0x40 (was 0x38 at
+    /// +0x90), copied from fw-object +0x21b0: the new dead zone
     /// +0xac (`gpu-perf-dz`), the transfer +0xb0, the CE step +0xb8, the
     /// reset iterations +0xbc, the time filter +0xc1, the flags +0xd9…+0xe0
     /// (T offsets; zero as on 14.8.3, the dead zone's t6034 value not
     /// verified)
-    pub(crate) fw_util: [u8; 0x40],
+    pub(crate) fw_util: [u8; 0x3c],
     /// +0xe8 CLPC's deadline control effort (`setCLPCDeadlineControlEffort`
     /// `AGXG15C_273` 0xfffffe0008ba48a4, a plain store, the kext's override
     /// first): the floor of the clock's demand, in 1/65536 of the top clock,
@@ -1290,7 +1295,8 @@ pb_at!(pwr_target, 0x88);
 pb_at!(override_controller, 0x94);
 pb_at!(chip_0x6bc, 0x98);
 pb_at!(zero_0xa0, 0xa0);
-pb_at!(fw_util, 0xa8);
+pb_at!(util_target, 0xa8);
+pb_at!(fw_util, 0xac);
 pb_at!(deadline_ce, 0xe8);
 pb_at!(deadline_override, 0xec);
 pb_at!(dpeppt, 0xf0);

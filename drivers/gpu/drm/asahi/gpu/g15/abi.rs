@@ -718,11 +718,13 @@ pub(super) const TA_RECORDS: usize = {
 };
 
 /// The power-control block's words the driver uses: the PPM target, its
-/// doorbell and the energy counter (spec/agx-g15c/power-block.md#the-power-control-block-0x6a0-b).
+/// doorbell, the energy counter and the perf controller's override doorbell,
+/// a byte (spec/agx-g15c/power-block.md#the-power-control-block-0x6a0-b).
 pub(super) struct PwrCtl {
     pub(super) ppm_target: usize,
     pub(super) ppm_bell: usize,
     pub(super) energy: usize,
+    pub(super) perf_bell: usize,
 }
 
 #[versions(AGX)]
@@ -733,6 +735,7 @@ pub(super) const PWR_CTL: PwrCtl = {
         ppm_target: 0x12C,
         ppm_bell: 0x128,
         energy: 0x5D0,
+        perf_bell: 0x5C8,
     };
     t
 };
