@@ -498,6 +498,14 @@ void dcp_send_message(struct apple_dcp *dcp, u8 endpoint, u64 message)
 				 true);
 }
 
+/* Until a restart: nothing brings a crashed one back */
+bool dcp_has_crashed(struct platform_device *pdev)
+{
+	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	return dcp->crashed;
+}
+
 int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_commit *commit)
 {
 	struct platform_device *pdev = to_apple_crtc(crtc)->dcp;
@@ -1895,7 +1903,8 @@ static int dcp_platform_resume_early(struct device *dev)
 {
 	struct apple_dcp *dcp = dev_get_drvdata(dev);
 
-	if (!READ_ONCE(dcp->asleep) || pm_runtime_status_suspended(dev))
+	/* a crashed one's CPU may still run, its stop not finished: no power taken under it */
+	if (dcp->crashed || !READ_ONCE(dcp->asleep) || pm_runtime_status_suspended(dev))
 		return 0;
 	/*
 	 * Its power went after its stop, as it does after a runtime sleep: it is

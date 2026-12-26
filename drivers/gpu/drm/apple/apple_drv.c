@@ -18,6 +18,7 @@
 #include <linux/of_graph.h>
 #include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
+#include <linux/soc/apple/s2ram.h>
 
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
@@ -718,10 +719,31 @@ MODULE_DEVICE_TABLE(of, of_match);
 static int apple_platform_suspend(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
+	struct drm_crtc *crtc;
+	bool crashed = false;
+	int ret;
 
-	if (apple)
-		return drm_mode_config_helper_suspend(&apple->drm);
+	if (!apple)
+		return 0;
 
+	ret = drm_mode_config_helper_suspend(&apple->drm);
+	if (!ret)
+		return 0;
+
+	/*
+	 * The CRTC of a crashed DCP refuses every commit until a restart, the one
+	 * that switches all CRTCs off for the sleep too. s2idle leaves the display
+	 * as it is, a suspend to RAM cannot.
+	 */
+	drm_for_each_crtc(crtc, &apple->drm)
+		crashed |= dcp_has_crashed(to_apple_crtc(crtc)->dcp);
+	if (!crashed)
+		return ret;
+	if (apple_s2ram_entering()) {
+		apple_s2ram_fall_back();
+		return ret;
+	}
+	dev_warn(dev, "a DCP has crashed: the display is left on for the sleep\n");
 	return 0;
 }
 
@@ -729,7 +751,7 @@ static int apple_platform_resume(struct device *dev)
 {
 	struct apple_drm_private *apple = dev_get_drvdata(dev);
 
-	if (apple)
+	if (apple && apple->drm.mode_config.suspend_state)
 		drm_mode_config_helper_resume(&apple->drm);
 
 	return 0;
