@@ -66,6 +66,12 @@ enum apple_s2ram_block {
  */
 void apple_s2ram_stopped(enum apple_s2ram_block block);
 
+/*
+ * [tr] drivers/soc/apple/sep/, in its late suspend: true if @sleep is to be called after the
+ * noirq phase in place of now, in an entry that is then given up
+ */
+bool apple_s2ram_sep_late(int (*sleep)(void *sep), void *sep);
+
 /* the operations of an SMC ready for the last step, or NULL */
 void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc);
 /* an event that ends the entry, or the sleep; the first is kept for the log */
@@ -158,6 +164,11 @@ int apple_pd_cycle(struct device *dev, bool (*off)(void));
 #else
 
 static inline void apple_s2ram_stopped(enum apple_s2ram_block block) {}
+
+static inline bool apple_s2ram_sep_late(int (*sleep)(void *sep), void *sep)
+{
+	return false;
+}
 
 static inline void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc) {}
 static inline void apple_s2ram_event(u32 event) {}

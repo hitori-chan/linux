@@ -171,6 +171,8 @@ void s2r_gpio_on(void);
 void s2r_pwrgate_on(void);
 void s2r_ps_save(void);
 void s2r_ps_back(void);
+void s2r_tr_note(void);
+void s2r_tr_words(unsigned int arm);
 void s2r_autos_on(void);
 void s2r_panel_off(void);
 void s2r_display_off(void);

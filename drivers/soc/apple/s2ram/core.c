@@ -106,6 +106,19 @@ static void *smc_data;
 static u32 smc_event;
 static bool last_step;
 
+/*
+ * [tr] apple_s2ram_sep: the SEP's SLEEP sent from ->prepare_late, after the noirq phase, and the
+ * entry then given up whatever it answers. 0 off; 1 as the noirq phase leaves the SoC; first on
+ * again: 2 the pins' domain, 3 the pins' and the ANS's, 4 every word genpd took. The SEP sleeps, or
+ * is lost, until a restart: one arm a boot.
+ */
+static unsigned int sep_arm;
+core_param(apple_s2ram_sep, sep_arm, uint, 0644);
+
+static unsigned int sep_arm_now;
+static int (*sep_sleep)(void *sep);
+static void *sep_data;
+
 static const char *note_first;
 static unsigned int notes;
 
@@ -147,6 +160,31 @@ void apple_s2ram_stopped(enum apple_s2ram_block block)
 	set_bit(block, &blocks_stopped);
 }
 EXPORT_SYMBOL_GPL(apple_s2ram_stopped);
+
+bool apple_s2ram_sep_late(int (*sleep)(void *sep), void *sep)
+{
+	if (!sep_arm_now)
+		return false;
+	sep_data = sep;
+	sep_sleep = sleep;
+	return true;
+}
+EXPORT_SYMBOL_GPL(apple_s2ram_sep_late);
+
+/* [tr] every CPU up, interrupts on: the SEP's driver waits as in its late suspend */
+static int sep_ladder(void)
+{
+	u64 start;
+	int ret;
+
+	s2r_tr_words(sep_arm_now);
+	start = __arch_counter_get_cntvct();
+	ret = sep_sleep(sep_data);
+	pr_info("[tr] arm %u: SLEEP after the noirq phase: %s (%d) after %llu us\n", sep_arm_now,
+		ret ? "NOT ASLEEP" : "ASLEEP", ret,
+		div_u64((__arch_counter_get_cntvct() - start) * USEC_PER_SEC, cntfrq));
+	return -ECANCELED;
+}
 
 void apple_s2ram_set_smc(const struct apple_s2ram_smc_ops *ops, void *smc)
 {
@@ -246,6 +284,8 @@ static int s2r_begin(suspend_state_t state)
 	last_step = false;
 	notes = 0;
 	wake_cnt = 0;
+	sep_arm_now = READ_ONCE(sep_arm);
+	sep_sleep = NULL;
 
 	/* ahead of the devices' suspend: one that hangs there is a reset too */
 	wd1_was[0] = readl_relaxed(wdt + WD1_BITE_TIME);
@@ -280,6 +320,8 @@ static int s2r_prepare(void)
 	s2r_cpu_prepare();
 	/* its whole time again after the devices' suspend */
 	wd1_arm();
+	if (sep_arm_now)
+		s2r_tr_note();
 	return 0;
 }
 
@@ -287,6 +329,13 @@ static int s2r_prepare(void)
 static int s2r_prepare_late(void)
 {
 	unsigned int i;
+
+	if (sep_arm_now) {
+		if (sep_sleep)
+			return sep_ladder();
+		pr_err("[tr] arm %u: no SEP to sleep\n", sep_arm_now);
+		return -ECANCELED;
+	}
 
 	for (i = 0; i < APPLE_S2RAM_NR_BLOCKS; i++) {
 		if (!test_bit(i, &blocks_stopped)) {

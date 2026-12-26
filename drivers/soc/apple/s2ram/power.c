@@ -350,6 +350,70 @@ void s2r_ps_back(void)
 	writel(s2r_disp_ret_was[1], s2r_reg(S2R_DISP_RET, DISP_RET_MEM));
 }
 
+/* [tr] ->prepare: the words before the noirq phase. ->enter saves its own over them */
+void s2r_tr_note(void)
+{
+	unsigned int i;
+
+	for (i = 0; i < s2r_ps_n; i++)
+		s2r_ps[i].was = readl(s2r_ps[i].r);
+}
+
+static bool tr_taken(const struct s2r_ps *p)
+{
+	return (readl(p->r) & PS_TARGET) < (p->was & PS_TARGET);
+}
+
+/* [tr] not the GPU's, which only its PMP may raise, nor what no sleep takes */
+static bool tr_may_raise(const struct s2r_ps *p)
+{
+	return p->kind != S2R_NUB && p->word >> 24 != S2R_GPU_PM;
+}
+
+/*
+ * [tr] ->prepare_late: what the noirq phase took, in the log as block:offset, and by @arm on again:
+ * 2 the pins' domain, 3 the ANS's too, 4 all of it
+ */
+void s2r_tr_words(unsigned int arm)
+{
+	unsigned int i, pass, len = 0, taken = 0, left = 0;
+	static char line[160];
+
+	for (i = 0; i < s2r_ps_n; i++) {
+		struct s2r_ps *p = &s2r_ps[i];
+
+		if (!tr_taken(p))
+			continue;
+		taken++;
+		len += scnprintf(line + len, sizeof(line) - len, " %u:%#lx", p->word >> 24,
+				 p->word & GENMASK(23, 0));
+		if (len < sizeof(line) - 16)
+			continue;
+		pr_info("[tr] taken:%s\n", line);
+		len = 0;
+	}
+	if (len)
+		pr_info("[tr] taken:%s\n", line);
+
+	if (arm >= 2)
+		s2r_gpio_on();
+	for (pass = 0; arm >= 3 && pass < PS_PASSES; pass++) {
+		for (i = 0; i < s2r_ps_n; i++) {
+			struct s2r_ps *p = &s2r_ps[i];
+
+			if (!tr_may_raise(p) || (arm == 3 && p->word != PS_ANS))
+				continue;
+			if (tr_taken(p))
+				s2r_ps_raise(p->r, p->was);
+		}
+	}
+	for (i = 0; i < s2r_ps_n; i++)
+		left += tr_taken(&s2r_ps[i]);
+	pr_info("[tr] arm %u: the noirq phase took %u words, %u of them back on; ps_gpio %#010x, ps_ans %#010x, ps_sep %#010x\n",
+		arm, taken, taken - left, readl(s2r_word(PS_GPIO)), readl(s2r_word(PS_ANS)),
+		readl(s2r_word(PS_SEP)));
+}
+
 /* The USB-C blocks hold VDD_CIO, as macOS's syncVddCioState computes pmVC */
 u32 apple_s2ram_vdd_cio(void)
 {

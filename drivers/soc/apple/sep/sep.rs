@@ -5738,6 +5738,16 @@ impl platform::Driver for SepDriver {
         if !unsafe { bindings::apple_s2ram_entering() } {
             return Ok(());
         }
+        // [tr] SLEEP after the noirq phase
+        // SAFETY: sleep_late's requirement: the tasks are frozen until the resume, and the call comes before it.
+        if unsafe {
+            bindings::apple_s2ram_sep_late(
+                Some(sleep::sleep_late),
+                core::ptr::from_ref::<SepData>(&this.0).cast_mut().cast(),
+            )
+        } {
+            return Ok(());
+        }
         this.0.sep_sleep()?;
         // SAFETY: takes no pointer; the SEP is asleep, as it says.
         unsafe { bindings::apple_s2ram_stopped(bindings::apple_s2ram_block_APPLE_S2RAM_SEP) };

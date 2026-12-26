@@ -120,6 +120,23 @@ mod rpm_ffi {
     pub(super) const RPM_SUSPENDED: core::ffi::c_uint = 2;
 }
 
+/// [tr] sep_sleep for `apple_s2ram_sep_late`: after the noirq phase, where the entry is given up.
+///
+/// # Safety
+///
+/// `data` is the `SepData` of a driver that stays bound through the call: every task that could unbind it is frozen.
+pub(crate) unsafe extern "C" fn sleep_late(data: *mut core::ffi::c_void) -> core::ffi::c_int {
+    // SAFETY: by this function's own requirement.
+    let this = unsafe { &*data.cast_const().cast::<SepData>() };
+    if this.sep_power.load(CR) == PWR_ASLEEP {
+        return EALREADY.to_errno();
+    }
+    match this.sep_sleep() {
+        Ok(()) => 0,
+        Err(e) => e.to_errno(),
+    }
+}
+
 impl SepData {
     /// Operations may run: the SEP is awake (bio::open).
     pub(crate) fn sep_up(&self) -> bool {
