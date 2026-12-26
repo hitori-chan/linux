@@ -160,6 +160,10 @@ static const struct isp_chan_ops bt_ops = {
 	.handle = ipc_bt_handle,
 };
 
+static const struct isp_chan_ops it_ops = {
+	.handle = ipc_it_handle,
+};
+
 static irqreturn_t apple_isp_isr(int irq, void *dev)
 {
 	struct apple_isp *isp = dev;
@@ -183,6 +187,8 @@ static irqreturn_t apple_isp_isr_thread(int irq, void *dev)
 
 	ipc_chan_handle(isp, isp->chan_bt);
 	wake_up_all(&isp->wait);
+
+	ipc_chan_handle(isp, isp->chan_it);
 
 	return IRQ_HANDLED;
 }
@@ -657,6 +663,7 @@ static int isp_fill_channel_info(struct apple_isp *isp)
 	isp->chan_tm->ops = &tm_ops;
 	isp->chan_sm->ops = &sm_ops;
 	isp->chan_bt->ops = &bt_ops;
+	isp->chan_it->ops = &it_ops;
 
 	return 0;
 out:

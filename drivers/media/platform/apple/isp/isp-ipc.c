@@ -273,3 +273,62 @@ int ipc_sm_handle(struct apple_isp *isp, struct isp_channel *chan)
 
 	return 0;
 }
+
+/* The firmware's own commands (AppleH13CamIn::processTargetToHostIOCommand, 27.3 fffffe00096f6edc) */
+#define CISP_T2H_FRAME_TIMEOUT 0x0e00
+#define CISP_T2H_CH_ERROR      0x0e02
+#define CISP_T2H_ERROR_IPC     10 /* an error's source that ends the firmware's work */
+
+struct isp_t2h_cmd {
+	u64 opcode; /* its number in bits 47:32, as in a command to the firmware */
+	u32 chan;
+	u32 arg0; /* CH_ERROR: its source */
+	u32 arg1; /* CH_ERROR: its code */
+} __packed;
+
+/* In memory the firmware asked for: a surface of the collector's, mapped at its first message. */
+static const struct isp_t2h_cmd *ipc_t2h_cmd(struct apple_isp *isp, dma_addr_t iova)
+{
+	struct isp_surf *surf;
+
+	list_for_each_entry(surf, &isp->gc, head) {
+		if (iova < surf->iova || iova >= surf->iova + surf->size)
+			continue;
+		if (!surf->virt && isp_surf_vmap(isp, surf) < 0)
+			return NULL;
+		return apple_isp_translate(isp, surf, iova, sizeof(struct isp_t2h_cmd));
+	}
+
+	return apple_isp_ipc_translate(isp, iova, sizeof(struct isp_t2h_cmd));
+}
+
+/*
+ * Each is answered with itself, as macOS does. The voltage request (0xe03) too: 27.3 only logs it (EnableFastMemory,
+ * fffffe00096f8388). The memory cache's (0xe06-0xe08) get the answer of a macOS without a cache client.
+ */
+int ipc_it_handle(struct apple_isp *isp, struct isp_channel *chan)
+{
+	struct isp_message *req = &chan->req, *rsp = &chan->rsp;
+	const struct isp_t2h_cmd *cmd = NULL;
+
+	if (req->arg1 >= sizeof(*cmd))
+		cmd = ipc_t2h_cmd(isp, req->arg0);
+	if (cmd) {
+		u32 op = (cmd->opcode >> 32) & 0xffff;
+
+		if (op == CISP_T2H_FRAME_TIMEOUT)
+			dev_warn_ratelimited(isp->dev, "the firmware reports a frame that never ended\n");
+		else if (op == CISP_T2H_CH_ERROR)
+			dev_warn_ratelimited(isp->dev, "the firmware reports error 0x%x from source %u\n",
+					     cmd->arg1, cmd->arg0);
+		else
+			isp_dbg(isp, "command 0x%04x from the firmware\n", op);
+		if (op == CISP_T2H_CH_ERROR && cmd->arg0 == CISP_T2H_ERROR_IPC)
+			apple_isp_firmware_dead(isp);
+	}
+
+	*rsp = *req;
+	rsp->arg0 = req->arg0 | ISP_IPC_FLAG_ACK;
+
+	return 0;
+}
