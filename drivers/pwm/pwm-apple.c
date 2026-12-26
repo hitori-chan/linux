@@ -10,10 +10,13 @@
  * - If both OFF_CYCLES and ON_CYCLES are set to 0, the output
  *   is a constant off signal.
  * - When APPLE_PWM_CTRL is set to 0, the output is constant low
+ * - The controller is powered only while it drives a duty cycle over 0; off,
+ *   the output is constant low
  */
 
 #include <linux/module.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/pwm.h>
 #include <linux/io.h>
 #include <linux/clk.h>
@@ -33,6 +36,8 @@
 struct apple_pwm {
 	void __iomem *base;
 	u64 clkrate;
+	/* Drives the output, and holds a runtime PM reference for it */
+	bool active;
 };
 
 static inline struct apple_pwm *to_apple_pwm(struct pwm_chip *chip)
@@ -43,46 +48,71 @@ static inline struct apple_pwm *to_apple_pwm(struct pwm_chip *chip)
 static int apple_pwm_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 			   const struct pwm_state *state)
 {
-	struct apple_pwm *fpwm;
+	struct device *dev = pwmchip_parent(chip);
+	struct apple_pwm *fpwm = to_apple_pwm(chip);
+	u64 on_cycles = 0, off_cycles;
+	int ret;
 
 	if (state->polarity == PWM_POLARITY_INVERSED)
 		return -EINVAL;
 
-	fpwm = to_apple_pwm(chip);
-	if (state->enabled) {
-		u64 on_cycles, off_cycles;
-
+	if (state->enabled)
 		on_cycles = mul_u64_u64_div_u64(fpwm->clkrate,
 						state->duty_cycle, NSEC_PER_SEC);
-		if (on_cycles > 0xFFFFFFFF)
-			on_cycles = 0xFFFFFFFF;
 
-		off_cycles = mul_u64_u64_div_u64(fpwm->clkrate,
-						 state->period, NSEC_PER_SEC) - on_cycles;
-		if (off_cycles > 0xFFFFFFFF)
-			off_cycles = 0xFFFFFFFF;
-
-		writel(on_cycles, fpwm->base + APPLE_PWM_ON_CYCLES);
-		writel(off_cycles, fpwm->base + APPLE_PWM_OFF_CYCLES);
-		writel(APPLE_PWM_CTRL_ENABLE | APPLE_PWM_CTRL_OUTPUT_ENABLE | APPLE_PWM_CTRL_UPDATE,
-		       fpwm->base + APPLE_PWM_CTRL);
-	} else {
-		writel(0, fpwm->base + APPLE_PWM_CTRL);
+	/* An enabled PWM with no duty cycle, as leds-pwm leaves it, is low too */
+	if (!on_cycles) {
+		if (fpwm->active) {
+			writel(APPLE_PWM_CTRL_OUTPUT_ENABLE,
+			       fpwm->base + APPLE_PWM_CTRL);
+			fpwm->active = false;
+			pm_runtime_put(dev);
+		}
+		return 0;
 	}
+
+	if (!fpwm->active) {
+		ret = pm_runtime_resume_and_get(dev);
+		if (ret)
+			return ret;
+		fpwm->active = true;
+	}
+
+	if (on_cycles > 0xFFFFFFFF)
+		on_cycles = 0xFFFFFFFF;
+
+	off_cycles = mul_u64_u64_div_u64(fpwm->clkrate,
+					 state->period, NSEC_PER_SEC) - on_cycles;
+	if (off_cycles > 0xFFFFFFFF)
+		off_cycles = 0xFFFFFFFF;
+
+	writel(on_cycles, fpwm->base + APPLE_PWM_ON_CYCLES);
+	writel(off_cycles, fpwm->base + APPLE_PWM_OFF_CYCLES);
+	writel(APPLE_PWM_CTRL_ENABLE | APPLE_PWM_CTRL_OUTPUT_ENABLE | APPLE_PWM_CTRL_UPDATE,
+	       fpwm->base + APPLE_PWM_CTRL);
+
 	return 0;
 }
 
 static int apple_pwm_get_state(struct pwm_chip *chip, struct pwm_device *pwm,
 			   struct pwm_state *state)
 {
+	struct device *dev = pwmchip_parent(chip);
 	struct apple_pwm *fpwm;
 	u32 on_cycles, off_cycles, ctrl;
+	int ret;
 
 	fpwm = to_apple_pwm(chip);
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret)
+		return ret;
 
 	ctrl = readl(fpwm->base + APPLE_PWM_CTRL);
 	on_cycles = readl(fpwm->base + APPLE_PWM_ON_CYCLES);
 	off_cycles = readl(fpwm->base + APPLE_PWM_OFF_CYCLES);
+
+	pm_runtime_put(dev);
 
 	state->enabled = (ctrl & APPLE_PWM_CTRL_ENABLE) && (ctrl & APPLE_PWM_CTRL_OUTPUT_ENABLE);
 	state->polarity = PWM_POLARITY_NORMAL;
@@ -98,6 +128,14 @@ static const struct pwm_ops apple_pwm_ops = {
 	.apply = apple_pwm_apply,
 	.get_state = apple_pwm_get_state,
 };
+
+static void apple_pwm_release(void *data)
+{
+	struct pwm_chip *chip = data;
+
+	if (to_apple_pwm(chip)->active)
+		pm_runtime_put_sync(pwmchip_parent(chip));
+}
 
 static int apple_pwm_probe(struct platform_device *pdev)
 {
@@ -131,6 +169,23 @@ static int apple_pwm_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, -EINVAL, "pwm clock out of range");
 
 	chip->ops = &apple_pwm_ops;
+
+	ret = devm_pm_runtime_enable(&pdev->dev);
+	if (ret)
+		return ret;
+
+	/* An output the bootloader left on stays on until the first apply */
+	ret = pm_runtime_resume_and_get(&pdev->dev);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "unable to power the controller\n");
+
+	fpwm->active = readl(fpwm->base + APPLE_PWM_CTRL) & APPLE_PWM_CTRL_ENABLE;
+	if (!fpwm->active)
+		pm_runtime_put(&pdev->dev);
+
+	ret = devm_add_action_or_reset(&pdev->dev, apple_pwm_release, chip);
+	if (ret)
+		return ret;
 
 	ret = devm_pwmchip_add(&pdev->dev, chip);
 	if (ret < 0)
