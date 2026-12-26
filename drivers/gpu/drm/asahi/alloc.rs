@@ -231,6 +231,9 @@ pub(crate) trait Allocator {
     fn needs_block(&mut self, _size: usize, _align: usize) -> Option<usize> {
         None
     }
+    /// No allocation crosses a multiple of `line`, a power of two that no allocation is larger
+    /// than. Set before the first one. Optional.
+    fn keep_within(&mut self, _line: u64) {}
     /// Hands over a block for the next allocation that needs one of its size, and returns the
     /// one handed over before, if no allocation took it. Optional.
     fn lend(&mut self, block: Option<crate::gem::ObjectRef>) -> Option<crate::gem::ObjectRef> {
@@ -878,6 +881,8 @@ pub(crate) struct HeapAllocator {
     hold: Option<(usize, usize)>,
     /// A block made ahead (`lend`).
     lent: Option<crate::gem::ObjectRef>,
+    /// The line no block crosses (`keep_within`), or 0.
+    line: u64,
 }
 
 impl HeapAllocator {
@@ -949,6 +954,7 @@ impl HeapAllocator {
             backed: 0,
             hold: None,
             lent: None,
+            line: 0,
         })
     }
 
@@ -1158,8 +1164,9 @@ impl HeapAllocator {
         Ok(())
     }
 
-    /// Merges the dormant ranges next to each other (the guard between two goes) and gives the
-    /// highest back to the top when it ends there.
+    /// Merges the dormant ranges next to each other (the guard between two goes), but for two on
+    /// either side of a line (`keep_within`), and gives the highest back to the top when it ends
+    /// there.
     fn coalesce(&mut self) {
         let guard = self.guard() as u64;
         let guard_at = |g: &mut KVec<mm::Node<HeapAllocatorInner, HeapAllocationInner>>,
@@ -1174,7 +1181,8 @@ impl HeapAllocator {
             let (s, size) = self.dormant[i];
             let (s2, size2) = self.dormant[i + 1];
             let end = s + size as u64;
-            if end + guard == s2 && guard_at(&mut self.guard_nodes, end) {
+            let apart = self.line != 0 && s2 & (self.line - 1) == 0;
+            if end + guard == s2 && !apart && guard_at(&mut self.guard_nodes, end) {
                 self.dormant[i] = (s, size + guard as usize + size2);
                 let _ = self.dormant.remove(i + 1);
             } else {
@@ -1251,9 +1259,49 @@ impl HeapAllocator {
     ) -> Result<mm::Node<HeapAllocatorInner, HeapAllocationInner>> {
         let (top, limit) = (self.top, self.range.end - self.guard() as u64);
         match self.insert(size, size_aligned, align, self.range.start, top) {
-            Err(ENOSPC) if top < limit => self.insert(size, size_aligned, align, top, limit),
+            Err(ENOSPC) if top < limit => {
+                // What a skip leaves below the line can hold a small one.
+                if self.skip_to_line(size_aligned, align)? {
+                    let low = self.range.start;
+                    let node = self.insert(size, size_aligned, align, low, self.top);
+                    if node.is_ok() {
+                        return node;
+                    }
+                }
+                self.insert(size, size_aligned, align, self.top, limit)
+            }
             r => r,
         }
+    }
+
+    /// Moves the top to the next line (`keep_within`) if a block there for an allocation of `size`
+    /// bytes would cross it, and returns whether it did. The range up to the line is dormant, for
+    /// smaller ones.
+    fn skip_to_line(&mut self, size: usize, align: usize) -> Result<bool> {
+        let guard = self.guard() as u64;
+        if self.line == 0 || guard == 0 || self.top & (self.line - 1) == 0 {
+            return Ok(false);
+        }
+        let edge = self.top.next_multiple_of(self.line);
+        let end = self.top.next_multiple_of(align as u64) + size as u64;
+        let bend = end
+            .max(self.top + self.block_size as u64)
+            .next_multiple_of(mmu::UAT_PGSZ as u64);
+        // Blocks and guards are whole pages, so what is left below the line has room for a guard, and
+        // is lost if it is no more than that.
+        if bend + guard <= edge || edge >= self.range.end - guard {
+            return Ok(false);
+        }
+        self.guard_nodes.reserve(1, GFP_KERNEL)?;
+        self.dormant.reserve(1, GFP_KERNEL)?;
+        let sep = self.reserve_guard(edge - guard)?;
+        let _ = self.guard_nodes.push_within_capacity(sep);
+        let left = (edge - guard - self.top) as usize;
+        if left > 0 {
+            let _ = self.dormant.push_within_capacity((self.top, left));
+        }
+        self.top = edge;
+        Ok(true)
     }
 
     /// Places an allocation of `size` bytes in a hole between `lo` and `hi`.
@@ -1433,6 +1481,10 @@ impl Allocator for HeapAllocator {
             let i = self.dormant_at(start)?;
             Some((self.carve_end(i, end) - self.dormant[i].0) as usize)
         }
+    }
+
+    fn keep_within(&mut self, line: u64) {
+        self.line = line;
     }
 
     fn lend(&mut self, block: Option<crate::gem::ObjectRef>) -> Option<crate::gem::ObjectRef> {
