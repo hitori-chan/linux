@@ -11,6 +11,7 @@
 //! Spec: channel.md, cl-job.md, submission.md, device-control.md, completion.md.
 
 use super::*;
+use crate::client::{Client, Held, Pool};
 
 /// A channel's last job, as a stamp barrier waits for it: its channel's
 /// firmware stamp word, stamp index and stamp. A barrier between compute and
@@ -270,6 +271,8 @@ pub(crate) struct G15ClChannel {
     /// (`sub_1E4EC`), so a pool hands a channel only to queues of its
     /// priority.
     pub(crate) prio: G15Prio,
+    /// A compute queue's: its client's share has it until its jobs are done.
+    held: Option<Held>,
 }
 
 impl G15ClChannel {
@@ -586,7 +589,7 @@ impl Drop for G15ClChannel {
 const G15_RD_PAIRS_MIN: u32 = 8;
 
 /// The most compute channels: what [`G15_RD_PAIRS_MIN`] leaves of the 127.
-const G15_CL_CHANS_MAX: u32 = 127 - 2 * G15_RD_PAIRS_MIN;
+pub(crate) const G15_CL_CHANS_MAX: u32 = 127 - 2 * G15_RD_PAIRS_MIN;
 
 /// The channel stamp indices (1..127).
 pub(super) struct G15StampIds {
@@ -855,6 +858,7 @@ impl GpuManager::ver {
             epoch: self.g15.reset_gen.load(Ordering::Relaxed),
             kill_unsure: false,
             prio,
+            held: None,
         };
         index.dismiss();
         core::mem::drop(guard);
@@ -1056,15 +1060,40 @@ impl GpuManager::ver {
         pool.remove(i).ok()
     }
 
+    /// A channel of priority `prio` for a queue of `client`'s, within its
+    /// share: over that, as with none to be had, it waits up to
+    /// `G15_CL_WAIT_MS` for one of the client's queues to go.
+    pub(crate) fn g15_cl_channel_get(
+        &self,
+        prio: G15Prio,
+        client: Option<&Arc<Client>>,
+    ) -> Result<Arc<G15Chan>> {
+        let start = Instant::<Monotonic>::now();
+        let held = loop {
+            match Held::new(client, Pool::Channels, 1) {
+                Err(e) if e == EBUSY && start.elapsed() < Delta::from_millis(G15_CL_WAIT_MS) => {
+                    kernel::time::delay::fsleep(Delta::from_millis(2));
+                }
+                r => break r?,
+            }
+        };
+        let ch = self.g15_cl_channel_find(prio, start)?;
+        ch.lock().held = Some(held);
+        Ok(ch)
+    }
+
     /// A channel of priority `prio` for a queue: a destroyed queue's (the
     /// most recent of that priority), else a new one, else one of an idle
     /// render pair of that priority (`g15_cl_from_pair`), else, with every
     /// stamp index taken, a kept channel or idle pair of another priority
     /// that may serve it (`G15Prio::serves`). With none of them, the
-    /// submission waits up to `G15_CL_WAIT_MS`, in line for a pair
+    /// submission waits up to `G15_CL_WAIT_MS` from `start`, in line for a pair
     /// (`G15Line`) while the compute channels have less than their share.
-    pub(crate) fn g15_cl_channel_get(&self, prio: G15Prio) -> Result<Arc<G15Chan>> {
-        let start = Instant::<Monotonic>::now();
+    fn g15_cl_channel_find(
+        &self,
+        prio: G15Prio,
+        start: Instant<Monotonic>,
+    ) -> Result<Arc<G15Chan>> {
         let mut place = None;
         loop {
             if let Some(ch) = self.g15_cl_pooled(|p| p == prio) {
@@ -1382,6 +1411,9 @@ impl GpuManager::ver {
     /// firmware has consumed the release (the kext waits for it); otherwise
     /// they go back to their pools for reuse.
     pub(super) fn g15_chans_retire(&self, d: G15Dead) {
+        for c in d.chans() {
+            c.lock().held = None;
+        }
         // 27.2: a killed channel's job-slot object stays dead
         // (`g15_kill_queue`): it is released, never kept.
         let keep = crate::module_parameters::g15_chan_release.value() == 0

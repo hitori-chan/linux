@@ -458,7 +458,7 @@ impl GpuManager::ver {
         } else {
             self.g15.perf.rt_own.fetch_add(1, Ordering::Relaxed);
             let len = instance + instance.max(0x4000);
-            let held = Held::targets(client, len)?;
+            let held = Held::new(client, Pool::Targets, len)?;
             let a = self.g15_rt_alloc(len, b"RTMA")?;
             RtMem::Own(rt_zeroed(a, len)?, held)
         };
@@ -487,7 +487,8 @@ impl GpuManager::ver {
         tpc_size: usize,
         client: Option<&Arc<Client>>,
     ) -> Result<G15RtShared> {
-        let held = Held::targets(client, rt_set_size(tilemap_size, tpc_size))?;
+        let set = rt_set_size(tilemap_size, tpc_size);
+        let held = Held::new(client, Pool::Targets, set)?;
         let stride = rt_stride(tilemap_size);
         // The arrays that grow with the target: got and zeroed with the lock
         // dropped.

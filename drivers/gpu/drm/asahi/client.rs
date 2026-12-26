@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 //! What the driver keeps for one client, a DRM file: its GPU time, and its
-//! share of the memory that all clients' work comes from.
+//! share of what all clients' work comes from.
 //!
 //! The job records' heaps and the target memory's are the kernel's, of a
-//! fixed size, and once one is full every client's submissions fail. So a
-//! client takes more of one only while it then holds no more than is left
-//! for others: half of it alone, a third beside another that does the same.
-//! Whoever comes next finds as much as the largest holder has.
+//! fixed size, and the compute channels are few: once one is used up every
+//! client's submissions fail. So a client takes more of one only while it then
+//! holds no more than is left for others: half of it alone, a third beside
+//! another that does the same. Whoever comes next finds as much as the largest
+//! holder has. Of the channels, which a program with many contexts needs, it
+//! may hold 15 times what is left.
 
 use core::sync::atomic::{
     AtomicU64,
@@ -32,7 +34,12 @@ pub(crate) enum Pool {
     Commands,
     /// Bytes of render passes' target memory, in the `rt` heap.
     Targets,
+    /// Compute channels: one a queue that has run a dispatch, until it is
+    /// destroyed. Render queues lend theirs and take turns (`G15Line`).
+    Channels,
 }
+
+const POOLS: usize = 3;
 
 impl Pool {
     /// All there is of it. A command's records are at most 8 KiB of each
@@ -43,17 +50,26 @@ impl Pool {
             Pool::Targets => {
                 (crate::gpu::IOVA_KERN_RT_RANGE.end - crate::gpu::IOVA_KERN_RT_RANGE.start) as usize
             }
+            Pool::Channels => crate::gpu::G15_CL_CHANS_MAX as usize,
+        }
+    }
+
+    /// How many times what is left for others a client may hold.
+    const fn times(self) -> usize {
+        match self {
+            Pool::Channels => 15,
+            _ => 1,
         }
     }
 
     /// The most a client can hold, with no other.
     pub(crate) const fn most(self) -> usize {
-        self.all() / 2
+        self.all() * self.times() / (self.times() + 1)
     }
 }
 
 /// What all clients hold of each pool.
-static USED: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+static USED: [AtomicUsize; POOLS] = [const { AtomicUsize::new(0) }; POOLS];
 
 /// The GPU time of the jobs run in a client's VMs, per data master (TA, 3D,
 /// CL) in the firmware's 24 MHz ticks, for its DRM file's fdinfo.
@@ -87,7 +103,7 @@ pub(crate) struct Client {
     pub(crate) time: GpuTime,
     /// What it holds of each pool. No lock is taken under this one.
     #[pin]
-    held: Mutex<[usize; 2]>,
+    held: Mutex<[usize; POOLS]>,
     /// Rung as it holds fewer commands.
     #[pin]
     fewer: CondVar,
@@ -98,7 +114,7 @@ impl Client {
         Arc::pin_init(
             pin_init!(Self {
                 time: GpuTime::default(),
-                held <- new_mutex!([0; 2], "Client::held"),
+                held <- new_mutex!([0; POOLS], "Client::held"),
                 fewer <- new_condvar!("Client::fewer"),
             }),
             GFP_KERNEL,
@@ -106,12 +122,16 @@ impl Client {
     }
 
     /// Takes `n` of `pool` for the client that has `mine` of it, if it then
-    /// has no more than is left.
+    /// has no more than its share of what is left. The first commands and the
+    /// first channel, little of either, it always gets; a first set of target
+    /// memory could be all there is.
     fn take(mine: &mut usize, pool: Pool, n: usize) -> bool {
         let new = mine.saturating_add(n);
+        let first = *mine == 0 && pool != Pool::Targets;
         let took = USED[pool as usize].fetch_update(Ordering::Relaxed, Ordering::Relaxed, |all| {
             let all = all.saturating_add(n);
-            (new <= pool.all().saturating_sub(all)).then_some(all)
+            let left = pool.all().saturating_sub(all);
+            (first || new <= pool.times() * left).then_some(all)
         });
         if took.is_ok() {
             *mine = new;
@@ -126,11 +146,6 @@ impl Client {
     pub(crate) fn commands(self: &Arc<Self>, n: usize) -> Result<Held> {
         let mut held = self.held.lock();
         while !Self::take(&mut held[Pool::Commands as usize], Pool::Commands, n) {
-            if held[Pool::Commands as usize] == 0 {
-                USED[Pool::Commands as usize].fetch_add(n, Ordering::Relaxed);
-                held[Pool::Commands as usize] = n;
-                break;
-            }
             if self.fewer.wait_interruptible(&mut held) {
                 return Err(ERESTARTSYS);
             }
@@ -153,12 +168,12 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    /// `n` bytes of target memory, or `ENOMEM` over the client's share: a
-    /// queue keeps its set, so there is nothing to wait for.
-    pub(crate) fn targets(client: Option<&Arc<Client>>, n: usize) -> Result<Held> {
+    /// `n` of `pool`, or over the client's share `ENOMEM` for target memory,
+    /// which a queue keeps, and `EBUSY` for what the caller waits for.
+    pub(crate) fn new(client: Option<&Arc<Client>>, pool: Pool, n: usize) -> Result<Held> {
         let held = Held {
             client: client.cloned(),
-            pool: Pool::Targets,
+            pool,
             n: AtomicUsize::new(0),
         };
         held.grow(n)?;
@@ -171,7 +186,10 @@ impl Held {
             return Ok(());
         };
         if !Client::take(&mut c.held.lock()[self.pool as usize], self.pool, n) {
-            return Err(ENOMEM);
+            return Err(match self.pool {
+                Pool::Targets => ENOMEM,
+                _ => EBUSY,
+            });
         }
         self.n.fetch_add(n, Ordering::Relaxed);
         Ok(())

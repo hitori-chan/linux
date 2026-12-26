@@ -1122,7 +1122,7 @@ impl Queue::ver {
                     rq_blocks,
                 )?;
             }
-            let ch = gpu.g15_cl_channel_get(self.g15_prio)?;
+            let ch = gpu.g15_cl_channel_get(self.g15_prio, vm_bind.client())?;
             // Its VM's other compute channels, for `gpu::G15_CL_ORDER`; a
             // channel not listed waits for none.
             let _ = gpu.g15_cl_vm_add(Arc::as_ptr(&self.inner.ualloc) as usize, &ch);
