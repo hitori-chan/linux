@@ -399,7 +399,7 @@ static void dwc3_apple_core_exit(struct dwc3_apple *appledwc)
 static int dwc3_apple_start_core(struct dwc3_apple *appledwc, enum dwc3_apple_state state)
 {
 	bool host = state == DWC3_APPLE_HOST;
-	int ret;
+	int ret, ret_phy;
 
 	lockdep_assert_held(&appledwc->lock);
 
@@ -410,13 +410,19 @@ static int dwc3_apple_start_core(struct dwc3_apple *appledwc, enum dwc3_apple_st
 	 * the connected device to just not work.
 	 * The USB3 PHY must be configured later after dwc3 has already been initialized.
 	 */
-	phy_set_mode(appledwc->dwc.usb2_generic_phy[0],
-		     host ? PHY_MODE_USB_HOST : PHY_MODE_USB_DEVICE);
+	ret_phy = phy_set_mode(appledwc->dwc.usb2_generic_phy[0],
+			       host ? PHY_MODE_USB_HOST : PHY_MODE_USB_DEVICE);
 
 	ret = reset_control_deassert(appledwc->reset);
 	if (ret) {
 		dev_err(appledwc->dev, "Failed to deassert reset, err=%d\n", ret);
 		return ret;
+	}
+
+	/* Without the PHY's clock the xHC's reset would be waited for in vain, for 10 s */
+	if (ret_phy) {
+		dev_err(appledwc->dev, "Failed to set the PHY up, err=%d\n", ret_phy);
+		return ret_phy;
 	}
 
 	ret = dwc3_apple_core_init(appledwc);
@@ -932,12 +938,16 @@ static int dwc3_apple_resume(struct device *dev)
 	if (ret)
 		return ret;
 
+	/* Still down on an error, for dwc3_apple_restart_work() */
+	if (appledwc->state == DWC3_APPLE_DEVICE) {
+		enable_irq(dwc->irq_gadget);
+		ret = dwc3_gadget_resume(dwc);
+		if (ret)
+			return ret;
+	}
 	appledwc->down = false;
-	if (appledwc->state != DWC3_APPLE_DEVICE)
-		return 0;
 
-	enable_irq(dwc->irq_gadget);
-	return dwc3_gadget_resume(dwc);
+	return 0;
 }
 
 static const struct dev_pm_ops dwc3_apple_pm_ops = {
