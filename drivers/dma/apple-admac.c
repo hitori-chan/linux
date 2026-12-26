@@ -14,11 +14,16 @@
 #include <linux/of_dma.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/pm_runtime.h>
 #include <linux/reset.h>
 #include <linux/spinlock.h>
 #include <linux/interrupt.h>
 
 #include "dmaengine.h"
+
+static bool runtime_pm;
+module_param(runtime_pm, bool, 0444);
+MODULE_PARM_DESC(runtime_pm, "Power the controller off while no stream is open (default: N; the device's power/control changes it live)");
 
 #define NCHANNELS_MAX	64
 #define IRQ_NOUTPUTS	4
@@ -550,14 +555,9 @@ static int admac_resume(struct dma_chan *chan)
 	return 0;
 }
 
-static int admac_terminate_all(struct dma_chan *chan)
+static void admac_drop_descs(struct admac_chan *adchan)
 {
-	struct admac_chan *adchan = to_admac_chan(chan);
-	unsigned long flags;
-
-	spin_lock_irqsave(&adchan->lock, flags);
-	admac_stop_chan(adchan);
-	admac_reset_rings(adchan);
+	lockdep_assert_held(&adchan->lock);
 
 	if (adchan->current_tx) {
 		list_add_tail(&adchan->current_tx->node, &adchan->to_free);
@@ -569,6 +569,17 @@ static int admac_terminate_all(struct dma_chan *chan)
 	 */
 	list_splice_tail_init(&adchan->submitted, &adchan->to_free);
 	list_splice_tail_init(&adchan->issued, &adchan->to_free);
+}
+
+static int admac_terminate_all(struct dma_chan *chan)
+{
+	struct admac_chan *adchan = to_admac_chan(chan);
+	unsigned long flags;
+
+	spin_lock_irqsave(&adchan->lock, flags);
+	admac_stop_chan(adchan);
+	admac_reset_rings(adchan);
+	admac_drop_descs(adchan);
 	spin_unlock_irqrestore(&adchan->lock, flags);
 
 	return 0;
@@ -599,26 +610,40 @@ static int admac_alloc_chan_resources(struct dma_chan *chan)
 	struct admac_data *ad = adchan->host;
 	int ret;
 
-	dma_cookie_init(&adchan->chan);
-	ret = admac_alloc_sram_carveout(ad, admac_chan_direction(adchan->no),
-					&adchan->carveout);
+	ret = pm_runtime_resume_and_get(ad->dev);
 	if (ret < 0)
 		return ret;
 
-	writel_relaxed(adchan->carveout,
-		       ad->base + REG_CHAN_SRAM_CARVEOUT(adchan->no));
-	return 0;
+	dma_cookie_init(&adchan->chan);
+	ret = admac_alloc_sram_carveout(ad, admac_chan_direction(adchan->no),
+					&adchan->carveout);
+	if (!ret)
+		writel_relaxed(adchan->carveout,
+			       ad->base + REG_CHAN_SRAM_CARVEOUT(adchan->no));
+
+	pm_runtime_put(ad->dev);
+	return ret;
 }
 
 static void admac_free_chan_resources(struct dma_chan *chan)
 {
 	struct admac_chan *adchan = to_admac_chan(chan);
+	struct admac_data *ad = adchan->host;
+	bool on = pm_runtime_resume_and_get(ad->dev) >= 0;
 
-	admac_terminate_all(chan);
+	/* A controller that does not come up runs no channel and cannot be written */
+	if (WARN_ON(!on)) {
+		guard(spinlock_irqsave)(&adchan->lock);
+		admac_drop_descs(adchan);
+	} else {
+		admac_terminate_all(chan);
+	}
 	admac_synchronize(chan);
-	admac_free_sram_carveout(adchan->host, admac_chan_direction(adchan->no),
+	admac_free_sram_carveout(ad, admac_chan_direction(adchan->no),
 				 adchan->carveout);
 	adchan->configured = false;
+	if (on)
+		pm_runtime_put(ad->dev);
 }
 
 static struct dma_chan *admac_dma_of_xlate(struct of_phandle_args *dma_spec,
@@ -981,6 +1006,13 @@ static int admac_probe(struct platform_device *pdev)
 		goto free_reset;
 	}
 
+	/* The domain is on since before the probe */
+	pm_runtime_get_noresume(&pdev->dev);
+	pm_runtime_set_active(&pdev->dev);
+	if (!runtime_pm)
+		pm_runtime_forbid(&pdev->dev);
+	pm_runtime_enable(&pdev->dev);
+
 	err = dma_async_device_register(&ad->dma);
 	if (err) {
 		dev_err_probe(&pdev->dev, err, "failed to register DMA device\n");
@@ -994,11 +1026,22 @@ static int admac_probe(struct platform_device *pdev)
 		goto free_irq;
 	}
 
+	/*
+	 * Whoever opens a stream holds the controller while it is open. The AOP's
+	 * has no domain to turn off, and its client takes no reference: it keeps
+	 * the probe's.
+	 */
+	if (pdev->dev.pm_domain)
+		pm_runtime_put(&pdev->dev);
+
 	dev_info(&pdev->dev, "Audio DMA Controller\n");
 
 	return 0;
 
 free_irq:
+	pm_runtime_disable(&pdev->dev);
+	pm_runtime_set_suspended(&pdev->dev);
+	pm_runtime_put_noidle(&pdev->dev);
 	free_irq(ad->irq, ad);
 free_reset:
 	reset_control_rearm(ad->rstc);
@@ -1009,20 +1052,26 @@ static void admac_remove(struct platform_device *pdev)
 {
 	struct admac_data *ad = platform_get_drvdata(pdev);
 
+	/* Or the probe's reference is still there */
+	if (pdev->dev.pm_domain)
+		pm_runtime_get_sync(&pdev->dev);
+
 	of_dma_controller_free(pdev->dev.of_node);
 	dma_async_device_unregister(&ad->dma);
 	free_irq(ad->irq, ad);
 	reset_control_rearm(ad->rstc);
+
+	pm_runtime_disable(&pdev->dev);
+	pm_runtime_set_suspended(&pdev->dev);
+	pm_runtime_put_noidle(&pdev->dev);
 }
 
 /*
- * A client that stayed open over the sleep starts its next transfer without
- * another configuration. No channel runs here, and the transfer that was
- * current is the client's to terminate.
+ * The registers go with the domain. A client may start its next transfer
+ * without another configuration, so the channels get their last one back.
  */
-static int admac_resume_early(struct device *dev)
+static void admac_configure_again(struct admac_data *ad)
 {
-	struct admac_data *ad = dev_get_drvdata(dev);
 	int i;
 
 	for (i = 0; i < ad->nchannels; i++) {
@@ -1031,12 +1080,53 @@ static int admac_resume_early(struct device *dev)
 		if (adchan->configured)
 			admac_device_config(&adchan->chan, &adchan->config);
 	}
+}
+
+/*
+ * No channel runs here, and the transfer that was current is the client's to
+ * terminate. A controller that slept through it all is set up by its next
+ * runtime resume.
+ */
+static int admac_resume_early(struct device *dev)
+{
+	if (!pm_runtime_status_suspended(dev))
+		admac_configure_again(dev_get_drvdata(dev));
+
+	return 0;
+}
+
+/*
+ * As macOS does once the last stream has stopped (AudioDMAController's 'SUSP'):
+ * refuse with a channel in use, then the interrupt off, then the power. The
+ * interrupt's handler reads the controller, so it may not run without it.
+ */
+static int admac_runtime_suspend(struct device *dev)
+{
+	struct admac_data *ad = dev_get_drvdata(dev);
+	int i;
+
+	for (i = 0; i < ad->nchannels; i++)
+		if (READ_ONCE(ad->channels[i].current_tx))
+			return -EBUSY;
+
+	disable_irq(ad->irq);
+
+	return 0;
+}
+
+static int admac_runtime_resume(struct device *dev)
+{
+	struct admac_data *ad = dev_get_drvdata(dev);
+
+	admac_configure_again(ad);
+	enable_irq(ad->irq);
 
 	return 0;
 }
 
 static const struct dev_pm_ops admac_pm_ops = {
 	LATE_SYSTEM_SLEEP_PM_OPS(NULL, admac_resume_early)
+	RUNTIME_PM_OPS(admac_runtime_suspend, admac_runtime_resume, NULL)
 };
 
 static const struct admac_hw admac_t8013_hw = {
@@ -1059,7 +1149,7 @@ static struct platform_driver apple_admac_driver = {
 	.driver = {
 		.name = "apple-admac",
 		.of_match_table = admac_of_match,
-		.pm = pm_sleep_ptr(&admac_pm_ops),
+		.pm = pm_ptr(&admac_pm_ops),
 	},
 	.probe = admac_probe,
 	.remove = admac_remove,
