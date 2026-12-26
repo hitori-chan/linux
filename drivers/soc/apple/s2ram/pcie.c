@@ -15,6 +15,7 @@
 #include <linux/delay.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
+#include <linux/moduleparam.h>
 #include <linux/pci_regs.h>
 #include <linux/printk.h>
 
@@ -108,6 +109,37 @@ static const struct {
 static u32 words_was[WORDS];
 static bool pcie_gone;
 
+/* [tr] 1: the gating on until PERST#; 2: Command and the bus numbers cleared; 0: as r272 */
+static unsigned int pcie_l2;
+core_param(apple_s2ram_l2, pcie_l2, uint, 0644);
+
+static struct {
+	u32 arm, lane, ltssm, ack, linksts, ltssm_end, clkreq;
+	unsigned int ack_us, l2_us;
+} tr[2];
+
+static u32 tr_ltssm(unsigned int p)
+{
+	return readl(s2r_reg(S2R_PCIE_CFG, CFG_LTSSM(p))) & LTSSM_STATE;
+}
+
+static unsigned int tr_us(u64 start)
+{
+	return div_u64((__arch_counter_get_cntvct() - start) * 1000, s2r_ticks(1000));
+}
+
+static void tr_print(void)
+{
+	static const char *const what[] = { "Wi-Fi's", "the reader's" };
+	unsigned int p;
+
+	for (p = 0; p < 2; p++)
+		pr_info("[tr] %s link, arm %u: %s, LTSSM %#x to %#x, ack %#x after %u us, LINKSTS %#x after %u us; lane %#x, clkreq %#x\n",
+			what[p], tr[p].arm, tr[p].linksts & PORT_LINKSTS_L2 ? "L2" : "no L2",
+			tr[p].ltssm, tr[p].ltssm_end, tr[p].ack, tr[p].ack_us, tr[p].linksts,
+			tr[p].l2_us, tr[p].lane, tr[p].clkreq);
+}
+
 /* PME_Turn_Off, L2, PERST#, the port's clocks off. False if its driver left it disabled */
 static bool port_down(unsigned int p)
 {
@@ -121,16 +153,30 @@ static bool port_down(unsigned int p)
 	if (!(readl(port + PORT_APPCLK) & PORT_APPCLK_EN))
 		return false;
 
+	tr[p].arm = READ_ONCE(pcie_l2);
+	tr[p].ltssm = tr_ltssm(p);
+	tr[p].lane = readl(lane);
+	if (!(tr[p].arm & 1))
+		s2r_rmw(lane, PHY_LANE_REFCLKCGEN, 0);
+
 	s2r_rmw(port + PORT_INTMSK, 0, PORT_INT_AER);
 	writel(PORT_INT_AER, port + PORT_INTSTAT);
 	/* nothing passes the port from here on; the PCI core's noirq resume writes both back */
-	writew(0, cfg + PCI_COMMAND);
-	s2r_rmw(cfg + PCI_PRIMARY_BUS, GENMASK(23, 8), 0);
+	if (tr[p].arm & 2) {
+		writew(0, cfg + PCI_COMMAND);
+		s2r_rmw(cfg + PCI_PRIMARY_BUS, GENMASK(23, 8), 0);
+	}
 	s2r_rmw(port + PORT_APPCLK, 0, PORT_APPCLK_AUTO_DIS);
+	start = __arch_counter_get_cntvct();
 	writel(0x11, port + PORT_PME_TO);
-	s2r_poll(port + PORT_PME_TO, BIT(0), 0, 10000);
-	if (!(s2r_poll(port + PORT_LINKSTS, PORT_LINKSTS_L2, PORT_LINKSTS_L2, 10000) &
-	      PORT_LINKSTS_L2))
+	tr[p].ack = s2r_poll(port + PORT_PME_TO, BIT(0), 0, 10000);
+	tr[p].ack_us = tr_us(start);
+	v = s2r_poll(port + PORT_LINKSTS, PORT_LINKSTS_L2, PORT_LINKSTS_L2, 10000);
+	tr[p].l2_us = tr_us(start);
+	tr[p].linksts = v;
+	tr[p].ltssm_end = tr_ltssm(p);
+	tr[p].clkreq = readl(s2r_reg(S2R_PINS, 4 * p));
+	if (!(v & PORT_LINKSTS_L2))
 		s2r_note("a PCIe link");
 
 	/* setEndpointReset: the pin is an output already */
@@ -405,6 +451,7 @@ void apple_s2ram_pcie_auto(void)
 {
 	unsigned int w;
 
+	tr_print();
 	for (w = 0; w < WORDS; w++) {
 		void __iomem *r = s2r_word(pcie_words[w].word);
 		u32 v = readl(r), was = words_was[w];
