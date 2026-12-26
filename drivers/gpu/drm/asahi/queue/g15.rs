@@ -1244,11 +1244,7 @@ impl Queue::ver {
                 }
                 Cmd::Rd(cmd, after) => G15Step::Rd {
                     after: after || core::mem::take(&mut rd_first),
-                    rt: gpu.g15_rt_new(
-                        &cmd.geom,
-                        cmd.mesh_payload,
-                        self.g15_rd.as_ref().ok_or(EIO)?.lock().rt_cache(),
-                    )?,
+                    rt: gpu.g15_rt_new(&cmd.geom, cmd.mesh_payload, &mut self.g15_rt)?,
                     cmd,
                     join: matches!(steps.last(), Some(Some(G15Step::Rd { .. }))),
                     ts,

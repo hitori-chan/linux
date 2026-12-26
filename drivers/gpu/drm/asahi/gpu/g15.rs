@@ -75,7 +75,7 @@ pub(crate) use self::{
     pb::{G15_PB_AHEAD, G15_PB_AHEAD_SET, G15_PB_FULL},
     perf::G15Hold,
     render::{g15_jiffies, G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
-    rt::G15Rt,
+    rt::{G15Rt, G15RtShared},
     uma::{G15Uma, G15UmaMem, G15_UMA_DEVICE_BLOCKS, G15_UMA_POOLS, G15_UMA_V27_2},
 };
 

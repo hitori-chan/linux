@@ -73,7 +73,7 @@ impl G15RdGeom {
         let tpm_x = tiles_x.div_ceil(4).next_multiple_of(4);
         let tpm_y = tiles_y.div_ceil(4).next_multiple_of(4);
         let (upm_x, upm_y) = (tpm_x * (32 / utile_w), tpm_y * (32 / utile_h));
-        Ok(G15RdGeom {
+        let geom = G15RdGeom {
             w,
             h,
             layers,
@@ -86,7 +86,12 @@ impl G15RdGeom {
             n: upm_x * upm_y,
             utile_config: u64::from((utile_w / 16) << 12 | (utile_h / 16) << 14 | samples_log2),
             blocks_per_utile: (((utile_w * utile_h) << samples_log2) * sample_size).div_ceil(2048),
-        })
+        };
+        // Each size in its range, and their product too.
+        if !rt_fits(&geom) {
+            return Err(EINVAL);
+        }
+        Ok(geom)
     }
 
     /// The region size: 5 bytes per utile of a macrotile, in words.
@@ -292,8 +297,6 @@ pub(crate) struct G15RdQueue {
     /// The last pass's notifier, with its TA channel's stamp index: the next
     /// pass of the submission joins it if it runs on the same list.
     pub(super) ntf: Option<(Arc<G15Notifier>, u32)>,
-    /// The TA-only render-target buffers of the queue's passes.
-    pub(super) rt: Option<Arc<G15RtShared>>,
     /// The host stop the queue's parameter buffer was last started after
     /// (`G15State::reset_gen`).
     pub(super) epoch: u32,
@@ -337,11 +340,6 @@ impl G15RdQueue {
     /// job is.
     pub(crate) fn d3(&self) -> Option<&Arc<G15Chan>> {
         self.res.as_ref().map(|r| &r.d3)
-    }
-
-    /// The queue's TA-only render-target buffers, for `g15_rt_new`.
-    pub(crate) fn rt_cache(&mut self) -> &mut Option<Arc<G15RtShared>> {
-        &mut self.rt
     }
 
     /// Moves the queue's passes not yet rung to the render pool `uma`,
@@ -707,7 +705,6 @@ impl GpuManager::ver {
             checked: None,
             grown: false,
             ntf: None,
-            rt: None,
             epoch: self.g15.reset_gen.load(Ordering::Relaxed),
             owner: kernel::current!().group_leader().pid() as u32,
             dead: false,
