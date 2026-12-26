@@ -1145,6 +1145,12 @@ impl GpuManager::ver {
             let mut d3 = d3c.lock();
             self.g15_chan_fresh(&mut ta);
             self.g15_chan_fresh(&mut d3);
+            // A host stop since the queue's own check above: its parameter
+            // buffer and notifier start over too. One from here on is
+            // `g15_ring_room`'s to find.
+            if ta.epoch != epoch || d3.epoch != epoch {
+                continue;
+            }
             let (ta_stamp, d3_stamp) = (
                 ta.submitted.wrapping_add(1) << 8,
                 d3.submitted.wrapping_add(1) << 8,
