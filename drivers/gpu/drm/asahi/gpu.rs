@@ -219,9 +219,13 @@ pub(crate) struct KernelAllocators {
     /// The compute channels' context stores, the parameter buffers' block
     /// controls and page metrics, and the UMA pool's metrics too.
     pub(crate) gpu_fw_nc: alloc::DefaultAllocator,
-    /// The job states, which the GPU's timestamps also reach, firmware-cached
-    /// as macOS's command pools (mapping options `0x1028800000005`). The
-    /// firmware reads a job's fields many times from its dispatch to its
+    /// The job states, firmware-cached and read-only for the GPU as macOS's
+    /// command pools (mapping options `0x20900000084` for the firmware,
+    /// `0x600000085` for the GPU): the GPU fetches a job's register lists from
+    /// them, and every record of a stream that names an address in one is
+    /// executed by the firmware's CPU, the timestamps too
+    /// (`armfw_g15c_273` 0xfffffc0000018070). So no client's shader can write
+    /// another's job. The firmware reads a job's fields many times from its dispatch to its
     /// post-process, an uncached read each if it could not cache them. It
     /// invalidates a record before it reads it and writes it back at its
     /// post-process (spec job-graph.md). As in macOS's pools, whose cursor
@@ -776,7 +780,7 @@ impl GpuManager::ver {
             uat.kernel_vm(),
             IOVA_KERN_JOB_RANGE,
             0x80,
-            mmu::PROT_GPU_FW_SHARED_RW,
+            mmu::PROT_GPU_RO_FW_SHARED_RW,
             1024 * 1024,
             true,
             fmt!("Kernel Job"),
