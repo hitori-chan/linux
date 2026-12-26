@@ -1540,6 +1540,11 @@ impl GpuManager::ver {
     /// (the channel's slot cursor). An entry or a slot written before that
     /// is lost, or shows the dispatcher a command ID behind its cursor, and
     /// the firmware then crashes on an empty slot.
+    ///
+    /// `EAGAIN`, with nothing staged, for a stopped firmware, and for a
+    /// channel a host stop has come and gone on since the caller set it up
+    /// (`g15_chan_fresh`): its job would run while `g15_track` fails it for
+    /// that stop and frees its buffers.
     pub(super) fn g15_ring_room(
         &self,
         k: usize,
@@ -1575,7 +1580,9 @@ impl GpuManager::ver {
             if self.crashed.load(Ordering::Relaxed) {
                 return Err(ECANCELED);
             }
-            if self.g15_fw_stopped() {
+            // The generation moves under the rings lock, with the restart's
+            // flag up (`g15_host_reinit`): none comes before this staging.
+            if self.g15_fw_stopped() || ch.epoch != self.g15.reset_gen.load(Ordering::Relaxed) {
                 return Err(EAGAIN);
             }
             if !ch.table_under(G15_STAMP_JOBS_MAX) {
