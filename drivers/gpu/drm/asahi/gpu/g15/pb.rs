@@ -521,11 +521,13 @@ impl GpuManager::ver {
             }
             st.clear();
         }
-        // The info and the scene records are the firmware's alone, as on macOS
-        // (`0x20900000084`, no GPU map): no register gets their address, and
-        // they hold the firmware's pointers. The GPU has the page list, the
-        // metrics and the slots. The ID is the caller's alone, so no other
-        // state for it can appear meanwhile.
+        // The info, the scene records, the block control and the block list are
+        // the firmware's alone, as on macOS (`0x20900000084`, `0x800000084`, no
+        // GPU map): no register gets their address, and the firmware follows
+        // what they hold. The control and the list sit with the counter, not in
+        // `fw_nc`, which would make them of a finished job's records. The GPU
+        // has the page list, the metrics and the slots. The ID is the caller's
+        // alone, so no other state for it can appear meanwhile.
         let st = match old {
             Some(st) => st,
             None => {
@@ -538,14 +540,14 @@ impl GpuManager::ver {
                         G15PbState {
                             info: s.array_empty_tagged::<u8>(0x80 + 2 * pb_shift, b"PBIN")?,
                             shift: pb_shift,
-                            block_ctl: a.gpu_fw_nc.array_empty_tagged::<u8>(0x80, b"PBBC")?,
+                            block_ctl: a.stamp.array_empty_tagged::<u8>(0x80, b"PBBC")?,
                             counter: a.stamp.array_empty_tagged::<u8>(0x40, b"PBCN")?,
                             // Firmware-uncached, unlike the kext's: the
                             // firmware's full rebuild (`sub_319A8`) cleans
                             // only the list's first `info+0x2C` bytes before
                             // reading it, so past 192 blocks it could read
                             // stale lines of its own cache.
-                            block_list: a.gpu_fw_nc.array_empty_tagged::<u8>(max * 8, b"PBBL")?,
+                            block_list: a.stamp.array_empty_tagged::<u8>(max * 8, b"PBBL")?,
                             page_list: g.array_empty_tagged::<u8>(max * 16, b"PBPL")?,
                             scenes: s.array_empty_tagged::<u8>(PB_SCENES * 0x80 + 0x40, b"PBSC")?,
                             metrics: a

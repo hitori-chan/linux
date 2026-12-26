@@ -157,7 +157,8 @@ const IOVA_KERN_RTKIT_RANGE: Range<u64> = 0xffff_fc2e_0000_0000..0xffff_fc2e_100
 /// and drops the others.
 pub(crate) const IOVA_KERN_TIMESTAMP_RANGE: Range<u64> =
     0xffff_fc20_1180_0000..0xffff_fc20_1580_0000;
-/// The firmware-uncached stamp words (`KernelAllocators::stamp`).
+/// The firmware-uncached words of the channels and the parameter buffers
+/// (`KernelAllocators::stamp`).
 const IOVA_KERN_STAMP_RANGE: Range<u64> = 0xffff_fc2e_1400_0000..0xffff_fc2e_1800_0000;
 /// The firmware's non-cacheable buffers (`KernelAllocators::fw_nc`).
 const IOVA_KERN_FW_NC_RANGE: Range<u64> = 0xffff_fc2e_1800_0000..0xffff_fc2e_2000_0000;
@@ -205,7 +206,9 @@ pub(crate) struct KernelAllocators {
     /// Firmware-written words the host polls (the channels' stamp words),
     /// mapped firmware-uncached as macOS maps its host stamp array: through
     /// a cached mapping the firmware's writes reach memory late, after the
-    /// completion event.
+    /// completion event. And what the firmware reads of the host's with no
+    /// cache maintenance: the parameter buffers' counters, block controls and
+    /// block lists, the UMA pools' submit counts. Nothing here is a job's.
     pub(crate) stamp: alloc::DefaultAllocator,
     /// Buffers the firmware maps Normal non-cacheable, as macOS maps the
     /// event page, the firmware-to-host rings, the control blocks and the
@@ -216,8 +219,8 @@ pub(crate) struct KernelAllocators {
     /// descriptor tables), mapped firmware non-cacheable as macOS's
     /// `createHardwareMappings` does. Through a cached mapping the
     /// firmware's edits stay in its cache while the GPU works from memory.
-    /// The compute channels' context stores, the parameter buffers' block
-    /// controls and page metrics, and the UMA pool's metrics too.
+    /// The compute channels' context stores, the parameter buffers' page
+    /// metrics and the UMA pool's metrics too.
     pub(crate) gpu_fw_nc: alloc::DefaultAllocator,
     /// The job states, firmware-cached and read-only for the GPU as macOS's
     /// command pools (mapping options `0x20900000084` for the firmware,
@@ -648,7 +651,7 @@ impl GpuManager::ver {
         let dyncfg = Self::make_dyncfg(dev, res, cfg, &uat)?;
 
         // On G15 the job buffers (`shared`, `gpu`, `rt`, and the notifiers
-        // and block lists in `fw_nc` and `gpu_fw_nc`) are not reused at once
+        // and tables in `fw_nc` and `gpu_fw_nc`) are not reused at once
         // (`G15_QUARANTINE_*`), each heap whose bit of `asahi.g15_quarantine`
         // is set.
         let g15 = matches!(cfg.gpu_gen, hw::GpuGen::G15);
