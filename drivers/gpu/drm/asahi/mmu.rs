@@ -1992,20 +1992,25 @@ impl Uat {
     }
 
     /// G15: prepares the UAT regions before the firmware starts. The
-    /// page-table root gets a clean slate (it outlives a boot in RAM), and
-    /// no CPU cache line of any region survives: the firmware writes its
-    /// boot tables there with its MMU off, and a stale or dirty CPU line
-    /// would hide or overwrite them.
+    /// page-table root and the shared L2 get a clean slate (they outlive a
+    /// boot in RAM; the firmware links the L2 into its root as it finds it,
+    /// 27.3 `__rtk_mmu_set_shared_region` `0xfffffc0000054630`), and no CPU
+    /// cache line of any region survives: the firmware writes its boot
+    /// tables there with its MMU off, and a stale or dirty CPU line would
+    /// hide or overwrite them.
     pub(crate) fn prepare_regions(dev: &device::Device) -> Result {
         let of_node = dev.of_node().ok_or(EINVAL)?;
         for name in [c"handoff", c"shared-l2", c"pagetables", c"ttbs"] {
             let res = of_node.reserved_mem_region_to_resource_byname(name)?;
             let size: usize = res.size().try_into()?;
             let rgn = Self::map_region(dev, name, size, true)?;
-            if name == c"pagetables" {
-                // SAFETY: the region holds at least one page (`size` from its resource).
-                unsafe { core::ptr::write_bytes(rgn.map.ptr(), 0, UAT_PGSZ) };
-            }
+            let clear = match name {
+                n if n == c"pagetables" => UAT_PGSZ.min(size),
+                n if n == c"shared-l2" => size,
+                _ => 0,
+            };
+            // SAFETY: `clear` is at most the region's size, all of it mapped.
+            unsafe { core::ptr::write_bytes(rgn.map.ptr(), 0, clear) };
             mem::dc_civac(rgn.map.ptr().cast_const(), size);
         }
         Ok(())
