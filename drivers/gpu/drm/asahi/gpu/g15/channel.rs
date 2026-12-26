@@ -240,7 +240,7 @@ pub(crate) struct G15ClChannel {
     /// one of 1..127 as `requestStampIndexForChannel` assigns them.
     pub(crate) stamp_index: u32,
     /// The allocator the stamp index returns to when the channel goes.
-    pub(super) stamp_ids: Option<Arc<Mutex<u128>>>,
+    pub(super) stamp_ids: Option<Arc<Mutex<G15StampIds>>>,
     /// The host stop the channel was last set up after (`G15State::reset_gen`).
     pub(super) epoch: u32,
     /// A kill command was sent on the channel: the firmware marks its
@@ -441,8 +441,68 @@ pub(super) fn reached(word: u32, stamp: u32) -> bool {
 impl Drop for G15ClChannel {
     fn drop(&mut self) {
         if let Some(ids) = self.stamp_ids.take() {
-            *ids.lock() &= !(1u128 << self.stamp_index);
+            ids.lock().give(self.stamp_index);
         }
+    }
+}
+
+/// The render pairs whose stamp indices no compute channel takes. A compute
+/// queue holds its channel while it lives, idle or not, where a render queue
+/// lends its pair out: with every index a compute channel's, no render pass of
+/// any client would run again. Passes of more queues than there are pairs take
+/// turns.
+const G15_RD_PAIRS_MIN: u32 = 8;
+
+/// The most compute channels: what [`G15_RD_PAIRS_MIN`] leaves of the 127.
+const G15_CL_CHANS_MAX: u32 = 127 - 2 * G15_RD_PAIRS_MIN;
+
+/// The channel stamp indices (1..127).
+pub(super) struct G15StampIds {
+    /// In use (bit i: index i). Index 0 is never handed out.
+    used: u128,
+    /// Those of compute channels.
+    cl: u128,
+}
+
+impl G15StampIds {
+    pub(super) const fn new() -> Self {
+        G15StampIds { used: 1, cl: 0 }
+    }
+
+    /// Whether `n` more channels may be compute channels.
+    pub(super) fn cl_room(&self, n: u32) -> bool {
+        self.cl.count_ones() + n <= G15_CL_CHANS_MAX
+    }
+
+    /// Takes a free index, or `EBUSY`.
+    fn take(&mut self, compute: bool) -> Result<u32> {
+        let i = (!self.used).trailing_zeros();
+        if i == u128::BITS || (compute && !self.cl_room(1)) {
+            return Err(EBUSY);
+        }
+        self.used |= 1 << i;
+        self.cl |= u128::from(compute) << i;
+        Ok(i)
+    }
+
+    /// Gives index `i` back.
+    fn give(&mut self, i: u32) {
+        self.used &= !(1 << i);
+        self.cl &= !(1 << i);
+    }
+
+    /// Makes a pair's indices compute channels', or `EBUSY`.
+    fn pair_to_cl(&mut self, pair: [u32; 2]) -> Result {
+        if !self.cl_room(2) {
+            return Err(EBUSY);
+        }
+        self.cl |= pair.iter().fold(0u128, |m, i| m | 1 << i);
+        Ok(())
+    }
+
+    /// Makes two compute channels' indices a pair's.
+    fn cl_to_pair(&mut self, pair: [u32; 2]) {
+        self.cl &= !pair.iter().fold(0u128, |m, i| m | 1 << i);
     }
 }
 
@@ -590,12 +650,13 @@ impl GpuManager::ver {
     /// Creates a channel (`AGXChannel::resetChannelState`), with a context
     /// store for compute.
     pub(super) fn g15_cl_channel_new(&self, compute: bool, prio: G15Prio) -> Result<G15ClChannel> {
-        let stamp_index = self.g15_stamp_index_take()?;
+        // A channel keeps its index until it is freed.
+        let stamp_index = self.g15.stamp_ids.lock().take(compute)?;
         // Until the channel holds it (its `Drop` gives it back), the index
         // goes back if an allocation below fails: one lost per `ENOMEM`
         // would be lost until the reboot.
         let index = kernel::types::ScopeGuard::new(|| {
-            *self.g15.stamp_ids.lock() &= !(1u128 << stamp_index);
+            self.g15.stamp_ids.lock().give(stamp_index);
         });
         let mut guard = self.alloc.lock();
         let preempt = guard.gpu.array_empty_tagged::<u8>(0x4000, b"PRMT")?;
@@ -813,19 +874,6 @@ impl GpuManager::ver {
         None
     }
 
-    /// Takes a free stamp index (1..127). A channel keeps its index for
-    /// good, as it is never freed.
-    fn g15_stamp_index_take(&self) -> Result<u32> {
-        let mut ids = self.g15.stamp_ids.lock();
-        let free = !*ids & !1u128;
-        if free == 0 {
-            return Err(EBUSY);
-        }
-        let i = free.trailing_zeros();
-        *ids |= 1u128 << i;
-        Ok(i)
-    }
-
     /// Sets `ch` up again if a host stop came since it last was.
     pub(super) fn g15_chan_fresh(&self, ch: &mut G15ClChannel) {
         // Acquired, as in `g15_track`: a new generation brings its restart's
@@ -892,9 +940,61 @@ impl GpuManager::ver {
         }
     }
 
+    /// Points the 3D channel `d3` at `list_va`, its notifier list's header:
+    /// its TA channel's in a render pair (`g15_rd_chans_new`), else its own.
+    /// Only while the firmware has no job on it.
+    pub(super) fn g15_chan_list(d3: &Arc<G15Chan>, ta: Option<&Arc<G15Chan>>) {
+        let shared = ta.map(|ta| ta.lock().chan_list.gpu_va().get());
+        let mut ch = d3.lock();
+        ch.list_va = shared.unwrap_or_else(|| ch.chan_list.gpu_va().get());
+        let at = ch.state.raw_ptr().wrapping_add(0x10);
+        // SAFETY: +0x10, the notifier-list header's VA, is an in-bounds
+        // u64 of the channel's own state block.
+        unsafe { at.cast::<u64>().write_volatile(ch.list_va) };
+        crate::mem::dc_civac(at.cast_const(), 8);
+    }
+
+    /// The stamp indices of a pair.
+    fn g15_pair_ids(ta: &Arc<G15Chan>, d3: &Arc<G15Chan>) -> [u32; 2] {
+        [ta, d3].map(|c| c.lock().stamp_index)
+    }
+
+    /// With no stamp index left for a new render pair, two kept compute
+    /// channels (destroyed queues') of one priority become one, the reverse of
+    /// `g15_cl_from_pair`: the 3D channel takes the TA channel's notifier
+    /// list, as a new pair's. Their context stores stay with them, unused.
+    /// Without this, the channels a burst of compute queues left were never
+    /// a render pass's again.
+    pub(super) fn g15_rd_from_cl(&self, ok: impl Fn(G15Prio) -> bool) -> Option<G15RdChans> {
+        let (ta, d3) = {
+            let mut pool = self.g15.free_chans.lock();
+            // As `g15_cl_pooled`; a list changes hands only once the last
+            // job is post-processed.
+            let prio = |c: &Arc<G15Chan>| {
+                c.try_lock()
+                    .filter(|c| self.g15_chan_drained(c))
+                    .map(|c| c.prio)
+            };
+            let (i, j) = (0..pool.len()).find_map(|i| {
+                let p = prio(&pool[i]).filter(|&p| ok(p))?;
+                let j = (i + 1..pool.len()).find(|&j| prio(&pool[j]) == Some(p))?;
+                Some((i, j))
+            })?;
+            // The later one first: `i` stays its index.
+            let d3 = pool.swap_remove(j);
+            (pool.swap_remove(i), d3)
+        };
+        Self::g15_chan_list(&d3, Some(&ta));
+        self.g15
+            .stamp_ids
+            .lock()
+            .cl_to_pair(Self::g15_pair_ids(&ta, &d3));
+        Some((ta, d3))
+    }
+
     /// With no stamp index left for a new compute channel, an idle render
     /// pair (a destroyed queue's or an idle queue's, `g15_rd_steal`) becomes
-    /// two compute channels for good: the TA channel for the caller, the 3D
+    /// two compute channels: the TA channel for the caller, the 3D
     /// one for the pool. A compute channel differs only by its context
     /// store, which the host alone uses, and its notifier list: the 3D
     /// channel goes back to its own (`g15_chan_init` set it up), as a host
@@ -904,6 +1004,9 @@ impl GpuManager::ver {
     /// render pairs a burst of render queues left took every index, and
     /// compute queues failed with `EBUSY`.
     fn g15_cl_from_pair(&self, ok: impl Fn(G15Prio) -> bool + Copy) -> Result<Arc<G15Chan>> {
+        if !self.g15.stamp_ids.lock().cl_room(2) {
+            return Err(EBUSY);
+        }
         // A pair is pooled once its firmware stamps are done; its 3D channel
         // leaves the shared list only once the last pass is post-processed.
         let pooled = {
@@ -930,23 +1033,18 @@ impl GpuManager::ver {
             Ok(())
         };
         // On an error the pair goes back whole: a channel is never freed.
-        if let Err(e) = stores() {
+        let ids = Self::g15_pair_ids(&ta, &d3);
+        if let Err(e) = stores().and_then(|()| self.g15.stamp_ids.lock().pair_to_cl(ids)) {
             self.g15_rd_chans_keep((ta, d3));
             return Err(e);
         }
-        {
-            let mut ch = d3.lock();
-            ch.list_va = ch.chan_list.gpu_va().get();
-            let at = ch.state.raw_ptr().wrapping_add(0x10);
-            // SAFETY: +0x10, the notifier-list header's VA, is an in-bounds
-            // u64 of the channel's own state block.
-            unsafe { at.cast::<u64>().write_volatile(ch.list_va) };
-            crate::mem::dc_civac(at.cast_const(), 8);
-        }
+        Self::g15_chan_list(&d3, None);
         {
             let mut pool = self.g15.free_chans.lock();
             if pool.reserve(1, GFP_KERNEL).is_err() {
                 core::mem::drop(pool);
+                Self::g15_chan_list(&d3, Some(&ta));
+                self.g15.stamp_ids.lock().cl_to_pair(ids);
                 self.g15_rd_chans_keep((ta, d3));
                 return Err(ENOMEM);
             }

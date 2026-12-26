@@ -842,12 +842,15 @@ impl GpuManager::ver {
         };
         let (ta, d3) = match pair {
             Some(p) => p,
-            // With every stamp index taken: an idle pair of the queue's
-            // priority, else a kept or idle pair of another that may serve
-            // it (`G15Prio::serves`), whose priority the queue then runs at.
+            // With every stamp index taken: a pair of two kept compute
+            // channels or an idle pair of the queue's priority, else a kept
+            // or idle one of another that may serve it (`G15Prio::serves`),
+            // whose priority the queue then runs at.
             None => self
-                .g15_rd_steal(|p| p == want)
+                .g15_rd_from_cl(|p| p == want)
+                .or_else(|| self.g15_rd_steal(|p| p == want))
                 .or_else(|| pooled(&|p| p.serves(want)))
+                .or_else(|| self.g15_rd_from_cl(|p| p.serves(want)))
                 .or_else(|| self.g15_rd_steal(|p| p.serves(want)))
                 .ok_or_else(|| {
                     self.g15_rd_busy("127 stamp indices");
