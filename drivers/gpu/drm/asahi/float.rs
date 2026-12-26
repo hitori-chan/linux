@@ -166,16 +166,14 @@ impl F32U {
     fn from_i64(v: i64) -> F32U {
         F32U {
             sign: v < 0,
-            exp: 32,
-            frac: v.abs(),
+            ..F32U::from_u64(v.unsigned_abs())
         }
-        .norm()
     }
 
     fn from_u64(mut v: u64) -> F32U {
         let mut exp = 32;
         if v >= (1 << 63) {
-            exp = 31;
+            exp = 33;
             v >>= 1;
         }
         F32U {
@@ -196,7 +194,12 @@ impl F32U {
     }
 
     fn align(a: &mut F32U, b: &mut F32U) {
-        if a.exp > b.exp {
+        // A zero's exponent says nothing: the other operand keeps its bits.
+        if a.frac == 0 {
+            a.exp = b.exp;
+        } else if b.frac == 0 {
+            b.exp = a.exp;
+        } else if a.exp > b.exp {
             b.shr(a.exp - b.exp);
             b.exp = a.exp;
         } else {
@@ -215,7 +218,7 @@ impl F32U {
 
     fn div(self, other: F32U) -> F32U {
         if other.frac == 0 || self.is_inf() {
-            if self.sign {
+            if self.sign != other.sign {
                 F32U::NEG_INFINITY
             } else {
                 F32U::INFINITY
@@ -315,82 +318,68 @@ impl of::PropertyUnit for F32 {
     }
 }
 
-// TODO: Make this an actual test and figure out how to make it run.
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// A result against the FPU's: the same, or one unit in the last place off, as the rounding
+    /// here is not IEEE 754's; there are no NaNs here, a subnormal is 0, a 0
+    /// has either sign, and no operand is infinite.
+    fn check(op: &str, a: f32, b: f32, soft: F32, hard: f32) {
+        let zero = hard == 0.0 || hard.is_subnormal();
+        if hard.is_nan() || zero && soft.to_f32() == 0.0 {
+            return;
+        }
+        let off = i64::from(soft.to_f32().to_bits()) - i64::from(hard.to_bits());
+        assert!(
+            off.abs() <= 1,
+            "{a} {op} {b} = {hard}, not {}",
+            soft.to_f32()
+        );
+    }
+
     #[test]
-    fn test_all() {
-        fn add(a: f32, b: f32) {
-            println!(
-                "{} + {} = {} {}",
-                a,
-                b,
-                (F32::from_f32(a) + F32::from_f32(b)).to_f32(),
-                a + b
+    fn against_the_fpu() {
+        let v = [
+            1.0f32,
+            2.0,
+            1.123,
+            1.456,
+            7.567,
+            0.0012,
+            0.001,
+            1000.123,
+            0.0000001,
+            f32::MAX,
+            f32::MIN_POSITIVE,
+            0.0,
+        ];
+        for a in v.into_iter().flat_map(|a| [a, -a]) {
+            for b in v.into_iter().flat_map(|b| [b, -b]) {
+                let (x, y) = (F32::from_f32(a), F32::from_f32(b));
+                check("+", a, b, x + y, a + b);
+                check("-", a, b, x - y, a - b);
+                check("*", a, b, x * y, a * b);
+                check("/", a, b, x / y, a / b);
+            }
+        }
+        for v in [
+            0,
+            1,
+            0x7fff_ff80,
+            u32::MAX as u64,
+            i64::MAX as u64,
+            1 << 63,
+            u64::MAX,
+        ] {
+            check("+", v as f32, 0.0, F32::from(v), v as f32);
+            check(
+                "+",
+                v as i64 as f32,
+                0.0,
+                F32::from(v as i64),
+                v as i64 as f32,
             );
         }
-        fn sub(a: f32, b: f32) {
-            println!(
-                "{} - {} = {} {}",
-                a,
-                b,
-                (F32::from_f32(a) - F32::from_f32(b)).to_f32(),
-                a - b
-            );
-        }
-        fn mul(a: f32, b: f32) {
-            println!(
-                "{} * {} = {} {}",
-                a,
-                b,
-                (F32::from_f32(a) * F32::from_f32(b)).to_f32(),
-                a * b
-            );
-        }
-        fn div(a: f32, b: f32) {
-            println!(
-                "{} / {} = {} {}",
-                a,
-                b,
-                (F32::from_f32(a) / F32::from_f32(b)).to_f32(),
-                a / b
-            );
-        }
-
-        fn test(a: f32, b: f32) {
-            add(a, b);
-            sub(a, b);
-            mul(a, b);
-            div(a, b);
-        }
-
-        test(1.123, 7.567);
-        test(1.123, 1.456);
-        test(7.567, 1.123);
-        test(1.123, -7.567);
-        test(1.123, -1.456);
-        test(7.567, -1.123);
-        test(-1.123, -7.567);
-        test(-1.123, -1.456);
-        test(-7.567, -1.123);
-        test(1000.123, 0.001);
-        test(1000.123, 0.0000001);
-        test(0.0012, 1000.123);
-        test(0.0000001, 1000.123);
-        test(0., 0.);
-        test(0., 1.);
-        test(1., 0.);
-        test(1., 1.);
-        test(2., f32::INFINITY);
-        test(2., f32::NEG_INFINITY);
-        test(f32::INFINITY, 2.);
-        test(f32::NEG_INFINITY, 2.);
-        test(f32::NEG_INFINITY, 2.);
-        test(f32::MAX, 2.);
-        test(f32::MIN, 2.);
-        test(f32::MIN_POSITIVE, 2.);
-        test(2., f32::MAX);
-        test(2., f32::MIN);
-        test(2., f32::MIN_POSITIVE);
     }
 }
