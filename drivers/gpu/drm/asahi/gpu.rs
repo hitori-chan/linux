@@ -437,6 +437,14 @@ pub(crate) trait GpuManager: Send + Sync {
     fn ppm_target(&self, mw: u32);
     /// The GPU's energy since its firmware started, by the firmware's measure, in nJ.
     fn energy_nj(&self) -> u64;
+    /// G15: the utilization controller's busy target in % (debugfs
+    /// `asahi/g15_util_target`), set if given: the target set (0: the device
+    /// tree's), the firmware's and its last sample's busy share.
+    fn g15_util_target(&self, v: Option<u32>) -> [u32; 3];
+    /// G15: whether the SE governor's ceiling counts (debugfs
+    /// `asahi/g15_se_governor`), set if given: the word, engaged or not, its last
+    /// longest gap, its ceiling, the utilization's demand and the reason.
+    fn g15_se_governor(&self, on: Option<bool>) -> [u32; 6];
     /// G15: the firmware's utilization samples' busy ticks of any data
     /// master and the ticks they cover, since probe, and whether the GPU
     /// runs (`cpuceil`).
@@ -2133,6 +2141,14 @@ impl GpuManager for GpuManager::ver {
 
     fn energy_nj(&self) -> u64 {
         self.g15_energy_nj()
+    }
+
+    fn g15_util_target(&self, v: Option<u32>) -> [u32; 3] {
+        self.g15_util_target(v)
+    }
+
+    fn g15_se_governor(&self, on: Option<bool>) -> [u32; 6] {
+        self.g15_se_governor(on)
     }
 
     fn g15_busy_any(&self) -> (u64, u64, bool) {
