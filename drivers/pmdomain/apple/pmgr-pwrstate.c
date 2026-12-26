@@ -84,6 +84,7 @@ struct apple_pmgr_ps {
 	bool externally_clocked;
 	bool no_auto_pm;
 	bool cluster;
+	bool busy_told;
 	struct regmap *tvm;
 	struct regmap *pwrgate;
 	u32 pwrgate_offset, pwrgate_ff, pwrgate_mem;
@@ -158,11 +159,25 @@ static void apple_pmgr_ps_retention(struct apple_pmgr_ps *ps, bool on)
 			   on ? 0x55555555 & mem : 0);
 }
 
+/* The disable bit is only the request: the device is disabled once it is no longer busy */
+static void apple_pmgr_ps_wait_disabled(struct apple_pmgr_ps *ps)
+{
+	u32 cur = 0;
+
+	if (!regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
+					     !(cur & APPLE_PMGR_BUSY), 1,
+					     APPLE_PMGR_PS_SET_TIMEOUT) || ps->busy_told)
+		return;
+	ps->busy_told = true;
+	dev_warn(ps->dev, "PS %s: still busy after its disable (now: 0x%x)\n",
+		 ps->genpd.name, cur);
+}
+
 static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool auto_enable)
 {
 	int ret;
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
-	u32 reg, cur;
+	u32 reg, cur = 0;
 
 	if (ps->cluster)
 		return apple_pmgr_cluster_set(ps, pstate);
@@ -194,7 +209,9 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 
 		if (ret < 0)
 			dev_err(ps->dev, "PS %s: Failed to set reset/disable bits (now: 0x%x)\n",
-				genpd->name, reg);
+				genpd->name, cur);
+		else if (ps->force_disable)
+			apple_pmgr_ps_wait_disabled(ps);
 	}
 
 	if (pstate != APPLE_PMGR_PS_ACTIVE)
