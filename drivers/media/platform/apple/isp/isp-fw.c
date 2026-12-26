@@ -51,11 +51,11 @@ static int apple_isp_power_up_domains(struct apple_isp *isp)
 		return 0;
 
 	for (int i = 1; i < isp->pd_count; i++) {
-		ret = pm_runtime_get_sync(isp->pd_dev[i]);
+		ret = pm_runtime_resume_and_get(isp->pd_dev[i]);
 		if (ret < 0) {
 			dev_err(isp->dev,
 				"Failed to power up power domain %d: %d\n", i, ret);
-			while (--i != 1)
+			while (--i >= 1)
 				pm_runtime_put_sync(isp->pd_dev[i]);
 			return ret;
 		}
@@ -77,7 +77,7 @@ static void apple_isp_power_down_domains(struct apple_isp *isp)
 		ret = pm_runtime_put_sync(isp->pd_dev[i]);
 		if (ret < 0)
 			dev_err(isp->dev,
-				"Failed to power up power domain %d: %d\n", i, ret);
+				"Failed to power down power domain %d: %d\n", i, ret);
 	}
 
 	isp->pds_active = false;
@@ -315,11 +315,6 @@ static int isp_firmware_boot_stage1(struct apple_isp *isp)
 {
 	int err, retries;
 	// u32 val;
-
-	err = apple_isp_power_up_domains(isp);
-	if (err < 0)
-		return err;
-
 
 	isp_gpio_write32(isp, ISP_GPIO_CLOCK_EN, 0x1);
 
@@ -752,10 +747,14 @@ static int isp_firmware_boot(struct apple_isp *isp)
 {
 	int err;
 
+	err = apple_isp_power_up_domains(isp);
+	if (err < 0)
+		return err;
+
 	err = isp_firmware_boot_stage1(isp);
 	if (err < 0) {
 		isp_err(isp, "failed firmware boot stage 1: %d\n", err);
-		goto garbage_collect;
+		goto shutdown_stage1;
 	}
 
 	err = isp_firmware_boot_stage2(isp);
@@ -794,7 +793,6 @@ shutdown_stage2:
 	isp_firmware_shutdown_stage2(isp);
 shutdown_stage1:
 	isp_firmware_shutdown_stage1(isp);
-garbage_collect:
 	isp_collect_gc_surface(isp);
 	return err;
 }
