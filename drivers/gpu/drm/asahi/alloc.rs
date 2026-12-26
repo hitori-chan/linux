@@ -1030,6 +1030,11 @@ impl HeapAllocator {
 
     /// Backs `size` bytes at `start` with a new block.
     fn back(&mut self, start: u64, size: usize) -> Result {
+        // The block's place in the list first (`&mut self`: no one else takes it): a mapping must not
+        // be dropped under the mm lock, which its unmap's locks come before.
+        self.mm
+            .with_inner(|inner| inner.backing_objects.reserve(1, GFP_KERNEL))?;
+
         let mut obj = crate::gem::new_kernel_object_in(&self.dev, size, &self.vm)?;
         if self.cpu_maps && debug_enabled(DebugFlags::FillAllocations) {
             let obj_size = obj.size();
@@ -1068,7 +1073,6 @@ impl HeapAllocator {
         };
         self.mm.with_inner(|inner| -> Result {
             let objs = &mut inner.backing_objects;
-            objs.reserve(1, GFP_KERNEL)?;
             let i = objs.partition_point(|b| b.start < start);
             objs.insert_within_capacity(i, block).map_err(|_| ENOMEM)
         })?;
