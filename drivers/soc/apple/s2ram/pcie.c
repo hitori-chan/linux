@@ -15,6 +15,7 @@
 #include <linux/delay.h>
 #include <linux/kernel.h>
 #include <linux/math64.h>
+#include <linux/pci_regs.h>
 #include <linux/printk.h>
 
 #include <asm/arch_timer.h>
@@ -37,7 +38,8 @@
 #define PORT_DRAIN		0x820	/* busy while bytes 0 and 2 are both set */
 #define PORT_PERST		0x82c	/* bit 0 clear: asserted */
 
-#define CFG_LTSSM(p)		(0x8000 * (p) + 0x728)
+#define CFG_PORT(p)		(0x8000 * (p))	/* a root port's configuration space */
+#define CFG_LTSSM(p)		(CFG_PORT(p) + 0x728)
 #define LTSSM_STATE		GENMASK(5, 0)
 #define LTSSM_L1_IDLE		0x14
 
@@ -112,6 +114,7 @@ static bool port_down(unsigned int p)
 	void __iomem *port = s2r_reg(S2R_PCIE_PORT0 + p, 0);
 	void __iomem *lane = s2r_reg(S2R_PCIE_PHY0 + p, PHY_LANE_CFG);
 	void __iomem *axi2af = s2r_reg(S2R_PCIE_AXI2AF, 0);
+	void __iomem *cfg = s2r_reg(S2R_PCIE_CFG, CFG_PORT(p));
 	u64 start;
 	u32 v;
 
@@ -120,6 +123,9 @@ static bool port_down(unsigned int p)
 
 	s2r_rmw(port + PORT_INTMSK, 0, PORT_INT_AER);
 	writel(PORT_INT_AER, port + PORT_INTSTAT);
+	/* nothing passes the port from here on; the PCI core's noirq resume writes both back */
+	writew(0, cfg + PCI_COMMAND);
+	s2r_rmw(cfg + PCI_PRIMARY_BUS, GENMASK(23, 8), 0);
 	s2r_rmw(port + PORT_APPCLK, 0, PORT_APPCLK_AUTO_DIS);
 	writel(0x11, port + PORT_PME_TO);
 	s2r_poll(port + PORT_PME_TO, BIT(0), 0, 10000);
