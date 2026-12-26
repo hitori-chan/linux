@@ -594,17 +594,45 @@ impl GpuManager::ver {
             unsafe { bell.write_volatile(1) };
             crate::mem::dc_civac(bell.cast_const(), 1);
         }
+        // The target (+0xb9c) and the sample's busy share (+0x9ae0).
+        let [fw, busy] = self.g15_fw_words([0xb9c, 0x9ae0]);
+        [set, fw, busy]
+    }
+
+    /// Words of HwDataA by their offsets, as the firmware left them.
+    fn g15_fw_words<const N: usize>(&self, offs: [usize; N]) -> [u32; N] {
         self.initdata.hwdata_a.with(|raw, _| {
             let base = core::ptr::from_ref(raw).cast::<u8>();
-            let fw = |off: usize| {
+            offs.map(|off| {
                 let q = base.wrapping_add(off);
                 crate::mem::dc_civac(q, 4);
                 // SAFETY: a word of HwDataA, 4-byte aligned, which the firmware updates.
                 unsafe { q.cast::<u32>().read_volatile() }
-            };
-            // The target (+0xb9c) and the sample's busy share (+0x9ae0).
-            [set, fw(0xb9c), fw(0x9ae0)]
+            })
         })
+    }
+
+    /// Whether the SE governor's ceiling counts, set to `on` if given: the
+    /// power-control block's engagement word, which the firmware reads at each
+    /// power sample (`armfw_g15c_273` sub_FFFFFC000002A004: with 0 the ceiling is
+    /// the top state). macOS writes 1 on this chip and 0 on those without it.
+    /// Returns the word, whether the governor is engaged, the last window's
+    /// longest idle gap (us), its ceiling and the utilization controller's demand
+    /// (states x 100), and the demand's reason.
+    pub(crate) fn g15_se_governor(&self, on: Option<bool>) -> [u32; 6] {
+        let p = self.initdata.pwr_ctl.raw_ptr().cast::<u8>();
+        let w = p.wrapping_add(PWR_CTL::ver.se_on).cast::<u32>();
+        crate::mem::dc_civac(w.cast::<u8>().cast_const(), 4);
+        if let Some(on) = on {
+            // SAFETY: The power-control block (0x6a0 bytes), mapped for the device's life.
+            unsafe { w.write_volatile(u32::from(on)) };
+            crate::mem::dc_civac(w.cast::<u8>().cast_const(), 4);
+        }
+        // SAFETY: As above.
+        let set = unsafe { w.read_volatile() };
+        let [count, criteria, gap, ceiling, demand, reason] =
+            self.g15_fw_words([0x2f74, 0x3024, 0x2fcc, 0x2ffc, 0xbd0, 0x3c]);
+        [set, u32::from(count >= criteria), gap, ceiling, demand, reason]
     }
 
     /// The firmware's energy counter, power-control block +0x1d8 (27.2:

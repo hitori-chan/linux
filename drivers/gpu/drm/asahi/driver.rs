@@ -114,6 +114,10 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// apple,perf-tgt-utilization); read, with the firmware's own word and its
     /// last sample's busy share.
     _util_target: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
+    /// debugfs `asahi/g15_se_governor`: 0 takes the SE governor's ceiling off the
+    /// GPU's clock, 1 (the driver's, macOS's on this chip) puts it back; read,
+    /// with the governor's state.
+    _se_governor: Pin<KBox<debugfs::File<Arc<dyn gpu::GpuManager>>>>,
     /// debugfs `asahi/g15_idle_release_ms`: the idle release's spell
     /// (`gpu::G15_IDLE_RELEASE_MS`), set at runtime; read, it gives the
     /// spell and the releases so far.
@@ -943,6 +947,36 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let se_governor = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_se_governor",
+                Ok::<_, Error>(gpu.clone()),
+                &|g: &Arc<dyn gpu::GpuManager>, f| {
+                    let [on, engaged, gap, ceiling, demand, reason] = g.g15_se_governor(None);
+                    writeln!(
+                        f,
+                        "{on} engaged {engaged} gap {gap} ceiling {ceiling} demand {demand} reason {reason}"
+                    )
+                },
+                &|g: &Arc<dyn gpu::GpuManager>, r| {
+                    let mut buf = [0u8; 4];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let on = match buf[..n].trim_ascii() {
+                        b"0" => false,
+                        b"1" => true,
+                        _ => return Err(EINVAL),
+                    };
+                    g.g15_se_governor(Some(on));
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let idle_release = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_idle_release_ms",
@@ -1116,6 +1150,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _xq: xq,
             _in_own: in_own,
             _util_target: util_target,
+            _se_governor: se_governor,
             _idle_release: idle_release,
             _clock_floor: clock_floor,
             _idleoff: idleoff,
