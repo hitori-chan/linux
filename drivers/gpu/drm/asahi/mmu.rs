@@ -2258,7 +2258,16 @@ impl Uat {
 
 impl Drop for Uat {
     fn drop(&mut self) {
-        // Make sure we flush the TLBs
+        // `Uat::new` put the lower kernel VM's root in every slot, and it is
+        // freed after this: no slot leads to it, nor to a client's, any more.
+        // ttb1 is the firmware's own root, which stays. No handoff lock: the
+        // firmware may be dead with its half held.
+        let inner = self.inner.lock();
+        for ctx in inner.ttbs() {
+            ctx.ttb0.store(0, Ordering::SeqCst);
+        }
+        // Make sure we flush the TLBs, before the lock goes: a VM that closes
+        // then finds its slot empty, and frees its root with no flush.
         mem::tlbi_all();
         mem::sync();
     }
