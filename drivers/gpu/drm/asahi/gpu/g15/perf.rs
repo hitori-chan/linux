@@ -199,6 +199,10 @@ pub(crate) struct G15Perf {
     /// Submissions held back on the host, by what their first held command
     /// waits for (`G15Hold`).
     pub(super) held: [AtomicU64; 2],
+    /// The render pairs busy queues gave up to those in line (`G15Line`), and
+    /// the longest a queue was in line for one.
+    pub(super) line_given: AtomicU64,
+    pub(super) line_max_us: AtomicU64,
     /// Render passes whose target memory was a block of its own, the
     /// queue's ring full-grown and without a free instance, and the times
     /// that a ring grew.
@@ -246,6 +250,8 @@ impl G15Perf {
             completed_by: [const { AtomicU64::new(0) }; 3],
             poll_first: AtomicU64::new(0),
             held: [const { AtomicU64::new(0) }; 2],
+            line_given: AtomicU64::new(0),
+            line_max_us: AtomicU64::new(0),
             rt_own: AtomicU64::new(0),
             rt_grown: AtomicU64::new(0),
             irqs: AtomicU64::new(0),
@@ -625,7 +631,14 @@ impl GpuManager::ver {
             g.perf.poll_first.load(Ordering::Relaxed)
         )?;
         let h = |i: usize| g.perf.held[i].load(Ordering::Relaxed);
-        writeln!(f, "held res {} behind {}", h(0), h(1))?;
+        writeln!(
+            f,
+            "held res {} behind {} given {} line_max_us {}",
+            h(0),
+            h(1),
+            g.perf.line_given.load(Ordering::Relaxed),
+            g.perf.line_max_us.load(Ordering::Relaxed)
+        )?;
         writeln!(
             f,
             "rt_own {} grown {}",
