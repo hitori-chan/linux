@@ -67,7 +67,32 @@ fn rt_zeroed(
     Ok(a)
 }
 
-/// An array of `len` bytes from the render scratch heap, zeroed.
+/// A ring instance's size for tilemaps of `tilemap_size` bytes.
+fn rt_stride(tilemap_size: usize) -> usize {
+    (tilemap_size.next_multiple_of(0x1000) + RT_LAYERMETA + RT_HEAPMETA).next_multiple_of(0x1000)
+}
+
+/// The sizes of the arrays of a queue's set that grow with its target: the
+/// ring's first chunk, the tail-pointer cache, the cluster tilemaps.
+fn rt_set_lens(tilemap_size: usize, tpc_size: usize) -> [usize; 3] {
+    [
+        RtChunk::len(rt_stride(tilemap_size)),
+        tpc_size,
+        tilemap_size * RT_SEGMENTS,
+    ]
+}
+
+/// Whether a queue's set for `geo` can fit the window every client's come from,
+/// with nothing else in it: 9 layers of 16384x16384 with 16x16 pixel utiles, 37
+/// with 32x32. One that does not fit beside the others' is `ENOMEM`.
+pub(super) fn rt_fits(geo: &G15RdGeom) -> bool {
+    let window = crate::gpu::IOVA_KERN_RT_RANGE;
+    let lens = rt_set_lens(geo.tilemap_size(), geo.tpc_size());
+    lens.iter().sum::<usize>() as u64 <= window.end - window.start
+}
+
+/// An array of `len` bytes from the render scratch heap, zeroed: a small one,
+/// as the allocators' lock is held.
 fn rt_array(
     g: &mut crate::alloc::DefaultAllocator,
     len: usize,
@@ -401,20 +426,30 @@ impl GpuManager::ver {
         tilemap_size: usize,
         tpc_size: usize,
     ) -> Result<G15RtShared> {
+        let stride = rt_stride(tilemap_size);
+        // The arrays that grow with the target: zeroed with the lock dropped.
+        let [ring_len, tpc_len, tm_len] = rt_set_lens(tilemap_size, tpc_size);
         let mut guard = self.alloc.lock();
         let g = &mut guard.rt;
-        let stride = (tilemap_size.next_multiple_of(0x1000) + RT_LAYERMETA + RT_HEAPMETA)
-            .next_multiple_of(0x1000);
+        let ring = rt_alloc(g, ring_len, b"RTMA")?;
+        let tpc = rt_alloc(g, tpc_len, b"TPC ")?;
+        let tilemaps = rt_alloc(g, tm_len, b"CTMP")?;
+        drop(guard);
+        let first = RtChunk::new(0, rt_zeroed(ring, ring_len)?, 0);
+        let tpc = rt_zeroed(tpc, tpc_len)?;
+        let cl_tilemaps = rt_zeroed(tilemaps, tm_len)?;
+        let mut guard = self.alloc.lock();
+        let g = &mut guard.rt;
         let sh = G15RtShared {
             tilemap_size,
-            first: RtChunk::new(0, rt_array(g, RtChunk::len(stride), b"RTMA")?, 0),
+            first,
             more: [const { SetOnce::new() }; RT_CHUNKS - 1],
             chunks: AtomicUsize::new(1),
             // The first pass gets instance 0.
             last: AtomicUsize::new(RT_RING - 1),
             stride,
-            tpc: rt_array(g, tpc_size, b"TPC ")?,
-            cl_tilemaps: rt_array(g, tilemap_size * RT_SEGMENTS, b"CTMP")?,
+            tpc,
+            cl_tilemaps,
             cl_layermeta: rt_array(g, 0x100 * RT_SEGMENTS, b"CLMT")?,
             meta1: rt_array(g, 0x80, b"MTA1")?,
             meta2: rt_array(g, (0x2C0 * RT_CLUSTERS + 0x680) as usize, b"MTA2")?,

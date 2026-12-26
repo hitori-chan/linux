@@ -213,6 +213,9 @@ pub(crate) struct Queue {
     g15_chan: Option<Arc<gpu::G15Chan>>,
     /// The G15 render state, created at the queue's first render command.
     g15_rd: Option<Arc<Mutex<gpu::G15RdQueue>>>,
+    /// The TA-only render-target buffers of its passes (`g15_rt_new`). Not in
+    /// the render state: they take long to make, and the poller locks that.
+    g15_rt: Option<Arc<gpu::G15RtShared>>,
     /// The G15 render pool the queue's TA and 3D jobs register
     /// (`asahi.g15_uma_pools`), taken with its render state.
     g15_uma: Option<Arc<gpu::G15Uma>>,
@@ -724,6 +727,7 @@ impl Queue::ver {
                 uapi::drm_asahi_priority_DRM_ASAHI_PRIORITY_REALTIME.saturating_sub(priority),
             ),
             g15_rd: None,
+            g15_rt: None,
             g15_uma: None,
             g15_cl_uma: None,
             g15_held: Arc::pin_init(
