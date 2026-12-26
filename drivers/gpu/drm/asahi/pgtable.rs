@@ -18,7 +18,11 @@ use kernel::{
     addr::PhysicalAddr,
     error::Result,
     page::Page,
-    prelude::*, //
+    prelude::*,
+    sync::barrier::{
+        dma_mb,
+        Write, //
+    }, //
 };
 
 use crate::debug::*;
@@ -507,6 +511,9 @@ impl UatPageTable {
                                 mod_pr_debug!("UATPageTable::with_pages: alloc PT at {:#x}\n", pt_page.phys());
                                 let pt_paddr = Page::into_phys(pt_page);
                                 upte_val = pt_paddr | PTE_TYPE_LEAF_TABLE;
+                                // The GPU may walk here at any time: the table's zeroes come before
+                                // its address, for an observer outside the inner shareable domain.
+                                dma_mb(Write);
                                 upte.store(upte_val, Ordering::Relaxed);
                             }
                             if upte_val & PTE_TYPE_BITS == PTE_TYPE_LEAF_TABLE {
