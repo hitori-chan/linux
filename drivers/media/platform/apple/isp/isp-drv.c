@@ -44,6 +44,11 @@ static int apple_isp_attach_genpd(struct apple_isp *isp)
 	if (isp->pd_count <= 1)
 		return 0;
 
+	/* the first domain is the processor's; pmgr reads the property at its own probe, so it comes with a boot, no overlay */
+	struct device_node *cpu_pd __free(device_node) =
+		of_parse_phandle(dev->of_node, "power-domains", 0);
+	isp->cpu_force_disable = of_property_read_bool(cpu_pd, "apple,force-disable");
+
 	isp->pd_dev = devm_kcalloc(dev, isp->pd_count, sizeof(*isp->pd_dev),
 				   GFP_KERNEL);
 	if (!isp->pd_dev)
@@ -605,6 +610,7 @@ static const struct apple_isp_hw apple_isp_hw_t6031 = {
 	.scl1 = true,
 	.lpdp = false,
 	.meta_size = ISP_META_SIZE_T6031,
+	.close_fabric = true,
 };
 
 static const struct of_device_id apple_isp_of_match[] = {

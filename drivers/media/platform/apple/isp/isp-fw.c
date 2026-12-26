@@ -264,6 +264,62 @@ static void isp_reset_coproc_t6031(struct apple_isp *isp)
 	msleep(50);
 }
 
+/* Each fabric port's transactions still outstanding, in the order of its limits above: LLT, bulk CPU, bulk DMA, RT */
+static const u32 isp_fabric_busy_t6031[] = { 0xd4c, 0xe5c, 0xf6c, 0x1090 };
+
+/* up to 101 ms a port, as macOS waits */
+static bool isp_fabric_drain_t6031(struct apple_isp *isp)
+{
+	bool idle = true;
+
+	for (int i = 0; i < ARRAY_SIZE(isp_fabric_busy_t6031); i++) {
+		u32 val = 0;
+
+		for (int j = 0; j < 101; j++) {
+			val = isp_coproc_read32(isp, isp_fabric_busy_t6031[i]);
+			if (!val)
+				break;
+			usleep_range(1000, 1100);
+		}
+		idle &= !val;
+	}
+
+	return idle;
+}
+
+/*
+ * t6031 before its power goes, as AppleH13CamIn::ISP_Suspend does it whether or not the firmware suspended (27.3
+ * fffffe00097021a8-fffffe0009702410): what is in flight completes, then the fabric's limits close, so that a
+ * processor still running reaches no memory. A power domain with transactions in flight may never go off.
+ */
+static void isp_close_fabric_t6031(struct apple_isp *isp)
+{
+	u32 val;
+
+	udelay(10);
+	isp_fabric_drain_t6031(isp);
+	udelay(10);
+
+	val = isp_coproc_read32(isp, ISP_COPROC_FABRIC_CTRL_T6031);
+	isp_coproc_write32(isp, ISP_COPROC_FABRIC_CTRL_T6031, val & ~ISP_COPROC_FABRIC_CTRL_STOP);
+	for (int i = 0; i < ARRAY_SIZE(isp_fabric_t6031); i++)
+		isp_coproc_write32(isp, isp_fabric_t6031[i], 0);
+
+	if (!isp_fabric_drain_t6031(isp))
+		dev_warn(isp->dev, "powered off with transactions outstanding: 0x%x 0x%x 0x%x 0x%x\n",
+			 isp_coproc_read32(isp, isp_fabric_busy_t6031[0]), isp_coproc_read32(isp, isp_fabric_busy_t6031[1]),
+			 isp_coproc_read32(isp, isp_fabric_busy_t6031[2]), isp_coproc_read32(isp, isp_fabric_busy_t6031[3]));
+}
+
+/* The sensor's stream stopped at its interface: the firmware, which did not suspend, did not stop it. */
+static void isp_reset_sif_t6031(struct apple_isp *isp)
+{
+	msleep(100);
+	isp_gpio_write32(isp, ISP_GPIO_SIF_T6031, isp_gpio_read32(isp, ISP_GPIO_SIF_T6031) | ISP_GPIO_SIF_RESET);
+	udelay(100);
+	isp_gpio_write32(isp, ISP_GPIO_SIF_T6031, isp_gpio_read32(isp, ISP_GPIO_SIF_T6031) & ~ISP_GPIO_SIF_RESET);
+}
+
 static int isp_reset_coproc(struct apple_isp *isp)
 {
 	int retries;
@@ -323,7 +379,11 @@ wfi:
 static void isp_firmware_shutdown_stage1(struct apple_isp *isp)
 {
 	isp_gpio_write32(isp, ISP_GPIO_1, 0xfeedbabe); /* real funny */
-	isp_coproc_write32(isp, ISP_COPROC_CONTROL, 0x0);
+	if (isp->hw->close_fabric)
+		isp_close_fabric_t6031(isp);
+	/* macOS leaves t6031's to the power-off, which disables the processor's domain first (27.3 fffffe00096fdd0c) */
+	if (!isp->hw->close_fabric || !isp->cpu_force_disable)
+		isp_coproc_write32(isp, ISP_COPROC_CONTROL, 0x0);
 
 	apple_isp_power_down_domains(isp);
 }
@@ -699,6 +759,17 @@ static int isp_stop_command_processor(struct apple_isp *isp)
 		return -ENODEV;
 	}
 
+	/* macOS gives it 200 ms and goes on without */
+	if (isp->hw->close_fabric) {
+		for (retries = 0; retries < 20; retries++) {
+			if (isp_coproc_read32(isp, ISP_COPROC_STATUS) & ISP_COPROC_IN_WFI)
+				break;
+			usleep_range(10000, 11000);
+		}
+		if (retries == 20)
+			dev_warn(isp->dev, "suspended, but not in WFI\n");
+	}
+
 	return 0;
 }
 
@@ -809,6 +880,8 @@ static int isp_firmware_boot(struct apple_isp *isp)
 disable_irqs:
 	isp_disable_irq(isp);
 shutdown_stage1:
+	if (isp->hw->close_fabric)
+		isp_reset_sif_t6031(isp);
 	isp_firmware_shutdown_stage1(isp);
 	isp_firmware_shutdown_stage3(isp);
 	isp_firmware_shutdown_stage2(isp);
@@ -819,7 +892,8 @@ shutdown_stage1:
 static void isp_firmware_shutdown(struct apple_isp *isp)
 {
 	flush_workqueue(isp->wq);
-	isp_stop_command_processor(isp);
+	if (isp_stop_command_processor(isp) && isp->hw->close_fabric)
+		isp_reset_sif_t6031(isp);
 	isp_disable_irq(isp);
 	isp_firmware_shutdown_stage1(isp);
 	isp_firmware_shutdown_stage3(isp);
