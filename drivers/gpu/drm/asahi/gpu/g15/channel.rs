@@ -270,8 +270,7 @@ impl G15ClChannel {
     /// with no read of the word. It is fresh on every channel: each check
     /// it cannot answer reads the word, so it never trails the jobs
     /// submitted by more than `n` and a submission (a stamp compares only
-    /// within 2^23 jobs). The completed stamp is not: a TA channel's never
-    /// moves.
+    /// within 2^23 jobs).
     pub(super) fn table_under(&self, n: u32) -> bool {
         self.after(self.shared.seen()) < n || self.in_table() < n
     }
@@ -318,9 +317,12 @@ pub(crate) struct G15ChanShared {
     /// word, which the post-process writes after the retire. None: `words`
     /// +0x04, once `fw_words` is used up.
     pub(crate) fw_word: Option<(Arc<fw::types::GpuArray<u8>>, usize)>,
-    /// The stamp of the last job whose fence completed (`g15_cl_retire`),
-    /// which moves only forward but at a reset (`g15_chan_reset`). Only a
-    /// 3D or compute channel's moves: the TA's stays at its reset.
+    /// The stamp of the last job whose fence completed (`g15_cl_retire`), a
+    /// TA channel's with its pass's, which moves only forward but at a reset
+    /// (`g15_chan_reset`). Every channel's moves, a TA channel's too, though
+    /// none is read while it is one: a stamp compares only within 2^23 jobs,
+    /// and a render pair can become compute channels at any time
+    /// (`g15_cl_from_pair`).
     completed: AtomicU32,
     /// The highest host stamp word read (`words`, and the stamp a reset
     /// forces): a lower bound of the word, which moves only forward.
