@@ -364,10 +364,32 @@ impl UatPageTable {
         })
     }
 
-    /// Frees a table `with_pages` allocated; the firmware's own stay.
-    fn free_table(&self, phys: PhysicalAddr) {
-        if self.fw_tables.iter().any(|r| r.contains(&phys)) {
+    /// Frees `level`'s table at `iova`, linked from the table at `parent`, if `with_pages`
+    /// allocated it; the firmware's own stay.
+    fn free_table(&self, parent: PhysicalAddr, level: usize, iova: u64, phys: PhysicalAddr) {
+        let fw = |table: PhysicalAddr| self.fw_tables.iter().any(|r| r.contains(&table));
+        if fw(phys) {
             return;
+        }
+        if fw(parent) {
+            // The firmware's table outlives this one, and the firmware walks it: the entry goes
+            // first, and the translations made through it.
+            // SAFETY: the firmware's tables are safe to borrow a struct page from.
+            let table = unsafe { Page::borrow_phys_unchecked(&parent) };
+            let cleared = table.with_pointer_into_page(
+                Self::index(iova, level + 1) * PTE_SIZE,
+                PTE_SIZE,
+                |p| {
+                    // SAFETY: a valid pointer to an aligned entry.
+                    unsafe { &*p.cast_const().cast::<Pte>() }.store(0, Ordering::Relaxed);
+                    Ok(())
+                },
+            );
+            if cleared.is_err() {
+                return;
+            }
+            crate::mem::tlbi_all();
+            crate::mem::sync();
         }
         // SAFETY: a table outside the firmware's regions was allocated by `with_pages`
         // with Page::into_phys(), and the walk that frees it drops its last reference.
@@ -384,6 +406,11 @@ impl UatPageTable {
     /// the leaf entries' bit 11.
     fn region(&self) -> u32 {
         ((self.va_range.start >> UAT_IAS) & 1) as u32
+    }
+
+    /// The index of `iova`'s entry in its table of `level`.
+    const fn index(iova: u64, level: usize) -> usize {
+        ((iova >> (UAT_PGBIT + level * UAT_LVBIT)) & UAT_LVMSK) as usize
     }
 
     fn with_pages<F>(
@@ -425,7 +452,8 @@ impl UatPageTable {
         'outer: while iova < end {
             mod_pr_debug!("UATPageTable::with_pages: iova={:#x}\n", iova);
             let addr_diff = last_iova ^ iova;
-            for level in (0..UAT_LEVELS - 1).rev() {
+            // From the leaf up: a table goes while its parent's address is still known
+            for level in 0..UAT_LEVELS - 1 {
                 // If the iova has changed at this level or above, invalidate the physaddr
                 if addr_diff & !((1 << (UAT_PGBIT + (level + 1) * UAT_LVBIT)) - 1) != 0 {
                     if let Some(phys) = pt_addr[level].take() {
@@ -435,7 +463,9 @@ impl UatPageTable {
                                 level,
                                 phys
                             );
-                            self.free_table(phys);
+                            if let Some(parent) = pt_addr[level + 1] {
+                                self.free_table(parent, level, last_iova, phys);
+                            }
                         }
                         mod_pr_debug!("UATPageTable::with_pages: invalidate level {}\n", level);
                     }
@@ -451,8 +481,7 @@ impl UatPageTable {
                         level,
                         phys
                     );
-                    let upidx = ((iova >> (UAT_PGBIT + (level + 1) * UAT_LVBIT) as u64) & UAT_LVMSK)
-                        as usize;
+                    let upidx = Self::index(iova, level + 1);
                     // Under the firmware's root its shared L2 is taken as it is, whatever
                     // its entry reads (`FW_SHARED_L2_IDX`): a table allocated for an entry
                     // read empty would hold mappings the firmware's next wake drops.
@@ -512,7 +541,7 @@ impl UatPageTable {
                 }
             }
 
-            let idx = ((iova >> UAT_PGBIT as u64) & UAT_LVMSK) as usize;
+            let idx = Self::index(iova, 0);
             let max_count = UAT_NPTE - idx;
             let count = (((end - iova) >> UAT_PGBIT) as usize).min(max_count);
             let phys = pt_addr[0].unwrap();
@@ -540,14 +569,14 @@ impl UatPageTable {
         }
 
         if free {
-            for level in (0..UAT_LEVELS - 1).rev() {
-                if let Some(phys) = pt_addr[level] {
+            for level in 0..UAT_LEVELS - 1 {
+                if let (Some(parent), Some(phys)) = (pt_addr[level + 1], pt_addr[level]) {
                     mod_pr_debug!(
                         "UATPageTable::with_pages: free level {} {:#x?}\n",
                         level,
                         phys
                     );
-                    self.free_table(phys);
+                    self.free_table(parent, level, last_iova, phys);
                 }
             }
         }
