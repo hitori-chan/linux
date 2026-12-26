@@ -14,11 +14,14 @@
 // DART's own, it has the DART saved and left suspended through the system's resume; taken again just before the
 // mailbox, it has the DART restored. macOS sets the SEP's mappers inactive and active at the same two places.
 //
+// Its clients are quiet through every system sleep, s2idle too, from the driver's suspend to its resume (quiesce,
+// reopen): they use the sensor, whose SPI controller loses its power in either.
+//
 // A SEP that cannot sleep ends the suspend. One that slept in an entry that was then given up stays asleep: it has gated
 // its block, only a power loss resumes it, and an access to the block does not end. The next real sleep's wake has it
 // back.
 
-use crate::{bio, proto, State, SepData, CR, POLL_MS, SLEEP_REPLY_MS};
+use crate::{bio, mesa, proto, State, SepData, CR, POLL_MS, SLEEP_REPLY_MS};
 use kernel::{
     bindings,
     error::to_result,
@@ -28,7 +31,7 @@ use kernel::{
     time,
 };
 
-/// How long the operations in flight may take to end before SLEEP, as `AppleSEPGenericTransfer::disable` waits for
+/// How long the operations in flight may take to end before a sleep, and again before SLEEP, as `AppleSEPGenericTransfer::disable` waits for
 /// the transport's lock (rda AppleSEPGenericTransfer_272 0xfffffe0009d59064, 10 s).
 const QUIESCE_MS: u32 = 10_000;
 /// The wait for the SEP's power gate (`function-wait_for_power_gate`, 5 s).
@@ -47,7 +50,7 @@ const PS_AUTO_ENABLE: u32 = 1 << 28;
 
 /// The SEP's power, `SepData::sep_power`, and what may be sent in each (may_send).
 pub(crate) const PWR_AWAKE: u32 = 0;
-/// New operations refused (bio::open), those in flight ending; messages still go out.
+/// A system sleep under way: new operations refused (bio::open), those in flight ended; messages still go out.
 pub(crate) const PWR_QUIESCING: u32 = 1;
 /// SLEEP sent.
 pub(crate) const PWR_SLEEPING: u32 = 2;
@@ -126,8 +129,8 @@ impl SepData {
         self.sep_power.load(CR) == PWR_AWAKE
     }
 
-    /// Whether sep_sleep would sleep the SEP now.
-    fn may_sleep(&self) -> bool {
+    /// Whether there are clients to quiet: the bring-up done, the SEP awake.
+    fn may_quiesce(&self) -> bool {
         self.sep_up()
             && self.bio_ready.load(Relaxed)
             && !self.bio_stopped.load(Relaxed)
@@ -145,7 +148,7 @@ impl SepData {
 
     /// In the suspend, before the DART's own: the SEP lets its DART go if it is to sleep.
     pub(crate) fn dart_release(&self) {
-        if !self.may_sleep() || self.dart_released.load(Relaxed) {
+        if self.sep_power.load(CR) != PWR_QUIESCING || self.dart_released.load(Relaxed) {
             return;
         }
         match self.dart_status(rpm_ffi::RPM_SUSPENDED) {
@@ -204,26 +207,84 @@ impl SepData {
         }
     }
 
-    /// The endpoints open again: at the wake, or when the SEP does not sleep after all.
+    /// The endpoints open again: at the wake, or when the SEP does not sleep after all. A CANCEL that no CAPTURE had
+    /// seen when user space froze is lost with it: one restarted at the thaw waits on, for a finger or its window's end.
     fn cancels_off(&self) {
         self.bio_cancel.store(false, Relaxed);
         self.fido_cancel.store(false, CR);
     }
 
-    /// The sleep given up with the SEP awake.
-    fn sleep_abort(&self, why: &str) -> Error {
+    /// Operations may run again: quiesce undone.
+    fn reopen(&self) {
         self.cancels_off();
         self.sep_power.store(PWR_AWAKE, CR);
+    }
+
+    /// The suspend given up by quiesce itself, after which the PM core calls no resume of this driver's.
+    fn quiesce_abort(&self, why: &str) -> Error {
+        self.reopen();
+        dev_err!(self.dev, "[sep2] sleep: {}: no sleep\n", why);
+        EBUSY
+    }
+
+    /// The suspend given up with the SEP awake. Its clients stay quiet until the resume: the sensor's SPI controller may
+    /// be without power by now.
+    fn sleep_abort(&self, why: &str) -> Error {
+        self.sep_power.store(PWR_QUIESCING, CR);
         dev_err!(self.dev, "[sep2] sleep: {}: the SEP stays awake\n", why);
         EBUSY
     }
 
-    /// The SEP put to sleep, in the late suspend:
-    /// 1. the clients' operations end and their endpoints go quiet. macOS's clients each wait for their request in
-    ///    flight, then disable their endpoint; `sbio` cancels a match or an enrolment and powers the sensor off first
-    ///    (rda AppleMesaSEPDriver_272 `powerOffCompletionHandler` 0xfffffe0009aae474). Here: new operations refused, the
-    ///    touch waits cancelled, then `bio_op` and `sks_serial` taken (held until SLEEP's answer), an open enrolment or
-    ///    match stopped (bio::sleep_stop), and no app, key store or control request left in flight;
+    /// In the suspend of every system sleep, with the sensor's SPI and the SEP's DART still up: the clients' operations
+    /// end, and none begins until the resume (sep_wake).
+    ///
+    /// A request of the authenticator's runs in a worker, which no suspend freezes: it waits up to 30 s for a touch and
+    /// reads the sensor's status over SPI at least every 100 ms. The noirq phase takes the SPI controller's power, for
+    /// s2idle as for a suspend to RAM, and an access to a block without power may hang the CPU.
+    ///
+    /// macOS's clients each wait for their request in flight, then disable their endpoint; `sbio` cancels a match or an
+    /// enrolment and powers the sensor off first (rda AppleMesaSEPDriver_272 `powerOffCompletionHandler`
+    /// 0xfffffe0009aae474). Here: new operations refused, the touch waits cancelled, the authenticator's worker and then
+    /// `bio_op`'s holder awaited. A suspend to RAM stops an enrolment or a match that userspace left open too
+    /// (bio::sleep_stop); s2idle leaves it, the sensor keeping its supply, and its next CAPTURE goes on.
+    pub(crate) fn quiesce(&self) -> Result {
+        let start = time::Instant::<time::Monotonic>::now();
+        // the bring-up uses the sensor too; each of its steps has a limit, so a later sleep finds it done or stopped
+        if self.sep_up() && !self.closing.load(Relaxed) {
+            let settled = self.wait_for(QUIESCE_MS, |_| {
+                (self.bio_ready.load(Relaxed) || self.bio_stopped.load(Relaxed)).then_some(())
+            });
+            if settled.is_none() {
+                return Err(self.quiesce_abort("the SEP's bring-up did not end"));
+            }
+        }
+        if !self.may_quiesce() {
+            return Ok(());
+        }
+        self.sep_power.store(PWR_QUIESCING, CR);
+        self.bio_cancel.store(true, Relaxed);
+        self.fido_cancel.store(true, CR);
+        mesa::irq_kick();
+        self.wq.notify_all();
+        let left = (i64::from(QUIESCE_MS) - start.elapsed().as_millis()).max(0) as u32;
+        let idle = self.wait_for(left, |_| (self.fido_busy.load(CR) == 0).then_some(()));
+        if idle.is_none() {
+            return Err(self.quiesce_abort("a FIDO2 request did not end"));
+        }
+        let Some(mut ops) = Self::lock_by(&self.bio_op, start) else {
+            return Err(self.quiesce_abort("a Touch ID operation did not end"));
+        };
+        // SAFETY: a read of the PM core's state.
+        if unsafe { bindings::apple_s2ram_entering() } {
+            bio::sleep_stop(self, &mut *ops);
+        }
+        Ok(())
+    }
+
+    /// The SEP put to sleep in the late suspend, its clients quiet since the suspend (quiesce). Nothing here uses the
+    /// sensor:
+    /// 1. `bio_op` and `sks_serial` taken (held until SLEEP's answer), and no app, key store or control request left in
+    ///    flight;
     /// 2. SLEEP type 2 and its answer;
     /// 3. the IOP's `stopCPU`, at once: the outbox's enable off, then the mailbox's interrupts (stop_mailbox);
     /// 4. the wait for the SEP's own power gate.
@@ -232,7 +293,7 @@ impl SepData {
         if self.sep_power.load(CR) == PWR_ASLEEP {
             return Ok(());
         }
-        if !self.may_sleep() || !self.dart_released.load(Relaxed) {
+        if self.sep_power.load(CR) != PWR_QUIESCING || !self.dart_released.load(Relaxed) {
             dev_warn!(
                 self.dev,
                 "[sep2] sleep: the SEP cannot sleep (its bring-up not done or stopped, or lost at an earlier wake)\n"
@@ -242,15 +303,10 @@ impl SepData {
         let ps = PsSep::map()?;
         let start = time::Instant::<time::Monotonic>::now();
 
-        // 1. the clients
-        self.sep_power.store(PWR_QUIESCING, CR);
-        self.bio_cancel.store(true, Relaxed);
-        self.fido_cancel.store(true, CR);
-        self.wq.notify_all();
-        let Some(mut ops) = Self::lock_by(&self.bio_op, start) else {
+        // 1. what is left in flight
+        let Some(ops) = Self::lock_by(&self.bio_op, start) else {
             return Err(self.sleep_abort("a Touch ID operation did not end"));
         };
-        bio::sleep_stop(self, &mut *ops);
         let Some(keys) = Self::lock_by(&self.sks_serial, start) else {
             return Err(self.sleep_abort("a key store request did not end"));
         };
@@ -283,7 +339,7 @@ impl SepData {
         drop(ops);
         match reply {
             Some(r) if r.param == proto::SLEEP_DONE => {}
-            // it answered, or was not asked: its OS runs, and the endpoints open again
+            // it answered, or was not asked: its OS runs, and the endpoints open again in the resume
             Some(r) => {
                 dev_err!(self.dev, "[sep2] sleep: SLEEP answered status {}\n", r.param);
                 return Err(self.sleep_abort("SLEEP was refused"));
@@ -339,7 +395,8 @@ impl SepData {
         self.check_panic("the sleep");
     }
 
-    /// In the resume: the SEP back after sep_sleep, or its DART back if it was let go and the SEP did not sleep.
+    /// In the resume: the SEP back after sep_sleep, or, if it did not sleep, its DART back if it was let go and its
+    /// clients at work again.
     pub(crate) fn sep_wake(this: &Arc<SepData>) {
         match this.sep_power.load(CR) {
             PWR_ASLEEP => {}
@@ -348,6 +405,9 @@ impl SepData {
             _ => {
                 if let Err(e) = this.dart_take() {
                     dev_err!(this.dev, "[sep2] sleep: the DART did not come back: {:?}\n", e);
+                }
+                if this.sep_power.load(CR) == PWR_QUIESCING {
+                    this.reopen();
                 }
                 return;
             }

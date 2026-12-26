@@ -5713,8 +5713,10 @@ impl platform::Driver for SepDriver {
         this.0.shutdown_sleep();
     }
 
-    // A suspend to RAM (sleep.rs): the DART let go before its own suspend, the SEP asleep in the late suspend, both back
-    // in the resume, after the DART's own.
+    // Every system sleep (sleep.rs): the clients quiet in the suspend, while the sensor's SPI still runs, and at work again
+    // in the resume.
+    // A suspend to RAM: the DART let go before its own suspend, the SEP asleep in the late suspend, both back in the
+    // resume, after the DART's own.
     const HAS_SUSPEND: bool = true;
     const HAS_RESUME: bool = true;
     const HAS_SLEEP_LATE: bool = true;
@@ -5723,6 +5725,7 @@ impl platform::Driver for SepDriver {
         _pdev: &'bound platform::Device<device::Core<'_>>,
         this: Pin<&Self::Data<'bound>>,
     ) -> Result {
+        this.0.quiesce()?;
         // SAFETY: a read of the PM core's state.
         if unsafe { bindings::apple_s2ram_entering() } {
             this.0.dart_release();
@@ -5817,11 +5820,15 @@ impl platform::Driver for SepDriver {
             Ok(()) => {
                 let _ = workqueue::system_long().enqueue::<Arc<SepData>, 1>(data.clone());
             }
-            Err(e) => dev_err!(
-                dev,
-                "[sep2] registration not sent ({:?}); nothing more is sent\n",
-                e
-            ),
+            Err(e) => {
+                dev_err!(
+                    dev,
+                    "[sep2] registration not sent ({:?}); nothing more is sent\n",
+                    e
+                );
+                // no bring-up comes: WAIT and each sleep would wait for it
+                data.bio_settle(false);
+            }
         }
         Ok(SepDriver(data))
     }
