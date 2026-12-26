@@ -310,6 +310,27 @@ impl<T: DriverObject> Object<T> {
         config: ObjectConfig<'_, T>,
         args: T::Args,
     ) -> Result<ARef<Self>> {
+        // SAFETY: Nothing is done with the object before it is returned.
+        unsafe { Self::new_with(dev, size, config, args, |_| Ok(())) }
+    }
+
+    /// Like [`Object::new()`], with `ready` run on the object before it takes on the DMA
+    /// reservation of `config.parent_resv_obj`.
+    ///
+    /// The pages and mappings `ready` gets are got under the object's own reservation: no one who
+    /// waits for the parent's waits for them.
+    ///
+    /// # Safety
+    ///
+    /// Until this returns, no other thread may use the object, and nothing may hold its
+    /// reservation lock once `ready` has returned.
+    pub unsafe fn new_with(
+        dev: &Device<T::Driver>,
+        size: usize,
+        config: ObjectConfig<'_, T>,
+        args: T::Args,
+        ready: impl FnOnce(&Self) -> Result,
+    ) -> Result<ARef<Self>> {
         let new: Pin<KBox<Self>> = KBox::try_pin_init(
             try_pin_init!(Self {
                 obj <- Opaque::init_zeroed(),
@@ -336,16 +357,21 @@ impl<T: DriverObject> Object<T> {
         let obj = unsafe { ARef::from_raw(NonNull::new_unchecked(new)) };
 
         // Start filling out values from `config`
-        if let Some(parent_resv) = config.parent_resv_obj {
-            // SAFETY: We have yet to expose the new gem object outside of this function, so it is
-            // safe to modify this field.
-            unsafe { (*obj.obj.get()).base.resv = parent_resv.raw_dma_resv() };
+        {
+            // SAFETY: We have yet to expose this object outside of this function, so we're
+            // guaranteed to have exclusive access - thus making this safe to hold a mutable
+            // reference to.
+            let shmem = unsafe { &mut *obj.as_raw_shmem() };
+            shmem.set_map_wc(config.map_wc);
         }
 
-        // SAFETY: We have yet to expose this object outside of this function, so we're guaranteed
-        // to have exclusive access - thus making this safe to hold a mutable reference to.
-        let shmem = unsafe { &mut *obj.as_raw_shmem() };
-        shmem.set_map_wc(config.map_wc);
+        ready(&obj)?;
+
+        if let Some(parent_resv) = config.parent_resv_obj {
+            // SAFETY: By the safety requirements of this function no one else uses the new gem
+            // object yet or holds its reservation, so it is safe to modify this field.
+            unsafe { (*obj.obj.get()).base.resv = parent_resv.raw_dma_resv() };
+        }
 
         Ok(obj)
     }

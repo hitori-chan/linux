@@ -225,6 +225,18 @@ pub(crate) trait Allocator {
     /// Allocate an object of the given size in bytes with the given alignment.
     fn alloc(&mut self, size: usize, align: usize) -> Result<Self::Raw>;
 
+    /// Returns the size of the new block an allocation would now need, if it needs one: made
+    /// ahead with no lock held (`gem::new_ready_object_in`) and handed over by `lend`, the
+    /// allocation need not wait for its pages. Optional.
+    fn needs_block(&mut self, _size: usize, _align: usize) -> Option<usize> {
+        None
+    }
+    /// Hands over a block for the next allocation that needs one of its size, and returns the
+    /// one handed over before, if no allocation took it. Optional.
+    fn lend(&mut self, block: Option<crate::gem::ObjectRef>) -> Option<crate::gem::ObjectRef> {
+        block
+    }
+
     /// Returns a tuple of (count, size) of how much garbage (freed but not yet reusable objects)
     /// exists in this allocator. Optional.
     fn garbage(&self) -> (usize, usize) {
@@ -864,6 +876,8 @@ pub(crate) struct HeapAllocator {
     backed: usize,
     /// `hold_garbage`'s bounds, (high, keep) objects.
     hold: Option<(usize, usize)>,
+    /// A block made ahead (`lend`).
+    lent: Option<crate::gem::ObjectRef>,
 }
 
 impl HeapAllocator {
@@ -934,6 +948,7 @@ impl HeapAllocator {
             dormant: KVec::new(),
             backed: 0,
             hold: None,
+            lent: None,
         })
     }
 
@@ -1035,7 +1050,10 @@ impl HeapAllocator {
         self.mm
             .with_inner(|inner| inner.backing_objects.reserve(1, GFP_KERNEL))?;
 
-        let mut obj = crate::gem::new_kernel_object_in(&self.dev, size, &self.vm)?;
+        let mut obj = match self.lent.take_if(|o| o.size() == size) {
+            Some(obj) => obj,
+            None => crate::gem::new_kernel_object_in(&self.dev, size, &self.vm)?,
+        };
         if self.cpu_maps && debug_enabled(DebugFlags::FillAllocations) {
             let obj_size = obj.size();
             if let Ok(vmap) = obj.vmap() {
@@ -1090,6 +1108,29 @@ impl HeapAllocator {
         (addr < s + size as u64).then_some(i)
     }
 
+    /// The end of the block that backs dormant range `i` for an allocation placed in it that ends
+    /// at `end` (`carve`).
+    fn carve_end(&self, i: usize, end: u64) -> u64 {
+        let (start, size) = self.dormant[i];
+        let dend = start + size as u64;
+        let pg = mmu::UAT_PGSZ as u64;
+        let bend = (start + self.block_size as u64).max(end.next_multiple_of(pg));
+        if bend + self.guard() as u64 + pg > dend {
+            dend
+        } else {
+            bend
+        }
+    }
+
+    /// The size of the block at the top for an allocation that ends at `end`, past it
+    /// (`add_block`).
+    fn top_block(&self, end: u64) -> usize {
+        let limit = self.range.end - self.guard() as u64;
+        self.block_size
+            .max((end - self.top) as usize)
+            .min((limit - self.top) as usize)
+    }
+
     /// Backs the start of dormant range `i` for an allocation placed in it that ends at `end`: a
     /// block of `block_size`, or up to `end`. The rest stays dormant past a new guard, unless it
     /// is too small to hold a page.
@@ -1097,11 +1138,7 @@ impl HeapAllocator {
         let (start, size) = self.dormant[i];
         let dend = start + size as u64;
         let guard = self.guard() as u64;
-        let pg = mmu::UAT_PGSZ as u64;
-        let mut bend = (start + self.block_size as u64).max(end.next_multiple_of(pg));
-        if bend + guard + pg > dend {
-            bend = dend;
-        }
+        let bend = self.carve_end(i, end);
         self.guard_nodes.reserve(1, GFP_KERNEL)?;
         let sep = if bend < dend {
             Some(self.reserve_guard(bend)?)
@@ -1203,6 +1240,22 @@ impl HeapAllocator {
         })
     }
 
+    /// Places an allocation of `size` bytes: in a hole below the top first, in a block or in a
+    /// dormant range, which a block then backs again, and only then at the top, short of the
+    /// range's end by the guard the block there needs. With a `size` of 0 it is not accounted.
+    fn place(
+        &mut self,
+        size: usize,
+        size_aligned: usize,
+        align: usize,
+    ) -> Result<mm::Node<HeapAllocatorInner, HeapAllocationInner>> {
+        let (top, limit) = (self.top, self.range.end - self.guard() as u64);
+        match self.insert(size, size_aligned, align, self.range.start, top) {
+            Err(ENOSPC) if top < limit => self.insert(size, size_aligned, align, top, limit),
+            r => r,
+        }
+    }
+
     /// Places an allocation of `size` bytes in a hole between `lo` and `hi`.
     fn insert(
         &mut self,
@@ -1264,15 +1317,7 @@ impl HeapAllocator {
             size_aligned,
         );
 
-        // A hole below the top first: in a block, or in a dormant range, which a block then backs
-        // again. Only then the top, short of the range's end by the guard the block there needs.
-        let guard = self.guard() as u64;
-        let (top, limit) = (self.top, self.range.end - guard);
-        let mut node = match self.insert(size, size_aligned, align, self.range.start, top) {
-            Err(ENOSPC) if top < limit => self.insert(size, size_aligned, align, top, limit),
-            r => r,
-        }
-        .inspect_err(|a| {
+        let mut node = self.place(size, size_aligned, align).inspect_err(|a| {
             dev_err!(
                 self.dev.as_ref(),
                 "HeapAllocator[{}]::new: Failed to insert node of size {:#x} / align {:#x}: {:?}\n",
@@ -1288,11 +1333,7 @@ impl HeapAllocator {
         let start = node.start();
         let end = start + node.size();
         if end > self.top {
-            let block_size = self
-                .block_size
-                .max((end - self.top) as usize)
-                .min((limit - self.top) as usize);
-            self.add_block(block_size)?;
+            self.add_block(self.top_block(end))?;
         } else if let Some(i) = self.dormant_at(start) {
             self.carve(i, end)?;
         }
@@ -1373,6 +1414,29 @@ impl Allocator for HeapAllocator {
             );
         }
         ret
+    }
+
+    fn needs_block(&mut self, size: usize, align: usize) -> Option<usize> {
+        if align != 0 && !align.is_power_of_two() {
+            return None;
+        }
+        let align = self.min_align.max(align);
+        let size_aligned = size.checked_next_multiple_of(align)?;
+        // Placed as the allocation would be, and taken out again.
+        let node = self.place(0, size_aligned, align).ok()?;
+        let start = node.start();
+        let end = start + node.size();
+        drop(node);
+        if end > self.top {
+            Some(self.top_block(end).next_multiple_of(mmu::UAT_PGSZ))
+        } else {
+            let i = self.dormant_at(start)?;
+            Some((self.carve_end(i, end) - self.dormant[i].0) as usize)
+        }
+    }
+
+    fn lend(&mut self, block: Option<crate::gem::ObjectRef>) -> Option<crate::gem::ObjectRef> {
+        core::mem::replace(&mut self.lent, block)
     }
 
     fn garbage(&self) -> (usize, usize) {
