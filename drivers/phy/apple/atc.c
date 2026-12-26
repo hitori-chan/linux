@@ -619,9 +619,11 @@ struct atcphy_hw {
  * @tunables.lane_dp: DisplayPort lane-specific tunables
  * @tunables.lane_usb4: USB4 lane-specific tunables
  * @mode: Current PHY operating mode
- * @wake_mode: The mode to come back to from a suspend to RAM
+ * @mux_mode: The mode the Type-C mux last asked for, which dwc3 needs back after it has powered the
+ *	      PHY off with the cable still in
  * @swap_lanes: True if lanes must be swapped due to cable orientation
  * @dp_link_rate: DisplayPort link rate
+ * @usb2_on: True if the eUSB2 PHY is powered on; dwc3's reset powers it off in any mode
  * @pipehandler_up: True if the PIPE mux ("pipehandler") is set to USB3 or USB4 mode
  * @dwc3_running: True if dwc3 is out of reset (the reset controller is deasserted)
  * @pm_held: True if the PHY holds a runtime PM reference because it needs power
@@ -659,9 +661,10 @@ struct apple_atcphy {
 
 	const struct atcphy_hw *hw;
 	enum atcphy_mode mode;
-	enum atcphy_mode wake_mode;
+	enum atcphy_mode mux_mode;
 	int dp_link_rate;
 	bool swap_lanes;
+	bool usb2_on;
 	bool pipehandler_up;
 	bool dwc3_running;
 	bool pm_held;
@@ -1766,6 +1769,8 @@ static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_
 
 static void atcphy_usb2_power_off(struct apple_atcphy *atcphy)
 {
+	atcphy->usb2_on = false;
+
 	/* Disable the PHY, this clears USB2PHY_USBCTL_RUN */
 	mask32(atcphy->regs.usb2phy + USB2PHY_USBCTL, USB2PHY_USBCTL_USB_MODE, USB2PHY_USBCTL_ISOLATION);
 	udelay(10);
@@ -1847,6 +1852,7 @@ static void atcphy_usb2_power_on(struct apple_atcphy *atcphy)
 
 	/* Enable the PHY */
 	writel(USB2PHY_USBCTL_RUN, atcphy->regs.usb2phy + USB2PHY_USBCTL);
+	atcphy->usb2_on = true;
 }
 
 static int atcphy_power_on(struct apple_atcphy *atcphy)
@@ -2059,20 +2065,11 @@ static int atcphy_runtime_resume(struct device *dev)
 }
 
 /*
- * A suspend to RAM cuts the port's power. The mode to come back to is the one from before the sleep:
- * dwc3 powers the PHY off as it suspends, and the Type-C mux sets it only at a plug event, which moves
- * wake_mode where it comes before the resume.
+ * A suspend to RAM cuts the port's power. dwc3 has suspended by now and powered the PHY off, but
+ * for a port with no dwc3 on it (a DisplayPort's) or a PHY that a root hub still counts as in use.
+ * The resume comes before dwc3's, and sets the mux's mode up again as a plug event does: the phy
+ * core's device link holds the two in that order, whatever the device tree's.
  */
-static int atcphy_prepare(struct device *dev)
-{
-	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
-
-	guard(mutex)(&atcphy->lock);
-	atcphy->wake_mode = atcphy->mode;
-
-	return 0;
-}
-
 static int atcphy_suspend(struct device *dev)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
@@ -2081,7 +2078,6 @@ static int atcphy_suspend(struct device *dev)
 		return 0;
 
 	guard(mutex)(&atcphy->lock);
-	/* The PHY of a port with no dwc3 on it, as a DisplayPort's */
 	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF)
 		atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
 	atcphy->power_lost = true;
@@ -2107,8 +2103,8 @@ static int atcphy_resume(struct device *dev)
 		return ret;
 	scoped_guard(mutex, &atcphy->lock) {
 		atcphy_reset_state(atcphy);
-		if (atcphy->wake_mode != APPLE_ATCPHY_MODE_OFF)
-			ret = atcphy_configure(atcphy, atcphy->wake_mode);
+		if (atcphy->mux_mode != APPLE_ATCPHY_MODE_OFF)
+			ret = atcphy_configure(atcphy, atcphy->mux_mode);
 	}
 	atcphy_pm_put(atcphy);
 
@@ -2116,16 +2112,38 @@ static int atcphy_resume(struct device *dev)
 }
 
 static const struct dev_pm_ops atcphy_pm_ops = {
-	.prepare = pm_sleep_ptr(atcphy_prepare),
 	SYSTEM_SLEEP_PM_OPS(atcphy_suspend, atcphy_resume)
 	RUNTIME_PM_OPS(atcphy_runtime_suspend, atcphy_runtime_resume, NULL)
 };
 
+/*
+ * dwc3 is about to start. The mux has set the PHY up at the plug event, but dwc3 powers it off each
+ * time it goes down. Where it comes back with the same cable in, no mux call follows: after a sleep
+ * given up between its suspend and the PHY's, or for another try at a port that did not come back
+ * from one. The xHC's reset needs the eUSB2 PHY's clock.
+ */
+static int atcphy_power_back(struct apple_atcphy *atcphy)
+{
+	lockdep_assert_held(&atcphy->lock);
+
+	if (atcphy->mode != atcphy->mux_mode)
+		return atcphy_configure(atcphy, atcphy->mux_mode);
+	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF && !atcphy->usb2_on)
+		atcphy_usb2_power_on(atcphy);
+
+	return 0;
+}
+
 static int __atcphy_usb2_set_mode(struct phy *phy, enum phy_mode mode, int submode)
 {
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
+	int ret;
 
 	guard(mutex)(&atcphy->lock);
+
+	ret = atcphy_power_back(atcphy);
+	if (ret)
+		return ret;
 
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
@@ -2563,7 +2581,7 @@ static int __atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *s
 		target_mode = APPLE_ATCPHY_MODE_OFF;
 	}
 
-	atcphy->wake_mode = target_mode;
+	atcphy->mux_mode = target_mode;
 	if (atcphy->mode == target_mode)
 		return 0;
 
