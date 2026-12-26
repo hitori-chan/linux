@@ -5,8 +5,10 @@
 
 #include <linux/dma-buf.h>
 #include <linux/export.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/sched/mm.h>
 #include <linux/shmem_fs.h>
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
@@ -88,6 +90,7 @@ int drm_gem_shmem_init(struct drm_device *dev, struct drm_gem_shmem_object *shme
 		goto err_release;
 
 	INIT_LIST_HEAD(&shmem->madv_list);
+	spin_lock_init(&shmem->rss_lock);
 
 	if (!private) {
 		/*
@@ -207,6 +210,8 @@ void drm_gem_shmem_release(struct drm_gem_shmem_object *shmem)
 		dma_resv_unlock(shmem->base.resv);
 	}
 
+	drm_WARN_ON(obj->dev, shmem->rss_file);
+
 	drm_gem_object_release(obj);
 }
 EXPORT_SYMBOL_GPL(drm_gem_shmem_release);
@@ -224,6 +229,97 @@ void drm_gem_shmem_free(struct drm_gem_shmem_object *shmem)
 	kfree(shmem);
 }
 EXPORT_SYMBOL_GPL(drm_gem_shmem_free);
+
+static void drm_gem_shmem_rss_count(struct drm_gem_shmem_object *shmem, bool count)
+{
+	long nr;
+
+	lockdep_assert_held(&shmem->rss_lock);
+
+	if (count == shmem->rss_counted)
+		return;
+	if (!count)
+		update_hiwater_rss(shmem->rss_mm);
+	nr = mm_pages_from_kernel(shmem->rss_mm, shmem->base.size >> PAGE_SHIFT);
+	add_mm_counter(shmem->rss_mm, MM_SHMEMPAGES, count ? nr : -nr);
+	shmem->rss_counted = count;
+}
+
+static void drm_gem_shmem_rss_set_present(struct drm_gem_shmem_object *shmem, bool present)
+{
+	guard(spinlock)(&shmem->rss_lock);
+	shmem->rss_present = present;
+	drm_gem_shmem_rss_count(shmem, present && shmem->rss_file);
+}
+
+/**
+ * drm_gem_shmem_object_rss_open - Count an object's pages in the RSS of the client that opens it
+ * @obj: GEM object
+ * @file: The client that opens a handle to it
+ *
+ * An object's pages are pinned and a CPU mapping holds their PFNs alone, so no RSS counts them:
+ * the OOM killer spares the task that filled the RAM with buffers and kills others for it. A
+ * driver whose &drm_gem_object_funcs.open and &drm_gem_object_funcs.close call this function and
+ * drm_gem_shmem_object_rss_close() has them counted as MM_SHMEMPAGES of the task that opened the
+ * first handle, for as long as the object has pages and that client keeps the handle. Pages that
+ * nothing pins any more stay in the object's file and count on, swapped out or not: the OOM killer
+ * reckons with a task's swap as well.
+ *
+ * An object counts once at most. Another client's handle to it does not count while the first
+ * one's stands, and a dma-buf file never does, as a memfd that is not mapped does not. An imported
+ * object has no pages of its own.
+ *
+ * Returns:
+ * 0, for use as &drm_gem_object_funcs.open.
+ */
+int drm_gem_shmem_object_rss_open(struct drm_gem_object *obj, struct drm_file *file)
+{
+	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
+	struct mm_struct *mm = current->mm;
+
+	if (!mm || drm_gem_is_imported(obj))
+		return 0;
+
+	guard(spinlock)(&shmem->rss_lock);
+	if (shmem->rss_file)
+		return 0;
+	/* The struct, not the address space: a client's files close after that has gone */
+	mmgrab(mm);
+	shmem->rss_mm = mm;
+	shmem->rss_file = file;
+	drm_gem_shmem_rss_count(shmem, shmem->rss_present);
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(drm_gem_shmem_object_rss_open);
+
+/**
+ * drm_gem_shmem_object_rss_close - Undo drm_gem_shmem_object_rss_open()
+ * @obj: GEM object
+ * @file: The client that closes a handle to it
+ *
+ * Does nothing for a client the object does not count for. The core closes a client's handles
+ * before its file goes, in whichever task has the file last, so nothing is left counted when the
+ * reference taken at the open is dropped here.
+ */
+void drm_gem_shmem_object_rss_close(struct drm_gem_object *obj, struct drm_file *file)
+{
+	struct drm_gem_shmem_object *shmem = to_drm_gem_shmem_obj(obj);
+	struct mm_struct *mm = NULL;
+
+	spin_lock(&shmem->rss_lock);
+	if (shmem->rss_file == file) {
+		drm_gem_shmem_rss_count(shmem, false);
+		mm = shmem->rss_mm;
+		shmem->rss_mm = NULL;
+		shmem->rss_file = NULL;
+	}
+	spin_unlock(&shmem->rss_lock);
+
+	if (mm)
+		mmdrop(mm);
+}
+EXPORT_SYMBOL_GPL(drm_gem_shmem_object_rss_close);
 
 static int drm_gem_shmem_get_pages_locked(struct drm_gem_shmem_object *shmem)
 {
@@ -253,6 +349,7 @@ static int drm_gem_shmem_get_pages_locked(struct drm_gem_shmem_object *shmem)
 #endif
 
 	shmem->pages = pages;
+	drm_gem_shmem_rss_set_present(shmem, true);
 
 	refcount_set(&shmem->pages_use_count, 1);
 
@@ -549,6 +646,7 @@ void drm_gem_shmem_purge_locked(struct drm_gem_shmem_object *shmem)
 	 * backing pages, *now*.
 	 */
 	shmem_truncate_range(file_inode(obj->filp), 0, (loff_t)-1);
+	drm_gem_shmem_rss_set_present(shmem, false);
 
 	invalidate_mapping_pages(file_inode(obj->filp)->i_mapping, 0, (loff_t)-1);
 }

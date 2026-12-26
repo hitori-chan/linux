@@ -77,6 +77,34 @@ struct drm_gem_shmem_object {
 	void *vaddr;
 
 	/**
+	 * @rss_lock: Protects @rss_file, @rss_mm, @rss_present and @rss_counted
+	 */
+	spinlock_t rss_lock;
+
+	/**
+	 * @rss_file:
+	 *
+	 * The client whose handle the pages count for, see
+	 * drm_gem_shmem_object_rss_open(). NULL for none.
+	 */
+	struct drm_file *rss_file;
+
+	/**
+	 * @rss_mm: Whose RSS counts the pages: the opener's, held while @rss_file is set
+	 */
+	struct mm_struct *rss_mm;
+
+	/**
+	 * @rss_present: The object has got its pages, and they were not purged
+	 */
+	bool rss_present;
+
+	/**
+	 * @rss_counted: @rss_mm counts them
+	 */
+	bool rss_counted;
+
+	/**
 	 * @vmap_use_count:
 	 *
 	 * Reference count on the virtual address.
@@ -125,6 +153,9 @@ int drm_gem_shmem_mmap(struct drm_gem_shmem_object *shmem, struct vm_area_struct
 
 int drm_gem_shmem_pin_locked(struct drm_gem_shmem_object *shmem);
 void drm_gem_shmem_unpin_locked(struct drm_gem_shmem_object *shmem);
+
+int drm_gem_shmem_object_rss_open(struct drm_gem_object *obj, struct drm_file *file);
+void drm_gem_shmem_object_rss_close(struct drm_gem_object *obj, struct drm_file *file);
 
 int drm_gem_shmem_madvise_locked(struct drm_gem_shmem_object *shmem, int madv);
 
