@@ -1045,17 +1045,23 @@ impl Queue::ver {
         let vm_bind = gpu.bind_vm(&self.vm)?;
         let ctx = vm_bind.slot();
         if n_cl > 0 && self.g15_chan.is_none() {
+            // The pool first: refused one, the queue has no channel to run a
+            // later submission's jobs on the device's pool, which every
+            // client shares. One an earlier submission took before it got no
+            // channel is this one's, as the render pool below.
+            if self.g15_cl_uma.is_none() {
+                self.g15_cl_uma = gpu.g15_uma_queue(
+                    &self.inner.ualloc,
+                    true,
+                    self.g15_prio.uma_class(),
+                    rq_blocks,
+                )?;
+            }
             let ch = gpu.g15_cl_channel_get(self.g15_prio)?;
             // Its VM's other compute channels, for `gpu::G15_CL_ORDER`; a
             // channel not listed waits for none.
             let _ = gpu.g15_cl_vm_add(Arc::as_ptr(&self.inner.ualloc) as usize, &ch);
             self.g15_chan = Some(ch);
-            self.g15_cl_uma = gpu.g15_uma_queue(
-                &self.inner.ualloc,
-                true,
-                self.g15_prio.uma_class(),
-                rq_blocks,
-            );
         }
         // A ray query's SCS and driver stacks come from the VM's compute
         // pool: a larger pool when the queue's cannot hold them (its jobs in
@@ -1072,7 +1078,8 @@ impl Queue::ver {
                 true,
                 self.g15_prio.uma_class(),
                 rq_blocks,
-            ) else {
+            )?
+            else {
                 cls_pr_debug!(
                     Errors,
                     "G15 submit: no compute pool of {} blocks for a ray query\n",
@@ -1093,7 +1100,7 @@ impl Queue::ver {
                     false,
                     self.g15_prio.uma_class(),
                     rd_rq_blocks,
-                );
+                )?;
             }
             let q = gpu.g15_rd_queue_new(&self.inner.ualloc, self.g15_uma.clone(), self.g15_prio);
             let rd = Arc::pin_init(new_mutex!(q, "g15_rd_queue"), GFP_KERNEL)?;
@@ -1115,7 +1122,8 @@ impl Queue::ver {
                 false,
                 self.g15_prio.uma_class(),
                 rd_rq_blocks,
-            ) else {
+            )?
+            else {
                 cls_pr_debug!(
                     Errors,
                     "G15 submit: no render pool of {} blocks for a ray query\n",
