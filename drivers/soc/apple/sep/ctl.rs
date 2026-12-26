@@ -31,6 +31,11 @@ impl Slot {
         true
     }
 
+    /// Whether the request in flight is `op`.
+    pub(crate) fn asks(&self, op: u8) -> bool {
+        matches!(self.sent, Some(r) if r.op == op)
+    }
+
     /// A tagged message on the control endpoint: kept, and true, when it is the first with the tag in flight.
     pub(crate) fn offer(&mut self, w: Word) -> bool {
         let fits = matches!(self.sent, Some(r) if r.tag == w.tag) && self.answer.is_none();

@@ -1146,18 +1146,21 @@ impl SepData {
         }
         let n = self.tx_count.load(Relaxed) + 1;
         self.tx_count.store(n, Relaxed);
-        vinfo!(
-            self.dev,
-            "[sep2] tx #{} ep {:#04x} tag {:#04x} op {:#04x} param {:#04x} data {:#010x} (msg0 {:#018x}): {}\n",
-            n,
-            f.ep,
-            f.tag,
-            f.op,
-            f.param,
-            f.data,
-            msg.msg0,
-            what
-        );
+        // dozens a boot for the hwrng, and on_message leaves their answers out
+        if f.ep != proto::EP_CONTROL || f.op != proto::OP_ENTROPY {
+            vinfo!(
+                self.dev,
+                "[sep2] tx #{} ep {:#04x} tag {:#04x} op {:#04x} param {:#04x} data {:#010x} (msg0 {:#018x}): {}\n",
+                n,
+                f.ep,
+                f.tag,
+                f.op,
+                f.param,
+                f.data,
+                msg.msg0,
+                what
+            );
+        }
         // The buffers a message points at are written before it: the mailbox leaves the barrier to its callers
         // (rtkit.c has its own).
         barrier::dma_mb(barrier::Write);
@@ -1249,11 +1252,18 @@ impl SepData {
                 }
                 _ => rx!("discovery: unknown op"),
             },
+            // The hwrng's bits, an entropy request's answer, are not for the log. One that comes too late answers
+            // nothing in flight, and an answer does not say to what.
             proto::EP_CONTROL if f.tag != 0 => {
-                if st.ctl.offer(f) {
+                let entropy = st.ctl.asks(proto::OP_ENTROPY);
+                if !st.ctl.offer(f) {
+                    vinfo!(
+                        dev,
+                        "[sep2] rx #{} ep {:#04x} tag {:#04x} op {:#04x}: control: a tagged message answering nothing in flight (dropped)\n",
+                        n, f.ep, f.tag, f.op
+                    );
+                } else if !entropy {
                     rx!("control: the answer to the request in flight");
-                } else {
-                    rx!("control: a tagged message answering nothing in flight (dropped)");
                 }
             }
             proto::EP_CONTROL => match f.op {
