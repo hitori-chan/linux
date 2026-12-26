@@ -175,8 +175,8 @@ pub(crate) struct G15State {
     sleep_lock: Mutex<()>,
     #[pin]
     sleep_cv: CondVar,
-    /// Channel stamp indices in use (bit i: index i).
-    stamp_ids: Arc<Mutex<u128>>,
+    /// The channel stamp indices in use.
+    stamp_ids: Arc<Mutex<G15StampIds>>,
     /// The firmware stamp words, mapped firmware-cached as macOS's firmware
     /// stamp page (`fStampResource[kAGXFWMemoryTimestamp]`): one
     /// `G15_FW_WORD_STRIDE` line a channel, handed out once
@@ -513,7 +513,10 @@ impl G15State {
             ctl_quiet: AtomicBool::new(false),
             sleep_lock <- new_mutex!((), "g15_sleep_lock"),
             sleep_cv <- kernel::new_condvar!("g15_sleep_cv"),
-            stamp_ids: Arc::pin_init(new_mutex!(1u128, "g15_stamp_ids"), GFP_KERNEL)?,
+            stamp_ids: Arc::pin_init(
+                new_mutex!(G15StampIds::new(), "g15_stamp_ids"),
+                GFP_KERNEL,
+            )?,
             fw_words,
             fw_words_next: AtomicU32::new(0),
             fw_words_attr2: AtomicU32::new(0),
