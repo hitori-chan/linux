@@ -168,6 +168,17 @@ pub(crate) static G15_CL_ORDER: AtomicU32 = AtomicU32::new(2);
 /// The barriers the switch added so far (read with the switch: the proof
 /// that a run's compute jobs waited for another channel's).
 pub(crate) static G15_CL_ORDER_WAITS: AtomicU32 = AtomicU32::new(0);
+/// A run rings on while the firmware's own count of a channel's stamp-table
+/// entries has room (1), or only while the host stamp has (0, the default):
+/// `G15ClChannel::room`. Set at runtime (debugfs `asahi/g15_entry_room`).
+pub(crate) static G15_ENTRY_ROOM: AtomicU32 = AtomicU32::new(0);
+/// The times that count alone found room so far, for a render pass one on each
+/// of its channels (read with the switch: the proof that it did).
+pub(crate) static G15_ENTRY_ROOM_GIVEN: AtomicU32 = AtomicU32::new(0);
+/// The jobs staged on a channel whose count was lost by then
+/// (`G15ClChannel::not_freed`), which only the host stamp gives room: with
+/// many beside `G15_ENTRY_ROOM_GIVEN` the switch did little.
+pub(crate) static G15_ENTRY_ROOM_LOST: AtomicU32 = AtomicU32::new(0);
 /// The most of its VM's other compute channels a compute job waits for: a
 /// queue's own, the graphics queue's and up to four of the compute family's.
 pub(crate) const G15_CL_ORDER_MAX: usize = 5;
@@ -231,6 +242,13 @@ pub(crate) struct G15ClChannel {
     /// Records published so far. A render job can carry a pre-record, so
     /// this runs ahead of the job count.
     pub(crate) submitted_records: u32,
+    /// `submitted_records` as each of the last 128 jobs left it, mod 256
+    /// (`G15_CHAN_SLOTS`), by the job's number (`staged`).
+    job_end: [u8; 128],
+    /// The last job whose stamp-table entry the firmware said it freed
+    /// (`read_freed`), and `submitted_records` as that job left it.
+    freed: u32,
+    freed_end: u32,
     /// The firmware's record cursor (the state's `+0x20`) as last read
     /// (`g15_ring_room`): a lower bound, as the firmware moves it forward
     /// and a reset zeroes it with `submitted_records`. Written under the
@@ -255,8 +273,9 @@ pub(crate) struct G15ClChannel {
 }
 
 impl G15ClChannel {
-    /// The jobs submitted on the channel that hold a stamp-table entry: those
-    /// the firmware has not post-processed (its host stamp word). The
+    /// The jobs submitted on the channel that may hold a stamp-table entry, or
+    /// anything else of theirs: those behind the host stamp word, which the
+    /// firmware writes some time after their post-process (`read_freed`). The
     /// in-order retire (the firmware word) frees no entry, and post-processing
     /// can trail it by more than the table: a job registered over a retired
     /// entry that still waits for its post-process never runs
@@ -278,6 +297,110 @@ impl G15ClChannel {
     /// The jobs submitted after the one with stamp `done`.
     fn after(&self, done: u32) -> u32 {
         (((self.submitted << 8).wrapping_sub(done) as i32) >> 8).max(0) as u32
+    }
+
+    /// Counts job `n` as staged, its records in the slots before `end`. Both
+    /// counts wrap.
+    pub(super) fn staged(&mut self, n: u32, end: u32) {
+        self.submitted = n;
+        self.submitted_records = end;
+        self.job_end[n as usize % 128] = end as u8;
+        if self.not_freed().is_none() {
+            G15_ENTRY_ROOM_LOST.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The jobs staged after the last one `read_freed` counted and the slots
+    /// of their records, or None when they are too many to tell apart by the
+    /// firmware's word, a slot's number.
+    fn not_freed(&self) -> Option<(u32, u32)> {
+        let jobs = self.submitted.wrapping_sub(self.freed);
+        let slots = self.submitted_records.wrapping_sub(self.freed_end);
+        (jobs < 128 && slots < G15_CHAN_SLOTS).then_some((jobs, slots))
+    }
+
+    /// Reads how far the firmware has freed the channel's stamp-table entries:
+    /// the uncached channel memory's `+0x00`, the slot after the last
+    /// post-processed job's (27.3: `sub_FFFFFC0000022000` 0xfffffc0000022304
+    /// TA, `sub_FFFFFC0000022DE4` 0xfffffc0000023064 3D,
+    /// `sub_FFFFFC0000023DC4` 0xfffffc0000023f70 CL). It is stored once a
+    /// batch, after `sub_FFFFFC000001F2D8` is through with the batch's entries
+    /// (the last store 0xfffffc000001f7a0) and before the completion walk; a
+    /// channel with none left gets its read cursor there (0xfffffc000001f9ec),
+    /// which can be past a barrier of a job not registered yet: that counts no
+    /// job. It can be one job ahead of the entries: the 3D callback keeps a
+    /// job's slot before it turns the job down (0xfffffc0000022de4's returns of
+    /// 0: a channel stalled on a failed allocation), and the batch before it
+    /// then stores that one's. So this decides when to ring, and the table's
+    /// 128 entries stay guarded by the host stamp (`G15_STAMP_JOBS_MAX`). The
+    /// kext takes the word as its slots' backpressure
+    /// (`AGXChannel::writeChannelCommandPointer`, 0xfffffe0008b6e4d8: it waits
+    /// while the slot after its next one is this one).
+    ///
+    /// **It frees the entry alone.** The walk that follows still reads the job
+    /// state and the notifier to write the host stamp, and the job's stores may
+    /// not have landed: every buffer, target, scene and pool goes by the host
+    /// stamp (`in_table`, `g15_cl_retire`), never by this.
+    fn read_freed(&mut self) {
+        let word = self.chan_uncached.raw_ptr().cast_const();
+        crate::mem::dc_civac(word, 4);
+        // SAFETY: an in-bounds u32 read of the channel's uncached memory.
+        let slot = unsafe { word.cast::<u32>().read_volatile() };
+        let Some((_, slots)) = self.not_freed() else {
+            // Lost. Found again once the host stamp says that every job is
+            // done and the word that it is at the last one's end.
+            if self.in_table() == 0 && slot == self.submitted_records % G15_CHAN_SLOTS {
+                self.freed = self.submitted;
+                self.freed_end = self.submitted_records;
+            }
+            return;
+        };
+        // How far past the last job counted the word is. A host stop leaves
+        // both at 0 (`g15_chan_reset`): the word then counts no job until the
+        // firmware has written it again.
+        let from = self.freed_end;
+        let past = slot.wrapping_sub(from) % G15_CHAN_SLOTS;
+        if past > slots {
+            return;
+        }
+        while self.freed != self.submitted {
+            let n = self.freed.wrapping_add(1);
+            let end = u32::from(self.job_end[n as usize % 128].wrapping_sub(from as u8));
+            if end > past {
+                break;
+            }
+            self.freed = n;
+            self.freed_end = from.wrapping_add(end);
+        }
+    }
+
+    /// Whether a run may ring a job more: whether fewer than
+    /// `G15_STAMP_JOBS_WAIT` hold a stamp-table entry. By the host stamp that
+    /// is known late and in lumps, as the firmware writes it once a notifier,
+    /// up to 64 commands; under `G15_ENTRY_ROOM` the firmware's own count of
+    /// the entries answers too (`read_freed`), with the jobs behind the host
+    /// stamp still under `G15_STAMP_JOBS_MAX`, which bounds everything that
+    /// goes by it. Where that count is lost the host stamp answers alone.
+    fn room(&mut self) -> bool {
+        // Read with the switch off too, so that the count is not lost.
+        if self
+            .not_freed()
+            .is_none_or(|(jobs, slots)| jobs >= G15_STAMP_JOBS_WAIT || slots >= G15_CHAN_SLOTS / 2)
+        {
+            self.read_freed();
+        }
+        if self.table_under(G15_STAMP_JOBS_WAIT) {
+            return true;
+        }
+        let room = G15_ENTRY_ROOM.load(Ordering::Relaxed) != 0
+            && self
+                .not_freed()
+                .is_some_and(|(jobs, _)| jobs < G15_STAMP_JOBS_WAIT)
+            && self.table_under(G15_STAMP_JOBS_MAX);
+        if room {
+            G15_ENTRY_ROOM_GIVEN.fetch_add(1, Ordering::Relaxed);
+        }
+        room
     }
 
     /// The host stamp word and the firmware's (`G15ChanShared::words`).
@@ -425,11 +548,11 @@ pub(crate) struct G15Chan {
 }
 
 impl G15Chan {
-    /// Whether a run may ring a job more on it: fewer than
-    /// `G15_STAMP_JOBS_WAIT` are in its stamp table. Only its queue's runs
-    /// ring on it, one at a time, so the room stays until the job is.
+    /// Whether a run may ring a job more on it (`G15ClChannel::room`). Only
+    /// its queue's runs ring on it, one at a time, so the room stays until the
+    /// job is.
     pub(crate) fn stamp_room(&self) -> bool {
-        self.lock().table_under(G15_STAMP_JOBS_WAIT)
+        self.lock().room()
     }
 }
 
@@ -535,6 +658,8 @@ impl G15Dead {
 
 /// The capacity of a channel's record slots.
 const G15_CHAN_SLOTS: u32 = 256;
+// `G15ClChannel::job_end` holds them mod 256.
+const _: () = assert!(G15_CHAN_SLOTS == 256);
 
 /// The offset of the four CDM preemption slots in a channel's preemption
 /// buffer, past the 0x2980-byte save area.
@@ -721,6 +846,9 @@ impl GpuManager::ver {
             ta_floor: 0,
             rq_last: 0,
             submitted_records: 0,
+            job_end: [0; 128],
+            freed: 0,
+            freed_end: 0,
             passed: AtomicU32::new(0),
             stamp_index,
             stamp_ids: Some(self.g15.stamp_ids.clone()),
@@ -878,7 +1006,10 @@ impl GpuManager::ver {
         crate::mem::dc_civac(ch.shared.words.raw_ptr().cast_const(), 8);
         crate::mem::dc_civac(ch.fw_word_ptr().cast::<u8>().cast_const(), 4);
         ch.shared.reset(stamp);
-        ch.submitted_records = 0;
+        let n = ch.submitted;
+        ch.freed = n;
+        ch.freed_end = 0;
+        ch.staged(n, 0);
         ch.passed.store(0, Ordering::Relaxed);
         ch.epoch = self.g15.reset_gen.load(Ordering::Relaxed);
     }

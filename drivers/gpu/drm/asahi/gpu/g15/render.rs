@@ -532,8 +532,7 @@ impl GpuManager::ver {
             slot = slot.wrapping_add(1);
         }
         // Both wrap (`g15_cl_submit`).
-        ch.submitted_records = slot;
-        ch.submitted = ch.submitted.wrapping_add(1);
+        ch.staged(ch.submitted.wrapping_add(1), slot);
         let now = self.g15.perf.fw_now();
         W::of(&job.times).u64(16, now);
         // The job state, stream and records need no clean: the firmware maps

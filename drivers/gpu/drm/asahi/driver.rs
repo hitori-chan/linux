@@ -82,6 +82,12 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// none (0) (`gpu::G15_CL_ORDER`), set at runtime; read, it gives the
     /// switch and the barriers it added so far.
     _cl_order: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_entry_room`: a run rings on while the firmware's
+    /// count of a channel's stamp-table entries has room (1), or only while
+    /// the host stamp has (0, the default, `gpu::G15_ENTRY_ROOM`), set at
+    /// runtime; read, it gives the switch, the times that count alone found
+    /// room so far and the jobs staged while it was lost.
+    _entry_room: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_pb_ahead`: each parameter buffer's host 3D count
     /// runs one past its jobs, so the firmware skips its cleanup at a command
     /// buffer's end (1, the default, `gpu::G15_PB_AHEAD`) or not (0), set at
@@ -736,6 +742,39 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let entry_room = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_entry_room",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    use core::sync::atomic::Ordering;
+                    let v = gpu::G15_ENTRY_ROOM.load(Ordering::Relaxed);
+                    let n = gpu::G15_ENTRY_ROOM_GIVEN.load(Ordering::Relaxed);
+                    let lost = gpu::G15_ENTRY_ROOM_LOST.load(Ordering::Relaxed);
+                    writeln!(f, "{v} {n} {lost}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    gpu::G15_ENTRY_ROOM.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let in_unwrap = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_in_unwrap",
@@ -1010,6 +1049,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _perfctr_rings: perfctr_rings,
             _poll_slow: poll_slow,
             _cl_order: cl_order,
+            _entry_room: entry_room,
             _pb_ahead: pb_ahead,
             _in_unwrap: in_unwrap,
             _fence_order: fence_order,

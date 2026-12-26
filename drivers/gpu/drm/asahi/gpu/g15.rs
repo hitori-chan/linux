@@ -66,7 +66,7 @@ use uma::*;
 pub(crate) use self::{
     channel::{
         G15After, G15Chan, G15ClChannel, G15Dead, G15Prio, G15_CL_ORDER, G15_CL_ORDER_WAITS,
-        G15_XQ_MAX,
+        G15_ENTRY_ROOM, G15_ENTRY_ROOM_GIVEN, G15_ENTRY_ROOM_LOST, G15_XQ_MAX,
     },
     completion::{G15Done, G15Rung, G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS},
     compute::{
@@ -584,15 +584,17 @@ impl G15State {
 /// slots before it fails.
 const G15_RING_WAIT_MS: i64 = 2000;
 
-/// How many jobs one stamp index may have in its stamp table (submitted and
-/// not post-processed, `G15ClChannel::in_table`). The table has 128 entries,
+/// How many jobs one stamp index may have behind its host stamp
+/// (`G15ClChannel::in_table`), so also in its stamp table, whose entry a
+/// job's post-process frees before that. The table has 128 entries,
 /// and the firmware's registration resets the entry of the job 128 behind
 /// without asking whether that one ran or was post-processed: a job
 /// registered over a waiting one reaches the executor with a NULL stream
 /// and the firmware crashes (completion.md, "a stamp table wrapped by
 /// unretired jobs"); one registered over a retired job not yet
-/// post-processed never runs (completion.md). A submission that would pass
-/// this fails.
+/// post-processed never runs (completion.md). All that goes by the stamp is
+/// bounded here too: a parameter buffer's scenes (`PB_SCENES`) are one more. A
+/// submission that would pass this fails.
 const G15_STAMP_JOBS_MAX: u32 = 127;
 
 /// The firmware stamp words a boot hands out (`G15State::fw_words`), a
@@ -605,9 +607,10 @@ pub(super) const G15_FW_WORD_STRIDE: usize = 64;
 
 /// How many jobs in a stamp table make a submission wait for the firmware
 /// to post-process some (`G15Run::advance`), holding no channel's lock: a
-/// stalled queue's retire needs those. macOS's work queue holds
-/// 80 commands not complete on the host word (`IOGPUWorkQueue`'s ring,
-/// sized by `AGXAcceleratorG15X::configureDevice`; completion.md, "a
+/// stalled queue's retire needs those. Counted by the host stamp, or by the
+/// firmware's own word of the entries (`G15ClChannel::room`). macOS's work
+/// queue holds 80 commands not complete on the host word (`IOGPUWorkQueue`'s
+/// ring, sized by `AGXAccelerator::configureDevice`; completion.md, "a
 /// stamp table wrapped by unretired jobs").
 const G15_STAMP_JOBS_WAIT: u32 = 80;
 

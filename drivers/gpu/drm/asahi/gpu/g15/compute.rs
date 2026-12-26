@@ -619,11 +619,10 @@ impl GpuManager::ver {
             crate::mem::dc_civac(index.cast_const(), 4);
         }
         drop(rings);
-        ch.submitted = job.n;
+        ch.staged(job.n, slot.wrapping_add(records));
         if job.rq {
             ch.rq_last = job.n;
         }
-        ch.submitted_records = slot.wrapping_add(records);
         if bell {
             self.g15_bell(row, 2);
         }
