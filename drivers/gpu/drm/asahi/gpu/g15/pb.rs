@@ -521,8 +521,10 @@ impl GpuManager::ver {
             }
             st.clear();
         }
-        // Mapped for the GPU and the firmware, as on macOS: the GPU reads the
-        // page metrics and lists. The ID is the caller's alone, so no other
+        // The info and the scene records are the firmware's alone, as on macOS
+        // (`0x20900000084`, no GPU map): no register gets their address, and
+        // they hold the firmware's pointers. The GPU has the page list, the
+        // metrics and the slots. The ID is the caller's alone, so no other
         // state for it can appear meanwhile.
         let st = match old {
             Some(st) => st,
@@ -531,9 +533,10 @@ impl GpuManager::ver {
                     let mut guard = self.alloc.lock();
                     let a = &mut *guard;
                     let g = &mut a.gpu;
+                    let s = &mut a.shared;
                     Arc::new(
                         G15PbState {
-                            info: g.array_empty_tagged::<u8>(0x80 + 2 * pb_shift, b"PBIN")?,
+                            info: s.array_empty_tagged::<u8>(0x80 + 2 * pb_shift, b"PBIN")?,
                             shift: pb_shift,
                             block_ctl: a.gpu_fw_nc.array_empty_tagged::<u8>(0x80, b"PBBC")?,
                             counter: a.stamp.array_empty_tagged::<u8>(0x40, b"PBCN")?,
@@ -544,7 +547,7 @@ impl GpuManager::ver {
                             // stale lines of its own cache.
                             block_list: a.gpu_fw_nc.array_empty_tagged::<u8>(max * 8, b"PBBL")?,
                             page_list: g.array_empty_tagged::<u8>(max * 16, b"PBPL")?,
-                            scenes: g.array_empty_tagged::<u8>(PB_SCENES * 0x80 + 0x40, b"PBSC")?,
+                            scenes: s.array_empty_tagged::<u8>(PB_SCENES * 0x80 + 0x40, b"PBSC")?,
                             metrics: a
                                 .gpu_fw_nc
                                 .array_empty_tagged::<u8>(PB_SCENES * 4, b"PBMT")?,
