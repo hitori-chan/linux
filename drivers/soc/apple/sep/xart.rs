@@ -364,6 +364,11 @@ impl Store {
         if k[0] != TYPE_SESSION_USER && k[0] != TYPE_SESSION_SEP && k[1..].iter().any(|&b| b != 0) {
             return Err((EINVAL, "a root record's key with a UUID"));
         }
+        // No CRC covers the revision: this one is damage, and no higher one can be written. `proto::allowed` does not
+        // pass EIO: how the SEP reads it is not known, so the refusal stops the xART service until a reboot.
+        if self.rev == u64::MAX {
+            return Err((EIO, "the store's revision is at its end"));
+        }
         let old = self.slot_of(k);
         let slot = self
             .free_slot(usize::from(old.is_none()))
