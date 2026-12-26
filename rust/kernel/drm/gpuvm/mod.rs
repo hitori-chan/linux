@@ -254,41 +254,42 @@ impl<T: DriverGpuVm> GpuVm<T> {
         // Do not try to lock the object if it is internal (since it is already locked).
         let is_ext = obj.map(|a| self.is_extobj(a)).unwrap_or(false);
 
-        let mut guard = ManuallyDrop::new(GpuVmExec {
-            // vm_exec needs to be pinned, so stick it in a Box.
-            vm_exec: KBox::init(
-                init!(bindings::drm_gpuvm_exec {
-                    vm: self.as_raw(),
-                    // Two external objects can share a reservation: each import of a foreign
-                    // DMA-BUF is a new object on the buffer's own `resv`, so an object whose handle
-                    // was closed while still mapped and the next import of the same buffer both
-                    // sit in the extobj list. Without this flag the second lock fails the whole
-                    // VM operation with -EALREADY.
-                    flags: bindings::DRM_EXEC_IGNORE_DUPLICATES
-                        | if interruptible {
-                            bindings::DRM_EXEC_INTERRUPTIBLE_WAIT
-                        } else {
-                            0
-                        },
-                    exec: Default::default(),
-                    extra: match (is_ext, obj) {
-                        (true, Some(obj)) => bindings::drm_gpuvm_exec__bindgen_ty_1 {
-                            fn_: Some(exec_lock_gem_object),
-                            priv_: obj.as_raw() as *mut _,
-                        },
-                        _ => Default::default(),
+        // vm_exec needs to be pinned, so stick it in a Box.
+        let mut vm_exec = KBox::init(
+            init!(bindings::drm_gpuvm_exec {
+                vm: self.as_raw(),
+                // Two external objects can share a reservation: each import of a foreign
+                // DMA-BUF is a new object on the buffer's own `resv`, so an object whose handle
+                // was closed while still mapped and the next import of the same buffer both
+                // sit in the extobj list. Without this flag the second lock fails the whole
+                // VM operation with -EALREADY.
+                flags: bindings::DRM_EXEC_IGNORE_DUPLICATES
+                    | if interruptible {
+                        bindings::DRM_EXEC_INTERRUPTIBLE_WAIT
+                    } else {
+                        0
                     },
-                    num_fences: 0,
-                }),
-                GFP_KERNEL,
-            )?,
-            unique_gpuvm: UniqueRefGpuVm(self.into()),
-        });
+                exec: Default::default(),
+                extra: match (is_ext, obj) {
+                    (true, Some(obj)) => bindings::drm_gpuvm_exec__bindgen_ty_1 {
+                        fn_: Some(exec_lock_gem_object),
+                        priv_: obj.as_raw() as *mut _,
+                    },
+                    _ => Default::default(),
+                },
+                num_fences: 0,
+            }),
+            GFP_KERNEL,
+        )?;
 
         // SAFETY: The object is valid and was initialized above
-        to_result(unsafe { bindings::drm_gpuvm_exec_lock(&mut *guard.vm_exec) })?;
+        to_result(unsafe { bindings::drm_gpuvm_exec_lock(&mut *vm_exec) })?;
 
-        Ok(ManuallyDrop::into_inner(guard))
+        // Made with the lock held only: its drop unlocks.
+        Ok(GpuVmExec {
+            vm_exec,
+            unique_gpuvm: UniqueRefGpuVm(self.into()),
+        })
     }
 
     /// Free this GPUVM.
