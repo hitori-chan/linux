@@ -1780,7 +1780,12 @@ impl GpuManager for GpuManager::ver {
     }
 
     fn bind_vm(&self, vm: &mmu::Vm) -> Result<mmu::VmBind> {
-        self.uat.bind(vm)
+        // No bound on the M1 and M2: their jobs' timeout gives no slot back.
+        #[ver(G == G15)]
+        let wait_ms = Some(g15::G15_SLOT_WAIT_MS);
+        #[ver(G != G15)]
+        let wait_ms = None;
+        self.uat.bind(vm, wait_ms)
     }
 
     fn new_queue(

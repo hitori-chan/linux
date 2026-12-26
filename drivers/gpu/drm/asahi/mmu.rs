@@ -2041,15 +2041,34 @@ impl Uat {
         inner.ttbs_rgn.base
     }
 
-    /// Binds a `Vm` to a slot, preferring the last used one.
-    pub(crate) fn bind(&self, vm: &Vm) -> Result<VmBind> {
-        let mut binding = vm.binding.lock();
-        let epoch = binding.join_gen()?;
-        let bound = self.bind_slot(vm, &mut binding);
-        if bound.is_err() {
+    /// Binds a `Vm` to a slot, preferring the last used one. With every slot held by a VM with
+    /// jobs, it waits for one, `wait_ms` at most if given, then fails with `EBUSY`.
+    pub(crate) fn bind(&self, vm: &Vm, wait_ms: Option<u32>) -> Result<VmBind> {
+        // Once a try found no slot: those returned before the next one, and the jiffies left.
+        let mut wait = None;
+        let (mut binding, epoch) = loop {
+            let mut binding = vm.binding.lock();
+            let epoch = binding.join_gen()?;
+            let Err(e) = self.bind_slot(vm, &mut binding) else {
+                break (binding, epoch);
+            };
             binding.leave_gen(epoch);
-        }
-        bound?;
+            // The wait is interruptible, but one for the VM's lock is not: it is dropped first.
+            core::mem::drop(binding);
+            if e != EBUSY {
+                return Err(e);
+            }
+            wait = Some(match wait {
+                None => {
+                    let left = match wait_ms {
+                        Some(ms) => kernel::time::msecs_to_jiffies(ms),
+                        None => kernel::time::Jiffies::MAX,
+                    };
+                    (self.slots.freed(), left)
+                }
+                Some((seen, left)) => self.slots.wait_free(seen, left)?,
+            });
+        };
 
         binding.active_users += 1;
 
@@ -2058,7 +2077,7 @@ impl Uat {
         Ok(VmBind(vm.clone(), slot, epoch))
     }
 
-    /// Give `vm` a slot unless it has one.
+    /// Give `vm` a slot unless it has one: `EBUSY` if none is free.
     fn bind_slot(&self, vm: &Vm, binding: &mut VmBinding) -> Result {
         if binding.binding.is_none() {
             assert_eq!(binding.active_users, 0);
@@ -2071,7 +2090,7 @@ impl Uat {
                 None
             });
 
-            let slot = self.slots.get(binding.bind_token)?;
+            let slot = self.slots.try_get(binding.bind_token)?;
             if slot.changed() {
                 mod_pr_debug!("Vm Bind [{}]: bind_token={:?}\n", vm.id, slot.token(),);
                 let idx = (slot.slot() as usize) + UAT_USER_CTX_START;

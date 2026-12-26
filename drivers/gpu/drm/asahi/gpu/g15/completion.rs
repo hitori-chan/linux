@@ -1055,7 +1055,7 @@ impl GpuManager::ver {
             };
             n > count && stopped != 0
         };
-        for _ in 0..1000 {
+        for _ in 0..G15_STOP_MS {
             if stop() {
                 // As a stop the drain finds: one recovery at a time, and only
                 // if no other recovery ran since the message, as the silent

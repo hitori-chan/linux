@@ -30,9 +30,11 @@ use kernel::{
     sync::{
         Arc,
         CondVar,
+        CondVarTimeoutResult,
         LockClassKey,
         Mutex, //
     },
+    time::Jiffies,
 };
 
 /// Trait representing a single item within a slot.
@@ -172,6 +174,8 @@ struct SlotAllocatorInner<T: SlotItem> {
     slots: KVec<Option<Entry<T>>>,
     free: FreeList,
     get_count: u64,
+    /// The slots returned so far.
+    put_count: u64,
     slot_limit: usize,
 }
 
@@ -195,6 +199,7 @@ impl<T: SlotItem> SlotAllocatorInner<T> {
             get_time: token.time,
         });
         self.free.push_back(token.slot);
+        self.put_count += 1;
         Ok(())
     }
 }
@@ -243,6 +248,7 @@ impl<T: SlotItem> SlotAllocator<T> {
             slots,
             free,
             get_count: 0,
+            put_count: 0,
             slot_limit: usize::MAX,
         };
 
@@ -274,9 +280,33 @@ impl<T: SlotItem> SlotAllocator<T> {
 
     /// Gets a fresh slot, optionally reusing a previous allocation if a `SlotToken` is provided.
     ///
-    /// Blocks if no slots are free.
-    pub(crate) fn get(&self, token: Option<SlotToken>) -> Result<Guard<T>> {
-        self.get_inner(token, |_a, _b| Ok(()))
+    /// `EBUSY` at once if no slots are free: the caller drops its locks and waits for one
+    /// ([`Self::wait_free`]).
+    pub(crate) fn try_get(&self, token: Option<SlotToken>) -> Result<Guard<T>> {
+        self.get_or(token, |_a, _b| Ok(()), false)
+    }
+
+    /// The slots returned so far, for [`Self::wait_free`].
+    pub(crate) fn freed(&self) -> u64 {
+        self.0.inner.lock().put_count
+    }
+
+    /// Waits until a slot is returned after the first `seen` ([`Self::freed`]), for `left` jiffies
+    /// at most: the slots returned by then and the jiffies left, or `EBUSY`. The slot may be
+    /// another's by then, or one that serves the caller too, as another thread of its VM took it:
+    /// only a new try tells.
+    pub(crate) fn wait_free(&self, seen: u64, mut left: Jiffies) -> Result<(u64, Jiffies)> {
+        let mut inner = self.0.inner.lock();
+        while inner.put_count == seen {
+            // The count first: a slot may be returned before a signal or the timeout ends the wait.
+            match self.0.cond.wait_interruptible_timeout(&mut inner, left) {
+                CondVarTimeoutResult::Woken { jiffies } => left = jiffies,
+                _ if inner.put_count != seen => left = 1,
+                CondVarTimeoutResult::Signal { .. } => return Err(ERESTARTSYS),
+                CondVarTimeoutResult::Timeout => return Err(EBUSY),
+            }
+        }
+        Ok((inner.put_count, left))
     }
 
     /// Gets a fresh slot, optionally reusing a previous allocation if a `SlotToken` is provided.
@@ -291,6 +321,16 @@ impl<T: SlotItem> SlotAllocator<T> {
         &self,
         token: Option<SlotToken>,
         cb: impl FnOnce(&mut T::Data, &mut Guard<T>) -> Result<()>,
+    ) -> Result<Guard<T>> {
+        self.get_or(token, cb, true)
+    }
+
+    /// [`Self::get_inner`], or with no `wait` `EBUSY` at once if no slots are free.
+    fn get_or(
+        &self,
+        token: Option<SlotToken>,
+        cb: impl FnOnce(&mut T::Data, &mut Guard<T>) -> Result<()>,
+        wait: bool,
     ) -> Result<Guard<T>> {
         let mut inner = self.0.inner.lock();
 
@@ -313,13 +353,15 @@ impl<T: SlotItem> SlotAllocator<T> {
         }
 
         // Else the slot freed longest ago, waiting for one if none is free. A signal ends the wait
-        // only if there is still none: the wakeup may have come first, and it woke no one else for
-        // the slot it was for.
+        // only if there is still none: the slot may have come first.
         let mut first = true;
         let mut signal = false;
         let slot = loop {
             if let Some(slot) = inner.free.first_below(inner.slot_limit) {
                 break slot;
+            }
+            if !wait {
+                return Err(EBUSY);
             }
             if signal {
                 return Err(ERESTARTSYS);
@@ -361,7 +403,7 @@ impl<T: SlotItem> SlotAllocator<T> {
             if let Some(item) = guard.item.take() {
                 // The slot was taken under this lock: it is free to return to.
                 let _ = inner.put(guard.token, item);
-                self.0.cond.notify_one();
+                self.0.cond.notify_all();
             }
         }
         ret.map(|()| guard)
@@ -382,7 +424,9 @@ impl<T: SlotItem> Drop for Guard<T> {
         };
         let mut inner = self.alloc.inner.lock();
         match inner.put(self.token, item) {
-            Ok(()) => self.alloc.cond.notify_one(),
+            // Every waiter: one in `wait_free` may take none, or go on with the one another took.
+            // With none waiting, the rule, it costs what waking one does.
+            Ok(()) => self.alloc.cond.notify_all(),
             Err(_item) => pr_crit!(
                 "{}: tried to return an item into a full slot ({})\n",
                 core::any::type_name::<Self>(),

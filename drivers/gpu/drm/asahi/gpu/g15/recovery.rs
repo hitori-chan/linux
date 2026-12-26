@@ -629,7 +629,6 @@ impl GpuManager::ver {
     /// and every class is rung for them: the firmware's own wake after a host
     /// stop scans only the TA rings.
     pub(super) fn g15_check_restart(&self) {
-        const G15_RESTART_MS: i64 = 2000;
         if !self.g15.restarting.load(Ordering::Acquire) {
             return;
         }
@@ -642,7 +641,7 @@ impl GpuManager::ver {
         // SAFETY: an in-bounds u32 read of the recovery block.
         let state = unsafe { rb.read_volatile() };
         let ms = since.elapsed().as_millis();
-        if state != 0 && ms < G15_RESTART_MS {
+        if state != 0 && ms < i64::from(G15_RESTART_MS) {
             return;
         }
         if state == 0 {
