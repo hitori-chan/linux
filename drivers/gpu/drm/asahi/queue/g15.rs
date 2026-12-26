@@ -24,9 +24,9 @@ const BELL_JOBS: usize = 8;
 /// One command of a submission. `after` makes it wait for the queue's work
 /// of the other kind before it: its header's `cdm_barrier` (for a render
 /// command) or `vdm_barrier` (for a compute command) is set. Commands of one
-/// kind run in order on their channel. `ts` holds the timestamp buffers the
-/// command's jobs write to until it is complete. The job and the command are
-/// boxed at the ioctl, so a step moves as a few words through `run_job`.
+/// kind run in order on their channel. `done` is its share of the job's fence
+/// (`G15Run::done`). It, the job and the command are boxed at the ioctl, so a
+/// step moves as a few words through `run_job`.
 pub(super) enum G15Step {
     Cl {
         job: KBox<gpu::G15ClJob>,
@@ -34,7 +34,7 @@ pub(super) enum G15Step {
         retire: bool,
         /// It reads the stores and end timestamps of its channel's last job.
         wait_stores: bool,
-        ts: KVec<fw::job::UserTimestamp>,
+        done: gpu::G15Done,
     },
     Rd {
         cmd: KBox<gpu::G15RdCmd>,
@@ -42,7 +42,7 @@ pub(super) enum G15Step {
         after: bool,
         /// It follows a render pass of its submission: it shares its notifier.
         join: bool,
-        ts: KVec<fw::job::UserTimestamp>,
+        done: gpu::G15Done,
     },
 }
 
@@ -52,7 +52,8 @@ pub(super) enum G15Step {
 /// stamp barrier on that kind's last job (spec: render-firmware.md): once its
 /// stores are flushed, or at its retire when the command's flags ask for it,
 /// which is macOS's way within a process. A render pass waits on the host for its
-/// queue's channels and parameter buffer, which can all be in use for a while.
+/// queue's channels and parameter buffer, which can all be in use for a while,
+/// and any command for room in its channel's stamp table.
 /// A held-back submission holds back the queue's later ones, since a channel
 /// runs its jobs in the order they are rung. The completion poller resumes
 /// them (`GpuManager::g15_defer`).
@@ -136,30 +137,32 @@ impl Drop for G15Run::ver {
 #[versions(AGX)]
 impl G15Run::ver {
     /// Takes what `step` needs, for a render pass its queue's channels and
-    /// parameter buffer (`g15_rd_res_get`); returns what it still waits for.
-    /// The queue gives them up only before the run's first pass
-    /// (`g15_rd_gives`).
+    /// parameter buffer (`g15_rd_res_get`); returns what it still waits for,
+    /// those or room in its channels' stamp tables. The queue gives them up
+    /// only before the run's first pass (`g15_rd_gives`).
     fn acquire(&self, step: &G15Step) -> Option<gpu::G15Hold> {
-        let G15Step::Rd { .. } = step else {
-            return None;
-        };
-        let free = self.rd.as_ref().is_none_or(|rd| {
-            let mut rd = rd.lock();
-            if !self.xq_rd && self.gpu.g15_rd_gives(&mut rd) {
-                return false;
+        let room = match (step, &self.chan, &self.rd) {
+            (G15Step::Cl { .. }, Some(chan), _) => chan.stamp_room(),
+            (G15Step::Rd { .. }, _, Some(rd)) => {
+                let mut rd = rd.lock();
+                if !self.xq_rd && self.gpu.g15_rd_gives(&mut rd)
+                    || matches!(self.gpu.g15_rd_res_get(&mut rd), Err(e) if e == EBUSY)
+                {
+                    return Some(gpu::G15Hold::Res);
+                }
+                rd.stamp_room()
             }
-            !matches!(self.gpu.g15_rd_res_get(&mut rd), Err(e) if e == EBUSY)
-        });
-        (!free).then_some(gpu::G15Hold::Res)
+            _ => true,
+        };
+        (!room).then_some(gpu::G15Hold::Table)
     }
 
-    /// The completion of one command: its share of the job's fence. It
-    /// holds the command's timestamp buffers.
+    /// The completion of one command: its share of the job's `fence`. It
+    /// holds the timestamp buffers `ts` the command's jobs write to.
     fn done(
-        &self,
+        fence: UserFence<JobFence::ver>,
         ts: KVec<fw::job::UserTimestamp>,
-    ) -> Result<KBox<dyn FnMut(Option<Error>) + Send>> {
-        let fence = self.fence.clone();
+    ) -> Result<gpu::G15Done> {
         Ok(KBox::new(
             move |err: Option<Error>| {
                 let _ts = &ts;
@@ -174,70 +177,91 @@ impl G15Run::ver {
 
     /// Submits `step`. A command that waits for the other kind's work waits
     /// on a stamp barrier on that kind's last job. It rings its doorbell when
-    /// `bell`; returns that doorbell's row and class, owed when not `bell`.
-    fn submit(&mut self, step: G15Step, bell: bool) -> Result<(usize, u64)> {
+    /// `bell`; returns that doorbell, owed when not `bell`. On a stopped
+    /// firmware it waits for the resume when `wait`, else the step comes back.
+    fn submit(&mut self, step: G15Step, bell: bool, wait: bool) -> Result<gpu::G15Rung<G15Step>> {
+        // The first command rung of each kind takes the barriers on other
+        // queues' jobs.
         match step {
             G15Step::Cl {
                 job,
                 after,
                 retire,
                 wait_stores,
-                ts,
+                done,
             } => {
-                let after = self.rd.as_ref().filter(|_| after).and_then(|rd| {
+                let rd = self.rd.as_ref().filter(|_| after).and_then(|rd| {
                     rd.lock()
                         .d3()
                         .and_then(|d3| self.gpu.g15_chan_after(&d3.lock()))
                         .map(|a| a.at_retire(retire))
                 });
-                let xq: &[gpu::G15After] = if core::mem::replace(&mut self.xq_cl, true) {
-                    &[]
-                } else {
-                    &self.xq
-                };
-                let row = self.gpu.g15_cl_run(
+                let xq: &[gpu::G15After] = if self.xq_cl { &[] } else { &self.xq };
+                let rung = self.gpu.g15_cl_run(
                     self.chan.as_ref().ok_or(EIO)?,
                     job,
                     self.vm.clone(),
-                    after,
+                    rd,
                     wait_stores,
                     xq,
-                    self.done(ts)?,
+                    done,
                     bell,
+                    wait,
                 )?;
-                Ok((row, 2))
+                Ok(match rung {
+                    gpu::G15Rung::Rung(row, class) => {
+                        self.xq_cl = true;
+                        gpu::G15Rung::Rung(row, class)
+                    }
+                    gpu::G15Rung::Stopped((job, done)) => gpu::G15Rung::Stopped(G15Step::Cl {
+                        job,
+                        after,
+                        retire,
+                        wait_stores,
+                        done,
+                    }),
+                })
             }
             G15Step::Rd {
                 cmd,
                 rt,
                 after,
                 join,
-                ts,
+                done,
             } => {
-                let after = self
+                let cl = self
                     .chan
                     .as_ref()
                     .filter(|_| after)
                     .and_then(|ch| self.gpu.g15_chan_after(&ch.lock()))
                     .map(|a| a.at_retire(cmd.barrier_retire));
-                let xq: &[gpu::G15After] = if core::mem::replace(&mut self.xq_rd, true) {
-                    &[]
-                } else {
-                    &self.xq
-                };
+                let xq: &[gpu::G15After] = if self.xq_rd { &[] } else { &self.xq };
                 let rd = self.rd.as_ref().ok_or(EIO)?;
-                let row = self.gpu.g15_rd_pass_run(
+                let rung = self.gpu.g15_rd_pass_run(
                     &mut rd.lock(),
                     self.vm.clone(),
                     &cmd,
                     rt,
-                    after,
+                    cl,
                     xq,
                     join,
-                    self.done(ts)?,
+                    done,
                     bell,
+                    wait,
                 )?;
-                Ok((row, 0))
+                Ok(match rung {
+                    gpu::G15Rung::Rung(row, class) => {
+                        self.xq_rd = true;
+                        gpu::G15Rung::Rung(row, class)
+                    }
+                    gpu::G15Rung::Stopped((rt, done)) => gpu::G15Rung::Stopped(G15Step::Rd {
+                        cmd,
+                        rt,
+                        after,
+                        join,
+                        done,
+                    }),
+                })
             }
         }
     }
@@ -269,7 +293,15 @@ impl G15Run::ver {
     /// (27.3: `sub_FFFFFC0000038974`, `sub_FFFFFC0000039330`), as does the
     /// scan a job's finish starts: so every entry is taken at that last ring
     /// at the latest, and a pass taken earlier runs no later.
-    fn advance(&mut self) -> Option<gpu::G15Hold> {
+    ///
+    /// Room in a stamp table is waited for here when `wait`, for
+    /// `G15_RING_WAIT_MS` in all, as it mostly comes sooner than the poller's
+    /// next pass. The poller, which other queues' runs and a host stop wait
+    /// for, does not wait for it: it looks again at its next pass, for as long
+    /// as the jobs ahead take. Nor does it wait for a stopped firmware's
+    /// resume: only the rest of its pass ends a stop that left no record. The
+    /// command that met the stop is held, nothing of it staged.
+    fn advance(&mut self, wait: bool) -> Option<gpu::G15Hold> {
         // A crashed firmware completes nothing: a wait would never be met.
         if self.gpu.is_crashed() {
             self.cancel(ENODEV);
@@ -277,12 +309,17 @@ impl G15Run::ver {
         }
         let mut jobs = 0usize;
         let mut owed = None;
+        let mut since = None;
         let hold = loop {
             if self.next >= self.steps.len() {
                 break None;
             }
-            if let Some(h) = self.steps[self.next].as_ref().and_then(|s| self.acquire(s)) {
-                break Some(h);
+            match self.steps[self.next].as_ref().and_then(|s| self.acquire(s)) {
+                None => {}
+                Some(gpu::G15Hold::Table) if wait && self.gpu.g15_stamp_wait(&mut since) => {
+                    continue;
+                }
+                hold => break hold,
             }
             if let Some(step) = self.steps[self.next].take() {
                 jobs += match step {
@@ -297,13 +334,23 @@ impl G15Run::ver {
                     .g15_rung
                     .store(gpu::g15_jiffies(), Ordering::Relaxed);
                 self.fence.g15_left.store(left as u64, Ordering::Release);
-                match self.submit(step, bell) {
+                match self.submit(step, bell, wait) {
                     // A ring covers every entry published before it.
-                    Ok(_) if bell => {
+                    Ok(gpu::G15Rung::Rung(..)) if bell => {
                         jobs = 0;
                         owed = None;
                     }
-                    Ok(ring) => owed = Some(ring),
+                    Ok(gpu::G15Rung::Rung(row, class)) => owed = Some((row, class)),
+                    // Not rung after all: back in the count, or a timeout
+                    // would have it for a hang. The reason goes nowhere: only
+                    // a run's first hold is counted, never the poller's.
+                    Ok(gpu::G15Rung::Stopped(step)) => {
+                        self.steps[self.next] = Some(step);
+                        self.fence
+                            .g15_left
+                            .store(left as u64 + 1, Ordering::Release);
+                        break Some(gpu::G15Hold::Table);
+                    }
                     Err(e) => {
                         self.cancel(e);
                         break None;
@@ -345,14 +392,22 @@ impl G15Run::ver {
 
     /// Advances a queue's held-back submissions in order. Returns true once
     /// none is left.
+    ///
+    /// A run that failed is the pass's last: it may have waited its time for
+    /// ring room (`g15_ring_room`), and the next would again. On a crashed
+    /// firmware all fail at once, as the poller makes no other pass.
     fn advance_all(held: &mut KVec<Self>) -> bool {
         while let Some(run) = held.first_mut() {
-            if run.advance().is_some() {
+            if run.advance(false).is_some() {
                 return false;
             }
+            let failed = run.cancelled && !run.gpu.is_crashed();
             let _ = held.remove(0);
+            if failed {
+                break;
+            }
         }
-        true
+        held.is_empty()
     }
 }
 
@@ -400,7 +455,7 @@ impl QueueJob::ver {
     /// hangs is caught by its own job's timeout, or by the next of this one.
     ///
     /// It takes no lock: the queue's held-back list is locked by a run that
-    /// may itself wait behind the hang (`g15_wait_stamp_room`).
+    /// may itself wait behind the hang (`G15Run::advance`).
     pub(super) fn g15_not_hung(&self) -> bool {
         // A command leaves this count before it is rung, and the pending one
         // once it is complete: no more pending than left, none is on the GPU.
@@ -467,7 +522,7 @@ impl QueueJob::ver {
             run.cancel(ECANCELED);
             None
         } else if list.runs.is_empty() {
-            run.advance()
+            run.advance(true)
         } else {
             Some(gpu::G15Hold::Behind)
         };
@@ -1210,6 +1265,7 @@ impl Queue::ver {
         // Each step is a few hundred bytes: one allocation, not a copy at each growth.
         let mut steps = KVec::with_capacity(cmds.len(), GFP_KERNEL)?;
         for (c, ts) in cmds.into_iter().zip(ts) {
+            let done = G15Run::ver::done(fence.clone(), ts)?;
             let step = match c {
                 Cmd::Cl(c, t, after, rq) => {
                     let after = after || core::mem::take(&mut cl_first);
@@ -1239,7 +1295,7 @@ impl Queue::ver {
                             & uapi::drm_asahi_compute_flags_DRM_ASAHI_COMPUTE_BARRIER_RETIRE
                             != 0,
                         wait_stores,
-                        ts,
+                        done,
                     }
                 }
                 Cmd::Rd(cmd, after) => G15Step::Rd {
@@ -1247,7 +1303,7 @@ impl Queue::ver {
                     rt: gpu.g15_rt_new(&cmd.geom, cmd.mesh_payload, &mut self.g15_rt)?,
                     cmd,
                     join: matches!(steps.last(), Some(Some(G15Step::Rd { .. }))),
-                    ts,
+                    done,
                 },
             };
             steps.push(Some(step), GFP_KERNEL)?;

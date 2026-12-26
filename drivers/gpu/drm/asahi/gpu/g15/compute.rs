@@ -624,7 +624,8 @@ impl GpuManager::ver {
     /// under `G15_CL_ORDER` for those of the last job (2: for a
     /// job without a ray query, the last job with one) of each of its VM's
     /// other compute channels, on stamp barriers. Its doorbell rings when
-    /// `bell`; returns the doorbell's row.
+    /// `bell`; returns the doorbell. A firmware stop is waited out when
+    /// `wait`, else `job` and `done` come back.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn g15_cl_run(
         &self,
@@ -634,9 +635,10 @@ impl GpuManager::ver {
         after: Option<G15After>,
         prev: bool,
         xq: &[G15After],
-        done: KBox<dyn FnMut(Option<Error>) + Send>,
+        done: G15Done,
         bell: bool,
-    ) -> Result<usize> {
+        wait: bool,
+    ) -> Result<G15Rung<(KBox<G15ClJob>, G15Done)>> {
         // A submission that meets a firmware stop waits for the resume
         // without the channel lock, then submits again (`g15_ring_room`
         // takes no ring entry and writes nothing before it returns
@@ -651,7 +653,6 @@ impl GpuManager::ver {
         let order = mode != 0;
         let rq_only = mode == 2 && !job.rq;
         let (epoch, pid, transit, row) = loop {
-            self.g15_wait_stamp_room(&[chan])?;
             let held = order.then(|| self.g15.cl_order.lock());
             let others = if order {
                 self.g15_cl_vm_after(chan, rq_only)
@@ -663,6 +664,9 @@ impl GpuManager::ver {
                 Err(e) if e == EAGAIN => {
                     drop(ch);
                     drop(held);
+                    if !wait {
+                        return Ok(G15Rung::Stopped((job, done)));
+                    }
                     self.g15_wait_resume()?;
                 }
                 r => {
@@ -705,6 +709,6 @@ impl GpuManager::ver {
             epoch,
             transit,
         );
-        Ok(row)
+        Ok(G15Rung::Rung(row, 2))
     }
 }

@@ -182,6 +182,17 @@ impl Drop for G15Transit<'_> {
     }
 }
 
+/// A job's completion: run once, with the error that ended it, if any.
+pub(crate) type G15Done = KBox<dyn FnMut(Option<Error>) + Send>;
+
+/// What came of a submission: its entries staged, with the row and class of
+/// the doorbell rung or owed; or nothing staged, as the firmware is stopped,
+/// and the caller's parts back.
+pub(crate) enum G15Rung<T> {
+    Rung(usize, u64),
+    Stopped(T),
+}
+
 /// Submitted work waiting for its stamp: a compute job, or a render pass on
 /// its 3D job's channel and stamp. `done` runs once the job is complete;
 /// the buffers go once the firmware has also retired it.
@@ -202,7 +213,7 @@ pub(crate) struct G15ClPending {
     /// free the slot, another process's VM could take it, and the job would
     /// run in that VM.
     pub(super) _vm: mmu::VmBind,
-    pub(super) done: KBox<dyn FnMut(Option<Error>) + Send>,
+    pub(super) done: G15Done,
     pub(super) signaled: bool,
     /// The job's failure, set by a recovery that caught it.
     pub(super) error: Option<Error>,
@@ -795,10 +806,10 @@ impl GpuManager::ver {
             return None;
         }
         self.g15_cl_retire(G15Retirer::Poll);
-        // Only this check ends a host stop's restart, and a held-back
-        // submission that meets a stopped firmware waits in this worker for
-        // the resume: check first, and hold the submissions back while the
-        // firmware is stopped.
+        // Only this check ends a host stop's restart: check first, and hold
+        // the submissions back while the firmware is stopped, which would
+        // build their jobs for nothing. One that meets a stop past this check
+        // is held back again (`G15Rung::Stopped`).
         self.g15_check_restart();
         if !self.g15_fw_stopped() {
             // First: a held-back submission can wait for ring room behind a

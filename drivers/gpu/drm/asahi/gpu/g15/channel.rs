@@ -424,6 +424,15 @@ pub(crate) struct G15Chan {
     pub(super) chan: Mutex<G15ClChannel>,
 }
 
+impl G15Chan {
+    /// Whether a run may ring a job more on it: fewer than
+    /// `G15_STAMP_JOBS_WAIT` are in its stamp table. Only its queue's runs
+    /// ring on it, one at a time, so the room stays until the job is.
+    pub(crate) fn stamp_room(&self) -> bool {
+        self.lock().table_under(G15_STAMP_JOBS_WAIT)
+    }
+}
+
 impl core::ops::Deref for G15Chan {
     type Target = Mutex<G15ClChannel>;
 
@@ -1494,37 +1503,29 @@ impl GpuManager::ver {
         let _ = dead.push((d, Instant::<Monotonic>::now()), GFP_KERNEL);
     }
 
-    /// Waits, holding no lock, until none of `chans` has `G15_STAMP_JOBS_WAIT`
-    /// jobs in its stamp table, for `G15_RING_WAIT_MS` at most or until a
-    /// firmware stop, which the caller waits out. The retire of a stalled
-    /// queue needs the channel and ring locks a waiting submission would hold.
-    pub(super) fn g15_wait_stamp_room(&self, chans: &[&Arc<G15Chan>]) -> Result {
+    /// A step of 100 us of a run's wait for room in a stamp table
+    /// (`G15Chan::stamp_room`), its first at `since`. False, at once, when the
+    /// run is to be held back instead: after `G15_RING_WAIT_MS`, and for a
+    /// firmware that is stopped, crashed or about to be stopped.
+    pub(crate) fn g15_stamp_wait(&self, since: &mut Option<Instant<Monotonic>>) -> bool {
         // The clock is read only once there is a wait: a pass's checks
         // read it about five times, each a counter read behind an ISB.
-        let mut start: Option<Instant<Monotonic>> = None;
-        loop {
-            if self.crashed.load(Ordering::Relaxed) {
-                return Err(ECANCELED);
-            }
-            let room = chans
-                .iter()
-                .all(|c| c.lock().table_under(G15_STAMP_JOBS_WAIT))
-                || self.g15_fw_stopped();
-            match start {
-                None if room => return Ok(()),
-                None => {
-                    start = Some(Instant::<Monotonic>::now());
-                    self.g15.perf.stamp_waits.fetch_add(1, Ordering::Relaxed);
-                }
-                Some(s) if room || s.elapsed() >= Delta::from_millis(G15_RING_WAIT_MS) => {
-                    let us = s.elapsed().as_micros_ceil() as u64;
-                    self.g15.perf.stamp_wait_us.fetch_add(us, Ordering::Relaxed);
-                    return Ok(());
-                }
-                Some(_) => {}
-            }
-            kernel::time::delay::fsleep(Delta::from_micros(100));
+        let now = Instant::<Monotonic>::now();
+        let start = *since.get_or_insert_with(|| {
+            self.g15.perf.stamp_waits.fetch_add(1, Ordering::Relaxed);
+            now
+        });
+        if now - start >= Delta::from_millis(G15_RING_WAIT_MS)
+            || self.g15.stop_asked.load(Ordering::Relaxed)
+            || self.g15_fw_stopped()
+            || self.is_crashed()
+        {
+            return false;
         }
+        kernel::time::delay::fsleep(Delta::from_micros(100));
+        let us = now.elapsed().as_micros_ceil() as u64;
+        self.g15.perf.stamp_wait_us.fetch_add(us, Ordering::Relaxed);
+        true
     }
 
     /// Waits until ring `k` has room for the entry at `next` (its cursor,
@@ -1565,7 +1566,7 @@ impl GpuManager::ver {
         // is added after this check, so the room it shows shrinks to none
         // and a read follows before it could wrap.
         let seen = &self.g15.ring_read[k];
-        // Read once there is a wait (`g15_wait_stamp_room`).
+        // Read once there is a wait (`g15_stamp_wait`).
         let mut start: Option<Instant<Monotonic>> = None;
         loop {
             // A stopped firmware takes nothing until it is resumed, and the
@@ -1676,7 +1677,7 @@ impl GpuManager::ver {
     /// The last job with a ray query submitted on `ch`, for a stamp barrier
     /// on another channel, or None with none or once it has completed. One
     /// 128 jobs or more back has: a job registers only once the one 128
-    /// before it was post-processed (`g15_wait_stamp_room`), and the stamps
+    /// before it was post-processed (`g15_ring_room`), and the stamps
     /// compare wrapping, so an old one must not be compared.
     pub(crate) fn g15_chan_after_rq(&self, ch: &G15ClChannel) -> Option<G15After> {
         let last = ch.rq_last << 8;

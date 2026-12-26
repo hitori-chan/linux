@@ -68,7 +68,7 @@ pub(crate) use self::{
         G15After, G15Chan, G15ClChannel, G15Dead, G15Prio, G15_CL_ORDER, G15_CL_ORDER_WAITS,
         G15_XQ_MAX,
     },
-    completion::{G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS},
+    completion::{G15Done, G15Rung, G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS},
     compute::{
         g15_ray_query, g15_rq_pool_blocks, G15ClJob, G15ClRq, G15RqStage, G15_RQ_MAX_THREAD_STACK,
     },
@@ -599,8 +599,8 @@ pub(super) const G15_FW_WORDS: usize = 1024;
 pub(super) const G15_FW_WORD_STRIDE: usize = 64;
 
 /// How many jobs in a stamp table make a submission wait for the firmware
-/// to post-process some, before it takes any lock: a stalled queue's retire
-/// needs the locks a waiting submission would hold. macOS's work queue holds
+/// to post-process some (`G15Run::advance`), holding no channel's lock: a
+/// stalled queue's retire needs those. macOS's work queue holds
 /// 80 commands not complete on the host word (`IOGPUWorkQueue`'s ring,
 /// sized by `AGXAcceleratorG15X::configureDevice`; completion.md, "a
 /// stamp table wrapped by unretired jobs").
