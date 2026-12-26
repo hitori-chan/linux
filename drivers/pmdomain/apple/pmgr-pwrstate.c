@@ -243,7 +243,7 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 
 	if (ret < 0)
 		dev_err(ps->dev, "PS %s: Failed to reach power state 0x%x (now: 0x%x)\n",
-			genpd->name, pstate, reg);
+			genpd->name, pstate, cur);
 	else if (pstate == APPLE_PMGR_PS_ACTIVE)
 		apple_pmgr_ps_retention(ps, true);
 	else if (pstate == APPLE_PMGR_PS_PWRGATE)
@@ -254,6 +254,19 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
 						!(cur & APPLE_PMGR_BUSY), 1,
 						APPLE_PMGR_PS_SET_TIMEOUT);
+
+	/*
+	 * genpd takes a domain that did not go off for one still on, and powers it
+	 * on for nobody: with its target left at off it could go a moment later,
+	 * under its next user. So the target goes back to on. One that had not
+	 * begun to go off reads as on at once, the change perhaps still under way.
+	 */
+	if (ret < 0 && pstate != APPLE_PMGR_PS_ACTIVE) {
+		apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE, true);
+		regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
+						!(cur & APPLE_PMGR_BUSY), 1,
+						APPLE_PMGR_PS_SET_TIMEOUT);
+	}
 
 	/* read again at each power-on, so a property added at runtime holds from the next one */
 	if (auto_enable && !ps->no_auto_pm &&
