@@ -670,6 +670,10 @@ impl VmInner {
         let mut offset = node.offset;
         let mut left = node.mapped_size;
 
+        // The page tables first: a map that runs out of memory half way would leave its entries in
+        // a range that the caller gives back.
+        self.page_table.alloc_pages(iova..(iova + left as u64))?;
+
         if let Some(segments) = &*segments {
             for (dma_address, dma_len) in segments.iter() {
                 if left == 0 {
@@ -1699,7 +1703,9 @@ impl Vm {
             0,
         );
         let ret = ret.and_then(|node| {
+            // The page tables first, as in map_node().
             let range = iova..(iova + size as u64);
+            inner.page_table.alloc_pages(range.clone())?;
             inner
                 .page_table
                 .map_pages(range, phys as PhysicalAddr, prot, false)
