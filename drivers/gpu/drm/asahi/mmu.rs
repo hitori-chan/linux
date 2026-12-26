@@ -1448,6 +1448,14 @@ impl Vm {
         prot: Prot,
         guard: bool,
     ) -> Result<KernelMapping> {
+        let size = object_range.range();
+        // A client picks the size (a timestamp buffer's): one that never fits
+        // is refused before its pages are taken and the VM is locked.
+        let need = (size + if guard { UAT_PGSZ } else { 0 }) as u64;
+        if need > range.range() {
+            return Err(ENOSPC);
+        }
+
         // TODO: hack, populate the GEM object sg table first
         {
             // SAFETY: `dev` does not outlive this block. The Vm is mapped from the
@@ -1462,7 +1470,6 @@ impl Vm {
             pin_init!(VmBoData { segments <- new_mutex!(None), last_bind: AtomicU64::new(0) }),
         )?;
 
-        let size = object_range.range();
         // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
         // returns.
         let mut vm_exec = unsafe {
@@ -1489,7 +1496,7 @@ impl Vm {
                 offset: object_range.start,
                 mapped_size: size,
             },
-            (size + if guard { UAT_PGSZ } else { 0 }) as u64, // Add guard page
+            need,
             alignment,
             0,
             range.start,
