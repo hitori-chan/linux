@@ -66,10 +66,6 @@ struct apple_jpeg_job {
 
 	dma_addr_t src;
 	size_t src_size;
-	u32 data_offset;
-	const u8 *hdr;
-	u32 hdr_len;
-	u32 slice_bytes;
 	/* DCT downscale: 1, 2, 4 or 8 */
 	u32 scale;
 
@@ -111,9 +107,6 @@ struct apple_jpeg_src_buf {
 	enum apple_jpeg_subsampling subsampling;
 	u32 width;
 	u32 height;
-	u32 data_offset;
-	u32 hdr_len;
-	u8 hdr[JPEG_HDR_WINDOW_SIZE];
 
 	/* a stream without DHT, copied with the Annex K tables inserted */
 	void *dht_buf;

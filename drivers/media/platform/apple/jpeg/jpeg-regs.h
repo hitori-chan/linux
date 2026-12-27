@@ -135,9 +135,9 @@
 #define JPEG_1E4			0x01e4
 
 /*
- * Slice and header-window parameters. How the codec uses them is inferred
- * from how macOS's CMPhoto fills them: 0 for a plain decode, which has the
- * codec parse the markers from the stream itself.
+ * Slice and header parameters, 0 for a plain decode, which has the codec
+ * parse the markers from the stream itself. CMPhoto sets them, and the marker
+ * segments at 0x2000, for the two slices of an image with restart markers.
  */
 #define JPEG_SLICE_INDEX		0x01e8
 #define JPEG_SLICE_MORE			0x01ec
@@ -196,9 +196,5 @@
 /* an encode's quantization tables: 4 tables of 16 big-endian words, natural order */
 #define JPEG_QTBL(n)			(0x1100 + 0x40 * (n))
 #define JPEG_QTBL_WORDS			16
-
-/* the JPEG header window: up to 4 KiB of marker segments */
-#define JPEG_HDR_WINDOW			0x2000
-#define JPEG_HDR_WINDOW_SIZE		0x1000
 
 #endif /* APPLE_JPEG_REGS_H */

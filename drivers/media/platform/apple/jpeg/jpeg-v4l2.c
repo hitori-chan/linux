@@ -33,11 +33,6 @@
 #define APPLE_JPEG_DEF_HEIGHT	480
 #define APPLE_JPEG_DEF_QUALITY	85
 
-static bool header_window;
-module_param(header_window, bool, 0644);
-MODULE_PARM_DESC(header_window,
-		 "Pass the JPEG markers through the header window (experimental)");
-
 /*
  * decoder_req2setup maps the IOSurface FourCCs to these output modes. The
  * byte order of IMG_ARGB is inferred from the CoreVideo names: BGRA is B,
@@ -229,21 +224,6 @@ static bool apple_jpeg_source_change(struct apple_jpeg_ctx *ctx,
 	return true;
 }
 
-static int apple_jpeg_window_add(struct apple_jpeg_src_buf *jbuf, u32 *len,
-				 u8 marker, const u8 *seg, u32 seg_len)
-{
-	/* room for up to 7 bytes of front padding */
-	if (*len + 2 + seg_len > JPEG_HDR_WINDOW_SIZE - 8)
-		return -E2BIG;
-
-	jbuf->hdr[8 + *len] = 0xff;
-	jbuf->hdr[8 + *len + 1] = marker;
-	memcpy(&jbuf->hdr[8 + *len + 2], seg, seg_len);
-	*len += 2 + seg_len;
-
-	return 0;
-}
-
 /* a DHT marker and segment with the four tables of ITU-T T.81 Annex K.3 */
 #define APPLE_JPEG_DHT_LEN \
 	(2 + 2 + 4 + 2 * V4L2_JPEG_REF_HT_DC_LEN + 2 * V4L2_JPEG_REF_HT_AC_LEN)
@@ -271,17 +251,6 @@ static void apple_jpeg_put_dht(u8 *dst)
 		memcpy(&dst[n], tables[i].table, tables[i].size);
 		n += tables[i].size;
 	}
-}
-
-static int apple_jpeg_window_add_dht(struct apple_jpeg_src_buf *jbuf, u32 *len)
-{
-	if (*len + APPLE_JPEG_DHT_LEN > JPEG_HDR_WINDOW_SIZE - 8)
-		return -E2BIG;
-
-	apple_jpeg_put_dht(&jbuf->hdr[8 + *len]);
-	*len += APPLE_JPEG_DHT_LEN;
-
-	return 0;
 }
 
 static void apple_jpeg_free_dht(struct device *dev,
@@ -326,76 +295,6 @@ static int apple_jpeg_insert_dht(struct device *dev,
 	apple_jpeg_put_dht(buf + sos);
 	memcpy(buf + sos + APPLE_JPEG_DHT_LEN, va + sos, size - sos);
 	jbuf->dht_used = true;
-
-	return 0;
-}
-
-/*
- * The header window as macOS's CMPhoto fills it for a slice of a split
- * decode: SOI, then only the stream's DQT, SOF0, DHT, DRI and SOS segments,
- * front-padded with 0xff fill bytes to a multiple of 8 bytes; the codec then
- * reads the entropy-coded data from the end of SOS. CMPhoto uses it only for
- * the two slices of an image with restart markers; for a whole image every
- * decode fails with bitstream error 2.
- */
-static int apple_jpeg_build_window(struct apple_jpeg_src_buf *jbuf,
-				   const u8 *va, size_t ecs, bool need_dht)
-{
-	u32 pos = 2, len = 2, pad;
-	int ret;
-
-	/* SOI */
-	jbuf->hdr[8] = 0xff;
-	jbuf->hdr[9] = 0xd8;
-
-	while (pos < ecs) {
-		u8 marker;
-		u32 seg_len;
-
-		if (va[pos] != 0xff) {
-			pos++;
-			continue;
-		}
-		while (pos < ecs && va[pos] == 0xff)
-			pos++;
-		if (pos >= ecs)
-			break;
-		marker = va[pos++];
-		/* markers without a segment */
-		if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd9))
-			continue;
-		if (pos + 2 > ecs)
-			return -EINVAL;
-		seg_len = get_unaligned_be16(&va[pos]);
-		if (seg_len < 2 || pos + seg_len > ecs)
-			return -EINVAL;
-
-		switch (marker) {
-		case 0xda:
-			if (need_dht) {
-				ret = apple_jpeg_window_add_dht(jbuf, &len);
-				if (ret)
-					return ret;
-			}
-			fallthrough;
-		case 0xc0:
-		case 0xc4:
-		case 0xdb:
-		case 0xdd:
-			ret = apple_jpeg_window_add(jbuf, &len, marker, &va[pos],
-						    seg_len);
-			if (ret)
-				return ret;
-			break;
-		}
-		pos += seg_len;
-	}
-
-	pad = -len & 7;
-	memmove(&jbuf->hdr[pad], &jbuf->hdr[8], len);
-	memset(jbuf->hdr, 0xff, pad);
-	jbuf->hdr_len = pad + len;
-	jbuf->data_offset = ecs;
 
 	return 0;
 }
@@ -469,21 +368,8 @@ static int apple_jpeg_parse(struct apple_jpeg_ctx *ctx, struct vb2_buffer *vb)
 	jbuf->subsampling = ss;
 	jbuf->width = hdr.frame.width;
 	jbuf->height = hdr.frame.height;
-	jbuf->data_offset = 0;
-	jbuf->hdr_len = 0;
 
-	/*
-	 * CMPhoto's plain decode leaves the window empty, which has the codec
-	 * parse the markers from the stream.
-	 */
-	if (header_window) {
-		ret = apple_jpeg_build_window(jbuf, va, hdr.ecs_offset,
-					      !hdr.num_dht);
-		if (ret) {
-			dev_dbg(dev, "cannot build the header window: %d\n", ret);
-			return ret;
-		}
-	} else if (!hdr.num_dht) {
+	if (!hdr.num_dht) {
 		ret = apple_jpeg_insert_dht(dev, jbuf, va, size,
 					    hdr.sos.start - 2 - va);
 		if (ret) {
@@ -647,12 +533,6 @@ static void apple_jpeg_device_run(void *priv)
 			job.src = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0);
 			job.src_size = vb2_plane_size(&src->vb2_buf, 0);
 		}
-		job.data_offset = jbuf->data_offset;
-		job.hdr = jbuf->hdr;
-		job.hdr_len = jbuf->hdr_len;
-		/* CMPhoto: the entropy-coded bytes to the end of the buffer */
-		if (jbuf->hdr_len)
-			job.slice_bytes = job.src_size - jbuf->data_offset;
 		job.dst = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
 		job.dst_size = vb2_plane_size(&dst->vb2_buf, 0);
 		job.stride = cap->plane_fmt[0].bytesperline;
