@@ -4,6 +4,7 @@
 #include <linux/gfp.h>
 #include <linux/highmem.h>
 #include <linux/mm.h>
+#include <linux/vmstat.h>
 
 __rust_helper struct page *rust_helper_alloc_pages(gfp_t gfp_mask,
 						   unsigned int order)
@@ -19,6 +20,13 @@ __rust_helper void *rust_helper_kmap_local_page(struct page *page)
 __rust_helper void rust_helper_kunmap_local(const void *addr)
 {
 	kunmap_local(addr);
+}
+
+__rust_helper void rust_helper_mod_lruvec_page_state(struct page *page,
+						     enum node_stat_item idx,
+						     int val)
+{
+	mod_lruvec_page_state(page, idx, val);
 }
 
 #ifndef NODE_NOT_IN_PAGE_FLAGS

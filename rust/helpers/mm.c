@@ -55,6 +55,16 @@ rust_helper_mm_pages_from_kernel(const struct mm_struct *mm, unsigned long nr)
 	return mm_pages_from_kernel(mm, nr);
 }
 
+__rust_helper void rust_helper_mm_inc_nr_ptes(struct mm_struct *mm)
+{
+	mm_inc_nr_ptes(mm);
+}
+
+__rust_helper void rust_helper_mm_dec_nr_ptes(struct mm_struct *mm)
+{
+	mm_dec_nr_ptes(mm);
+}
+
 __rust_helper struct vm_area_struct *
 rust_helper_vma_lookup(struct mm_struct *mm, unsigned long addr)
 {

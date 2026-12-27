@@ -380,6 +380,18 @@ impl Page {
         })
     }
 
+    /// Counts this page as one of a device's page tables (`SecPageTables`), or no more: `nr` is 1
+    /// or -1.
+    ///
+    /// The cgroup that the page is charged to, if any, has it in its `sec_pagetables`. The count is
+    /// to be taken back before the page is freed.
+    #[inline]
+    pub fn mod_secondary_pagetable(&self, nr: i32) {
+        let item = bindings::node_stat_item_NR_SECONDARY_PAGETABLE;
+        // SAFETY: `page` is valid due to the type invariants on `Page`.
+        unsafe { bindings::mod_lruvec_page_state(self.as_ptr(), item, nr) };
+    }
+
     /// Returns the physical address of this page.
     pub fn phys(&self) -> PhysicalAddr {
         // SAFETY: `page` is valid due to the type invariants on `Page`.

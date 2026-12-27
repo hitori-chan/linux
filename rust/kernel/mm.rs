@@ -175,6 +175,27 @@ impl Mm {
         // SAFETY: As above.
         unsafe { bindings::add_mm_counter(self.as_raw(), member, nr) };
     }
+
+    /// Counts one more page of page tables, of [`PAGE_SIZE`], as the process's (`VmPTE`).
+    ///
+    /// For the tables that a driver fills for a process and a device walks: the OOM killer adds
+    /// this count to the RSS. Each is to be taken back with [`Self::dec_nr_ptes`] before the last
+    /// reference goes, or `check_mm()` reports a bad counter.
+    ///
+    /// [`PAGE_SIZE`]: crate::page::PAGE_SIZE
+    #[inline]
+    pub fn inc_nr_ptes(&self) {
+        // SAFETY: The pointer is valid since self is a reference, and the counter is there until
+        // its last reference goes.
+        unsafe { bindings::mm_inc_nr_ptes(self.as_raw()) };
+    }
+
+    /// Takes back one [`Self::inc_nr_ptes`].
+    #[inline]
+    pub fn dec_nr_ptes(&self) {
+        // SAFETY: As in `inc_nr_ptes()`.
+        unsafe { bindings::mm_dec_nr_ptes(self.as_raw()) };
+    }
 }
 
 // These methods require `mm_users` to be non-zero.
