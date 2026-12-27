@@ -127,8 +127,8 @@ impl GpuManager::ver {
             && self.g15.chan_errs.lock().is_empty()
             && !self.g15_fw_stopped()
             && (0..fw::g15::RINGS).all(|k| self.g15_ring_unconsumed(k).is_none())
-            // After its list, which is emptied with this set.
-            && !self.g15.answering.load(Ordering::Acquire);
+            // After its list, which is emptied with this raised.
+            && self.g15.answering.load(Ordering::Acquire) == 0;
         if !idle {
             return false;
         }

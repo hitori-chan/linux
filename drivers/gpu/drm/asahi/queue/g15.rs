@@ -143,28 +143,42 @@ impl G15Run::ver {
     /// the firmware (`g15_rd_place`) and then its queue's channels and
     /// parameter buffer (`g15_rd_res_get`); returns what it still waits for,
     /// those or room in its channels' stamp tables. The queue gives them up
-    /// only before the run's first pass (`g15_rd_gives`).
-    fn acquire(&mut self, pass: bool) -> Option<gpu::G15Hold> {
+    /// only before the run's first pass (`g15_rd_gives`). An error is the run's.
+    fn acquire(&mut self, pass: bool, wait: bool) -> Result<Option<gpu::G15Hold>> {
         let room = match (pass, &self.chan, &self.rd) {
             (false, Some(chan), _) => chan.stamp_room(),
             (true, _, Some(rd)) => {
                 let mut rd = rd.lock();
                 if self.busy.is_none() {
+                    // In line for a place it could not use yet, it would have
+                    // a busy queue give one up for nothing.
+                    if rd.blocks_late() {
+                        return Ok(Some(gpu::G15Hold::Res));
+                    }
                     self.busy = self.gpu.g15_rd_place(&mut rd);
                     if self.busy.is_none() {
-                        return Some(gpu::G15Hold::Place);
+                        return Ok(Some(gpu::G15Hold::Place));
                     }
                 }
-                if !self.xq_rd && self.gpu.g15_rd_gives(&mut rd)
-                    || matches!(self.gpu.g15_rd_res_get(&mut rd), Err(e) if e == EBUSY)
-                {
-                    return Some(gpu::G15Hold::Res);
+                if !self.xq_rd && self.gpu.g15_rd_gives(&mut rd) {
+                    return Ok(Some(gpu::G15Hold::Res));
+                }
+                match self.gpu.g15_rd_res_get(&mut rd, wait) {
+                    Err(e) if e == EAGAIN => {
+                        if rd.blocks_late() {
+                            // Its place at the firmware is another's too.
+                            self.busy = None;
+                        }
+                        return Ok(Some(gpu::G15Hold::Res));
+                    }
+                    Err(e) if e == EBUSY => return Ok(Some(gpu::G15Hold::Res)),
+                    r => r?,
                 }
                 rd.stamp_room()
             }
             _ => true,
         };
-        (!room).then_some(gpu::G15Hold::Table)
+        Ok((!room).then_some(gpu::G15Hold::Table))
     }
 
     /// The completion of one command: its share of the job's `fence`. It
@@ -328,12 +342,16 @@ impl G15Run::ver {
             let pass = self.steps[self.next]
                 .as_ref()
                 .map(|s| matches!(s, G15Step::Rd { .. }));
-            match pass.and_then(|pass| self.acquire(pass)) {
-                None => {}
-                Some(gpu::G15Hold::Table) if wait && self.gpu.g15_stamp_wait(&mut since) => {
+            match pass.map_or(Ok(None), |pass| self.acquire(pass, wait)) {
+                Ok(None) => {}
+                Ok(Some(gpu::G15Hold::Table)) if wait && self.gpu.g15_stamp_wait(&mut since) => {
                     continue;
                 }
-                hold => break hold,
+                Ok(hold) => break hold,
+                Err(e) => {
+                    self.cancel(e);
+                    break None;
+                }
             }
             if let Some(step) = self.steps[self.next].take() {
                 jobs += match step {
