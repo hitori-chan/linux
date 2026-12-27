@@ -308,6 +308,16 @@ impl GpuManager::ver {
             p.n,
             p.chan.lock().stamp_index
         );
+        // The host stop has set up the channels of the jobs it found
+        // (`g15_host_reinit`); this one's here, for their stamps: another
+        // queue's job may wait for this one, and a destroyed queue's channel
+        // would count as unfinished and stop the firmware again.
+        if e == ECANCELED {
+            self.g15_chan_fresh(&mut p.chan.lock());
+            if let Some((tc, _)) = p.ta.as_ref() {
+                self.g15_chan_fresh(&mut tc.lock());
+            }
+        }
         p.signaled = true;
         (p.done)(Some(e));
         if e == ENOMEM {
