@@ -1049,8 +1049,17 @@ impl HeapAllocator {
         Ok(())
     }
 
-    /// Backs `size` bytes at `start` with a new block.
+    /// Backs `size` bytes at `start` with a new block. The kernel's own heaps are every client's,
+    /// and locked meanwhile: the one whose submission needs the block is not charged for it.
     fn back(&mut self, start: u64, size: usize) -> Result {
+        if self.vm.is_kernel() {
+            kernel::mm::uncharged(|| self.back_charged(start, size))
+        } else {
+            self.back_charged(start, size)
+        }
+    }
+
+    fn back_charged(&mut self, start: u64, size: usize) -> Result {
         // The block's place in the list first (`&mut self`: no one else takes it): a mapping must not
         // be dropped under the mm lock, which its unmap's locks come before.
         self.mm
