@@ -439,8 +439,8 @@ impl G15ChanShared {
 #[pin_data]
 pub(crate) struct G15Chan {
     pub(crate) shared: Arc<G15ChanShared>,
-    /// Its own lock class at each constructor: a TA channel's lock is
-    /// taken with its 3D channel's.
+    /// Only a render pass holds two of these, its TA channel's first
+    /// (`g15_rd_pass_run`).
     #[pin]
     pub(super) chan: Mutex<G15ClChannel>,
 }

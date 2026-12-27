@@ -7,6 +7,12 @@ __rust_helper void rust_helper_mutex_lock(struct mutex *lock)
 	mutex_lock(lock);
 }
 
+__rust_helper void rust_helper_mutex_lock_nested(struct mutex *lock,
+						 unsigned int subclass)
+{
+	mutex_lock_nested(lock, subclass);
+}
+
 __rust_helper int rust_helper_mutex_trylock(struct mutex *lock)
 {
 	return mutex_trylock(lock);
