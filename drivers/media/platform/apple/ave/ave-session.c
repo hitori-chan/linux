@@ -125,13 +125,40 @@ static bool ave_two_fits(struct apple_ave_ctx *ctx, dma_addr_t dva, size_t size)
 	return false;
 }
 
+/* The table's pages on both cores' DARTs at dva */
+static int ave_window_map(struct apple_ave_ctx *ctx, dma_addr_t dva, struct sg_table *sgt,
+			  size_t size)
+{
+	struct apple_ave *cores[] = { ctx->ave, ctx->peer };
+	ssize_t mapped;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(cores) && cores[i]; i++) {
+		mapped = iommu_map_sgtable(ave_domain(cores[i]), dva, sgt, AVE_TWO_PROT);
+		if (mapped == size)
+			continue;
+		if (mapped > 0)
+			iommu_unmap(ave_domain(cores[i]), dva, mapped);
+		while (i--)
+			iommu_unmap(ave_domain(cores[i]), dva, size);
+		return mapped < 0 ? mapped : -ENOMEM;
+	}
+	return 0;
+}
+
+static void ave_window_unmap(struct apple_ave_ctx *ctx, dma_addr_t dva, size_t size)
+{
+	iommu_unmap(ave_domain(ctx->ave), dva, size);
+	if (ctx->peer)
+		iommu_unmap(ave_domain(ctx->peer), dva, size);
+}
+
 /* A buffer's pages on both cores' DARTs at dva */
 static int ave_share_at(struct apple_ave_ctx *ctx, struct ave_buf *buf, dma_addr_t dva,
 			unsigned long attrs)
 {
 	struct device *dev = ctx->ave->dev;
 	struct sg_table sgt;
-	ssize_t mapped;
 	int ret;
 
 	buf->dva = 0;
@@ -140,26 +167,11 @@ static int ave_share_at(struct apple_ave_ctx *ctx, struct ave_buf *buf, dma_addr
 	ret = dma_get_sgtable_attrs(dev, &sgt, buf->cpu, buf->iova, buf->size, attrs);
 	if (ret)
 		return ret;
-	buf->dva = dva;
-	mapped = iommu_map_sgtable(ave_domain(ctx->ave), buf->dva, &sgt, AVE_TWO_PROT);
-	if (mapped == buf->size) {
-		mapped = iommu_map_sgtable(ave_domain(ctx->peer), buf->dva, &sgt, AVE_TWO_PROT);
-		if (mapped != buf->size) {
-			if (mapped > 0)
-				iommu_unmap(ave_domain(ctx->peer), buf->dva, mapped);
-			iommu_unmap(ave_domain(ctx->ave), buf->dva, buf->size);
-			mapped = -ENOMEM;
-		}
-	} else if (mapped > 0) {
-		iommu_unmap(ave_domain(ctx->ave), buf->dva, mapped);
-		mapped = -ENOMEM;
-	}
+	ret = ave_window_map(ctx, dva, &sgt, buf->size);
 	sg_free_table(&sgt);
-	if (mapped < 0) {
-		buf->dva = 0;
-		return mapped;
-	}
-	return 0;
+	if (!ret)
+		buf->dva = dva;
+	return ret;
 }
 
 /* A buffer on both cores' DARTs at one address, or as the DMA API mapped it */
@@ -178,10 +190,8 @@ static int ave_share(struct apple_ave_ctx *ctx, struct ave_buf *buf, unsigned lo
 
 static void ave_unshare(struct apple_ave_ctx *ctx, struct ave_buf *buf)
 {
-	if (ctx->peer && buf->dva) {
-		iommu_unmap(ave_domain(ctx->ave), buf->dva, buf->size);
-		iommu_unmap(ave_domain(ctx->peer), buf->dva, buf->size);
-	}
+	if (ctx->peer && buf->dva)
+		ave_window_unmap(ctx, buf->dva, buf->size);
 	buf->dva = 0;
 }
 
@@ -396,8 +406,10 @@ void ave_session_free(struct apple_ave_ctx *ctx)
 {
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(ctx->src_dva); i++)
+	for (i = 0; i < ARRAY_SIZE(ctx->src_dva); i++) {
 		ave_session_unmap_src(ctx, i);
+		ctx->src_room[i] = 0;
+	}
 	ave_free_mem(ctx);
 	for (i = 0; i < ARRAY_SIZE(ctx->out); i++) {
 		ave_free_cpu(ctx, &ctx->out[i].coded);
@@ -415,26 +427,34 @@ void ave_session_free(struct apple_ave_ctx *ctx)
 	}
 }
 
-/* The source on both cores' DARTs for the session, through its pages */
+/*
+ * The source on both cores' DARTs for the session, through its pages. A buffer
+ * keeps its place in the window: a client may import another DMA-BUF at each
+ * QBUF, and a place for each would use the window up.
+ */
 static int ave_map_src(struct apple_ave_ctx *ctx, struct vb2_buffer *vb, dma_addr_t *dva)
 {
 	unsigned int i = vb->index;
-	size_t size = PAGE_ALIGN(vb2_plane_size(vb, 0));
+	bool import = vb->memory == VB2_MEMORY_DMABUF;
+	/* the whole of an import is mapped, which the client may give a shorter length */
+	size_t size = import ? vb->planes[0].dbuf->size : PAGE_ALIGN(vb2_plane_size(vb, 0));
 	struct device *dev = ctx->ave->dev;
 	dma_addr_t iova = vb2_dma_contig_plane_dma_addr(vb, 0);
 	struct dma_buf_attachment *att = NULL;
 	struct sg_table own, *sgt = &own;
-	ssize_t mapped;
 	int ret;
 
-	if (ctx->src_dva[i]) {
-		*dva = ctx->src_dva[i];
-		return 0;
+	if (ctx->src_size[i])
+		goto done;
+	if (size > ctx->src_room[i]) {
+		if (!ave_two_fits(ctx, ctx->dva_next, size))
+			return -ENOSPC;
+		ctx->src_dva[i] = ctx->dva_next;
+		ctx->src_room[i] = ALIGN(size, SZ_16K);
+		ctx->dva_next += ctx->src_room[i] + SZ_16K;
 	}
-	if (!ave_two_fits(ctx, ctx->dva_next, size))
-		return -ENOSPC;
 
-	if (vb->memory == VB2_MEMORY_DMABUF) {
+	if (import) {
 		att = dma_buf_attach(vb->planes[0].dbuf, dev);
 		if (IS_ERR(att))
 			return PTR_ERR(att);
@@ -449,43 +469,27 @@ static int ave_map_src(struct apple_ave_ctx *ctx, struct vb2_buffer *vb, dma_add
 			return ret;
 	}
 
-	mapped = iommu_map_sgtable(ave_domain(ctx->ave), ctx->dva_next, sgt, AVE_TWO_PROT);
-	if (mapped == size) {
-		mapped = iommu_map_sgtable(ave_domain(ctx->peer), ctx->dva_next, sgt, AVE_TWO_PROT);
-		if (mapped != size) {
-			if (mapped > 0)
-				iommu_unmap(ave_domain(ctx->peer), ctx->dva_next, mapped);
-			iommu_unmap(ave_domain(ctx->ave), ctx->dva_next, size);
-			mapped = -ENOMEM;
-		}
-	} else if (mapped > 0) {
-		iommu_unmap(ave_domain(ctx->ave), ctx->dva_next, mapped);
-		mapped = -ENOMEM;
-	}
-
+	ret = ave_window_map(ctx, ctx->src_dva[i], sgt, size);
 	if (att) {
 		dma_buf_unmap_attachment_unlocked(att, sgt, DMA_TO_DEVICE);
 		dma_buf_detach(vb->planes[0].dbuf, att);
 	} else {
 		sg_free_table(sgt);
 	}
-	if (mapped < 0)
-		return mapped;
-
-	ctx->src_dva[i] = ctx->dva_next;
+	if (ret)
+		return ret;
 	ctx->src_size[i] = size;
-	ctx->dva_next += ALIGN(size, SZ_16K) + SZ_16K;
+done:
 	*dva = ctx->src_dva[i];
 	return 0;
 }
 
 void ave_session_unmap_src(struct apple_ave_ctx *ctx, unsigned int index)
 {
-	if (!ctx->src_dva[index] || !ctx->peer)
+	if (!ctx->src_size[index])
 		return;
-	iommu_unmap(ave_domain(ctx->ave), ctx->src_dva[index], ctx->src_size[index]);
-	iommu_unmap(ave_domain(ctx->peer), ctx->src_dva[index], ctx->src_size[index]);
-	ctx->src_dva[index] = 0;
+	ave_window_unmap(ctx, ctx->src_dva[index], ctx->src_size[index]);
+	ctx->src_size[index] = 0;
 }
 
 void ave_put_words(u8 *b, const u32 *t, size_t n)

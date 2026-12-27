@@ -236,8 +236,9 @@ struct apple_ave_ctx {
 	struct ave_buf iopipc;
 	struct ave_buf mem_part[AVE_MEM_PARTS];	/* two cores: the pieces of mem */
 	u32 mem_parts;
+	/* two cores: each source buffer's place in the window, and what is mapped there */
 	dma_addr_t src_dva[VIDEO_MAX_FRAME];
-	size_t src_size[VIDEO_MAX_FRAME];
+	size_t src_room[VIDEO_MAX_FRAME], src_size[VIDEO_MAX_FRAME];
 	bool running;
 	bool stop_feed;		/* the job aborted: it sends no more frames (ave_work) */
 	ktime_t done_at;	/* the last frame's end, and its encode's time (ave_work) */
