@@ -1431,12 +1431,6 @@ impl Vm {
         self.binding.lock().ttb
     }
 
-    /// The mapping of a node, or its error, once the exec lock is dropped (`MappingOwner`).
-    fn mapped(&self, node: Result<mm::Node<(), KernelMappingInner>>) -> Result<KernelMapping> {
-        let owner = MappingOwner(self.gpuvm.clone());
-        Ok(KernelMapping(node?, owner))
-    }
-
     /// Map a GEM object (using its `SGTable`) into this Vm at a free address in a given range.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn map_in_range(
@@ -1465,6 +1459,9 @@ impl Vm {
             let dev = unsafe { self.dev.as_bound() };
             let _sgt = gem.sg_table(dev)?;
         }
+        // Before `vm_bo`, so dropped after it on every way out: a `vm_bo` whose map fails goes on
+        // the VM's cleanup list, where it holds the VM.
+        let owner = MappingOwner(self.gpuvm.clone());
         let vm_bo = self.gpuvm.obtain(
             gem,
             pin_init!(VmBoData { segments <- new_mutex!(None), last_bind: AtomicU64::new(0) }),
@@ -1505,7 +1502,7 @@ impl Vm {
         );
         let ret = ret.and_then(|node| inner.map_node(&node, prot).map(|()| node));
         core::mem::drop(vm_exec);
-        self.mapped(ret)
+        Ok(KernelMapping(ret?, owner))
     }
 
     /// Map a GEM object into this Vm at a specific address.
@@ -1524,6 +1521,9 @@ impl Vm {
             let dev = unsafe { self.dev.as_bound() };
             let _sgt = gem.sg_table(dev)?;
         }
+        // Before `vm_bo`, so dropped after it on every way out: a `vm_bo` whose map fails goes on
+        // the VM's cleanup list, where it holds the VM.
+        let owner = MappingOwner(self.gpuvm.clone());
         let vm_bo = self.gpuvm.obtain(
             gem,
             pin_init!(VmBoData { segments <- new_mutex!(None), last_bind: AtomicU64::new(0) }),
@@ -1564,7 +1564,7 @@ impl Vm {
         );
         let ret = ret.and_then(|node| inner.map_node(&node, prot).map(|()| node));
         core::mem::drop(vm_exec);
-        self.mapped(ret)
+        Ok(KernelMapping(ret?, owner))
     }
 
     /// Map a range of a GEM object into this Vm using GPUVM.
@@ -1719,7 +1719,7 @@ impl Vm {
                 .map(|()| node)
         });
         core::mem::drop(vm_exec);
-        self.mapped(ret)
+        Ok(KernelMapping(ret?, MappingOwner(self.gpuvm.clone())))
     }
 
     /// Unmap everything in an address range.
