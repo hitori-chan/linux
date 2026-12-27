@@ -553,6 +553,30 @@ int apple_pmgr_ps_cycle(struct device *dev)
 EXPORT_SYMBOL_GPL(apple_pmgr_ps_cycle);
 #endif
 
+/*
+ * iBoot hands some domains over clock-gated (target 4) that no device asks for.
+ * genpd takes them as off, so nothing would ever lower them. macOS powers off,
+ * at boot and at every wake, each device that no driver requested
+ * (ApplePMGR::_syncDevicePsStatusV1).
+ *
+ * Before pm_genpd_init(): the domain has no list of children yet, which
+ * apple_pmgr_ps_power_off() walks.
+ */
+static void apple_pmgr_ps_drop_leftover(struct apple_pmgr_ps *ps)
+{
+	u32 reg;
+
+	if (ps->cluster || !of_machine_is_compatible("apple,t6034"))
+		return;
+	if (regmap_read(ps->regmap, ps->offset, &reg) < 0 ||
+	    FIELD_GET(APPLE_PMGR_PS_TARGET, reg) != APPLE_PMGR_PS_CLKGATE)
+		return;
+
+	if (!apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_PWRGATE, false))
+		dev_dbg(ps->dev, "PS %s: left clock-gated (0x%x), powered off\n",
+			ps->genpd.name, reg);
+}
+
 static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned long id)
 {
 	struct apple_pmgr_ps *ps = rcdev_to_apple_pmgr_ps(rcdev);
@@ -731,6 +755,11 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 		 * boot by a cable plugged in later needs it as much.
 		 */
 		ps->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
+		if (!active) {
+			apple_pmgr_ps_drop_leftover(ps);
+			/* one that did not go off was put back to on */
+			active = apple_pmgr_ps_is_active(ps);
+		}
 	}
 
 	/* A cluster on at boot gets its rail's TVM, as macOS's restoreHW does */
@@ -820,6 +849,7 @@ static struct platform_driver apple_pmgr_ps_driver = {
 	.driver = {
 		.name = "apple-pmgr-pwrstate",
 		.of_match_table = apple_pmgr_ps_of_match,
+		.suppress_bind_attrs = true,	/* its domains have users */
 	},
 };
 
