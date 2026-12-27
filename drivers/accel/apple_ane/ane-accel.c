@@ -517,8 +517,8 @@ static enum drm_gpu_sched_stat ane_timedout_job(struct drm_sched_job *sj)
 	struct ane_job *job = to_ane_job(sj), *j, *t;
 	struct apple_ane *ane = job->ane;
 	LIST_HEAD(lost);
-	int ret = 0, i;
 	bool held;
+	int ret;
 
 	if (dma_fence_is_signaled(&sj->s_fence->finished))
 		return DRM_GPU_SCHED_STAT_NO_HANG;
@@ -541,14 +541,12 @@ static enum drm_gpu_sched_stat ane_timedout_job(struct drm_sched_job *sj)
 		dma_fence_set_error(j->done, -ETIMEDOUT);
 		dma_fence_signal(j->done);
 	}
-	for (i = 0; ane->fw_users && !ane->gone && i < 2; i++) {
+	if (ane->fw_users && !ane->gone) {
 		ret = ane_fw_boot(ane);
-		if (!ret) {
+		if (!ret)
 			ane_progs_reload(ane, job->vm);
-			break;
-		}
-		if (!ane->gone)
-			dev_err(ane->dev, "the firmware's restart %d: %d\n", i + 1, ret);
+		else if (!ane->gone)
+			dev_err(ane->dev, "the firmware's restart: %d\n", ret);
 	}
 	if (held)
 		ane_sys_release(ane);

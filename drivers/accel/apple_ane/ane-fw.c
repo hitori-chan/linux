@@ -50,6 +50,8 @@
 #define ANE_HS_HOST		0xf7fbdff9
 #define ANE_HS_POLL_US		1000
 #define ANE_HS_TIMEOUT_US	(1000 * ANE_HS_POLL_US)
+/* a boot's first try: the whole exchange took 16 ms at the longest over 94 restarts (r275) */
+#define ANE_HS_FIRST_US		(100 * ANE_HS_POLL_US)
 /* between two tries to power the engine: over the PMGR's longest wait for a domain, 8 ms */
 #define ANE_POWER_RETRY_MS	20
 
@@ -491,7 +493,7 @@ static void ane_free_all(struct apple_ane *ane)
 }
 
 /* ANE_Init 0xfffffe0009788b24 */
-static int ane_handshake(struct apple_ane *ane)
+static int ane_handshake(struct apple_ane *ane, unsigned int first_us)
 {
 	u32 n, queue, heap, val;
 	u8 *block, *table;
@@ -515,7 +517,7 @@ static int ane_handshake(struct apple_ane *ane)
 	writel(ANE_CPU_CONTROL_RUN, ane_reg(ane, ANE_CPU_CONTROL));
 
 	ret = read_poll_timeout(ane_read, val, val == ANE_HS_FW, ANE_HS_POLL_US,
-				ANE_HS_TIMEOUT_US, false, ane, ANE_SCRATCH(7));
+				first_us, false, ane, ANE_SCRATCH(7));
 	if (ret) {
 		ane_dump(ane, "no first handshake");
 		return ret;
@@ -611,10 +613,10 @@ static int ane_handshake(struct apple_ane *ane)
 }
 
 /*
- * ANE_SYS, and its power cluster above it, held on while the firmware goes down and, in a restart, till it
- * runs again. Cut for 0.1 ms between the two, the cluster stayed busy after one of 63 such cuts, and
- * ANE_SYS did not come on again before the machine's next boot (r274). Only while the firmware's device
- * is up.
+ * ANE_SYS, and its power cluster above it, held on while the firmware goes down and, in a restart and
+ * between a boot's two tries, till it runs again. Cut for 0.1 ms before the next power-on, the cluster
+ * stayed busy after one of 63 such cuts, and ANE_SYS did not come on again before the machine's next boot
+ * (r274). Only while the firmware's device is up.
  */
 void ane_sys_hold(struct apple_ane *ane)
 {
@@ -685,7 +687,8 @@ static int ane_perf_mode(struct apple_ane *ane)
 	return ret;
 }
 
-int ane_fw_boot(struct apple_ane *ane)
+/* @held: ANE_SYS stays held after a time-out, for the caller's next try, and this says so */
+static int ane_fw_try(struct apple_ane *ane, unsigned int first_us, bool *held)
 {
 	u8 buf[0x68];
 	int ret;
@@ -730,7 +733,7 @@ int ane_fw_boot(struct apple_ane *ane)
 		goto err_rpm;
 	}
 
-	ret = ane_handshake(ane);
+	ret = ane_handshake(ane, first_us);
 	if (ret)
 		goto err_free;
 
@@ -769,12 +772,34 @@ int ane_fw_boot(struct apple_ane *ane)
 err_irq:
 	disable_irq(ane->irq);
 err_free:
+	if (held && ret == -ETIMEDOUT) {
+		ane_sys_hold(ane);
+		*held = true;
+	}
 	ane_off_and_free(ane);
 	return ret;
 err_rpm:
 	ane_sys_hold(ane);
 	ane_power_off(ane);
 	ane_sys_release(ane);
+	return ret;
+}
+
+/*
+ * Six restarts of 100 had no first handshake: the CPU ran and wrote nothing, and a second try from the
+ * power-off on always worked. So the first gives up soon, the second waits as long as the kext.
+ */
+int ane_fw_boot(struct apple_ane *ane)
+{
+	bool held = false;
+	int ret = ane_fw_try(ane, ANE_HS_FIRST_US, &held);
+
+	if (ret != -ETIMEDOUT)
+		return ret;
+	dev_warn(ane->dev, "the firmware did not boot, once more\n");
+	ret = ane_fw_try(ane, ANE_HS_TIMEOUT_US, NULL);
+	if (held)
+		ane_sys_release(ane);
 	return ret;
 }
 
