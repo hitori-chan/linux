@@ -99,9 +99,8 @@ pub(crate) type G15PbGrow = (Arc<G15Pb>, Arc<Mutex<alloc::DefaultAllocator>>);
 pub(super) fn pb_first_blocks(
     ualloc: &Mutex<alloc::DefaultAllocator>,
 ) -> Result<fw::types::GpuArray<u8>> {
-    ualloc
-        .lock()
-        .array_empty_tagged::<u8>(PB_BLOCKS * PB_BLOCK_SIZE, b"PBBK")
+    let len = PB_BLOCKS * PB_BLOCK_SIZE;
+    fw::types::GpuArray::empty(alloc::alloc_ahead(ualloc, len, Some(b"PBBK"))?, len)
 }
 
 /// The blocks for the parameter buffer of a pass the poller runs, which does
@@ -766,21 +765,30 @@ impl GpuManager::ver {
     /// blocks' block-list entries and moves the block control's head and
     /// published count past them. Returns whether it grew. The firmware
     /// appends the blocks' pages at the next TA job's PMGrow or PMRebuild
-    /// record, or at a grow ack. The buffer's `more` lock orders the growers.
+    /// record, or at a grow ack. The buffer's `more` lock orders the growers, and is taken once
+    /// the memory is there: a TA may wait for the other one.
     fn g15_pb_add(
         &self,
         pb: &G15Pb,
         ualloc: &Mutex<alloc::DefaultAllocator>,
-        want: impl FnOnce(usize) -> usize,
+        want: impl Fn(usize) -> usize,
     ) -> Result<bool> {
-        let mut more = pb.more.lock();
-        let n = pb.published.load(Ordering::Relaxed) as usize;
-        let want = want(n).min(self.g15.pb_cap);
-        if want <= n {
-            return Ok(false);
-        }
+        let (n, want, chunk, mut more) = loop {
+            let n = pb.published.load(Ordering::Relaxed) as usize;
+            let want = want(n).min(self.g15.pb_cap);
+            if want <= n {
+                return Ok(false);
+            }
+            let len = (want - n) * PB_BLOCK_SIZE;
+            let chunk = alloc::alloc_ahead(ualloc, len, None)?;
+            let chunk = fw::types::GpuOnlyArray::new(chunk, len)?;
+            let more = pb.more.lock();
+            if pb.published.load(Ordering::Relaxed) as usize == n {
+                break (n, want, chunk, more);
+            }
+            // It grew meanwhile: what it still needs is another number.
+        };
         let add = want - n;
-        let chunk = ualloc.lock().array_gpuonly::<u8>(add * PB_BLOCK_SIZE)?;
         let base = chunk.gpu_va().get();
         if !pb_blocks_fit(base, add) {
             return Err(EINVAL);

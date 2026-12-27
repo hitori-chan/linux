@@ -1576,7 +1576,7 @@ impl Vm {
     ///
     /// A table goes only with the Vm, so the map finds them all, and leaves them to the next one
     /// if it fails.
-    fn make_tables(&self, range: Range<u64>) -> Result {
+    pub(crate) fn make_tables(&self, range: Range<u64>) -> Result {
         // SAFETY: as in map_in_range().
         let lock = || unsafe { self.gpuvm.resv_lock() };
         let missing = lock()
