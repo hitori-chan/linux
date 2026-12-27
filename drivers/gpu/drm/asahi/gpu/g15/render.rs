@@ -1130,7 +1130,12 @@ impl GpuManager::ver {
             };
             let key = ntf.key.load(Ordering::Relaxed);
             let mut ta = tac.lock();
-            let mut d3 = d3c.lock();
+            // Both may be of one lock class, or each of what was the other's
+            // (`g15_rd_from_cl`), so the order is by their part in the pair:
+            // the TA channel's first. Only a pass holds two, its queue's. A
+            // channel is in one pair at a time, which a queue takes, uses and
+            // gives up under its own lock (`g15_rd_steal`).
+            let mut d3 = d3c.lock_nested(kernel::bindings::SINGLE_DEPTH_NESTING);
             self.g15_chan_fresh(&mut ta);
             self.g15_chan_fresh(&mut d3);
             // A host stop since the queue's own check above: its parameter

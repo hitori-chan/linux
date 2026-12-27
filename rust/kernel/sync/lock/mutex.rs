@@ -99,6 +99,29 @@ macro_rules! new_mutex_pinned {
 /// [`struct mutex`]: srctree/include/linux/mutex.h
 pub type Mutex<T> = super::Lock<T, MutexBackend>;
 
+impl<T: ?Sized> Mutex<T> {
+    /// Acquires the mutex as [`Lock::lock`] does, and tells lockdep that it is one of `subclass` in
+    /// its lock class.
+    ///
+    /// For a mutex taken while another of the same class is held, in an order that lockdep cannot
+    /// know: `SINGLE_DEPTH_NESTING` for the second of two. That there is such an order is the
+    /// caller's to ensure: threads that take two mutexes in different orders deadlock, and lockdep
+    /// no longer reports it.
+    ///
+    /// See `mutex_lock_nested()` in [`include/linux/mutex.h`].
+    ///
+    /// [`Lock::lock`]: super::Lock::lock
+    /// [`include/linux/mutex.h`]: srctree/include/linux/mutex.h
+    #[inline]
+    pub fn lock_nested(&self, subclass: u32) -> MutexGuard<'_, T> {
+        // SAFETY: The constructor of the type calls `init`, so the existence of the object proves
+        // that `init` was called.
+        unsafe { bindings::mutex_lock_nested(self.state.get(), subclass) };
+        // SAFETY: The lock was just acquired.
+        unsafe { MutexGuard::new(self, ()) }
+    }
+}
+
 /// A [`Guard`] acquired from locking a [`Mutex`].
 ///
 /// This is simply a type alias for a [`Guard`] returned from locking a [`Mutex`]. It will unlock
