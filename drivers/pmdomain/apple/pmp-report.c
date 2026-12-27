@@ -21,6 +21,7 @@
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/s2ram.h>
 #include <asm/sysreg.h>
+#include "pmgr-pwrstate.h"
 
 #define PMP_REPORT_READY 0x1
 /* an entry's second half, its last write's time from bit 10 up (_readPTD, ApplePMGR_273 0xfffffe0009c280d8) */
@@ -793,6 +794,7 @@ struct apple_pmp_report_entry {
 	bool on;
 	bool used;	/* on for genpd as the system sleep began */
 	bool left;	/* on for genpd, its request left to its first use */
+	bool owed;	/* left as its block was not on, for late_look to ask */
 	bool late;	/* on for genpd, its request without an answer */
 	u8 told;	/* PMP_TOLD_*: in the log since the last request that was answered */
 	bool looked;	/* late_look is queued or has run since the last answer */
@@ -805,6 +807,7 @@ struct apple_pmp_report_entry {
 
 #define PMP_TOLD_REQUEST BIT(0)
 #define PMP_TOLD_END BIT(1)
+#define PMP_TOLD_BLOCK BIT(2)
 
 #define genpd_to_apple_pmp_report_entry(_genpd) \
 	container_of(_genpd, struct apple_pmp_report_entry, genpd)
@@ -912,6 +915,30 @@ static int apple_pmp_report_withdraw(struct apple_pmp_report_entry *ent)
 					stamp > since && !(readq(ack) & bit), 100, 50000, false, ack);
 }
 
+/* late_look once, a second from now, until the PMP has answered this domain again */
+static void apple_pmp_report_look(struct apple_pmp_report_entry *ent)
+{
+	if (!ent->looked)
+		queue_delayed_work(pm_wq, &ent->late_look, HZ);
+	ent->looked = true;
+}
+
+/*
+ * The PMP touches a block it has a request for: with the block off that is an SError.
+ * genpd turns the block on first, but in a system resume it goes on without. Then the
+ * request is left, to the look or to the next use.
+ */
+static bool apple_pmp_report_block_on(struct apple_pmp_report_entry *ent)
+{
+	if (apple_pmgr_ps_parents_on(&ent->genpd))
+		return true;
+	apple_pmp_report_tell(ent, PMP_TOLD_BLOCK, "its block is not on: no request");
+	WRITE_ONCE(ent->left, true);
+	ent->owed = true;
+	apple_pmp_report_look(ent);
+	return false;
+}
+
 static void apple_pmp_report_entry_vote(struct apple_pmp_report_entry *ent, u64 word)
 {
 	struct apple_pmp_report *rep = dev_get_drvdata(ent->dev->parent);
@@ -950,6 +977,8 @@ static int apple_pmp_report_entry_power_on(struct generic_pm_domain *genpd)
 	struct apple_pmp_report_entry *ent = genpd_to_apple_pmp_report_entry(genpd);
 	int ret;
 
+	if (!apple_s2ram_pmp_lost() && !apple_pmp_report_block_on(ent))
+		return -EIO;
 	ret = apple_pmp_report_set_state(genpd, true);
 	if (ret == -ETIMEDOUT && !ent->always_on) {
 		apple_pmp_report_tell(ent, PMP_TOLD_REQUEST, "no answer from the PMP to the request");
@@ -961,6 +990,7 @@ static int apple_pmp_report_entry_power_on(struct generic_pm_domain *genpd)
 		return ret;
 	ent->probed_on = false;
 	ent->told = 0;
+	ent->owed = false;
 	ent->looked = false;
 	WRITE_ONCE(ent->left, false);
 	WRITE_ONCE(ent->late, false);
@@ -1006,15 +1036,14 @@ static int apple_pmp_report_entry_power_off(struct generic_pm_domain *genpd)
 	if (ent->on && ent->pstate)
 		apple_pmp_report_entry_vote(ent, 0);
 	ent->on = false;
+	ent->owed = false;
 	ret = ent->late ? apple_pmp_report_withdraw(ent) : apple_pmp_report_set_state(genpd, false);
 	if (ret) {
 		if (!ent->late)
 			WRITE_ONCE(ent->left, true);
 		apple_pmp_report_tell(ent, PMP_TOLD_END,
 				      "no answer from the PMP to the request's end: its block stays on");
-		if (!ent->looked)
-			queue_delayed_work(pm_wq, &ent->late_look, HZ);
-		ent->looked = true;
+		apple_pmp_report_look(ent);
 		return ret;
 	}
 	ent->looked = false;
@@ -1051,11 +1080,16 @@ int apple_pmp_report_answered(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_answered);
 
+/* A domain in use whose request a system resume left out gets it, one without a user goes off */
 static void apple_pmp_report_entry_late_look(struct work_struct *work)
 {
 	struct apple_pmp_report_entry *ent = container_of(to_delayed_work(work),
 							  struct apple_pmp_report_entry, late_look);
 
+	mutex_lock(&ent->genpd.mlock);
+	if (ent->owed && ent->genpd.status == GENPD_STATE_ON)
+		apple_pmp_report_entry_power_on(&ent->genpd);
+	mutex_unlock(&ent->genpd.mlock);
 	queue_work(pm_wq, &ent->genpd.power_off_work);
 }
 
@@ -1088,8 +1122,8 @@ static void apple_pmp_report_note_used(struct apple_pmp_report *rep)
  *   display's power words, as macOS has it (KC_PMGR_273 _enableDeviceGated
  *   0xfffffe0009c04418).
  *
- * GFX is asked for with its PMGR words on alone, as at a boot: with them off the
- * PMP's own access to the GPU is an SError.
+ * A block is asked for with its PMGR word on alone, as at a boot: with it off the
+ * PMP's own access to the block is an SError. GFX needs AFR's too.
  */
 void apple_pmp_report_ask(void)
 {
@@ -1107,8 +1141,10 @@ void apple_pmp_report_ask(void)
 		ent->left = held && (ent->id == PMP_REPORT_T6031_DISPINT || ent->late ||
 				     (ent->nstate && !ent->used && !ent->pstate));
 		ent->late = false;
+		ent->owed = false;
 		ask = held && !ent->left &&
-		      (ent->id != PMP_REPORT_T6031_GFX || apple_s2ram_gfx_on());
+		      (ent->id != PMP_REPORT_T6031_GFX || apple_s2ram_gfx_on()) &&
+		      apple_pmp_report_block_on(ent);
 		if (ask)
 			rep->asked |= BIT_ULL(ent->id);
 		ent->on = ask && !ent->probed_on;

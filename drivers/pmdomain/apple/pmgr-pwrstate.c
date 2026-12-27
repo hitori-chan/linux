@@ -20,6 +20,7 @@
 #include <linux/module.h>
 #include <linux/soc/apple/s2ram.h>
 #include <linux/workqueue.h>
+#include "pmgr-pwrstate.h"
 
 #define APPLE_PMGR_RESET        BIT(31)
 #define APPLE_PMGR_AUTO_ENABLE  BIT(28)
@@ -456,6 +457,38 @@ static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 	if (!ret)
 		WRITE_ONCE(ps->late, false);
 	return ret;
+}
+
+static bool apple_pmgr_ps_word_on(struct apple_pmgr_ps *ps)
+{
+	u32 reg = 0;
+
+	regmap_read(ps->regmap, ps->offset, &reg);
+	if (ps->cluster)
+		return FIELD_GET(APPLE_PMGR_CLUSTER_STATE, reg) == APPLE_PMGR_PS_ACTIVE;
+	if (reg & (APPLE_PMGR_RESET | APPLE_PMGR_PS_RESET | APPLE_PMGR_DEV_DISABLE) ||
+	    FIELD_GET(APPLE_PMGR_PS_TARGET, reg) != APPLE_PMGR_PS_ACTIVE)
+		return false;
+	/* gated by auto-PM is on, but one whose power-on ran out has to have come on */
+	if (reg & APPLE_PMGR_AUTO_ENABLE && !READ_ONCE(ps->late))
+		return true;
+	return FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) >=
+	       (ps->externally_clocked ? APPLE_PMGR_PS_CLKGATE : APPLE_PMGR_PS_ACTIVE);
+}
+
+/*
+ * For a domain above, with its lock held: are its parents on by their own words? genpd's
+ * count is not enough after a system sleep, whose resume ignores a power-on that failed.
+ */
+bool apple_pmgr_ps_parents_on(struct generic_pm_domain *genpd)
+{
+	struct gpd_link *link;
+
+	list_for_each_entry(link, &genpd->child_links, child_node)
+		if (link->parent->power_on == apple_pmgr_ps_power_on &&
+		    !apple_pmgr_ps_word_on(genpd_to_apple_pmgr_ps(link->parent)))
+			return false;
+	return true;
 }
 
 #ifdef CONFIG_APPLE_S2RAM
