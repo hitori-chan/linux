@@ -532,6 +532,7 @@ static const struct avd_coded_fmt_desc avd_coded_fmts[] = {
 		},
 		.ctrls = &avd_vp9_ctrls,
 		.ops = &avd_vp9_fmt_ops,
+		.resizes = true,
 		.num_decoded_fmts = ARRAY_SIZE(avd_vp9_decoded_fmts),
 		.decoded_fmts = avd_vp9_decoded_fmts,
 		.capability = AVD_CAPABILITY_VP9,
@@ -548,6 +549,7 @@ static const struct avd_coded_fmt_desc avd_coded_fmts[] = {
 		},
 		.ctrls = &avd_av1_ctrls,
 		.ops = &avd_av1_fmt_ops,
+		.resizes = true,
 		.num_decoded_fmts = ARRAY_SIZE(avd_av1_decoded_fmts),
 		.decoded_fmts = avd_av1_decoded_fmts,
 		.capability = AVD_CAPABILITY_AV1,
@@ -740,6 +742,75 @@ static int avd_try_output_fmt(struct file *file, void *priv,
 	return 0;
 }
 
+/* Longer than the watchdog gives a frame, which then ends in an error. */
+#define AVD_WAIT_MS	3000
+
+/*
+ * For an ioctl, a wait for its context's frames. vdev_lock, which it has and
+ * every client's ioctls take, is let go meanwhile: what that guards is to be
+ * looked at again. An error for a process killed, or past the end.
+ */
+#define avd_wait_frames(ctx, end, cond)					\
+({									\
+	struct mutex *__lock = &(ctx)->dev->vdev_lock;			\
+	long __left = max((long)((end) - jiffies), 0L);			\
+									\
+	mutex_unlock(__lock);						\
+	__left = wait_event_killable_timeout((ctx)->fh.m2m_ctx->finished, \
+					     cond, __left);		\
+	mutex_lock(__lock);						\
+	__left > 0 ? 0 : __left ? (int)__left : -EBUSY;			\
+})
+
+/* Frames in the hardware, or that go there by themselves. */
+static bool avd_frames_left(struct avd_ctx *ctx)
+{
+	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
+
+	return READ_ONCE(ctx->running) ||
+	       (v4l2_m2m_num_src_bufs_ready(m2m_ctx) &&
+		v4l2_m2m_num_dst_bufs_ready(m2m_ctx) &&
+		vb2_is_streaming(&m2m_ctx->out_q_ctx.q) &&
+		vb2_is_streaming(&m2m_ctx->cap_q_ctx.q));
+}
+
+/*
+ * Returns with run_lock held, for S_FMT. A stream that may change its size
+ * first has its frames end: the client knows of none left to wait for when the
+ * last was one not shown (GStreamer), and EBUSY would end its stream.
+ */
+static int avd_lock_formats(struct avd_ctx *ctx)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(AVD_WAIT_MS);
+	struct mutex *run_lock = &ctx->dev->run_lock;
+	int ret;
+
+	mutex_lock(run_lock);
+	while (ctx->coded_fmt_desc->resizes && avd_frames_left(ctx)) {
+		mutex_unlock(run_lock);
+		ret = avd_wait_frames(ctx, end, !avd_frames_left(ctx));
+		if (ret)
+			return ret;
+		mutex_lock(run_lock);
+	}
+
+	return 0;
+}
+
+/*
+ * Whether the formats may change under the buffers there are: a VP9 or AV1
+ * stream's size may at an inter frame, whose references are the capture
+ * buffers of the old size, each with its layout (struct avd_decoded_buffer).
+ * Not with a frame that waits for a capture buffer: it was queued for the old
+ * formats. A capture buffer too small for the new ones fails its frame
+ * (avd_run_preamble()).
+ */
+static bool avd_can_resize(struct avd_ctx *ctx)
+{
+	return ctx->coded_fmt_desc->resizes &&
+	       !v4l2_m2m_num_src_bufs_ready(ctx->fh.m2m_ctx);
+}
+
 static int avd_s_capture_fmt(struct file *file, void *priv,
 			     struct v4l2_format *f)
 {
@@ -747,48 +818,53 @@ static int avd_s_capture_fmt(struct file *file, void *priv,
 	struct vb2_queue *vq;
 	int ret;
 
-	/* Change not allowed if queue is busy */
-	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
-			     V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
-	if (vb2_is_busy(vq))
-		return -EBUSY;
-
-	ret = avd_fill_capture_fmt(file, f, &ctx->comp);
+	ret = avd_lock_formats(ctx);
 	if (ret)
 		return ret;
 
-	ctx->decoded_fmt = *f;
-	return 0;
+	vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
+			     V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
+	if (vb2_is_busy(vq) && !avd_can_resize(ctx))
+		ret = -EBUSY;
+	else
+		ret = avd_fill_capture_fmt(file, f, &ctx->comp);
+	if (!ret)
+		ctx->decoded_fmt = *f;
+
+	mutex_unlock(&ctx->dev->run_lock);
+	return ret;
 }
 
-static int avd_s_output_fmt(struct file *file, void *priv,
-			    struct v4l2_format *f)
+/* Under run_lock. */
+static int avd_set_output_fmt(struct file *file, void *priv,
+			      struct v4l2_format *f)
 {
 	struct avd_ctx *ctx = file_to_ctx(file);
 	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
 	const struct avd_coded_fmt_desc *desc;
 	struct v4l2_format *cap_fmt;
 	struct vb2_queue *peer_vq, *vq;
+	bool resize;
 	int ret;
 
 	/*
 	 * In order to support dynamic resolution change, the decoder admits
-	 * a resolution change, as long as the pixelformat remains. Can't be
-	 * done if streaming.
+	 * a resolution change, as long as the pixelformat remains.
 	 */
 	vq = v4l2_m2m_get_vq(m2m_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
-	if (vb2_is_streaming(vq) ||
-	    (vb2_is_busy(vq) && f->fmt.pix_mp.pixelformat !=
-					ctx->coded_fmt.fmt.pix_mp.pixelformat))
+	if (vb2_is_busy(vq) && f->fmt.pix_mp.pixelformat !=
+				       ctx->coded_fmt.fmt.pix_mp.pixelformat)
 		return -EBUSY;
 
 	/*
-	 * Since format change on the OUTPUT queue will reset the CAPTURE
-	 * queue, we can't allow doing so when the CAPTURE queue has buffers
-	 * allocated.
+	 * It resets the CAPTURE queue's format: not while streaming, nor with
+	 * buffers there, unless the codec takes that.
 	 */
 	peer_vq = v4l2_m2m_get_vq(m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
-	if (vb2_is_busy(peer_vq))
+	resize = vb2_is_streaming(vq) || vb2_is_busy(peer_vq);
+	if (resize && (f->fmt.pix_mp.pixelformat !=
+			       ctx->coded_fmt.fmt.pix_mp.pixelformat ||
+		       !avd_can_resize(ctx)))
 		return -EBUSY;
 
 	ret = avd_try_output_fmt(file, priv, f);
@@ -810,7 +886,8 @@ static int avd_s_output_fmt(struct file *file, void *priv,
 	 *
 	 * Note that this will propagates any size changes to the decoded format.
 	 */
-	ctx->image_fmt = AVD_IMG_FMT_ANY;
+	if (!resize)
+		ctx->image_fmt = AVD_IMG_FMT_ANY;
 	avd_reset_decoded_fmt(ctx);
 
 	/* Propagate colorspace information to capture. */
@@ -825,6 +902,21 @@ static int avd_s_output_fmt(struct file *file, void *priv,
 	vq->subsystem_flags |= desc->subsystem_flags;
 
 	return 0;
+}
+
+static int avd_s_output_fmt(struct file *file, void *priv,
+			    struct v4l2_format *f)
+{
+	struct avd_ctx *ctx = file_to_ctx(file);
+	int ret;
+
+	ret = avd_lock_formats(ctx);
+	if (ret)
+		return ret;
+
+	ret = avd_set_output_fmt(file, priv, f);
+	mutex_unlock(&ctx->dev->run_lock);
+	return ret;
 }
 
 static int avd_g_output_fmt(struct file *file, void *priv,
@@ -873,6 +965,68 @@ static int avd_enum_capture_fmt(struct file *file, void *priv,
 	return 0;
 }
 
+/* Whether the running frame has one of the capture buffers. */
+static bool avd_range_read(struct avd_ctx *ctx,
+			   const struct v4l2_remove_buffers *d)
+{
+	struct vb2_queue *vq = &ctx->fh.m2m_ctx->cap_q_ctx.q;
+	struct vb2_buffer *vb;
+	u32 i;
+
+	if (!ctx->running)
+		return false;
+
+	for (i = 0; i < d->count && i < vq->max_num_buffers; i++) {
+		vb = vb2_get_buffer(vq, d->index + i);
+		if (vb && vb2_to_avd_decoded_buf(vb)->run_id == ctx->run_id)
+			return true;
+	}
+
+	return false;
+}
+
+/*
+ * A stream that changed its size drops the buffers of the old one: not while
+ * the hardware reads one of them as a reference, and with no frame made
+ * meanwhile, which could find one.
+ */
+static int avd_remove_bufs(struct file *file, void *priv,
+			   struct v4l2_remove_buffers *d)
+{
+	struct avd_ctx *ctx = file_to_ctx(file);
+	unsigned long end = jiffies + msecs_to_jiffies(AVD_WAIT_MS);
+	struct mutex *run_lock = &ctx->dev->run_lock;
+	u32 run;
+	int ret;
+
+	if (V4L2_TYPE_IS_OUTPUT(d->type))
+		return v4l2_m2m_ioctl_remove_bufs(file, priv, d);
+
+	mutex_lock(run_lock);
+	while (avd_range_read(ctx, d)) {
+		run = ctx->run_id;
+		mutex_unlock(run_lock);
+		ret = avd_wait_frames(ctx, end,
+				      !READ_ONCE(ctx->running) ||
+				      READ_ONCE(ctx->run_id) != run);
+		if (ret)
+			return ret;
+		mutex_lock(run_lock);
+	}
+
+	/* an open job has its references' addresses already */
+	if (d->count && ctx->job.segments) {
+		ret = -EBUSY;
+	} else {
+		ctx->removing = true;
+		ret = v4l2_m2m_ioctl_remove_bufs(file, priv, d);
+		ctx->removing = false;
+	}
+
+	mutex_unlock(run_lock);
+	return ret;
+}
+
 const struct v4l2_ioctl_ops avd_ioctl_ops = {
 	.vidioc_querycap = avd_querycap,
 	.vidioc_enum_framesizes = avd_enum_framesizes,
@@ -892,6 +1046,7 @@ const struct v4l2_ioctl_ops avd_ioctl_ops = {
 	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
 	.vidioc_prepare_buf = v4l2_m2m_ioctl_prepare_buf,
 	.vidioc_create_bufs = v4l2_m2m_ioctl_create_bufs,
+	.vidioc_remove_bufs = avd_remove_bufs,
 	.vidioc_expbuf = v4l2_m2m_ioctl_expbuf,
 
 	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
@@ -986,8 +1141,8 @@ static void avd_lock_unread(struct avd_ctx *ctx, struct avd_decoded_buffer *buf)
  * The second (QBUF, PREPARE_BUF) may come while the hardware reads the old one
  * as the running frame's reference: that frame ends first, as at a STREAMOFF,
  * and a later one finds the buffer no more. In the first case the queue is not
- * streaming, or the buffer is a new one: no frame has it, and run_lock is not
- * taken under vb2's mmap_lock.
+ * streaming, the buffer is a new one, or REMOVE_BUFS has run_lock: no frame has
+ * it, and run_lock is not taken under vb2's mmap_lock.
  */
 static void avd_buf_cleanup(struct vb2_buffer *vb)
 {
@@ -999,7 +1154,7 @@ static void avd_buf_cleanup(struct vb2_buffer *vb)
 		return;
 
 	buf = vb2_to_avd_decoded_buf(vb);
-	live = buf->run_id && vb2_is_streaming(vb->vb2_queue);
+	live = buf->run_id && vb2_is_streaming(vb->vb2_queue) && !ctx->removing;
 	if (live) {
 		avd_lock_unread(ctx, buf);
 		/* nor does an open job name it */
@@ -1102,6 +1257,8 @@ static void avd_stop_streaming(struct vb2_queue *q)
 	}
 
 	avd_queue_cleanup(q, VB2_BUF_STATE_ERROR);
+	/* the frames an S_FMT of another thread waits for */
+	wake_up(&ctx->fh.m2m_ctx->finished);
 }
 
 const struct vb2_ops avd_queue_ops = {
@@ -1173,9 +1330,6 @@ int avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 	ctx->decomp = !avd_fmt_is_ix(ctx->decoded_fmt.fmt.pix_mp.pixelformat);
 
 	dst = vb2_to_avd_decoded_buf(&run->bufs.dst->vb2_buf);
-	memcpy(&dst->comp, &ctx->comp, sizeof(ctx->comp));
-	dst->addr = run->y_out;
-	dst->end = avd_plane_end(&run->bufs.dst->vb2_buf);
 	dst->run_id = ctx->run_id;
 
 	/* Apply request(s) controls if needed. */
@@ -1184,6 +1338,15 @@ int avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 		ret = v4l2_ctrl_request_setup(src_req, &ctx->ctrl_hdl);
 
 	v4l2_m2m_buf_copy_metadata(run->bufs.src, run->bufs.dst);
+
+	/* queued before the formats grew (avd_can_resize()) */
+	if (vb2_plane_size(&run->bufs.dst->vb2_buf, 0) <
+	    ctx->decoded_fmt.fmt.pix_mp.plane_fmt[0].sizeimage)
+		return ret ?: -EINVAL;
+
+	memcpy(&dst->comp, &ctx->comp, sizeof(ctx->comp));
+	dst->addr = run->y_out;
+	dst->end = avd_plane_end(&run->bufs.dst->vb2_buf);
 	return ret;
 }
 

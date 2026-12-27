@@ -223,6 +223,11 @@ struct avd_coded_fmt_desc {
 	const struct avd_decoded_fmt_desc *decoded_fmts;
 	u32 subsystem_flags;
 	unsigned int capability;
+	/*
+	 * A frame may be of another size than its references: the formats may
+	 * change between two frames, the buffers of the old size kept.
+	 */
+	bool resizes;
 };
 
 struct avd_variant {
@@ -311,6 +316,8 @@ struct avd_ctx {
 	 */
 	u32 run_id;
 	bool running;
+	/* REMOVE_BUFS has run_lock (avd_buf_cleanup()); under vdev_lock */
+	bool removing;
 
 	void *priv;
 
@@ -350,6 +357,16 @@ void avd_job_finish(struct avd_ctx *ctx, enum vb2_buffer_state result);
 bool avd_image_fmt_fits(const struct avd_ctx *ctx, enum avd_image_fmt fmt);
 int avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run);
 void avd_run_postamble(struct avd_ctx *ctx, struct avd_run *run);
+
+/*
+ * A VP9 or AV1 frame the driver refused: its buffer may have the layout of one
+ * size and hold a picture of another. To the frames that name it, it is a
+ * missing reference (avd_get_ref_buf()), and they go on.
+ */
+static inline void avd_forget_frame(struct avd_run *run)
+{
+	run->bufs.dst->vb2_buf.copied_timestamp = 0;
+}
 
 extern const struct avd_coded_fmt_ops avd_h264_fmt_ops;
 extern const struct avd_coded_fmt_ops avd_hevc_fmt_ops;

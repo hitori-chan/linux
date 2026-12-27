@@ -1588,6 +1588,8 @@ static int avd_av1_run(struct avd_ctx *ctx)
 unlock:
 	mutex_unlock(ctx->ctrl_hdl.lock);
 	avd_run_postamble(ctx, &run.base);
+	if (ret)
+		avd_forget_frame(&run.base);
 
 	return ret ? ret : avd_submit_job(ctx);
 }
