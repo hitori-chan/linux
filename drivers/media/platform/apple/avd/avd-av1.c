@@ -489,7 +489,8 @@ static int avd_av1_get_dist(struct avd_av1_run *run, int a, int b)
 static bool is_valid_ref_frame(struct avd_ctx *ctx, struct avd_av1_run *run,
 			       struct avd_decoded_buffer *dst, int mi_cols,
 			       int mi_rows,
-			       enum v4l2_av1_reference_frame ref_frame)
+			       enum v4l2_av1_reference_frame ref_frame,
+			       bool *missing)
 {
 	const struct v4l2_ctrl_av1_frame *frame = run->frame;
 	struct avd_decoded_buffer *ref = avd_get_ref_buf(
@@ -500,10 +501,17 @@ static bool is_valid_ref_frame(struct avd_ctx *ctx, struct avd_av1_run *run,
 	bool intra_only = ((ref->av1.frame_type == V4L2_AV1_KEY_FRAME) ||
 			   (ref->av1.frame_type == V4L2_AV1_INTRA_ONLY_FRAME));
 
-	return ref != dst && ref_mi_cols == mi_cols && ref_mi_rows == mi_rows &&
-	       !intra_only;
+	if (ref == dst) {
+		*missing = true;
+		return false;
+	}
+	return ref_mi_cols == mi_cols && ref_mi_rows == mi_rows && !intra_only;
 }
 
+/*
+ * The references whose motion vectors the frame projects (the specification's
+ * 7.9.1), up to three; -EINVAL when one that it would look at is missing.
+ */
 static int avd_select_refs(struct avd_ctx *ctx, struct avd_av1_run *run,
 			   u8 *selected_refs)
 {
@@ -511,7 +519,7 @@ static int avd_select_refs(struct avd_ctx *ctx, struct avd_av1_run *run,
 	const struct v4l2_ctrl_av1_sequence *seq = run->seq;
 	int ref_stamp = 2;
 	struct avd_decoded_buffer *dst, *ref;
-	bool use_last;
+	bool use_last, missing = false;
 	int ref_num = 0;
 	int order_hint = frame->order_hint;
 	int mi_cols = DIV_ROUND_UP(frame->frame_width_minus_1 + 1, 8);
@@ -528,17 +536,19 @@ static int avd_select_refs(struct avd_ctx *ctx, struct avd_av1_run *run,
 				 frame->order_hints[V4L2_AV1_REF_GOLDEN_FRAME]);
 			if (use_last &&
 			    is_valid_ref_frame(ctx, run, dst, mi_cols, mi_rows,
-					       V4L2_AV1_REF_LAST_FRAME))
+					       V4L2_AV1_REF_LAST_FRAME, &missing))
 				selected_refs[ref_num++] =
 					V4L2_AV1_REF_LAST_FRAME;
 			ref_stamp--;
+		} else {
+			missing = true;
 		}
 
 		if (avd_av1_get_dist(
 			    run, frame->order_hints[V4L2_AV1_REF_BWDREF_FRAME],
 			    order_hint) > 0 &&
 		    is_valid_ref_frame(ctx, run, dst, mi_cols, mi_rows,
-				       V4L2_AV1_REF_BWDREF_FRAME)) {
+				       V4L2_AV1_REF_BWDREF_FRAME, &missing)) {
 			selected_refs[ref_num++] = V4L2_AV1_REF_BWDREF_FRAME;
 			ref_stamp--;
 		}
@@ -547,7 +557,7 @@ static int avd_select_refs(struct avd_ctx *ctx, struct avd_av1_run *run,
 			    run, frame->order_hints[V4L2_AV1_REF_ALTREF2_FRAME],
 			    order_hint) > 0 &&
 		    is_valid_ref_frame(ctx, run, dst, mi_cols, mi_rows,
-				       V4L2_AV1_REF_ALTREF2_FRAME)) {
+				       V4L2_AV1_REF_ALTREF2_FRAME, &missing)) {
 			selected_refs[ref_num++] = V4L2_AV1_REF_ALTREF2_FRAME;
 			ref_stamp--;
 		}
@@ -557,20 +567,20 @@ static int avd_select_refs(struct avd_ctx *ctx, struct avd_av1_run *run,
 			    run, frame->order_hints[V4L2_AV1_REF_ALTREF_FRAME],
 			    order_hint) > 0 &&
 		    is_valid_ref_frame(ctx, run, dst, mi_cols, mi_rows,
-				       V4L2_AV1_REF_ALTREF_FRAME)) {
+				       V4L2_AV1_REF_ALTREF_FRAME, &missing)) {
 			selected_refs[ref_num++] = V4L2_AV1_REF_ALTREF_FRAME;
 			ref_stamp--;
 		}
 
 		if (ref_stamp >= 0 &&
 		    is_valid_ref_frame(ctx, run, dst, mi_cols, mi_rows,
-				       V4L2_AV1_REF_LAST2_FRAME)) {
+				       V4L2_AV1_REF_LAST2_FRAME, &missing)) {
 			selected_refs[ref_num++] = V4L2_AV1_REF_LAST2_FRAME;
 			ref_stamp--;
 		}
 	}
 
-	return ref_num;
+	return missing ? -EINVAL : ref_num;
 }
 
 static void set_ref_hints(struct avd_ctx *ctx, struct avd_av1_run *run,
@@ -1375,6 +1385,7 @@ static int avd_av1_find_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 	u32 w = frame->frame_width_minus_1 + 1;
 	u32 h = frame->frame_height_minus_1 + 1;
 	u32 ref_w, ref_h;
+	u8 projected[3];
 	int i;
 
 	if (frame->frame_type == V4L2_AV1_KEY_FRAME ||
@@ -1399,6 +1410,18 @@ static int avd_av1_find_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 					    "a frame without its primary reference\n");
 			return -EINVAL;
 		}
+	}
+
+	/*
+	 * Nor without the motion vectors it projects: they are candidates that
+	 * its symbols are coded by. AppleAVD refuses it for any missing
+	 * reference (AV1_RLM::Update_Frame_Bufs 0xfffffe0009004368).
+	 */
+	if (frame->flags & V4L2_AV1_FRAME_FLAG_USE_REF_FRAME_MVS &&
+	    avd_select_refs(ctx, run, projected) < 0) {
+		dev_err_ratelimited(ctx->dev->dev,
+				    "a frame without a reference whose motion vectors it projects\n");
+		return -EINVAL;
 	}
 
 	/* the sizes and what is missing as VP9's (avd_vp9_find_refs()) */
