@@ -999,8 +999,12 @@ static void avd_buf_cleanup(struct vb2_buffer *vb)
 
 	buf = vb2_to_avd_decoded_buf(vb);
 	live = buf->run_id && vb2_is_streaming(vb->vb2_queue);
-	if (live)
+	if (live) {
 		avd_lock_unread(ctx, buf);
+		/* nor does an open job name it */
+		if (buf->run_id == ctx->run_id)
+			avd_drop_job(ctx);
+	}
 
 	vb->copied_timestamp = 0;
 	avd_buf_free(ctx->dev, &buf->av1_cdfs);
@@ -1091,6 +1095,9 @@ static void avd_stop_streaming(struct vb2_queue *q)
 
 		if (desc->ops->stop)
 			desc->ops->stop(ctx);
+	} else {
+		/* its header names the picture and references, free to go now */
+		avd_drop_job(ctx);
 	}
 
 	avd_queue_cleanup(q, VB2_BUF_STATE_ERROR);

@@ -624,8 +624,7 @@ static void avd_h264_stop(struct avd_ctx *ctx)
 			avd_buf_free(dev, &h264_ctx->slices[i]);
 	kfree(h264_ctx->slices);
 	/* a job held slices left open */
-	kvfree(ctx->job.segments);
-	ctx->job.segments = NULL;
+	avd_drop_job(ctx);
 	kfree(h264_ctx);
 }
 
@@ -844,10 +843,12 @@ static int avd_h264_run(struct avd_ctx *ctx)
 				   h264_ctx->alloc_slice_num + 1);
 		if (ret)
 			goto err_unlock;
+		ctx->job.dst = run.base.bufs.dst;
 		stream_hdr(ctx, &run);
 	}
 
-	if (!ctx->job.segments) {
+	/* the header has the picture's address: a flush may have ended it */
+	if (!ctx->job.segments || ctx->job.dst != run.base.bufs.dst) {
 		ret = -EINVAL;
 		goto err_unlock;
 	}
@@ -870,8 +871,7 @@ static int avd_h264_run(struct avd_ctx *ctx)
 err_unlock:
 	mutex_unlock(ctx->ctrl_hdl.lock);
 	avd_run_postamble(ctx, &run.base);
-	kvfree(ctx->job.segments);
-	ctx->job.segments = NULL;
+	avd_drop_job(ctx);
 	return ret;
 }
 

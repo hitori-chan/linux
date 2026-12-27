@@ -287,6 +287,8 @@ struct avd_job {
 	enum avd_codec codec;
 	size_t num;
 	struct avd_segment *segments;
+	/* the picture an open H.264 job, its last slice yet to come, is for */
+	struct vb2_v4l2_buffer *dst;
 };
 
 struct avd_ctx {
@@ -320,6 +322,7 @@ struct avd_ctx {
 
 int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments);
 int avd_submit_job(struct avd_ctx *ctx);
+void avd_drop_job(struct avd_ctx *ctx);
 
 int avd_buf_alloc(struct avd_dev *avd, struct avd_buf *buf, size_t size);
 

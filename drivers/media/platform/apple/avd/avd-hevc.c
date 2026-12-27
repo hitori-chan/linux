@@ -1487,10 +1487,8 @@ static int avd_hevc_run(struct avd_ctx *ctx)
 
 	set_header(ctx, &run);
 	ret = stream_slices(ctx, &run);
-	if (ret) {
-		kvfree(ctx->job.segments);
-		ctx->job.segments = NULL;
-	}
+	if (ret)
+		avd_drop_job(ctx);
 unlock:
 	mutex_unlock(ctx->ctrl_hdl.lock);
 	avd_run_postamble(ctx, &run.base);
