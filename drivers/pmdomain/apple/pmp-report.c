@@ -797,7 +797,7 @@ struct apple_pmp_report_entry {
 	bool owed;	/* left as its block was not on, for late_look to ask */
 	bool late;	/* on for genpd, its request without an answer */
 	u8 told;	/* PMP_TOLD_*: in the log since the last request that was answered */
-	bool looked;	/* late_look is queued or has run since the last answer */
+	u8 looks;	/* times late_look was queued since the last answer */
 	struct delayed_work late_look;
 	u32 dvfs_idx;
 	unsigned int nstate;
@@ -915,12 +915,11 @@ static int apple_pmp_report_withdraw(struct apple_pmp_report_entry *ent)
 					stamp > since && !(readq(ack) & bit), 100, 50000, false, ack);
 }
 
-/* late_look once, a second from now, until the PMP has answered this domain again */
+/* late_look a second from now, then each time after twice as long, up to 17 min, until the PMP answers */
 static void apple_pmp_report_look(struct apple_pmp_report_entry *ent)
 {
-	if (!ent->looked)
-		queue_delayed_work(pm_wq, &ent->late_look, HZ);
-	ent->looked = true;
+	if (queue_delayed_work(pm_wq, &ent->late_look, HZ << ent->looks) && ent->looks < 10)
+		ent->looks++;
 }
 
 /*
@@ -991,7 +990,7 @@ static int apple_pmp_report_entry_power_on(struct generic_pm_domain *genpd)
 	ent->probed_on = false;
 	ent->told = 0;
 	ent->owed = false;
-	ent->looked = false;
+	ent->looks = 0;
 	WRITE_ONCE(ent->left, false);
 	WRITE_ONCE(ent->late, false);
 	ent->on = true;
@@ -1025,7 +1024,7 @@ static int apple_pmp_report_entry_start(struct device *dev)
 
 /*
  * On an error genpd keeps the domain on, and the block's with it, and does not try
- * again by itself: once more a second later, then after its next use. For a request
+ * again by itself: apple_pmp_report_look() does, and its next use. For a request
  * that got no answer that use fails too.
  */
 static int apple_pmp_report_entry_power_off(struct generic_pm_domain *genpd)
@@ -1046,7 +1045,7 @@ static int apple_pmp_report_entry_power_off(struct generic_pm_domain *genpd)
 		apple_pmp_report_look(ent);
 		return ret;
 	}
-	ent->looked = false;
+	ent->looks = 0;
 	WRITE_ONCE(ent->left, false);
 	WRITE_ONCE(ent->late, false);
 	return 0;
