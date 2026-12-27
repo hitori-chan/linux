@@ -253,6 +253,8 @@ pub(crate) struct G15ClChannel {
     pub(crate) prio: G15Prio,
     /// A compute queue's: its client's share has it until its jobs are done.
     held: Option<Held>,
+    /// Its release's control entry, once sent (`g15_chans_release`).
+    released: Option<u32>,
 }
 
 impl G15ClChannel {
@@ -531,6 +533,11 @@ impl G15StampIds {
     /// Whether `n` more channels may be compute channels.
     pub(super) fn cl_room(&self, n: u32) -> bool {
         self.cl.count_ones() + n <= G15_CL_CHANS_MAX
+    }
+
+    /// Whether an index is free.
+    fn any_free(&self) -> bool {
+        self.used != u128::MAX
     }
 
     /// Takes a free index for a compute channel, or `EBUSY`.
@@ -826,6 +833,7 @@ impl GpuManager::ver {
             kill_unsure: false,
             prio,
             held: None,
+            released: None,
         };
         index.dismiss();
         core::mem::drop(guard);
@@ -1109,6 +1117,7 @@ impl GpuManager::ver {
                     } else if place.is_none() {
                         place = self.g15.line.join(prio, None).ok();
                     }
+                    self.g15_release_unfit(prio, true);
                     kernel::time::delay::fsleep(Delta::from_millis(2));
                 }
                 r => return r,
@@ -1356,6 +1365,8 @@ impl GpuManager::ver {
                             *end = Some(e);
                             self.g15.perf.chans_released.fetch_add(1, Ordering::Relaxed);
                         }
+                        // The control ring is full: at a later pass.
+                        Err(e) if e == EBUSY => {}
                         Err(e) => {
                             dev_err!(self.dev.as_ref(), "G15: a channel release failed ({e:?})\n");
                             // The firmware may still map the channel: never
@@ -1395,6 +1406,12 @@ impl GpuManager::ver {
             }
             return;
         }
+        self.g15_release_soon(d);
+    }
+
+    /// Has the poller release `d` once it is drained, and free it
+    /// (`g15_reclaim_dead`).
+    fn g15_release_soon(&self, d: G15Dead) {
         let mut rel = self.g15.releasing.lock();
         if rel.reserve(1, GFP_KERNEL).is_err() {
             dev_err!(self.dev.as_ref(), "G15: cannot keep a released channel\n");
@@ -1402,6 +1419,51 @@ impl GpuManager::ver {
             return;
         }
         let _ = rel.push((d, None), GFP_KERNEL);
+    }
+
+    /// For a queue of priority `want` that found no channel and no stamp
+    /// index: a destroyed queue's kept channel that cannot serve it
+    /// (`G15Prio::serves`: a stage-0 one) is released, and its index makes one
+    /// that can. A pair is taken first, but for a `compute` channel only within
+    /// the share, as its indices are of no use to it otherwise; and a render
+    /// queue has a compute channel released only if that makes two free
+    /// indices. A live queue keeps its own, but for a pair it lost already for
+    /// its parameter buffer's ID (`g15_rd_res_take`). One at a time: none while
+    /// one is on its way, but for a killed one, which can wait long for its
+    /// kill's event.
+    ///
+    /// Another queue's barrier may still name the channel's last stamps. They
+    /// are met by its firmware word, whose line no other channel gets
+    /// (`g15_fw_word_take`); one without a line is freed with the word, and
+    /// stays.
+    pub(super) fn g15_release_unfit(&self, want: G15Prio, compute: bool) {
+        let killed = |d: &G15Dead| d.chans().any(|c| c.lock().kill_unsure);
+        if self.g15.releasing.lock().iter().all(|(d, _)| killed(d)) {
+            let (pairs, alone) = {
+                let ids = self.g15.stamp_ids.lock();
+                (!compute || ids.cl_room(1), compute || ids.any_free())
+            };
+            let unfit = |c: &Arc<G15Chan>| {
+                c.try_lock().is_some_and(|c| {
+                    !c.prio.serves(want) && c.shared.fw_word.is_some() && self.g15_chan_drained(&c)
+                })
+            };
+            let pair = || {
+                let mut pool = self.g15.free_rd_chans.lock();
+                let i = pool.iter().position(|(ta, d3)| unfit(ta) && unfit(d3))?;
+                Some(G15Dead::Rd(pool.swap_remove(i)))
+            };
+            let chan = || {
+                let mut pool = self.g15.free_chans.lock();
+                let i = pool.iter().position(unfit)?;
+                (alone || pool[i + 1..].iter().any(unfit)).then(|| G15Dead::Cl(pool.swap_remove(i)))
+            };
+            let Some(d) = pairs.then(pair).flatten().or_else(chan) else {
+                return;
+            };
+            self.g15_release_soon(d);
+        }
+        self.g15_kick(true);
     }
 
     /// Whether the firmware has post-processed every job submitted on `c`
@@ -1419,11 +1481,17 @@ impl GpuManager::ver {
     }
 
     /// Releases each of `d`'s channels; returns the control ring's write
-    /// index past the last release, for `g15_ctl_consumed`.
+    /// index past the last release, for `g15_ctl_consumed`. After `EBUSY` it
+    /// goes on where it was: a second release of one could free an index that
+    /// another channel has by then.
     fn g15_chans_release(&self, d: &G15Dead) -> Result<Option<u32>> {
         let mut end = None;
         for c in d.chans() {
-            end = self.g15_chan_release(&c.lock())?.or(end);
+            let mut c = c.lock();
+            if c.released.is_none() {
+                c.released = self.g15_chan_release(&c)?;
+            }
+            end = c.released.or(end);
         }
         Ok(end)
     }
