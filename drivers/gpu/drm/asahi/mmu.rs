@@ -673,10 +673,6 @@ impl VmInner {
         let mut offset = node.offset;
         let mut left = node.mapped_size;
 
-        // The page tables first: a map that runs out of memory half way would leave its entries in
-        // a range that the caller gives back.
-        self.page_table.alloc_pages(iova..(iova + left as u64))?;
-
         if let Some(segments) = &*segments {
             for (dma_address, dma_len) in segments.iter() {
                 if left == 0 {
@@ -1307,14 +1303,13 @@ impl HandoffFlush {
 fn prefetch_sgt_segments(
     dev: &device::Device<Bound>,
     gem: &gem::Object,
-    flags: Flags,
 ) -> Result<KVVec<(DmaAddr, ResourceSize)>> {
     let sgt = gem.sg_table(dev)?;
 
     // self.segments.
-    let mut segments = KVVec::with_capacity(sgt.iter().size_hint().0, flags)?;
+    let mut segments = KVVec::with_capacity(sgt.iter().size_hint().0, GFP_KERNEL)?;
     for sgt_entry in sgt.iter() {
-        segments.push((sgt_entry.dma_address(), sgt_entry.dma_len()), flags)?;
+        segments.push((sgt_entry.dma_address(), sgt_entry.dma_len()), GFP_KERNEL)?;
     }
 
     Ok(segments)
@@ -1458,19 +1453,12 @@ impl Vm {
             pin_init!(VmBoData { segments <- new_mutex!(None), last_bind: AtomicU64::new(0) }),
         )?;
 
+        self.keep_segments(gem, &vm_bo)?;
+
         // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
         // returns.
         let mut vm = unsafe { self.gpuvm.resv_lock() };
         let inner = vm.unique_gpuvm.data();
-
-        let mut vm_bo_guard = vm_bo.data().segments.lock();
-        if vm_bo_guard.is_none() {
-            // SAFETY: as for the sg table above.
-            let dev = unsafe { self.dev.as_bound() };
-            let segments = prefetch_sgt_segments(dev, gem, GFP_KERNEL)?;
-            vm_bo_guard.replace(segments);
-        }
-        core::mem::drop(vm_bo_guard);
 
         let uat_inner = inner.uat_inner.clone();
         let ret = inner.mm.insert_node_in_range(
@@ -1489,9 +1477,8 @@ impl Vm {
             range.end,
             mm::InsertMode::Best,
         );
-        let ret = ret.and_then(|node| inner.map_node(&node, prot).map(|()| node));
         core::mem::drop(vm);
-        Ok(KernelMapping(ret?, owner))
+        self.map_node(owner, ret?)
     }
 
     /// Gets a GEM object's pages and maps them for the device, as mapping it
@@ -1526,18 +1513,11 @@ impl Vm {
             pin_init!(VmBoData { segments <- new_mutex!(None), last_bind: AtomicU64::new(0) }),
         )?;
 
+        self.keep_segments(gem, &vm_bo)?;
+
         // SAFETY: as in map_in_range().
         let mut vm = unsafe { self.gpuvm.resv_lock() };
         let inner = vm.unique_gpuvm.data();
-
-        let mut vm_bo_guard = vm_bo.data().segments.lock();
-        if vm_bo_guard.is_none() {
-            // SAFETY: as for the sg table above.
-            let dev = unsafe { self.dev.as_bound() };
-            let segments = prefetch_sgt_segments(dev, gem, GFP_KERNEL)?;
-            vm_bo_guard.replace(segments);
-        }
-        core::mem::drop(vm_bo_guard);
 
         let uat_inner = inner.uat_inner.clone();
         let ret = inner.mm.reserve_node(
@@ -1553,9 +1533,62 @@ impl Vm {
             (size + if guard { UAT_PGSZ } else { 0 }) as u64, // Add guard page
             0,
         );
-        let ret = ret.and_then(|node| inner.map_node(&node, prot).map(|()| node));
         core::mem::drop(vm);
-        Ok(KernelMapping(ret?, owner))
+        self.map_node(owner, ret?)
+    }
+
+    /// Keeps the segments of a GEM object's pages with its `vm_bo`, for `VmInner::map_node()`.
+    fn keep_segments(&self, gem: &gem::Object, vm_bo: &gpuvm::GpuVmBo<VmInner>) -> Result {
+        if vm_bo.data().segments.lock().is_none() {
+            // SAFETY: as in map_in_range().
+            let dev = unsafe { self.dev.as_bound() };
+            let segments = prefetch_sgt_segments(dev, gem)?;
+            vm_bo.data().segments.lock().get_or_insert(segments);
+        }
+        Ok(())
+    }
+
+    /// Maps the address range that `node` holds; if it fails, `node` goes before `owner`.
+    fn map_node(
+        &self,
+        owner: MappingOwner,
+        node: mm::Node<(), KernelMappingInner>,
+    ) -> Result<KernelMapping> {
+        self.make_tables(node.start()..node.start() + node.mapped_size as u64)?;
+        // SAFETY: as in map_in_range().
+        let mut vm = unsafe { self.gpuvm.resv_lock() };
+        let ret = vm.unique_gpuvm.data().map_node(&node, node.prot);
+        core::mem::drop(vm);
+        ret?;
+        Ok(KernelMapping(node, owner))
+    }
+
+    /// Makes the page tables that a map of `range` needs, before it takes the lock it writes its
+    /// entries under. A client's are charged to its cgroup: over that one's `memory.high` each 128
+    /// tables sleep for up to 2 s, and whoever wants the lock would wait for it.
+    ///
+    /// A table goes only with the Vm, so the map finds them all, and leaves them to the next one
+    /// if it fails.
+    fn make_tables(&self, range: Range<u64>) -> Result {
+        // SAFETY: as in map_in_range().
+        let lock = || unsafe { self.gpuvm.resv_lock() };
+        let missing = lock()
+            .unique_gpuvm
+            .data()
+            .page_table
+            .missing_tables(range.clone());
+        let (count, mut new) = missing?;
+        if count == 0 {
+            return Ok(());
+        }
+        new.fill(count)?;
+        // Another map may have linked some meanwhile. Ours then go once the lock is let go.
+        let ret = lock()
+            .unique_gpuvm
+            .data()
+            .page_table
+            .alloc_pages(range, &mut new);
+        ret
     }
 
     /// Map a range of a GEM object into this Vm using GPUVM.
@@ -1593,6 +1626,8 @@ impl Vm {
         // Mapping needs a complete context
         let mut ctx = StepContext::new(Some(device.as_ref().as_ref()), prot, &mut resources)?;
 
+        self.make_tables(addr..(addr + size))?;
+
         // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
         // returns.
         let mut vm_exec = unsafe {
@@ -1605,18 +1640,6 @@ impl Vm {
             return Err(ENOENT);
         }
         let inner = vm_exec.unique_gpuvm.data();
-
-        let mut vm_bo_guard = vm_bo.data().segments.lock();
-        if vm_bo_guard.is_none() {
-            // SAFETY: as for the sg table above.
-            let dev = unsafe { self.dev.as_bound() };
-            let segments = prefetch_sgt_segments(dev, gem, GFP_KERNEL_ACCOUNT)?;
-            vm_bo_guard.replace(segments);
-        }
-        core::mem::drop(vm_bo_guard);
-
-        // Preallocate the page tables, to fail early if we ENOMEM
-        inner.page_table.alloc_pages(addr..(addr + size))?;
 
         if (addr | size | offset) & (UAT_PGMSK as u64) != 0 {
             dev_err!(
@@ -1668,10 +1691,6 @@ impl Vm {
         size: usize,
         prot: Prot,
     ) -> Result<KernelMapping> {
-        // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
-        // returns.
-        let mut vm = unsafe { self.gpuvm.resv_lock() };
-
         if (iova as usize | phys | size) & UAT_PGMSK != 0 {
             dev_err!(
                 dev,
@@ -1685,6 +1704,12 @@ impl Vm {
 
         dev_info!(dev, "MMU: IO map: {:#x}:{:#x} -> {:#x}\n", phys, size, iova);
 
+        let range = iova..(iova + size as u64);
+        self.make_tables(range.clone())?;
+
+        // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
+        // returns.
+        let mut vm = unsafe { self.gpuvm.resv_lock() };
         let inner = vm.unique_gpuvm.data();
         let uat_inner = inner.uat_inner.clone();
         let ret = inner.mm.reserve_node(
@@ -1701,9 +1726,6 @@ impl Vm {
             0,
         );
         let ret = ret.and_then(|node| {
-            // The page tables first, as in map_node().
-            let range = iova..(iova + size as u64);
-            inner.page_table.alloc_pages(range.clone())?;
             inner
                 .page_table
                 .map_pages(range, phys as PhysicalAddr, prot, false)
