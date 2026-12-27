@@ -9,6 +9,7 @@
 #include <linux/cpuidle.h>
 #include <linux/cpu_pm.h>
 #include <linux/instrumentation.h>
+#include <linux/moduleparam.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
 #include <linux/sched/clock.h>
@@ -145,10 +146,19 @@ unsigned long apple_cpu_ret_wfi(unsigned long mode);
  * The timer's event stream ends the WFE every 100 us. An idle that lasts to the
  * next state's residency goes back to the governor.
  */
+static bool tr_wfi;
+module_param(tr_wfi, bool, 0644);
+MODULE_PARM_DESC(tr_wfi, "[tr] short idles in a WFI, as before");
+
 static __cpuidle int apple_enter_wfe(struct cpuidle_device *dev, struct cpuidle_driver *drv, int index)
 {
 	unsigned long *flags = &current_thread_info()->flags, now;
 	u64 start = local_clock_noinstr();
+
+	if (tr_wfi) {
+		cpu_do_idle();
+		return index;
+	}
 
 	raw_local_irq_enable();
 	if (!current_set_polling_and_test()) {
