@@ -1531,7 +1531,11 @@ impl GpuManager::ver {
         let end = self.g15_fw_flush_send()?;
         let start = Instant::<Monotonic>::now();
         while !self.g15_ctl_consumed(Some(end)) {
-            if self.g15_fw_stopped() || start.elapsed() >= Delta::from_millis(G15_RING_WAIT_MS) {
+            // As `g15_ctl_send` with the firmware stopped: tried again after it.
+            if self.g15_fw_stopped() {
+                return Err(EBUSY);
+            }
+            if start.elapsed() >= Delta::from_millis(G15_RING_WAIT_MS) {
                 return Err(ETIMEDOUT);
             }
             kernel::time::delay::fsleep(Delta::from_micros(50));
