@@ -464,8 +464,9 @@ static int avd_queue_init(void *priv, struct vb2_queue *src_vq,
 	 * client that reads (or writes) the pictures asks for cached memory
 	 * with V4L2_MEMORY_FLAG_NON_COHERENT; vb2 then keeps the caches at
 	 * QBUF and DQBUF for MMAP buffers, and the dma-buf's CPU access syncs
-	 * (DMA_BUF_IOCTL_SYNC) for an exported one. The driver itself never
-	 * touches a capture buffer with the CPU (AV1's CDFs are its own).
+	 * (DMA_BUF_IOCTL_SYNC) for an exported one. The driver itself writes
+	 * to a capture buffer with the CPU for a monochrome picture's chroma
+	 * alone, and cleans it (avd_av1_finish()).
 	 */
 	dst_vq->allow_cache_hints = 1;
 	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
@@ -995,6 +996,7 @@ static struct platform_driver avd_driver = {
 };
 module_platform_driver(avd_driver);
 
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Apple avd v4l2 sl m2m");
 MODULE_FIRMWARE("apple/avd-fw-v2-t0.bin");
