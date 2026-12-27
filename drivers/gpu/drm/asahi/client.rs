@@ -17,9 +17,12 @@ use core::sync::atomic::{
     Ordering, //
 };
 use kernel::{
+    mm::Mm,
     new_condvar, new_mutex,
+    page::PAGE_SIZE,
     prelude::*,
     sync::{
+        aref::ARef,
         Arc,
         CondVar,
         Mutex, //
@@ -160,6 +163,7 @@ impl Client {
             client: Some(self.clone()),
             pool: Pool::Commands,
             n: AtomicUsize::new(n),
+            mm: None,
         })
     }
 }
@@ -170,6 +174,12 @@ pub(crate) struct Held {
     client: Option<Arc<Client>>,
     pool: Pool,
     n: AtomicUsize,
+    /// Of target memory: whose RSS has it, that of the task that took the
+    /// first of it, as a buffer's is that of the task that opened its handle
+    /// (`drm_gem_shmem_object_rss_open()`). No handle's count has it: it lies
+    /// in blocks of the driver's own, which all clients share. The struct is
+    /// held, not the address space, which may go before a queue does.
+    mm: Option<ARef<Mm>>,
 }
 
 impl Held {
@@ -180,6 +190,10 @@ impl Held {
             client: client.cloned(),
             pool,
             n: AtomicUsize::new(0),
+            mm: match pool {
+                Pool::Targets if client.is_some() => current!().mm().map(|mm| ARef::from(&**mm)),
+                _ => None,
+            },
         };
         held.grow(n)?;
         Ok(held)
@@ -196,8 +210,17 @@ impl Held {
                 _ => EBUSY,
             });
         }
-        self.n.fetch_add(n, Ordering::Relaxed);
+        let old = self.n.fetch_add(n, Ordering::Relaxed);
+        self.rss(old, old + n);
         Ok(())
+    }
+
+    /// `mm` has `new` bytes of it, `old` until now.
+    fn rss(&self, old: usize, new: usize) {
+        if let Some(mm) = &self.mm {
+            let pages = |n: usize| n.div_ceil(PAGE_SIZE) as isize;
+            mm.add_shmem_pages(pages(new) - pages(old));
+        }
     }
 
     /// Gives back all but `n`.
@@ -212,6 +235,7 @@ impl Held {
         held[self.pool as usize] -= less;
         USED[self.pool as usize].fetch_sub(less, Ordering::Relaxed);
         drop(held);
+        self.rss(old, old - less);
         if self.pool == Pool::Commands && less > 0 {
             c.fewer.notify_all();
         }

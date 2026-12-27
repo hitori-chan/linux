@@ -149,6 +149,32 @@ impl Mm {
             None
         }
     }
+
+    /// Adds `pages` pages of [`PAGE_SIZE`] to the shared memory in the RSS, or takes them back when
+    /// negative.
+    ///
+    /// For memory that a driver pins for a process and that no page table's count has: the OOM
+    /// killer goes by the RSS. All that is added is to be taken back before the last reference
+    /// goes, or `check_mm()` reports a bad counter.
+    ///
+    /// [`PAGE_SIZE`]: crate::page::PAGE_SIZE
+    pub fn add_shmem_pages(&self, pages: isize) {
+        if pages < 0 {
+            // SAFETY: The pointer is valid since self is a reference, and the counters are there
+            // until its last reference goes.
+            unsafe { bindings::update_hiwater_rss(self.as_raw()) };
+        }
+        // SAFETY: As above.
+        let nr = unsafe { bindings::mm_pages_from_kernel(self.as_raw(), pages.unsigned_abs()) };
+        let nr = if pages < 0 {
+            -(nr as isize)
+        } else {
+            nr as isize
+        };
+        let member = bindings::MM_SHMEMPAGES as crate::ffi::c_int;
+        // SAFETY: As above.
+        unsafe { bindings::add_mm_counter(self.as_raw(), member, nr) };
+    }
 }
 
 // These methods require `mm_users` to be non-zero.
