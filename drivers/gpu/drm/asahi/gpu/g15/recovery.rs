@@ -546,6 +546,7 @@ impl GpuManager::ver {
     /// bound (the kext unbinds them), and HwDataA and the power block keep
     /// their values (the kext writes its boot values again).
     fn g15_host_reinit(&self) -> KVec<G15ClPending> {
+        self.g15_chan_errs_drop();
         // The list is held from here until it is taken below: a submission
         // sets its channel up again from the new generation on, which moves
         // the stamp words to the channel's last stamp, and a walk would then

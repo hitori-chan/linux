@@ -86,6 +86,7 @@ impl GpuManager::ver {
         let mut stop = None;
         // A record the poller answers: a grow request or a channel error.
         let mut answer = false;
+        let old = self.g15.events_old.swap(0, Ordering::Relaxed);
         let fr = &FW_RINGS::ver;
         for (ring, name, state_i, store_i, mask, stride) in [
             (FwRing::Event, "event", 0usize, 1usize, 0xFFu32, fr.event),
@@ -151,7 +152,11 @@ impl GpuManager::ver {
                                 e.index,
                                 e.stamp
                             );
-                                if self.g15.chan_errs.lock().push(e, GFP_KERNEL).is_err() {
+                                // One of before a host stop gets no answer
+                                // (`g15_chan_errs_drop`).
+                                if n >= old
+                                    && self.g15.chan_errs.lock().push(e, GFP_KERNEL).is_err()
+                                {
                                     dev_err!(dev, "G15: a channel error was lost\n");
                                 }
                                 answer = true;
@@ -343,6 +348,21 @@ impl GpuManager::ver {
             self.g15_kick(false);
         }
         total + u64::from(logged)
+    }
+
+    /// Forgets the channel errors of before a host stop, those still in the
+    /// event ring too: their jobs fail with the rest, and the channels' stall
+    /// counts start over at 0 (`g15_chan_reset`), which an answer would take
+    /// below it: such a channel is stalled for good (27.3's device control 9:
+    /// `sub_FFFFFC00000035E4`). The firmware is stopped, the drain's lock held.
+    pub(super) fn g15_chan_errs_drop(&self) {
+        self.g15.chan_errs.lock().clear();
+        let state = self.initdata.fw_rings[0].raw_ptr();
+        crate::mem::dc_civac(state.cast_const(), 0x40);
+        let p = state.cast::<u32>();
+        // SAFETY: in-bounds u32 reads of the event ring's state, as the drain's.
+        let left = unsafe { p.add(8).read_volatile().wrapping_sub(p.read_volatile()) & 0xFF };
+        self.g15.events_old.store(left, Ordering::Relaxed);
     }
 
     /// GPU interrupt line `line`'s (index 0 or 4) threaded handler, `irq` its
