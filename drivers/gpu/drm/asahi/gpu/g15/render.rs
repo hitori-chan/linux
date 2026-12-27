@@ -11,6 +11,7 @@
 //! Spec: render-firmware.md, render-job.md.
 
 use super::*;
+use kernel::workqueue::system_dfl;
 
 /// How many passes ahead of the 3D jobs a TA that depends on none of them
 /// may run. A kicked TA holds one of the TA class's slots, which every
@@ -294,6 +295,8 @@ pub(crate) struct G15RdQueue {
     pub(super) checked: Option<Instant<Monotonic>>,
     /// The buffer grew since the last TA job: the next carries PMGrow.
     pub(super) grown: bool,
+    /// The blocks of the next buffer, for a pass the poller runs.
+    blocks: Arc<Mutex<G15PbBlocks>>,
     /// The last pass's notifier, with its TA channel's stamp index: the next
     /// pass of the submission joins it if it runs on the same list.
     pub(super) ntf: Option<(Arc<G15Notifier>, u32)>,
@@ -356,6 +359,53 @@ impl G15RdQueue {
         self.res
             .as_ref()
             .is_none_or(|r| r.ta.stamp_room() && r.d3.stamp_room())
+    }
+
+    /// Whether the blocks of the queue's next buffer are made: asks for them
+    /// if not, and `EAGAIN` until they are.
+    fn blocks_ready(&self) -> Result {
+        let mut b = self.blocks.lock();
+        match &*b {
+            G15PbBlocks::None => {}
+            G15PbBlocks::Asked(_) => return Err(EAGAIN),
+            G15PbBlocks::Made(Ok(_)) => return Ok(()),
+            G15PbBlocks::Made(Err(e)) => {
+                let e = *e;
+                *b = G15PbBlocks::None;
+                return Err(e);
+            }
+        }
+        let (blocks, ualloc) = (self.blocks.clone(), self.valloc.clone());
+        system_dfl().try_spawn(GFP_KERNEL, move || {
+            let made = pb_first_blocks(&ualloc);
+            *blocks.lock() = G15PbBlocks::Made(made);
+        })?;
+        *b = G15PbBlocks::Asked(g15_jiffies());
+        Err(EAGAIN)
+    }
+
+    /// Whether the queue waits for blocks that have not come in
+    /// [`PB_BLOCKS_MS`].
+    pub(crate) fn blocks_late(&self) -> bool {
+        let late = |t: u64| {
+            g15_jiffies().wrapping_sub(t) >= kernel::time::msecs_to_jiffies(PB_BLOCKS_MS) as u64
+        };
+        !self.dead
+            && self.res.is_none()
+            && matches!(*self.blocks.lock(), G15PbBlocks::Asked(t) if late(t))
+    }
+
+    /// The blocks of the queue's next buffer: those made for it, else new
+    /// ones.
+    fn blocks_take(&self) -> Result<fw::types::GpuArray<u8>> {
+        {
+            let mut b = self.blocks.lock();
+            match core::mem::replace(&mut *b, G15PbBlocks::None) {
+                G15PbBlocks::Made(made) => return made,
+                other => *b = other,
+            }
+        }
+        pb_first_blocks(&self.valloc)
     }
 
     /// Moves the queue's passes not yet rung to the render pool `uma`,
@@ -714,6 +764,7 @@ impl GpuManager::ver {
             used: g15_jiffies(),
             checked: None,
             grown: false,
+            blocks: Arc::pin_init(new_mutex!(G15PbBlocks::None, "g15_pb_blocks"), GFP_KERNEL)?,
             ntf: None,
             epoch: self.g15.reset_gen.load(Ordering::Relaxed),
             owner: kernel::current!().group_leader().pid() as u32,
@@ -934,10 +985,11 @@ impl GpuManager::ver {
     }
 
     /// Gives queue `q` a channel pair and a parameter buffer if it has none
-    /// (`g15_rd_res_take`). `EBUSY` while every set is in use, or for those in
+    /// (`g15_rd_res_take`). `EAGAIN` while the buffer's blocks are made, for
+    /// the poller (not `wait`). `EBUSY` while every set is in use, or for those in
     /// line before it (`G15Line`), where it gets its place: the pass waits for
     /// one (`G15Run::acquire`). `ECANCELED` once the queue is destroyed.
-    pub(crate) fn g15_rd_res_get(&self, q: &mut G15RdQueue) -> Result {
+    pub(crate) fn g15_rd_res_get(&self, q: &mut G15RdQueue, wait: bool) -> Result {
         q.used = g15_jiffies();
         if q.res.is_some() {
             return Ok(());
@@ -946,7 +998,7 @@ impl GpuManager::ver {
             return Err(ECANCELED);
         }
         let r = if self.g15.line.first(q.place.as_ref(), q.prio) {
-            self.g15_rd_res_take(q)
+            self.g15_rd_res_take(q, wait)
         } else {
             Err(EBUSY)
         };
@@ -955,6 +1007,11 @@ impl GpuManager::ver {
                 // With no memory for a place, at a later try.
                 if q.place.is_none() {
                     q.place = self.g15.line.join(q.prio, None).ok();
+                }
+            }
+            Err(e) if e == EAGAIN => {
+                if q.blocks_late() {
+                    q.place = None;
                 }
             }
             _ => {
@@ -974,7 +1031,10 @@ impl GpuManager::ver {
     /// queue's or a new one, else one of kept compute channels
     /// (`g15_rd_from_cl`) or an idle queue's (`g15_rd_steal`), and a
     /// parameter buffer with a free ID, its blocks from the queue's VM.
-    fn g15_rd_res_take(&self, q: &mut G15RdQueue) -> Result {
+    fn g15_rd_res_take(&self, q: &mut G15RdQueue, wait: bool) -> Result {
+        if !wait {
+            q.blocks_ready()?;
+        }
         // A kept pair of the queue's priority, the most recent first, taken
         // with the pool's lock dropped at once: channel creation takes it
         // when the stamp indices run out. A pooled pair is idle, so its lock
@@ -1044,7 +1104,8 @@ impl GpuManager::ver {
         // firmware's.
         let ids_out = id.is_err();
         let pb = id.and_then(|id| {
-            self.g15_pb_new(&q.valloc, id, Some(self.g15.pb_ids.clone()))
+            q.blocks_take()
+                .and_then(|b| self.g15_pb_new(b, id, Some(self.g15.pb_ids.clone())))
                 .inspect_err(|_| *self.g15.pb_ids.lock() &= !(1u64 << id))
         });
         let pb = match pb.and_then(|pb| Ok(Arc::new(pb, GFP_KERNEL)?)) {
@@ -1148,7 +1209,7 @@ impl GpuManager::ver {
         busy: &G15Busy,
     ) -> Result<G15Rung<(G15Rt, G15Done)>> {
         let ctx = vm.slot();
-        self.g15_rd_res_get(q)?;
+        self.g15_rd_res_get(q, wait)?;
         // The pending entry's age, read before the pass can wait.
         let now = Instant::<Monotonic>::now();
         let (tac, d3c, pb) = match q.res.as_ref() {
@@ -1162,8 +1223,15 @@ impl GpuManager::ver {
             self.g15_pb_register(q);
         }
         // Before the channels are locked: the blocks come from the VM's
-        // allocator. A buffer that cannot grow keeps the blocks it has.
-        if let Err(e) = self.g15_pb_grow(q) {
+        // allocator. A buffer that cannot grow keeps the blocks it has. The
+        // poller, which waits for no client's memory, leaves it to the TA to
+        // ask (`g15_pb_grow_pending`).
+        let grown = if wait {
+            self.g15_pb_grow(q)
+        } else {
+            Ok(())
+        };
+        if let Err(e) = grown {
             dev_warn!(
                 self.dev.as_ref(),
                 "G15: parameter buffer {} cannot grow: {e:?}\n",

@@ -228,9 +228,9 @@ pub(crate) struct G15State {
     /// The event ring's records at the last host stop that no drain has taken:
     /// a channel error among them is not answered (`g15_chan_errs_drop`).
     events_old: AtomicU32,
-    /// The poller has taken `pb_grow_reqs` and not yet sent every answer. Set
-    /// under the list's lock.
-    answering: AtomicBool,
+    /// The answers owed to requests taken off `pb_grow_reqs`. Raised under
+    /// the list's lock.
+    answering: AtomicUsize,
     /// The control ring's next entry: entry 0 is the self-test's.
     #[pin]
     ctl_next: Mutex<u32>,
@@ -556,7 +556,7 @@ impl G15State {
             pb_grow_reqs <- new_mutex!(KVec::new(), "g15_pb_grow_reqs"),
             chan_errs <- new_mutex!(KVec::new(), "g15_chan_errs"),
             events_old: AtomicU32::new(0),
-            answering: AtomicBool::new(false),
+            answering: AtomicUsize::new(0),
             ctl_next <- new_mutex!(1, "g15_ctl_next"),
             rd_ids: AtomicU32::new(0x10_0000),
             ntf_keys: AtomicU32::new(0x23),

@@ -11,6 +11,7 @@
 //! Spec: parameter-buffer.md.
 
 use super::*;
+use kernel::workqueue::system_dfl;
 
 /// The parameter buffer's blocks: 128 KiB each, 64 of them (8 MiB) to start
 /// with, so that a first pass seldom fills the buffer and renders in parts.
@@ -92,6 +93,30 @@ pub(super) const PB_GROW_MAX: usize = 128;
 /// A parameter buffer and the allocator it grows from, by ID, while its
 /// queue lives.
 pub(crate) type G15PbGrow = (Arc<G15Pb>, Arc<Mutex<alloc::DefaultAllocator>>);
+
+/// A new parameter buffer's blocks, from `ualloc` (the jobs' VM, in
+/// [64 GiB, 576 GiB)).
+pub(super) fn pb_first_blocks(
+    ualloc: &Mutex<alloc::DefaultAllocator>,
+) -> Result<fw::types::GpuArray<u8>> {
+    ualloc
+        .lock()
+        .array_empty_tagged::<u8>(PB_BLOCKS * PB_BLOCK_SIZE, b"PBBK")
+}
+
+/// The blocks for the parameter buffer of a pass the poller runs, which does
+/// not wait for a client's memory: a work of their own makes them
+/// (`G15RdQueue::blocks_ready`).
+pub(super) enum G15PbBlocks {
+    None,
+    /// Asked for at that time, in jiffies.
+    Asked(u64),
+    Made(Result<fw::types::GpuArray<u8>>),
+}
+
+/// How long a queue in line for a render pair waits for its blocks before it
+/// passes its turn: a client whose memory does not come holds up no other.
+pub(super) const PB_BLOCKS_MS: u32 = 10;
 
 /// A TA's request for more pages (event 6), which the grow ack (device
 /// control 8) answers with the same fields.
@@ -487,20 +512,16 @@ impl GpuManager::ver {
         }
     }
 
-    /// Creates a parameter buffer with hardware ID `id`, its blocks from
-    /// `ualloc` (the jobs' VM, in [64 GiB, 576 GiB)); `ids` takes the ID back
-    /// when it goes. On an error the ID stays taken. The device allocator is locked with neither `ualloc` nor
-    /// the buffer states held: queue creation holds it while it locks a
-    /// file's `ualloc` (`Buffer::ensure_blocks`).
+    /// Creates a parameter buffer with hardware ID `id` on `blocks`
+    /// ([`pb_first_blocks`]); `ids` takes the ID back when it goes. On an
+    /// error the ID stays taken. The device allocator is locked without the
+    /// buffer states held.
     pub(super) fn g15_pb_new(
         &self,
-        ualloc: &Mutex<alloc::DefaultAllocator>,
+        blocks: fw::types::GpuArray<u8>,
         id: u32,
         ids: Option<Arc<Mutex<u64>>>,
     ) -> Result<G15Pb> {
-        let blocks = ualloc
-            .lock()
-            .array_empty_tagged::<u8>(PB_BLOCKS * PB_BLOCK_SIZE, b"PBBK")?;
         let more = Arc::pin_init(new_mutex!(KVec::new(), "g15_pb_more"), GFP_KERNEL)?;
         let max = self.g15.pb_cap + 1;
         // The info's fields from +0x24 sit 8 bytes on, past the page list's
@@ -825,46 +846,76 @@ impl GpuManager::ver {
 
     /// Answers the TAs waiting for pages (event 6), as the kext's
     /// `allocateMemoryEvent` does: grows each buffer by half, within
-    /// [`PB_GROW_MIN`] and [`PB_GROW_MAX`] blocks, and sends the grow ack
-    /// (device control 8: `{8, result, PBID, context, counter, TA slot,
-    /// stop count}`). With a result of 1 the firmware appends the published
-    /// blocks and resumes the TA; with 0 the TA renders in parts. Runs in
-    /// the poller.
+    /// [`PB_GROW_MIN`] and [`PB_GROW_MAX`] blocks, and sends the ack
+    /// (`g15_pb_grow_ack`).
+    ///
+    /// The poller runs this for every client, and a buffer's blocks come from
+    /// its client's VM, whose lock a bind may hold while its cgroup makes it
+    /// wait: each growth is a work of its own. A buffer has one TA in flight
+    /// at most, so one request, and the firmware takes each ack by itself
+    /// (`sub_FFFFFC00000035E4`, case 8): they may go in any order.
     pub(super) fn g15_pb_grow_pending(&self) {
         let reqs = {
             let mut reqs = self.g15.pb_grow_reqs.lock();
-            self.g15.answering.store(true, Ordering::Relaxed);
+            self.g15.answering.fetch_add(reqs.len(), Ordering::Relaxed);
             core::mem::take(&mut *reqs)
         };
-        for r in reqs.iter() {
+        for r in reqs {
             let reg = {
                 let grow = self.g15.pb_grow.lock();
                 grow.get(r.pbid as usize).cloned().flatten()
             };
-            let grew = match reg {
-                Some((pb, ualloc)) => self
+            let Some((pb, ualloc)) = reg else {
+                self.g15_pb_grow_ack(&r, false);
+                continue;
+            };
+            let dev = self.dev.clone();
+            let grow = move || {
+                // With the device gone no one waits for the answer.
+                let gpu = dev
+                    .registration_guard()
+                    .map(|g| g.registration_data_with(|d| d.gpu.clone()));
+                let Some(Ok(gpu)) = gpu.map(|g| g.arc_as_any().downcast::<GpuManager::ver>())
+                else {
+                    return;
+                };
+                let grew = gpu
                     .g15_pb_add(&pb, &ualloc, |n| {
                         n + (n / 2).clamp(PB_GROW_MIN, PB_GROW_MAX)
                     })
                     .unwrap_or_else(|e| {
                         dev_warn!(
-                            self.dev.as_ref(),
+                            gpu.dev.as_ref(),
                             "G15: parameter buffer {} cannot grow: {e:?}\n",
                             r.pbid
                         );
                         false
-                    }),
-                None => false,
+                    });
+                gpu.g15_pb_grow_ack(&r, grew);
             };
-            let mut ack = [0u32; CTL::ver.words];
-            ack[0] = CTL::ver.pb_grow_ack;
-            ack[1] = u32::from(grew);
-            ack[2] = r.pbid;
-            ack[3] = r.ctx;
-            ack[4] = r.counter;
-            ack[5] = r.slot;
-            ack[6] = r.stops as u32;
-            ack[7] = (r.stops >> 32) as u32;
+            if system_dfl().try_spawn(GFP_KERNEL, grow).is_err() {
+                self.g15_pb_grow_ack(&r, false);
+            }
+        }
+    }
+
+    /// Sends the grow ack to request `r` (device control 8: `{8, result, PBID,
+    /// context, counter, TA slot, stop count}`). With a result of 1 the
+    /// firmware appends the published blocks and resumes the TA; with 0 the TA
+    /// renders in parts. A stop meanwhile ended the wait, and the firmware
+    /// drops an ack from before it: none is sent to a stopped one, which takes
+    /// no doorbell.
+    fn g15_pb_grow_ack(&self, r: &G15GrowReq, grew: bool) {
+        let mut ack = [0u32; CTL::ver.words];
+        ack[0] = CTL::ver.pb_grow_ack;
+        ack[1] = u32::from(grew);
+        ack[2] = r.pbid;
+        ack[3] = r.ctx;
+        ack[4] = r.counter;
+        ack[5] = r.slot;
+        ack[6] = r.stops as u32;
+        ack[7] = (r.stops >> 32) as u32;
+        if !self.is_crashed() && !self.g15_fw_stopped() {
             if let Err(e) = self.g15_ctl_answer(&ack) {
                 dev_err!(
                     self.dev.as_ref(),
@@ -873,6 +924,6 @@ impl GpuManager::ver {
                 );
             }
         }
-        self.g15.answering.store(false, Ordering::Release);
+        self.g15.answering.fetch_sub(1, Ordering::Release);
     }
 }
