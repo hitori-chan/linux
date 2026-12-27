@@ -624,9 +624,31 @@ pub(crate) struct G15Notifier {
     /// The sort key; a compute job's is taken under the ring lock when the
     /// first job under the notifier goes.
     pub(super) key: core::sync::atomic::AtomicU32,
+    /// The host stop a compute notifier's first job was staged after
+    /// (`G15State::reset_gen`).
+    pub(super) epoch: core::sync::atomic::AtomicU32,
 }
 
 impl G15Notifier {
+    /// The node and the count as before any kick, but for `kicks` to come:
+    /// a pointer to the count, the key, the flush threshold, no stale cutoff.
+    pub(super) fn start(&self, key: u32, kicks: u32) {
+        // SAFETY: the node's own bytes, which neither the firmware nor
+        // another thread uses before the first kick.
+        unsafe { core::ptr::write_bytes(self.node.raw_ptr(), 0, self.node.len()) };
+        let f = W::of(&self.node);
+        W::of(&self.count).u32(0, kicks);
+        f.u64(0, va(&self.count));
+        f.u32(0x08, key);
+        f.u32(0x10, 80);
+        // The node is `job_fw`, write-back for the firmware, whose fills snoop:
+        // no clean (`g15_rd_stage`). The kick count is `fw_nc` (Attr2, read
+        // without a snoop): cleaned, with its own barrier, not the publish's:
+        // a compute job's notifier is made in the submit ioctl, on another
+        // CPU than its publish may run on.
+        crate::mem::dc_civac(self.count.raw_ptr().cast_const(), 4);
+    }
+
     /// Adds `n` kicks, wrapping, under the rings lock once the job will be
     /// rung. The firmware sees the node done, flushes the GPU's stores and
     /// writes the host words when its completed count meets this, so a pass
