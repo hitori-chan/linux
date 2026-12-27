@@ -2993,9 +2993,8 @@ vm_fault_t vmf_insert_pfn_prot_mkwrite(struct vm_area_struct *vma,
 
 	pfnmap_setup_cachemode_pfn(pfn, &pgprot);
 
-	/* A write upgrade of one existing PTE keeps insert_pfn(). */
-	if (vma_is_p3s_4k(vma) && !mkwrite)
-		return p3s_insert_pfn_prot(vma, addr, pfn, pgprot);
+	if (vma_is_p3s_4k(vma))
+		return p3s_insert_pfn_prot(vma, addr, pfn, pgprot, mkwrite);
 
 	return insert_pfn(vma, addr, pfn, pgprot, mkwrite);
 }
