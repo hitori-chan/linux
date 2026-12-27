@@ -374,6 +374,14 @@ impl G15ChanShared {
         e
     }
 
+    /// Whether the firmware, now stopped, had started the job at `stamp` (its
+    /// entry's state). The entry is another job's or empty only once this one
+    /// has long retired.
+    pub(super) fn started(&self, stamp: u32) -> bool {
+        // SAFETY: an in-bounds u32 read of the stamp entry.
+        unsafe { self.entry(stamp).cast::<u32>().read_volatile() == 2 }
+    }
+
     /// The host stamp word and the firmware's, as the firmware wrote them
     /// to memory. A firmware word in `fw_words` reads behind the firmware's
     /// (`fw_word`), never ahead of it.

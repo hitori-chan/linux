@@ -174,10 +174,10 @@ impl G15Run::ver {
         ts: KVec<fw::job::UserTimestamp>,
     ) -> Result<gpu::G15Done> {
         Ok(KBox::new(
-            move |err: Option<Error>| {
+            move |loss: Option<gpu::G15Loss>| {
                 let _ts = &ts;
-                if let Some(err) = err {
-                    fence.set_error(err);
+                if let Some(loss) = loss {
+                    fence.fail(loss);
                 }
                 fence.command_complete()
             },
@@ -285,7 +285,8 @@ impl G15Run::ver {
         }
         self.busy = None;
         for _ in self.next..self.steps.len() {
-            self.fence.set_error(err);
+            // The host's error, whichever it is, and none of the client's doing.
+            self.fence.fail(err.into());
             self.fence.command_complete();
         }
         self.next = self.steps.len();
@@ -1199,6 +1200,7 @@ impl Queue::ver {
                         .then(|| self.g15_order.clone()),
                     g15_vm: vm_id,
                     g15_marks: Default::default(),
+                    lost: Some(self.lost.clone()),
                 },
             )?
             .into();

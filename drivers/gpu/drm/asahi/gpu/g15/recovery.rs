@@ -113,6 +113,11 @@ impl GpuManager::ver {
             unsafe { (p.read_volatile(), p.add(1).read_volatile()) }
         };
         let index = |w: u32| (w >> 4) & 0x7F;
+        // SAFETY: in-bounds u32 reads of the event page.
+        let (kill, host) = unsafe {
+            let r32 = |off: usize| (e.add(off) as *const u32).read_volatile();
+            (r32(rr + 0x10), r32(ev.host_req) != 0)
+        };
         // The caught jobs lead the table (flags bit 0): so many.
         let lead = (0..ev.jobs_n).take_while(|&i| entry(i).0 & 1 != 0).count();
         // The job table's non-empty entries (slot, flags and stamp), the
@@ -129,12 +134,12 @@ impl GpuManager::ver {
                 r32(rr + 4),
                 guilty,
                 r32(rr + 0xC),
-                r32(rr + 0x10),
-                g15_kill_name(r32(rr + 0x10)),
+                kill,
+                g15_kill_name(kill),
                 (e.add(rr + 0x14) as *const u64).read_unaligned(),
                 (e.add(rr + 0xC0) as *const u64).read_unaligned(),
                 r32(ev.stopped),
-                r32(ev.host_req)
+                u32::from(host)
             );
         }
         for i in 0..ev.jobs_n {
@@ -175,7 +180,15 @@ impl GpuManager::ver {
         // channel, its TA channel and TA stamp).
         type Oldest = (u32, u32, i64, Arc<G15Chan>, Option<(Arc<G15Chan>, u32)>);
         let mut head: Option<Oldest> = None;
-        for p in self.g15_pending().iter_mut() {
+        // The MMU fault at the stop, read as macOS's restartWorkQueue does:
+        // the firmware selected the bank of the latched fault and left it in
+        // effect. A hang has none.
+        let fault = self.get_fault_info();
+        // The contexts of the caught jobs, in a bit each, the entries whose job
+        // was found, and the VM of one.
+        let (mut caught, mut found, mut vm) = (0u64, 0u128, None);
+        let mut pending = self.g15_pending();
+        for p in pending.iter_mut() {
             {
                 let ch = p.chan.lock();
                 // SAFETY: an in-bounds u32 read of the channel's state block.
@@ -259,10 +272,16 @@ impl GpuManager::ver {
             }
             let idx = p.chan.lock().stamp_index;
             let ta = p.ta.as_ref().map(|(c, st)| (c.lock().stamp_index, *st));
-            let hit = (0..lead)
-                .map(entry)
-                .find(|&(w, v)| (index(w) == idx && v == p.stamp) || ta == Some((index(w), v)))
-                .map(|(w, _)| w);
+            let mut hit = None;
+            for i in 0..lead {
+                let (w, v) = entry(i);
+                if (index(w) == idx && v == p.stamp) || ta == Some((index(w), v)) {
+                    hit = Some(hit.unwrap_or(0) | w);
+                    vm = Some(p._vm.id());
+                    caught |= 1u64.checked_shl(p.ctx).unwrap_or(0);
+                    found |= 1u128.checked_shl(i as u32).unwrap_or(0);
+                }
+            }
             // The first four, and every caught one.
             if (shown < 4 || hit.is_some()) && !p.signaled {
                 shown += 1;
@@ -322,8 +341,13 @@ impl GpuManager::ver {
                     );
                 }
             }
-            if let Some(w) = hit {
-                p.error = Some(if w & 2 != 0 { EIO } else { ECANCELED });
+            // A killed job's own error stays. The host's own stop lists the jobs
+            // in the slots too, none of them guilty: `g15_host_reinit` tells
+            // those, by what each was told before and whether it hung.
+            if let Some(w) =
+                hit.filter(|w| !(host && w & 2 == 0) && !p.error.is_some_and(|l| l.own))
+            {
+                p.error = Some(G15Loss::from(if w & 2 != 0 { EIO } else { ECANCELED }));
             }
             // An unfinished listed TA job's scene is aborted: the walk marks
             // a TA job in an active slot done without running it, and its 3D
@@ -345,6 +369,43 @@ impl GpuManager::ver {
                 }
             }
         }
+        // The guilty job of a record is surely so if a fault is its context's: the
+        // firmware takes it from the slots of the VM that faulted (27.3:
+        // `sub_FFFFFC000001381C`). For a hang it takes the first busy slot,
+        // TA, 3D, then CL (`sub_FFFFFC0000007754`), a compositor's as well as
+        // the culprit's: only where all the caught jobs are of one context. And
+        // it stops honest ones, of every kind (hangs.md): not before the third
+        // time.
+        let alone = caught.count_ones() == 1 && found.count_ones() as usize == lead;
+        let own = match kill {
+            _ if host => None,
+            3 => fault.map(|f| f.vm_slot),
+            0 => alone
+                .then(|| caught.trailing_zeros())
+                .filter(|_| vm.is_some_and(|vm| self.g15_often(vm))),
+            _ => None,
+        };
+        // Nor is a fault surely its context's doing in the memory that the driver
+        // has mapped there: the kernel half, and the VM's range of the kernel's.
+        // An address of 0 is a null pointer's, or one of the kernel half that the
+        // register does not tell (faults.md): only with no other context's job
+        // caught.
+        let ours = |p: &G15ClPending| {
+            fault.is_some_and(|f| {
+                f.address & 1 << 42 != 0
+                    || p._vm.kernel_range().contains(&f.address)
+                    || f.address == 0 && !alone
+            })
+        };
+        for p in pending
+            .iter_mut()
+            .filter(|p| own == Some(p.ctx) && !ours(p))
+        {
+            if let Some(l) = p.error.as_mut().filter(|l| l.err == EIO) {
+                l.own = true;
+            }
+        }
+        drop(pending);
         if cleared != 0 {
             dev_info!(
                 dev,
@@ -372,10 +433,7 @@ impl GpuManager::ver {
                 Self::g15_dump_stamp_entry(dev, "TA", &ta.lock(), ts);
             }
         }
-        // The MMU fault at the stop, read as macOS's restartWorkQueue does:
-        // the firmware selected the bank of the latched fault and left it in
-        // effect. A hang has none.
-        if let Some(fi) = self.get_fault_info() {
+        if let Some(fi) = fault {
             dev_err!(dev, "G15:   fault: {fi:x?}\n");
             // A kernel VA comes masked to 43 bits.
             let kva = if fi.address & 1 << 42 != 0 {
@@ -485,8 +543,6 @@ impl GpuManager::ver {
         // A counters' session ends with the recovery (`asahi.perfctr`).
         self.g15_perfctr_recovery();
         // A host stop: the re-init before the resume.
-        // SAFETY: an in-bounds u32 read of the event page.
-        let host = unsafe { (e.add(ev.host_req) as *const u32).read_volatile() } != 0;
         let mut orphans = if host {
             self.g15_host_reinit()
         } else {
@@ -571,14 +627,39 @@ impl GpuManager::ver {
         self.g15_pending_more(&mut pending);
         let (mut orphans, mut left) = pending.take();
         drop(pending);
-        for p in Iterator::chain(orphans.iter_mut(), left.iter_mut()) {
-            if !p.signaled {
-                p.end(Some(ECANCELED));
+        // What others lose by it: jobs, those of them begun, the processes. A
+        // channel set up again below forgets which of its jobs had begun.
+        let (mut lost, mut begun) = (0, 0);
+        let mut pids: KVec<u32> = KVec::new();
+        for p in Iterator::chain(orphans.iter_mut(), left.iter_mut()).filter(|p| !p.signaled) {
+            let loss = p.error.take().unwrap_or_else(|| match p.hung {
+                true => G15Loss::own(ETIMEDOUT),
+                false => ECANCELED.into(),
+            });
+            if !loss.own {
+                lost += 1;
+                begun += u32::from(
+                    p.chan.shared.started(p.stamp)
+                        || p.ta.as_ref().is_some_and(|(c, st)| c.shared.started(*st)),
+                );
+                if !pids.contains(&p.pid) {
+                    let _ = pids.push(p.pid, GFP_ATOMIC);
+                }
             }
+            p.end(Some(loss));
+        }
+        for p in Iterator::chain(orphans.iter_mut(), left.iter_mut()) {
             self.g15_chan_fresh(&mut p.chan.lock());
             if let Some((tc, _)) = p.ta.as_ref() {
                 self.g15_chan_fresh(&mut tc.lock());
             }
+        }
+        if lost != 0 {
+            dev_err!(
+                self.dev.as_ref(),
+                "G15:   the stop lost {lost} job(s) of {} process(es) that no fault is laid to, {begun} of them begun\n",
+                pids.len()
+            );
         }
         // The incoming jobs the list had no room for go with the rest; with
         // no room for them either, they are never freed, as the stopped work

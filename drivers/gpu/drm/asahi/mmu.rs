@@ -767,6 +767,16 @@ impl VmBind {
         self.1
     }
 
+    /// The bound VM's number, which no other VM ever has.
+    pub(crate) fn id(&self) -> u64 {
+        self.0.id
+    }
+
+    /// The bound VM's range of the kernel's (`Vm::kernel_range`).
+    pub(crate) fn kernel_range(&self) -> Range<u64> {
+        self.0.kernel_range()
+    }
+
     /// The bound VM's owning file's, if a file owns it.
     pub(crate) fn client(&self) -> Option<&Arc<Client>> {
         self.0.client.as_ref()
