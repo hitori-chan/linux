@@ -819,7 +819,8 @@ const struct drm_driver ane_drm_driver = {
  * and a new program waits for the sleep's end, a new call in the scheduler's queue.
  *
  * The timeout is stopped with the queues: with the free worker stopped a call that ends stays the
- * scheduler's first pending job and its timer runs on.
+ * scheduler's first pending job and its timer runs on. A restart that runs already is waited for, and it
+ * starts the queues again at its end.
  */
 static void ane_accel_suspend(struct apple_ane *ane)
 {
@@ -832,8 +833,10 @@ static void ane_accel_suspend(struct apple_ane *ane)
 	WRITE_ONCE(ane->asleep, true);
 	mutex_unlock(&ane->lock);
 	cancel_delayed_work_sync(&ane->idle_work);
-	drm_sched_wqueue_stop(&ane->sched);
-	ane->sched_timeout = drm_sched_suspend_timeout(&ane->sched);
+	do {
+		drm_sched_wqueue_stop(&ane->sched);
+		cancel_delayed_work_sync(&ane->sched.work_tdr);
+	} while (!drm_sched_is_stopped(&ane->sched));
 	for (i = 0; i < ANE_JOB_TIMEOUT_MS / 10; i++) {
 		spin_lock(&ane->job_lock);
 		idle = list_empty(&ane->inflight);
@@ -883,7 +886,7 @@ static void ane_accel_resume(struct apple_ane *ane)
 	}
 	mutex_unlock(&ane->lock);
 	wake_up_all(&ane->awake);
-	drm_sched_resume_timeout(&ane->sched, ane->sched_timeout);
+	drm_sched_resume_timeout(&ane->sched, ane->sched.timeout);
 	drm_sched_wqueue_start(&ane->sched);
 }
 

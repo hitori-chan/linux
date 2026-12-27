@@ -191,7 +191,6 @@ struct apple_ane {
 	bool asleep;			/* from before a system sleep to after it, under lock: no boot */
 	wait_queue_head_t awake;
 	bool sleep_boot;		/* the firmware ran for programs when the system slept */
-	unsigned long sched_timeout;	/* the timeout's time left when the system slept */
 };
 
 int ane_alloc(struct apple_ane *ane, struct ane_buf *buf, size_t size);
