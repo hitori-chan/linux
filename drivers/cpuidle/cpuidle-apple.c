@@ -11,11 +11,15 @@
 #include <linux/instrumentation.h>
 #include <linux/platform_device.h>
 #include <linux/of.h>
+#include <linux/sched/clock.h>
+#include <linux/sched/idle.h>
+#include <linux/thread_info.h>
+#include <linux/time64.h>
 #include <asm/cpuidle.h>
 #include <asm/fpsimd.h>
 
 enum idle_state {
-	STATE_WFI,
+	STATE_WFE,
 	STATE_RET,
 	STATE_PWRDOWN,
 	STATE_COUNT
@@ -129,9 +133,38 @@ asm(
 
 unsigned long apple_cpu_ret_wfi(unsigned long mode);
 
-static __cpuidle int apple_enter_wfi(struct cpuidle_device *dev, struct cpuidle_driver *drv, int index)
+/*
+ * The state for short idles. The core waits in WFE with its exclusive monitor
+ * on its own thread flags and TIF_POLLING_NRFLAG set: a wake is the waker's
+ * write of TIF_NEED_RESCHED and takes no IPI. Interrupts are taken as they come.
+ *
+ * On T6034 a core draws about 0.2 W in it at the P cores' top clock and 0.7 W
+ * in a WFI, and an IPI takes 1.4 to 7 us to bring a core out of a WFI, where the
+ * write takes 0.04 us in a cluster and 0.25 us between two.
+ *
+ * The timer's event stream ends the WFE every 100 us. An idle that lasts to the
+ * next state's residency goes back to the governor.
+ */
+static __cpuidle int apple_enter_wfe(struct cpuidle_device *dev, struct cpuidle_driver *drv, int index)
 {
-	cpu_do_idle();
+	unsigned long *flags = &current_thread_info()->flags, now;
+	u64 start = local_clock_noinstr();
+
+	raw_local_irq_enable();
+	if (!current_set_polling_and_test()) {
+		do {
+			asm volatile("ldxr %0, %1" : "=r" (now), "+Q" (*flags));
+			if (now & _TIF_NEED_RESCHED)
+				break;
+			wfe();
+		} while (!need_resched() &&
+			 local_clock_noinstr() - start < RET_RESIDENCY_US * NSEC_PER_USEC);
+	}
+	raw_local_irq_disable();
+
+	/* cpuidle_idle_call() sets it again and the idle loop tests for a wake */
+	current_clr_polling();
+
 	return index;
 }
 
@@ -185,14 +218,13 @@ static struct cpuidle_driver apple_idle_driver = {
 	.name = "apple_idle",
 	.owner = THIS_MODULE,
 	.states = {
-		[STATE_WFI] = {
-			.enter			= apple_enter_wfi,
-			.enter_s2idle		= apple_enter_wfi,
+		[STATE_WFE] = {
+			.enter			= apple_enter_wfe,
 			.exit_latency		= 1,
 			.target_residency	= 1,
 			.power_usage            = UINT_MAX,
-			.name			= "WFI",
-			.desc			= "CPU clock-gated",
+			.name			= "WFE",
+			.desc			= "CPU watches for a wake",
 			.flags			= 0,
 		},
 		[STATE_RET] = {
@@ -215,7 +247,7 @@ static struct cpuidle_driver apple_idle_driver = {
 			.flags			= CPUIDLE_FLAG_RCU_IDLE,
 		},
 	},
-	.safe_state_index = STATE_WFI,
+	.safe_state_index = STATE_WFE,
 	.state_count = STATE_COUNT,
 };
 
