@@ -73,7 +73,10 @@
 #define ANE_CMD_PRINT_ENABLE		0x04
 #define ANE_CMD_BUILDINFO		0x06
 #define ANE_CMD_POWER_DOWN		0x0b
+#define ANE_CMD_PROPERTY_WRITE		0x1f
 #define ANE_CMD_RESOURCE_INFO_GET	0x22
+
+#define ANE_PROP_PERF_MODE		0x10aa
 
 static u32 ane_read(struct apple_ane *ane, u32 off)
 {
@@ -664,6 +667,24 @@ static void ane_off_and_free(struct apple_ane *ane)
 	ane_sys_release(ane);
 }
 
+/*
+ * The firmware's "FW perf mode", which the kext turns on after each boot (ANE_InitFirmwareConfiguration;
+ * propertyWrite, rda AppleH11ANEInterface_273 0xfffffe000962634c: +0xc the property, +0x10 its value): a
+ * call takes a quarter less time and energy. As there, a refusal is logged and the boot goes on.
+ */
+static int ane_perf_mode(struct apple_ane *ane)
+{
+	u8 buf[0x14] = {};
+	int ret;
+
+	put_unaligned_le32(ANE_PROP_PERF_MODE, buf + 0xc);
+	put_unaligned_le32(1, buf + 0x10);
+	ret = ane_command(ane, ANE_CMD_PROPERTY_WRITE, buf, sizeof(buf), sizeof(buf));
+	if (!ret && get_unaligned_le16(buf + 6))
+		dev_warn(ane->dev, "the firmware's performance mode: ack %#x\n", get_unaligned_le16(buf + 6));
+	return ret;
+}
+
 int ane_fw_boot(struct apple_ane *ane)
 {
 	u8 buf[0x68];
@@ -735,6 +756,10 @@ int ane_fw_boot(struct apple_ane *ane)
 	    get_unaligned_le32(buf + 0x14) < ANE_CALLS_IN_FLIGHT)
 		dev_warn(ane->dev, "the firmware takes %u calls a process and %u a priority, under the driver's %u\n",
 			 get_unaligned_le32(buf + 0x10), get_unaligned_le32(buf + 0x14), ANE_CALLS_IN_FLIGHT);
+
+	ret = ane_perf_mode(ane);
+	if (ret)
+		goto err_irq;
 
 	ane->running = true;
 	WRITE_ONCE(ane->fw_up, true);
