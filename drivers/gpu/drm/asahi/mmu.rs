@@ -2109,11 +2109,13 @@ impl Uat {
                 ttbs[idx].ttb0.store(ttb, Ordering::Release);
                 ttbs[idx].ttb1.store(ttb1, Ordering::Release);
                 uat_inner.handoff().unlock();
-                core::mem::drop(uat_inner);
 
-                // Make sure all TLB entries from the previous owner of this ASID are gone
+                // Make sure all TLB entries from the previous owner of this ASID are gone,
+                // before its drop can take the lock: that one frees its page tables with no
+                // flush of its own once it finds another's TTB here.
                 mem::tlbi_asid(idx as u8);
                 mem::sync();
+                core::mem::drop(uat_inner);
             }
 
             binding.bind_token = Some(slot.token());
