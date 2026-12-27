@@ -777,6 +777,32 @@ static int avd_vp9_find_refs(struct avd_ctx *ctx, struct avd_vp9_run *run,
 	return -EINVAL;
 }
 
+/* As avd_buf_alloc(), what the buffer holds kept in the larger one. */
+static int avd_vp9_grow_buf(struct avd_dev *avd, struct avd_buf *buf,
+			    size_t size)
+{
+	struct avd_buf new = {};
+	int ret;
+
+	if (size <= buf->size)
+		return 0;
+
+	ret = avd_buf_alloc(avd, &new, size);
+	if (ret)
+		return ret;
+
+	if (buf->cpu)
+		memcpy(new.cpu, buf->cpu, buf->size);
+	avd_buf_free(avd, buf);
+	*buf = new;
+	return 0;
+}
+
+/*
+ * For the coded format, at the stream's start and before each frame: what the
+ * format has outgrown is replaced. The last frame's motion vectors and its
+ * segment map, laid out for that frame's size, go with their buffers.
+ */
 static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 {
 	struct avd_dev *avd = ctx->dev;
@@ -785,8 +811,8 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 	w = fmt_width(ctx);
 	h = fmt_height(ctx);
 	/*
-	 * Once a stream, at its start: the depth can still be set then (the
-	 * capture format is free until its buffers are), so for the larger.
+	 * At the start the depth can still be set (the capture format is free
+	 * until its buffers are), so for the larger.
 	 */
 	bit_depth = 10;
 
@@ -810,8 +836,8 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 	if (ret)
 		return ret;
 
-	ret = avd_buf_alloc(avd, &vp9_ctx->bufs.color,
-			    DIV_ROUND_UP(w, 16) * DIV_ROUND_UP(h, 64) * 144);
+	ret = avd_vp9_grow_buf(avd, &vp9_ctx->bufs.color,
+			       DIV_ROUND_UP(w, 16) * DIV_ROUND_UP(h, 64) * 144);
 	if (ret)
 		return ret;
 
@@ -826,8 +852,8 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 	if (ret)
 		return ret;
 
-	ret = avd_buf_alloc(avd, &vp9_ctx->bufs.seg,
-			    DIV_ROUND_UP(w, 64) * DIV_ROUND_UP(h, 64) * 24);
+	ret = avd_vp9_grow_buf(avd, &vp9_ctx->bufs.seg,
+			       DIV_ROUND_UP(w, 64) * DIV_ROUND_UP(h, 64) * 24);
 	if (ret)
 		return ret;
 
@@ -888,6 +914,10 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	if (ret)
 		return ret;
 
+	ret = avd_vp9_alloc_bufs(ctx);
+	if (ret)
+		return ret;
+
 	run->decode_params = dec_params;
 
 	ret = avd_vp9_check_tiles(ctx, run);
@@ -939,6 +969,8 @@ static int avd_vp9_run(struct avd_ctx *ctx)
 unlock:
 	mutex_unlock(ctx->ctrl_hdl.lock);
 	avd_run_postamble(ctx, &run.base);
+	if (ret)
+		avd_forget_frame(&run.base);
 
 	return ret ? ret : avd_submit_job(ctx);
 }
