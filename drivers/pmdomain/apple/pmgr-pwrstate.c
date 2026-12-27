@@ -38,8 +38,8 @@
 #define APPLE_PMGR_PS_PWRGATE   0x0
 
 #define APPLE_PMGR_PS_SET_TIMEOUT 100
-/* macOS's for the busy bit: 0x2ee00 ticks of 24 MHz (ApplePMGR::writeReg32) */
-#define APPLE_PMGR_BUSY_TIMEOUT 8000
+/* macOS's: 0x2ee00 ticks of 24 MHz (ApplePMGR::_setPSLevel, writeReg32) */
+#define APPLE_PMGR_PS_LONG_TIMEOUT 8000
 
 /*
  * A SoC power cluster's control word (pmgr_cio + 4 x its ID): bits 3:0 the
@@ -86,7 +86,8 @@ struct apple_pmgr_ps {
 	bool externally_clocked;
 	bool no_auto_pm;
 	bool cluster;
-	bool busy_told, off_told, on_told;
+	/* the waits that ran out once: apple_pmgr_ps_wait() */
+	bool busy_told, off_told, on_told, auto_told, down_told, up_told;
 	struct regmap *tvm;
 	struct regmap *pwrgate;
 	u32 pwrgate_offset, pwrgate_ff, pwrgate_mem;
@@ -162,45 +163,45 @@ static void apple_pmgr_ps_retention(struct apple_pmgr_ps *ps, bool on)
 			   on ? 0x55555555 & mem : 0);
 }
 
+/*
+ * Waits until the word's MASK reads VAL, the word read last in CUR. macOS's limit until the wait has run out
+ * once in this domain (TOLD), the short one from then on, as every wait is with the interrupts off.
+ */
+static int apple_pmgr_ps_wait(struct apple_pmgr_ps *ps, u32 mask, u32 val, bool *told, u32 *cur)
+{
+	int ret = regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, *cur,
+						  (*cur & mask) == val, 1,
+						  *told ? APPLE_PMGR_PS_SET_TIMEOUT :
+							  APPLE_PMGR_PS_LONG_TIMEOUT);
+
+	if (ret == -ETIMEDOUT)
+		*told = true;
+	return ret;
+}
+
+/* The same for a wait whose end changes nothing: one that runs out says so, once, and is taken as done */
+static void apple_pmgr_ps_wait_told(struct apple_pmgr_ps *ps, u32 mask, u32 val, bool *told,
+				    const char *after)
+{
+	bool before = *told;
+	u32 cur = 0;
+
+	if (apple_pmgr_ps_wait(ps, mask, val, told, &cur) == -ETIMEDOUT && !before)
+		dev_warn(ps->dev, "PS %s: not done %u us after %s (now: 0x%x)\n",
+			 ps->genpd.name, APPLE_PMGR_PS_LONG_TIMEOUT, after, cur);
+}
+
 /* The disable bit is only the request: the device is disabled once it is no longer busy */
 static void apple_pmgr_ps_wait_disabled(struct apple_pmgr_ps *ps)
 {
-	u32 cur = 0;
-
-	if (!regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
-					     !(cur & APPLE_PMGR_BUSY), 1,
-					     APPLE_PMGR_PS_SET_TIMEOUT) || ps->busy_told)
-		return;
-	ps->busy_told = true;
-	dev_warn(ps->dev, "PS %s: still busy after its disable (now: 0x%x)\n",
-		 ps->genpd.name, cur);
-}
-
-/*
- * The change under way is over once the domain is no longer busy: its parent may go off only then. One that
- * stays busy says so and is taken as done all the same; from then on it has the short limit, as the wait is
- * with the interrupts off. The way off and the way back to on each count for themselves.
- */
-static void apple_pmgr_ps_wait_idle(struct apple_pmgr_ps *ps, u32 pstate)
-{
-	bool *told = pstate == APPLE_PMGR_PS_ACTIVE ? &ps->on_told : &ps->off_told;
-	u32 cur = 0;
-
-	if (!regmap_read_poll_timeout_atomic(ps->regmap, ps->offset, cur,
-					     !(cur & APPLE_PMGR_BUSY), 1,
-					     *told ? APPLE_PMGR_PS_SET_TIMEOUT :
-						     APPLE_PMGR_BUSY_TIMEOUT) || *told)
-		return;
-	*told = true;
-	dev_warn(ps->dev, "PS %s: still busy %u us after 0x%x (now: 0x%x)\n",
-		 ps->genpd.name, APPLE_PMGR_BUSY_TIMEOUT, pstate, cur);
+	apple_pmgr_ps_wait_told(ps, APPLE_PMGR_BUSY, 0, &ps->busy_told, "its disable");
 }
 
 static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool auto_enable)
 {
 	int ret;
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
-	u32 reg, cur = 0;
+	u32 reg, up, cur = 0;
 
 	if (ps->cluster) {
 		ret = apple_pmgr_cluster_set(ps, pstate);
@@ -218,6 +219,23 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 	if (reg & APPLE_PMGR_RESET && pstate != APPLE_PMGR_PS_ACTIVE)
 		dev_err(ps->dev, "PS %s: powering off with RESET active\n",
 			genpd->name);
+
+	/*
+	 * auto-PM ends first and the domain is back at 0xf before it is lowered, as macOS does it
+	 * (_setPSLevel, 27.3 fffffe0009be412c): auto-PM may have it gated at this moment.
+	 */
+	if (pstate != APPLE_PMGR_PS_ACTIVE && reg & APPLE_PMGR_AUTO_ENABLE &&
+	    FIELD_GET(APPLE_PMGR_PS_TARGET, reg) == APPLE_PMGR_PS_ACTIVE) {
+		reg &= ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS);
+		regmap_write(ps->regmap, ps->offset, reg);
+		/*
+		 * Without its external clock a domain stays at "clock gated", as at its power-on
+		 * below: that state's bit, which "active" has too, is enough.
+		 */
+		up = FIELD_PREP(APPLE_PMGR_PS_ACTUAL, ps->externally_clocked ?
+				APPLE_PMGR_PS_CLKGATE : APPLE_PMGR_PS_ACTIVE);
+		apple_pmgr_ps_wait_told(ps, up, up, &ps->auto_told, "auto-PM's end");
+	}
 
 	if (pstate != APPLE_PMGR_PS_ACTIVE && (ps->force_disable || ps->force_reset)) {
 		u32 reg_pre = reg & ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS);
@@ -261,12 +279,14 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 		ret = regmap_read_poll_timeout_atomic(
 			ps->regmap, ps->offset, cur,
 			FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) >= APPLE_PMGR_PS_CLKGATE, 1,
-			APPLE_PMGR_PS_SET_TIMEOUT);
+			ps->up_told ? APPLE_PMGR_PS_SET_TIMEOUT : APPLE_PMGR_PS_LONG_TIMEOUT);
+		if (ret == -ETIMEDOUT)
+			ps->up_told = true;
 	} else {
-		ret = regmap_read_poll_timeout_atomic(
-			ps->regmap, ps->offset, cur,
-			FIELD_GET(APPLE_PMGR_PS_ACTUAL, cur) == pstate, 1,
-			APPLE_PMGR_PS_SET_TIMEOUT);
+		ret = apple_pmgr_ps_wait(ps, APPLE_PMGR_PS_ACTUAL,
+					 FIELD_PREP(APPLE_PMGR_PS_ACTUAL, pstate),
+					 pstate == APPLE_PMGR_PS_ACTIVE ? &ps->up_told : &ps->down_told,
+					 &cur);
 	}
 
 	if (ret < 0)
@@ -279,7 +299,7 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 		 * The actual state reads 0 before the gate has closed, and the gate
 		 * closes only while the parent runs, which genpd may turn off next.
 		 */
-		apple_pmgr_ps_wait_idle(ps, pstate);
+		apple_pmgr_ps_wait_told(ps, APPLE_PMGR_BUSY, 0, &ps->off_told, "its power-off");
 
 	/*
 	 * genpd takes a domain that did not go off for one still on, and powers it
@@ -289,7 +309,7 @@ static int apple_pmgr_ps_set(struct generic_pm_domain *genpd, u32 pstate, bool a
 	 */
 	if (ret < 0 && pstate != APPLE_PMGR_PS_ACTIVE) {
 		apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE, true);
-		apple_pmgr_ps_wait_idle(ps, APPLE_PMGR_PS_ACTIVE);
+		apple_pmgr_ps_wait_told(ps, APPLE_PMGR_BUSY, 0, &ps->on_told, "its way back to on");
 	}
 
 	/* read again at each power-on, so a property added at runtime holds from the next one */
