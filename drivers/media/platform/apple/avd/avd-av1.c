@@ -1176,22 +1176,17 @@ static int avd_av1_set_prob(struct avd_ctx *ctx, struct avd_av1_run *run)
 	}
 
 	if (!error_resilient_mode && !frame_is_intra &&
-	    run->frame->primary_ref_frame < V4L2_AV1_REFS_PER_FRAME) {
+	    run->frame->primary_ref_frame < V4L2_AV1_REFS_PER_FRAME)
+		/* there, with its CDFs: avd_av1_find_refs() */
 		ref = avd_get_ref_buf(
 			ctx, &dst->base.vb,
 			avd_av1_ref_ts(run->frame,
 				       run->frame->primary_ref_frame));
-		if (ref == dst)
-			ref = NULL;
-	}
 
-	if (ref && ref->av1_cdfs.cpu)
+	if (ref) {
 		memcpy(av1_ctx->bufs.probs.cpu, ref->av1_cdfs.cpu,
 		       sizeof(struct avd_av1_cdfs));
-	else
-		ref = NULL;
-
-	if (!ref) {
+	} else {
 		avd_av1_default_coeff_probs(run->frame->quantization.base_q_idx,
 					    av1_ctx->bufs.probs.cpu);
 		avd_av1_set_default_cdfs(av1_ctx->bufs.probs.cpu);
@@ -1387,6 +1382,24 @@ static int avd_av1_find_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 		return 0;
 
 	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
+
+	/*
+	 * The frame is coded with the CDFs of its primary reference, which no
+	 * other picture has: without them it is no bitstream to the block. The
+	 * frames that depend on it go the same way (avd_forget_frame()), up to
+	 * one with no primary reference.
+	 */
+	if (!(frame->flags & V4L2_AV1_FRAME_FLAG_ERROR_RESILIENT_MODE) &&
+	    frame->primary_ref_frame < V4L2_AV1_REFS_PER_FRAME) {
+		ref = avd_get_ref_buf(ctx, &dst->base.vb,
+				      avd_av1_ref_ts(frame,
+						     frame->primary_ref_frame));
+		if (ref == dst || !ref->av1_cdfs.cpu) {
+			dev_err_ratelimited(ctx->dev->dev,
+					    "a frame without its primary reference\n");
+			return -EINVAL;
+		}
+	}
 
 	/* the sizes and what is missing as VP9's (avd_vp9_find_refs()) */
 	for (i = 0; i < V4L2_AV1_REFS_PER_FRAME; i++) {
@@ -1729,10 +1742,15 @@ static void avd_av1_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 			 struct vb2_v4l2_buffer *dst_buf,
 			 enum vb2_buffer_state result)
 {
-	/* its map may be half written */
-	if (result == VB2_BUF_STATE_ERROR && dst_buf)
+	/*
+	 * its map may be half written, and its CDFs not its own: to the frames
+	 * that name it, a missing reference (avd_forget_frame())
+	 */
+	if (result == VB2_BUF_STATE_ERROR && dst_buf) {
 		vb2_to_avd_decoded_buf(&dst_buf->vb2_buf)->av1.has_seg_map =
 			false;
+		dst_buf->vb2_buf.copied_timestamp = 0;
+	}
 }
 
 /*
