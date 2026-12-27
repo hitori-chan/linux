@@ -127,8 +127,13 @@ struct apple_jpeg_ctx {
 	bool need_initial_source_change;
 
 	bool encoder;
-	/* an encoder's raw format on the output queue */
+	/*
+	 * An encoder's raw format on the output queue, and the part of it that
+	 * is the image: from its top left, the format's size unless set.
+	 */
 	const struct apple_jpeg_fmt *out_jfmt;
+	u32 crop_width;
+	u32 crop_height;
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *quality;
 	struct v4l2_ctrl *chroma;

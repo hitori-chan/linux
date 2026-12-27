@@ -415,8 +415,8 @@ static void apple_jpeg_enc_job(struct apple_jpeg_ctx *ctx,
 	const struct v4l2_pix_format_mplane *out = &ctx->out_fmt;
 
 	job->subsampling = apple_jpeg_enc_subsampling(ctx);
-	job->width = out->width;
-	job->height = out->height;
+	job->width = ctx->crop_width;
+	job->height = ctx->crop_height;
 	job->fmt = ctx->out_jfmt;
 	job->scale = 1;
 	job->src = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0);
@@ -1148,6 +1148,8 @@ static int apple_jpeg_enc_s_fmt_vid_out(struct file *file, void *priv,
 
 	ctx->out_jfmt = apple_jpeg_enc_try_out(&f->fmt.pix_mp);
 	ctx->out_fmt = f->fmt.pix_mp;
+	ctx->crop_width = ctx->out_fmt.width;
+	ctx->crop_height = ctx->out_fmt.height;
 
 	/* the stream follows the image, while its queue is free */
 	vq = v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx);
@@ -1172,6 +1174,63 @@ static int apple_jpeg_enc_s_fmt_vid_cap(struct file *file, void *priv,
 
 	apple_jpeg_enc_try_fmt_vid_cap(file, priv, f);
 	ctx->cap_fmt = f->fmt.pix_mp;
+
+	return 0;
+}
+
+/*
+ * The image in the source buffer, from its top left: a client whose buffer has
+ * more rows or columns than the image (a video frame's padding) sets it, and
+ * one whose file has the image's packed rows learns from it which they are.
+ */
+static int apple_jpeg_enc_g_selection(struct file *file, void *priv,
+				      struct v4l2_selection *s)
+{
+	struct apple_jpeg_ctx *ctx = file_to_ctx(file);
+
+	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT &&
+	    s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+		return -EINVAL;
+
+	s->r.left = 0;
+	s->r.top = 0;
+	switch (s->target) {
+	case V4L2_SEL_TGT_CROP:
+		s->r.width = ctx->crop_width;
+		s->r.height = ctx->crop_height;
+		return 0;
+	case V4L2_SEL_TGT_CROP_DEFAULT:
+	case V4L2_SEL_TGT_CROP_BOUNDS:
+		s->r.width = ctx->out_fmt.width;
+		s->r.height = ctx->out_fmt.height;
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int apple_jpeg_enc_s_selection(struct file *file, void *priv,
+				      struct v4l2_selection *s)
+{
+	struct apple_jpeg_ctx *ctx = file_to_ctx(file);
+
+	if ((s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT &&
+	     s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE) ||
+	    s->target != V4L2_SEL_TGT_CROP)
+		return -EINVAL;
+
+	/* one rectangle for a running stream's frames */
+	if (vb2_is_streaming(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)))
+		return -EBUSY;
+
+	s->r.left = 0;
+	s->r.top = 0;
+	s->r.width = clamp_t(u32, s->r.width, APPLE_JPEG_MIN_DIM,
+			     ctx->out_fmt.width);
+	s->r.height = clamp_t(u32, s->r.height, APPLE_JPEG_MIN_DIM,
+			      ctx->out_fmt.height);
+	ctx->crop_width = s->r.width;
+	ctx->crop_height = s->r.height;
 
 	return 0;
 }
@@ -1232,6 +1291,8 @@ static const struct v4l2_ioctl_ops apple_jpeg_enc_ioctl_ops = {
 	.vidioc_try_fmt_vid_out_mplane = apple_jpeg_enc_try_fmt_vid_out,
 	.vidioc_s_fmt_vid_cap_mplane = apple_jpeg_enc_s_fmt_vid_cap,
 	.vidioc_s_fmt_vid_out_mplane = apple_jpeg_enc_s_fmt_vid_out,
+	.vidioc_g_selection = apple_jpeg_enc_g_selection,
+	.vidioc_s_selection = apple_jpeg_enc_s_selection,
 
 	.vidioc_subscribe_event = apple_jpeg_enc_subscribe_event,
 	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
@@ -1329,6 +1390,8 @@ static int apple_jpeg_open(struct file *file)
 	if (ctx->encoder) {
 		ctx->out_jfmt = &apple_jpeg_formats[0];
 		apple_jpeg_fill_cap(&ctx->out_fmt, ctx->out_jfmt);
+		ctx->crop_width = ctx->out_fmt.width;
+		ctx->crop_height = ctx->out_fmt.height;
 		apple_jpeg_fill_enc_cap(&ctx->cap_fmt);
 	} else {
 		apple_jpeg_fill_out(&ctx->out_fmt);
