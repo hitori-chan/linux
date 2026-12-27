@@ -820,7 +820,8 @@ static int avd_s_output_fmt(struct file *file, void *priv,
 	cap_fmt->fmt.pix_mp.ycbcr_enc = f->fmt.pix_mp.ycbcr_enc;
 	cap_fmt->fmt.pix_mp.quantization = f->fmt.pix_mp.quantization;
 
-	/* Enable format specific queue features */
+	/* The codec's queue features, not those of the one set before it */
+	vq->subsystem_flags &= ~VB2_V4L2_FL_SUPPORTS_M2M_HOLD_CAPTURE_BUF;
 	vq->subsystem_flags |= desc->subsystem_flags;
 
 	return 0;
