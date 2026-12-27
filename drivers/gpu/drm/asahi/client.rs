@@ -62,6 +62,11 @@ impl Pool {
         }
     }
 
+    /// What all clients hold of it.
+    pub(crate) fn used(self) -> usize {
+        USED[self as usize].load(Ordering::Relaxed)
+    }
+
     /// The most a client can hold, with no other.
     pub(crate) const fn most(self) -> usize {
         self.all() * self.times() / (self.times() + 1)

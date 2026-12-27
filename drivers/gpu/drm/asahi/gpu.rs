@@ -150,7 +150,7 @@ const IOVA_KERN_SHARED_RO_RANGE: Range<u64> = 0xffff_fc2a_0000_0000..0xffff_fc2c
 const IOVA_KERN_GPU_RANGE: Range<u64> = 0xffff_fc2c_0000_0000..0xffff_fc2d_0000_0000;
 /// The render passes' GPU-written scratch (`KernelAllocators::rt`): twice the
 /// 4 GiB one client can hold of it (`client::Pool`), clear of macOS's eGART
-/// ranges, which end at 0xffff_fc21_8540_0000.
+/// ranges, which end at 0xffff_fc21_8940_0000.
 pub(crate) const IOVA_KERN_RT_RANGE: Range<u64> = 0xffff_fc22_0000_0000..0xffff_fc24_0000_0000;
 /// GPU/FW shared structure VA range base.
 const IOVA_KERN_RTKIT_RANGE: Range<u64> = 0xffff_fc2e_0000_0000..0xffff_fc2e_1000_0000;

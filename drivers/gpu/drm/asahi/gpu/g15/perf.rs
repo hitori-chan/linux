@@ -38,6 +38,7 @@
 //! Spec: stream.md, channel-table.md, power.md.
 
 use super::*;
+use crate::client::Pool;
 use core::sync::atomic::AtomicI64;
 use kernel::fmt;
 
@@ -691,6 +692,13 @@ impl GpuManager::ver {
         writeln!(
             f,
             "uma_pools render {rd} compute {cl} gone {gone} pages {pages}"
+        )?;
+        writeln!(
+            f,
+            "shares commands {} targets {} channels {}",
+            Pool::Commands.used(),
+            Pool::Targets.used(),
+            Pool::Channels.used()
         )?;
         writeln!(
             f,
