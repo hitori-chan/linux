@@ -319,22 +319,44 @@ pub(crate) struct Buffer {
     inner: Arc<Mutex<BufferInner::ver>>,
 }
 
+/// The most bytes of blocks a buffer has: the typical max number on macOS.
+/// 8GB machines have this halved.
+const MAX_SIZE: usize = 862_322_688;
+
+/// A buffer's page and block lists.
+pub(crate) struct Lists {
+    pages: fw::types::GpuArray<u32>,
+    blocks: fw::types::GpuArray<u32>,
+}
+
+impl Lists {
+    /// Makes them in the buffer's VM: before the kernel's allocators are
+    /// locked, which every client's submissions take, as a client's memory
+    /// may be long in coming.
+    pub(crate) fn new(ualloc_priv: &Mutex<alloc::DefaultAllocator>) -> Result<Lists> {
+        let max_blocks = MAX_SIZE / BLOCK_SIZE;
+        let mut alloc = ualloc_priv.lock();
+        Ok(Lists {
+            pages: alloc.array_empty_tagged(max_blocks * PAGES_PER_BLOCK, b"PLST")?,
+            blocks: alloc.array_empty_tagged(max_blocks * 2, b"BLST")?,
+        })
+    }
+}
+
 #[versions(AGX)]
 impl Buffer::ver {
     /// Create a new Buffer for a given VM, given the per-VM allocators.
     pub(crate) fn new<'drm>(
         gpu: &'drm dyn gpu::GpuManager,
         alloc: &mut gpu::KernelAllocators,
+        lists: Lists,
         ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
         ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
         mgr: &BufferManager::ver,
     ) -> Result<Buffer::ver> {
-        // These are the typical max numbers on macOS.
-        // 8GB machines have this halved.
-        let max_size: usize = 862_322_688; // bytes
-        let max_size_nomemless = max_size / 3;
+        let max_size_nomemless = MAX_SIZE / 3;
 
-        let max_blocks = max_size / BLOCK_SIZE;
+        let max_blocks = MAX_SIZE / BLOCK_SIZE;
         let max_blocks_nomemless = max_size_nomemless / BLOCK_SIZE;
         let max_pages = max_blocks * PAGES_PER_BLOCK;
         let max_pages_nomemless = max_blocks_nomemless * PAGES_PER_BLOCK;
@@ -352,17 +374,12 @@ impl Buffer::ver {
 
         let shared = &mut alloc.shared;
         let info = alloc.private.new_init(
-            {
-                let ualloc_priv = &ualloc_priv;
-                try_init!(buffer::Info::ver {
-                    block_ctl: shared.new_default::<buffer::BlockControl>()?,
-                    counter: shared.new_default::<buffer::Counter>()?,
-                    page_list: ualloc_priv.lock().array_empty_tagged(max_pages, b"PLST")?,
-                    block_list: ualloc_priv
-                        .lock()
-                        .array_empty_tagged(max_blocks * 2, b"BLST")?,
-                })
-            },
+            try_init!(buffer::Info::ver {
+                block_ctl: shared.new_default::<buffer::BlockControl>()?,
+                counter: shared.new_default::<buffer::Counter>()?,
+                page_list: lists.pages,
+                block_list: lists.blocks,
+            }),
             |inner, _p| {
                 try_init!(buffer::raw::Info::ver {
                     gpu_counter: 0x0,
