@@ -796,51 +796,47 @@ impl GpuManager::ver {
     /// `drainFirmwareEventRing` does: fails the job the error names and sends
     /// device control 9 (`{9, data master, the channel state's firmware VA,
     /// stamp}` at +0x00, +0x04, +0x08 and +0x10), which lowers the stall
-    /// count the error raised and wakes the data master's scheduler. Runs in
-    /// the poller.
+    /// count the error raised and wakes the data master's scheduler. The
+    /// channel is the one of the record's stamp index: a killed job whose
+    /// stamp a walk saw first is no longer in the list, and its channel would
+    /// stay stalled. Runs in the poller.
     pub(super) fn g15_chan_errs_pending(&self) {
-        let errs = {
-            let mut errs = self.g15.chan_errs.lock();
-            self.g15.answering.store(true, Ordering::Relaxed);
-            core::mem::take(&mut *errs)
-        };
-        for e in errs.iter() {
+        // Held to the last answer: a host stop forgets the list first, and its
+        // restart skips what the control ring has by then, so that no answer
+        // comes to a channel set up again.
+        let mut errs = self.g15.chan_errs.lock();
+        for e in errs.drain_all() {
             let err = match e.kind {
                 0 => ENOMEM,
                 1 => ETIMEDOUT,
                 _ => EIO,
             };
-            let mut state_va = None;
-            for p in self.g15_pending().iter_mut() {
-                // One channel lock at a time: a submission takes the TA's
-                // before the 3D's.
-                let d3 = {
-                    let ch = p.chan.lock();
-                    (ch.stamp_index == e.index && p.stamp == e.stamp)
-                        .then(|| ch.state.gpu_va().get())
-                };
-                let va = d3.or_else(|| {
-                    p.ta.as_ref().and_then(|(tc, st)| {
-                        let tc = tc.lock();
-                        (tc.stamp_index == e.index && *st == e.stamp)
-                            .then(|| tc.state.gpu_va().get())
-                    })
-                });
-                if va.is_some() {
-                    p.error.get_or_insert(err);
-                    state_va = va;
-                    break;
-                }
-            }
-            let Some(va) = state_va else {
+            // One channel lock at a time: a submission takes the TA's before
+            // the 3D's.
+            let is =
+                |c: &Arc<G15Chan>, stamp: u32| stamp == e.stamp && c.lock().stamp_index == e.index;
+            let mut pending = self.g15_pending();
+            let job = pending
+                .iter_mut()
+                .find(|p| is(&p.chan, p.stamp) || p.ta.as_ref().is_some_and(|(c, st)| is(c, *st)));
+            let known = job.map(|p| p.error.get_or_insert(err)).is_some();
+            drop(pending);
+            let ids = self.g15.stamp_ids.lock();
+            let va = ids.states.get(e.index as usize).copied().unwrap_or(0);
+            drop(ids);
+            if !known || va == 0 {
+                let what = if va == 0 { "channel" } else { "job" };
                 dev_err!(
                     self.dev.as_ref(),
-                    "G15: channel error at stamp index {} stamp {:#x}: no such job\n",
+                    "G15: channel error at stamp index {} stamp {:#x}: no such {}\n",
                     e.index,
-                    e.stamp
+                    e.stamp,
+                    what
                 );
+            }
+            if va == 0 {
                 continue;
-            };
+            }
             let mut msg = [0u32; CTL::ver.words];
             msg[0] = CTL::ver.chan_err_answer;
             msg[1] = e.dm;
@@ -854,7 +850,6 @@ impl GpuManager::ver {
                 );
             }
         }
-        self.g15.answering.store(false, Ordering::Release);
     }
 
     /// One pass of the completion poller: retire what completed, advance the

@@ -507,11 +507,17 @@ pub(super) struct G15StampIds {
     used: u128,
     /// Those of compute channels.
     cl: u128,
+    /// The firmware VA of the state object of each index's channel, or 0.
+    pub(super) states: [u64; 128],
 }
 
 impl G15StampIds {
     pub(super) const fn new() -> Self {
-        G15StampIds { used: 1, cl: 0 }
+        G15StampIds {
+            used: 1,
+            cl: 0,
+            states: [0; 128],
+        }
     }
 
     /// Whether `n` more channels may be compute channels.
@@ -549,6 +555,7 @@ impl G15StampIds {
     pub(super) fn give(&mut self, i: u32) {
         self.used &= !(1 << i);
         self.cl &= !(1 << i);
+        self.states[i as usize] = 0;
     }
 
     /// Makes a pair's indices compute channels', or `EBUSY`.
@@ -814,6 +821,7 @@ impl GpuManager::ver {
         };
         index.dismiss();
         core::mem::drop(guard);
+        self.g15.stamp_ids.lock().states[stamp_index as usize] = ch.state.gpu_va().get();
         Self::g15_chan_init(&ch);
         if ch.submitted != 0 {
             ch.shared.start(ch.submitted << 8);
