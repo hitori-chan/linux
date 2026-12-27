@@ -196,8 +196,8 @@ struct avd_vp9_ctx {
 		struct avd_buf probs;
 	} bufs;
 	bool seg_map_valid;
-	/* a frame was not decoded, and none has reset the contexts since */
-	bool state_lost;
+	/* the probability contexts not reset since the start or a lost frame */
+	u8 lost_contexts;
 	struct avd_vp9_frame_info cur;
 	struct avd_vp9_frame_info last;
 	/* the frame's tiles in the coded buffer (avd_vp9_check_tiles) */
@@ -876,13 +876,21 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 	return 0;
 }
 
-/* Whether a frame needs nothing that the ones before it left behind. */
-static bool avd_vp9_resets_state(const struct v4l2_ctrl_vp9_frame *dec_params)
+#define AVD_VP9_ALL_CONTEXTS	GENMASK(3, 0)
+
+/* The probability contexts a frame resets, as v4l2_vp9_reset_frame_ctx(). */
+static u8 avd_vp9_reset_contexts(const struct v4l2_ctrl_vp9_frame *dec_params)
 {
-	return dec_params->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
-				    V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) ||
-	       (dec_params->flags & V4L2_VP9_FRAME_FLAG_INTRA_ONLY &&
-		dec_params->reset_frame_context == V4L2_VP9_RESET_FRAME_CTX_ALL);
+	if (dec_params->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
+				 V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT))
+		return AVD_VP9_ALL_CONTEXTS;
+	if (!(dec_params->flags & V4L2_VP9_FRAME_FLAG_INTRA_ONLY))
+		return 0;
+	if (dec_params->reset_frame_context == V4L2_VP9_RESET_FRAME_CTX_ALL)
+		return AVD_VP9_ALL_CONTEXTS;
+	if (dec_params->reset_frame_context == V4L2_VP9_RESET_FRAME_CTX_SPEC)
+		return BIT(dec_params->frame_context_idx);
+	return 0;
 }
 
 /* Returns with the controls' lock held, whatever it returns. */
@@ -892,6 +900,7 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	const struct v4l2_ctrl_vp9_frame *dec_params;
 	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
 	unsigned int fctx_idx;
+	u8 lost;
 	int ret;
 
 	ret = avd_run_preamble(ctx, &run->base);
@@ -918,11 +927,18 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	 * A frame is coded with the probabilities that the ones before it left,
 	 * and its motion vectors with the last one's. After a frame that was
 	 * not decoded it is no bitstream to the block, which stops on it until
-	 * the watchdog, every client's time. So none is taken before one that
-	 * resets all contexts, as AppleAVD goes on at the next key frame
-	 * (CAVDLghDecoder::VADecodeFrame 0xfffffe0008feca28).
+	 * the watchdog, every client's time. So none is taken before one whose
+	 * context (0 for a frame that resets any) is reset, as AppleAVD goes on
+	 * at the next key frame (CAVDLghDecoder::VADecodeFrame
+	 * 0xfffffe0008feca28); nor at the start, where libvpx refuses it too.
 	 */
-	if (vp9_ctx->state_lost && !avd_vp9_resets_state(dec_params))
+	lost = vp9_ctx->lost_contexts & ~avd_vp9_reset_contexts(dec_params);
+	fctx_idx = dec_params->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
+					V4L2_VP9_FRAME_FLAG_INTRA_ONLY |
+					V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) ?
+			   0 :
+			   dec_params->frame_context_idx;
+	if (lost & BIT(fctx_idx))
 		return -EINVAL;
 
 	ret = avd_vp9_find_refs(ctx, run, dec_params);
@@ -942,7 +958,7 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	vp9_ctx->cur.tx_mode = run->prob_updates->tx_mode;
 
 	fctx_idx = v4l2_vp9_reset_frame_ctx(dec_params, vp9_ctx->frame_context);
-	vp9_ctx->state_lost = false;
+	vp9_ctx->lost_contexts = lost;
 	vp9_ctx->cur.frame_context_idx = fctx_idx;
 
 	vp9_ctx->probability_tables = vp9_ctx->frame_context[fctx_idx];
@@ -1009,7 +1025,7 @@ static void avd_vp9_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 	/* v4l2-specific stuff; a refused frame's too */
 	if (result == VB2_BUF_STATE_ERROR) {
 		vp9_ctx->seg_map_valid = false;
-		vp9_ctx->state_lost = true;
+		vp9_ctx->lost_contexts = AVD_VP9_ALL_CONTEXTS;
 		goto out_update_last;
 	}
 
@@ -1201,6 +1217,7 @@ static int avd_vp9_start(struct avd_ctx *ctx)
 	if (!vp9_ctx)
 		return -ENOMEM;
 
+	vp9_ctx->lost_contexts = AVD_VP9_ALL_CONTEXTS;
 	ctx->priv = vp9_ctx;
 	ret = avd_vp9_alloc_bufs(ctx);
 	if (ret)
