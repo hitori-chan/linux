@@ -302,6 +302,44 @@ impl Default for Prot {
     }
 }
 
+/// Empty tables of a tree's, made before the lock it is written under is taken
+/// (`UatPageTable::alloc_pages`). Those it did not need go with this.
+pub(crate) struct NewTables {
+    mm: Option<ARef<Mm>>,
+    tables: KVVec<PhysicalAddr>,
+}
+
+impl NewTables {
+    /// Makes `count` tables, or none.
+    pub(crate) fn fill(&mut self, count: usize) -> Result {
+        self.tables.reserve(count, GFP_KERNEL)?;
+        for _ in 0..count {
+            let table = UatPageTable::alloc_table(self.mm.as_deref())?;
+            self.tables.push(table, GFP_KERNEL)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for NewTables {
+    fn drop(&mut self) {
+        for &table in self.tables.iter() {
+            // SAFETY: `fill` made it with this `mm`, and no tree took it.
+            unsafe { UatPageTable::drop_table(self.mm.as_deref(), table) };
+        }
+    }
+}
+
+/// What a walk does where the tree has no table.
+enum Absent<'a> {
+    /// Goes past what it would map.
+    Skip,
+    /// The same, and counts the tables a map of it needs.
+    Count(&'a mut usize),
+    /// Links one of these, or makes one if none is left.
+    Link(&'a mut KVVec<PhysicalAddr>),
+}
+
 pub(crate) struct UatPageTable {
     ttb: PhysicalAddr,
     ttb_owned: bool,
@@ -399,16 +437,16 @@ impl UatPageTable {
         Ok(Page::into_phys(page))
     }
 
-    /// Frees a table of this tree, from any task: the page knows its cgroup.
+    /// Frees a table of `mm`'s, from any task: the page knows its cgroup.
     ///
     /// # Safety
     ///
-    /// `phys` comes from `alloc_table` with this tree's `mm`, and nothing uses it any more.
-    unsafe fn drop_table(&self, phys: PhysicalAddr) {
+    /// `phys` comes from `alloc_table` with this `mm`, and nothing uses it any more.
+    unsafe fn drop_table(mm: Option<&Mm>, phys: PhysicalAddr) {
         // SAFETY: `alloc_table` made it with Page::into_phys(), and this is its last use.
         let page = unsafe { Page::from_phys(phys) };
         page.mod_secondary_pagetable(-1);
-        if let Some(mm) = &self.mm {
+        if let Some(mm) = mm {
             mm.dec_nr_ptes();
         }
     }
@@ -442,7 +480,7 @@ impl UatPageTable {
         }
         // SAFETY: a table outside the firmware's regions was allocated by `with_pages`, and the
         // walk that frees it drops its last reference.
-        unsafe { self.drop_table(phys) };
+        unsafe { Self::drop_table(self.mm.as_deref(), phys) };
     }
 
     pub(crate) fn ttb(&self) -> PhysicalAddr {
@@ -465,7 +503,7 @@ impl UatPageTable {
     fn with_pages<F>(
         &mut self,
         iova_range: Range<u64>,
-        alloc: bool,
+        mut absent: Absent<'_>,
         free: bool,
         mut cb: F,
     ) -> Result
@@ -473,9 +511,8 @@ impl UatPageTable {
         F: FnMut(u64, &[Pte]) -> Result,
     {
         mod_pr_debug!(
-            "UATPageTable::with_pages: {:#x?} alloc={} free={}\n",
+            "UATPageTable::with_pages: {:#x?} free={}\n",
             iova_range,
-            alloc,
             free
         );
         if (iova_range.start | iova_range.end) & (UAT_PGMSK as u64) != 0 {
@@ -550,9 +587,11 @@ impl UatPageTable {
                             // and our index is aligned so it is safe to deref as an AtomicU64.
                             let upte = unsafe { &*uptep };
                             let mut upte_val = shared.unwrap_or(upte.load(Ordering::Relaxed));
-                            // Allocate if requested
-                            if upte_val == 0 && alloc {
-                                let pt_paddr = Self::alloc_table(self.mm.as_deref())?;
+                            if let (0, Absent::Link(new)) = (upte_val, &mut absent) {
+                                let pt_paddr = match new.pop() {
+                                    Some(table) => table,
+                                    None => Self::alloc_table(self.mm.as_deref())?,
+                                };
                                 mod_pr_debug!("UATPageTable::with_pages: alloc PT at {:#x}\n", pt_paddr);
                                 upte_val = pt_paddr | PTE_TYPE_LEAF_TABLE;
                                 // The GPU may walk here at any time: the table's zeroes come before
@@ -562,7 +601,7 @@ impl UatPageTable {
                             }
                             if upte_val & PTE_TYPE_BITS == PTE_TYPE_LEAF_TABLE {
                                 Ok(Some(upte_val & self.oas_mask & (!UAT_PGMSK as u64)))
-                            } else if upte_val == 0 || (!alloc && !free) {
+                            } else if upte_val == 0 || (!matches!(absent, Absent::Link(_)) && !free) {
                                 mod_pr_debug!("UATPageTable::with_pages: no level {}\n", level);
                                 Ok(None)
                             } else {
@@ -582,6 +621,14 @@ impl UatPageTable {
                     let block = 1 << (UAT_PGBIT + UAT_LVBIT * (level + 1));
                     let old = iova;
                     iova = align(iova + 1, block);
+                    if let Absent::Count(count) = &mut absent {
+                        // This one, and each one below it that the range reaches
+                        let last = iova.min(end) - 1;
+                        **count += (1..=level + 1)
+                            .map(|l| UAT_PGBIT + l * UAT_LVBIT)
+                            .map(|bits| ((last >> bits) - (old >> bits)) as usize + 1)
+                            .sum::<usize>();
+                    }
                     mod_pr_debug!(
                         "UATPageTable::with_pages: skip {:#x} {:#x} -> {:#x}\n",
                         block,
@@ -635,9 +682,24 @@ impl UatPageTable {
         Ok(())
     }
 
-    pub(crate) fn alloc_pages(&mut self, iova_range: Range<u64>) -> Result {
+    /// How many tables a map of `iova_range` still needs, and none yet of those to give to
+    /// `alloc_pages`. It never grows: a table goes only with its tree.
+    pub(crate) fn missing_tables(&mut self, iova_range: Range<u64>) -> Result<(usize, NewTables)> {
+        let mut count = 0;
+        self.with_pages(iova_range, Absent::Count(&mut count), false, |_, _| Ok(()))?;
+        let new = NewTables {
+            mm: self.mm.clone(),
+            tables: KVVec::new(),
+        };
+        Ok((count, new))
+    }
+
+    /// Links the tables that `iova_range` has none of, from `new`.
+    pub(crate) fn alloc_pages(&mut self, iova_range: Range<u64>, new: &mut NewTables) -> Result {
         mod_pr_debug!("UATPageTable::alloc_pages: {:#x?}\n", iova_range);
-        self.with_pages(iova_range, true, false, |_, _| Ok(()))
+        self.with_pages(iova_range, Absent::Link(&mut new.tables), false, |_, _| {
+            Ok(())
+        })
     }
 
     pub(crate) fn map_pages(
@@ -660,7 +722,8 @@ impl UatPageTable {
 
         let flags = encode_pte_flags(self.region(), prot.options());
 
-        self.with_pages(iova_range, true, false, |iova, ptes| {
+        let mut new = KVVec::new();
+        self.with_pages(iova_range, Absent::Link(&mut new), false, |iova, ptes| {
             for (idx, pte) in ptes.iter().enumerate() {
                 let ptev = pte.load(Ordering::Relaxed);
                 if ptev != 0 {
@@ -686,7 +749,7 @@ impl UatPageTable {
             prot
         );
         let flags = encode_pte_flags(self.region(), prot.options());
-        self.with_pages(iova_range, false, false, |iova, ptes| {
+        self.with_pages(iova_range, Absent::Skip, false, |iova, ptes| {
             for (idx, pte) in ptes.iter().enumerate() {
                 let ptev = pte.load(Ordering::Relaxed);
                 if ptev & PTE_TYPE_BITS != PTE_TYPE_LEAF_TABLE {
@@ -705,7 +768,7 @@ impl UatPageTable {
 
     pub(crate) fn unmap_pages(&mut self, iova_range: Range<u64>) -> Result {
         mod_pr_debug!("UATPageTable::unmap_pages: {:#x?}\n", iova_range);
-        self.with_pages(iova_range, false, false, |iova, ptes| {
+        self.with_pages(iova_range, Absent::Skip, false, |iova, ptes| {
             for (idx, pte) in ptes.iter().enumerate() {
                 if pte.load(Ordering::Relaxed) & PTE_TYPE_LEAF_TABLE == 0 {
                     pr_err!(
@@ -724,7 +787,7 @@ impl Drop for UatPageTable {
     fn drop(&mut self) {
         mod_pr_debug!("UATPageTable::drop range: {:#x?}\n", &self.va_range);
         if self
-            .with_pages(self.va_range.clone(), false, true, |iova, ptes| {
+            .with_pages(self.va_range.clone(), Absent::Skip, true, |iova, ptes| {
                 for (idx, pte) in ptes.iter().enumerate() {
                     if pte.load(Ordering::Relaxed) != 0 {
                         pr_err!(
@@ -742,7 +805,7 @@ impl Drop for UatPageTable {
         if self.ttb_owned {
             mod_pr_debug!("UATPageTable::drop: Free TTB {:#x}\n", self.ttb);
             // SAFETY: If we own the ttb, `new` allocated it, and the tables under it are gone.
-            unsafe { self.drop_table(self.ttb) };
+            unsafe { Self::drop_table(self.mm.as_deref(), self.ttb) };
         }
     }
 }
