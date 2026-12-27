@@ -776,6 +776,7 @@ static struct platform_driver apple_pmp_report_driver = {
 
 #define PMP_ENTRY_MAX_STATES 4
 #define PMP_REPORT_T6031_GFX 0xd
+#define PMP_REPORT_T6031_ANE 0xe
 #define PMP_REPORT_T6031_DISPINT 0x10
 
 /*
@@ -1166,6 +1167,8 @@ static void apple_pmp_report_note_used(struct apple_pmp_report *rep)
  * Left to their first use:
  * - A media block that was idle as the sleep began. genpd drops it in its complete
  *   phase, and a driver that comes sooner brings the request with its vote.
+ * - The Neural Engine, whose driver has stopped it by then: macOS wakes with it off, and
+ *   with its request the PMP's first pass would be into its block.
  * - The display, whose request goes out as its driver wakes the DCP, after the
  *   display's power words, as macOS has it (KC_PMGR_273 _enableDeviceGated
  *   0xfffffe0009c04418).
@@ -1186,7 +1189,8 @@ void apple_pmp_report_ask(void)
 
 		mutex_lock(&ent->genpd.mlock);
 		held = ent->probed_on || ent->genpd.status == GENPD_STATE_ON;
-		ent->left = held && (ent->id == PMP_REPORT_T6031_DISPINT || ent->late ||
+		ent->left = held && (ent->id == PMP_REPORT_T6031_DISPINT ||
+				     ent->id == PMP_REPORT_T6031_ANE || ent->late ||
 				     (ent->nstate && !ent->used && !ent->pstate));
 		ent->late = false;
 		ent->owed = false;
