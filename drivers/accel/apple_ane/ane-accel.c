@@ -328,6 +328,7 @@ static struct drm_gem_object *ane_gem_create_object(struct drm_device *drm, size
 
 static int ane_ioctl_bo_create(struct drm_device *drm, void *data, struct drm_file *file)
 {
+	struct apple_ane *ane = to_ane(drm);
 	struct ane_file *af = file->driver_priv;
 	struct drm_apple_ane_bo_create *a = data;
 	struct drm_gem_dma_object *dma;
@@ -336,6 +337,9 @@ static int ane_ioctl_bo_create(struct drm_device *drm, void *data, struct drm_fi
 
 	if (a->flags || !a->size || a->size > ANE_BO_MAX)
 		return -EINVAL;
+	/* nothing will ever run on it */
+	if (READ_ONCE(ane->gone))
+		return -ENODEV;
 	dma = drm_gem_dma_create(drm, PAGE_ALIGN(a->size));
 	if (IS_ERR(dma))
 		return PTR_ERR(dma);

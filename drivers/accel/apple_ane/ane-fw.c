@@ -703,7 +703,7 @@ int ane_fw_boot(struct apple_ane *ane)
 		ret = pm_runtime_resume_and_get(ane->dev);
 	}
 	if (ret == -ETIMEDOUT) {
-		ane->gone = true;
+		WRITE_ONCE(ane->gone, true);
 		dev_err(ane->dev, "no power, twice: the engine is gone until the module loads again\n");
 		return -ENODEV;
 	}
