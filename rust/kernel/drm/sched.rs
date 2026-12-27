@@ -120,8 +120,11 @@ unsafe extern "C" fn cancel_job_cb<T: JobImpl>(sched_job: *mut bindings::drm_sch
     T::cancel(unsafe { &mut *p });
 
     let fence = unsafe { Fence::get_raw(&mut (*(*sched_job).s_fence).finished) };
-    fence.set_error(ECANCELED);
-    let _ = fence.signal();
+    // A job done but not freed yet is on the list too: its result stays.
+    if !fence.is_signaled() {
+        fence.set_error(ECANCELED);
+        let _ = fence.signal();
+    }
 }
 
 /// A DRM scheduler job.
