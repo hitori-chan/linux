@@ -964,20 +964,51 @@ static int avd_buf_prepare(struct vb2_buffer *vb)
 	return 0;
 }
 
-/* The buffer's memory goes, or another DMA-BUF takes its place. */
+/* Returns with run_lock held, the hardware not reading the buffer. */
+static void avd_lock_unread(struct avd_ctx *ctx, struct avd_decoded_buffer *buf)
+{
+	struct mutex *run_lock = &ctx->dev->run_lock;
+
+	mutex_lock(run_lock);
+	while (ctx->running && buf->run_id == ctx->run_id) {
+		mutex_unlock(run_lock);
+		wait_event(ctx->fh.m2m_ctx->finished,
+			   !READ_ONCE(ctx->running) ||
+			   READ_ONCE(ctx->run_id) != buf->run_id);
+		mutex_lock(run_lock);
+	}
+}
+
+/*
+ * The buffer's memory goes, or another DMA-BUF takes its place.
+ *
+ * The second (QBUF, PREPARE_BUF) may come while the hardware reads the old one
+ * as the running frame's reference: that frame ends first, as at a STREAMOFF,
+ * and a later one finds the buffer no more. In the first case the queue is not
+ * streaming, or the buffer is a new one: no frame has it, and run_lock is not
+ * taken under vb2's mmap_lock.
+ */
 static void avd_buf_cleanup(struct vb2_buffer *vb)
 {
 	struct avd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+	struct avd_decoded_buffer *buf;
+	bool live;
 
-	if (V4L2_TYPE_IS_CAPTURE(vb->type)) {
-		struct avd_decoded_buffer *buf = vb2_to_avd_decoded_buf(vb);
+	if (!V4L2_TYPE_IS_CAPTURE(vb->type))
+		return;
 
-		mutex_lock(&ctx->ref_lock);
-		avd_buf_free(ctx->dev, &buf->av1_cdfs);
-		avd_shared_buf_put(buf->av1_seg);
-		buf->av1_seg = NULL;
-		mutex_unlock(&ctx->ref_lock);
-	}
+	buf = vb2_to_avd_decoded_buf(vb);
+	live = buf->run_id && vb2_is_streaming(vb->vb2_queue);
+	if (live)
+		avd_lock_unread(ctx, buf);
+
+	vb->copied_timestamp = 0;
+	avd_buf_free(ctx->dev, &buf->av1_cdfs);
+	avd_shared_buf_put(buf->av1_seg);
+	buf->av1_seg = NULL;
+
+	if (live)
+		mutex_unlock(&ctx->dev->run_lock);
 }
 
 static void avd_buf_queue(struct vb2_buffer *vb)
@@ -1086,6 +1117,8 @@ void avd_job_finish_no_pm(struct avd_ctx *ctx, enum vb2_buffer_state result)
 		ctx->coded_fmt_desc->ops->done(ctx, src_buf, dst_buf, result);
 	}
 
+	/* the last use of the context, but for the queues, whose end wakes */
+	WRITE_ONCE(ctx->running, false);
 	v4l2_m2m_buf_done_and_job_finish(ctx->dev->m2m_dev, ctx->fh.m2m_ctx,
 					 result);
 }
@@ -1135,6 +1168,7 @@ int avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 	memcpy(&dst->comp, &ctx->comp, sizeof(ctx->comp));
 	dst->addr = run->y_out;
 	dst->end = avd_plane_end(&run->bufs.dst->vb2_buf);
+	dst->run_id = ctx->run_id;
 
 	/* Apply request(s) controls if needed. */
 	src_req = run->bufs.src->vb2_buf.req_obj.req;

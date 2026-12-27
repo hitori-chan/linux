@@ -158,6 +158,7 @@ avd_get_ref_buf(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst, u64 timestamp)
 	if (!buf)
 		buf = &dst->vb2_buf;
 
+	vb2_to_avd_decoded_buf(buf)->run_id = ctx->run_id;
 	return vb2_to_avd_decoded_buf(buf);
 }
 
@@ -204,7 +205,8 @@ int avd_submit_job(struct avd_ctx *ctx)
 {
 	struct avd_dev *avd = ctx->dev;
 	struct avd_job *sub = &ctx->job;
-	struct avd_segment *seg;
+	struct avd_segment *segments = sub->segments, *seg;
+	size_t num = sub->num;
 	int i, idx = 0, vp = 0;
 	void __iomem *reg;
 	u32 exec_mask = sub->codec == AVD_CODEC_VP9 &&
@@ -222,28 +224,29 @@ int avd_submit_job(struct avd_ctx *ctx)
 	schedule_delayed_work(&ctx->watchdog_work, msecs_to_jiffies(2000));
 	avd->variant->configure_stream(avd, ctx->inst.addr, ctx->fifo_idx, vp);
 	reg = avd->ctrl + avd->variant->vp_slot_offset + vp * 4;
+	/* the context may be gone after the last doorbell */
+	sub->segments = NULL;
 
 	/* the first segment is always the header (needs special handling) */
 
 	writel(AVD_OP_EXEC | exec_mask | exec_rev_flag |
 		       AVD_OP_EXEC_FIFO_IDX(ctx->fifo_idx),
 	       reg);
-	seg = &sub->segments[idx++];
+	seg = &segments[idx++];
 	for (i = 0; i < seg->num; i++)
 		writel(seg->instructions[i], reg);
-	for (; idx <= sub->num; idx++) {
-		seg = &sub->segments[idx];
+	for (; idx <= num; idx++) {
+		seg = &segments[idx];
 		for (i = 0; i < seg->num; i++)
 			writel(seg->instructions[i], reg);
 		if (avd_wait_submission_queue(ctx, vp))
 			break;
 		writel(AVD_OP_EXEC | exec_mask |
-			       AVD_OP_EXEC_FLAG_END(idx == sub->num),
+			       AVD_OP_EXEC_FLAG_END(idx == num),
 		       reg);
 	}
 
-	kvfree(sub->segments);
-	sub->segments = NULL;
+	kvfree(segments);
 	return 0;
 }
 
@@ -388,7 +391,12 @@ static void avd_device_run(void *priv)
 		return;
 	}
 
+	mutex_lock(&avd->run_lock);
+	if (!ctx->job.segments)
+		WRITE_ONCE(ctx->run_id, ctx->run_id + 1);
+	WRITE_ONCE(ctx->running, true);
 	ret = desc->ops->run(ctx);
+	mutex_unlock(&avd->run_lock);
 	if (ret)
 		avd_job_finish(ctx, VB2_BUF_STATE_ERROR);
 }
@@ -459,7 +467,6 @@ static int avd_open(struct file *filp)
 		goto err_free_ctx;
 
 	INIT_DELAYED_WORK(&ctx->watchdog_work, avd_watchdog_func);
-	mutex_init(&ctx->ref_lock);
 
 	avd_reset_coded_fmt(ctx);
 	avd_reset_decoded_fmt(ctx);
@@ -795,6 +802,7 @@ static int avd_probe(struct platform_device *pdev)
 	avd->pdev = pdev;
 
 	mutex_init(&avd->vdev_lock);
+	mutex_init(&avd->run_lock);
 
 	match = of_match_node(avd_of_match, pdev->dev.of_node);
 	avd->variant = match->data;

@@ -151,6 +151,8 @@ struct avd_decoded_buffer {
 	 */
 	dma_addr_t addr;
 	u32 end;
+	/* the last of its context's runs that writes or reads it, 0 for none */
+	u32 run_id;
 
 	/*
 	 * AV1: the CDFs saved at the end of the frame decoded here, which a
@@ -257,6 +259,13 @@ struct avd_dev {
 	struct iommu_domain *empty_domain;
 
 	struct mutex vdev_lock;
+	/*
+	 * Held while a job is made of its context's formats and buffers, which
+	 * a request may start in the middle of an ioctl. One for the device,
+	 * which makes one job at a time: once submitted, the job may end and
+	 * its context go. Taken inside vdev_lock.
+	 */
+	struct mutex run_lock;
 
 	struct reset_control *rstc;
 
@@ -295,10 +304,11 @@ struct avd_ctx {
 	struct delayed_work watchdog_work;
 
 	/*
-	 * A reference's av1_cdfs and av1_seg, which go with its memory
-	 * (avd_buf_cleanup(), from QBUF) while a run may look at them.
+	 * The last run's number, one for all the slices of a held picture, and
+	 * whether the hardware may still have it.
 	 */
-	struct mutex ref_lock;
+	u32 run_id;
+	bool running;
 
 	void *priv;
 
