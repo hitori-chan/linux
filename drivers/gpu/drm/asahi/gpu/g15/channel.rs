@@ -227,7 +227,8 @@ pub(crate) struct G15ClChannel {
     /// (`G15_CL_ORDER` 2).
     pub(crate) rq_last: u32,
     /// A TA channel's: the count of its pair's 3D jobs its last job waited
-    /// for (`g15_rd_pass_run`). A later TA waits for no fewer.
+    /// for (`g15_rd_pass_run`). A later TA waits for no fewer. 0 in a new
+    /// pair: it counts the jobs of that 3D channel alone.
     pub(crate) ta_floor: u32,
     /// Records published so far. A render job can carry a pre-record, so
     /// this runs ahead of the job count.
@@ -1106,6 +1107,8 @@ impl GpuManager::ver {
             (pool.swap_remove(i), d3)
         };
         Self::g15_chan_list(&d3, Some(&ta));
+        // A job number of the 3D channel it was paired with before, if any.
+        ta.lock().ta_floor = 0;
         self.g15
             .stamp_ids
             .lock()
