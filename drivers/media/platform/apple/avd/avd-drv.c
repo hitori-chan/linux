@@ -469,6 +469,11 @@ static int avd_queue_init(void *priv, struct vb2_queue *src_vq,
 	 * alone, and cleans it (avd_av1_finish()).
 	 */
 	dst_vq->allow_cache_hints = 1;
+	/*
+	 * A stream that changes its size has the pictures of both sizes here,
+	 * a client's whole pool each: more than vb2's 32.
+	 */
+	dst_vq->max_num_buffers = 64;
 	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
 	dst_vq->drv_priv = ctx;
