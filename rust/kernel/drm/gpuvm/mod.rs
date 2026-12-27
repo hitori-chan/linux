@@ -27,7 +27,10 @@ use kernel::{
         ARef,
         AlwaysRefCounted, //
     },
-    types::Opaque, //
+    types::{
+        NotThreadSafe,
+        Opaque, //
+    }, //
 };
 
 use core::{
@@ -292,6 +295,28 @@ impl<T: DriverGpuVm> GpuVm<T> {
         })
     }
 
+    /// Locks this VM's own reservation, and none of its external objects'. Neither allocates nor
+    /// fails, so that a drop can take it.
+    ///
+    /// This is enough for the driver's own page tables and address space, as each path to them
+    /// holds this reservation ([`Self::exec_lock`] takes it first). It is not for what goes through
+    /// the objects' reservations: validating or evicting them, or adding fences to them.
+    ///
+    /// # Safety
+    ///
+    /// As [`Self::exec_lock`]: no `UniqueRefGpuVm` from `GpuVm::new()` is left.
+    pub unsafe fn resv_lock(&self) -> GpuVmResvGuard<T> {
+        // SAFETY: The reservation lives as long as the VM. Without an acquire context the lock is
+        // a plain mutex, whose lock always succeeds.
+        unsafe { bindings::dma_resv_lock(self.raw_resv(), ptr::null_mut()) };
+
+        // Made with the lock held only: its drop unlocks.
+        GpuVmResvGuard {
+            unique_gpuvm: UniqueRefGpuVm(self.into()),
+            _not_send: NotThreadSafe,
+        }
+    }
+
     /// Free this GPUVM.
     ///
     /// # Safety
@@ -369,6 +394,20 @@ impl<T: DriverGpuVm> Drop for GpuVmExec<T> {
         unsafe {
             bindings::drm_gpuvm_exec_unlock(&mut *self.vm_exec);
         }
+    }
+}
+
+/// A VM's own reservation, locked by [`GpuVm::resv_lock`].
+pub struct GpuVmResvGuard<T: DriverGpuVm> {
+    /// The locked VM.
+    pub unique_gpuvm: UniqueRefGpuVm<T>,
+    _not_send: NotThreadSafe,
+}
+
+impl<T: DriverGpuVm> Drop for GpuVmResvGuard<T> {
+    fn drop(&mut self) {
+        // SAFETY: This guard holds the lock, and a reference to the VM until after this.
+        unsafe { bindings::dma_resv_unlock(self.unique_gpuvm.raw_resv()) };
     }
 }
 
