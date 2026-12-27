@@ -1144,6 +1144,14 @@ static void avd_lock_unread(struct avd_ctx *ctx, struct avd_decoded_buffer *buf)
  * streaming, the buffer is a new one, or REMOVE_BUFS has run_lock: no frame has
  * it, and run_lock is not taken under vb2's mmap_lock.
  */
+static void avd_buf_finish(struct vb2_buffer *vb)
+{
+	struct avd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (V4L2_TYPE_IS_CAPTURE(vb->type) && ctx->coded_fmt_desc->ops->finish)
+		ctx->coded_fmt_desc->ops->finish(ctx, vb);
+}
+
 static void avd_buf_cleanup(struct vb2_buffer *vb)
 {
 	struct avd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
@@ -1264,6 +1272,7 @@ static void avd_stop_streaming(struct vb2_queue *q)
 const struct vb2_ops avd_queue_ops = {
 	.queue_setup = avd_queue_setup,
 	.buf_prepare = avd_buf_prepare,
+	.buf_finish = avd_buf_finish,
 	.buf_cleanup = avd_buf_cleanup,
 	.buf_queue = avd_buf_queue,
 	.buf_out_validate = avd_buf_out_validate,

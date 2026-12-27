@@ -95,6 +95,9 @@ struct avd_av1_decoded_buffer_info {
 	bool intrabc;
 	bool has_seg_map;
 	size_t color_size;
+	/* a monochrome picture's chroma in the plane, no bytes for another */
+	u32 chroma_offset;
+	u32 chroma_size;
 };
 
 struct avd_h264_decoded_buffer_info {
@@ -196,6 +199,8 @@ struct avd_coded_fmt_ops {
 	void (*done)(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 		     struct vb2_v4l2_buffer *dst_buf,
 		     enum vb2_buffer_state result);
+	/* a capture buffer goes back to the client, its queue's lock held */
+	void (*finish)(struct avd_ctx *ctx, struct vb2_buffer *vb);
 	int (*try_ctrl)(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl);
 	enum avd_image_fmt (*get_image_fmt)(struct avd_ctx *ctx,
 					    struct v4l2_ctrl *ctrl);

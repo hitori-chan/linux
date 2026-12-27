@@ -662,6 +662,11 @@ static void calc_upscale(int frame_width, int upscaled_width, int sub_x,
 	*initial_subpel_x &= SUPERRES_SCALE_MASK;
 }
 
+static bool avd_av1_is_mono(const struct v4l2_ctrl_av1_sequence *seq)
+{
+	return seq->flags & V4L2_AV1_SEQUENCE_FLAG_MONO_CHROME;
+}
+
 static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	struct avd_av1_ctx *av1_ctx = ctx->priv;
@@ -679,6 +684,8 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 	bool seg_enabled = !!(frame->segmentation.flags &
 			      V4L2_AV1_SEGMENTATION_FLAG_ENABLED);
 	bool intrabc = !!(frame->flags & V4L2_AV1_FRAME_FLAG_ALLOW_INTRABC);
+	/* AppleAVD clears the chroma filters' levels and types with it */
+	bool mono = avd_av1_is_mono(seq);
 	bool intra_only = !!((frame->frame_type == V4L2_AV1_KEY_FRAME ||
 			      frame->frame_type == V4L2_AV1_INTRA_ONLY_FRAME));
 	bool cdef_enabled =
@@ -716,7 +723,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 		     AVD_HDR_WIDTH(frame->frame_width_minus_1),
 	     "height_width_2");
 
-	push(AVD_HDR_COMMON_CHROMA_FORMAT(1) |
+	push(AVD_HDR_COMMON_CHROMA_FORMAT(mono ? 0 : 1) |
 		     AVD_HDR_COMMON_BIT_DEPTH_C(seq->bit_depth - 8) |
 		     AVD_HDR_COMMON_BIT_DEPTH_L(seq->bit_depth - 8) |
 		     AV1_HDR_JNT_COMP(seq->flags &
@@ -906,8 +913,8 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 		     AV1_LF_SHARPNESS(frame->loop_filter.sharpness) |
 		     AV1_LF_LV0(frame->loop_filter.level[0]) |
 		     AV1_LF_LV1(frame->loop_filter.level[1]) |
-		     AV1_LF_LV2(frame->loop_filter.level[2]) |
-		     AV1_LF_LV3(frame->loop_filter.level[3]),
+		     AV1_LF_LV2(mono ? 0 : frame->loop_filter.level[2]) |
+		     AV1_LF_LV3(mono ? 0 : frame->loop_filter.level[3]),
 	     "lf_update");
 
 	push(AV1_LF_REF0(frame->loop_filter.ref_deltas[0]) |
@@ -974,12 +981,12 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 		restoration_unit_size[2] =
 			1 + lr->lr_unit_shift - lr->lr_uv_shift;
 	}
+	if (mono)
+		restoration_unit_size[1] = restoration_unit_size[2] = 0;
 
-	push(AV1_LR_TYPE0(frame->loop_restoration.frame_restoration_type[0]) |
-		     AV1_LR_TYPE1(
-			     frame->loop_restoration.frame_restoration_type[1]) |
-		     AV1_LR_TYPE2(
-			     frame->loop_restoration.frame_restoration_type[2]) |
+	push(AV1_LR_TYPE0(lr->frame_restoration_type[0]) |
+		     AV1_LR_TYPE1(mono ? 0 : lr->frame_restoration_type[1]) |
+		     AV1_LR_TYPE2(mono ? 0 : lr->frame_restoration_type[2]) |
 		     AV1_LR_UNIT0(restoration_unit_size[0]) |
 		     AV1_LR_UNIT1(restoration_unit_size[1]) |
 		     AV1_LR_UNIT2(restoration_unit_size[2]),
@@ -1318,9 +1325,8 @@ avd_av1_image_fmt(const struct v4l2_ctrl_av1_sequence *seq)
 		return AVD_IMG_FMT_ANY;
 	if (!(seq->flags & V4L2_AV1_SEQUENCE_FLAG_SUBSAMPLING_Y))
 		return BIT_DEPTH(422);
-	if (seq->flags & V4L2_AV1_SEQUENCE_FLAG_MONO_CHROME)
-		return AVD_IMG_FMT_ANY; /* 4:0:0 (not supported?) */
 
+	/* 4:0:0 too, whose capture formats have chroma */
 	return BIT_DEPTH(420);
 #undef BIT_DEPTH
 }
@@ -1431,7 +1437,8 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 	if (avd_av1_validate_frame(ctx, run->frame) ||
 	    !avd_image_fmt_fits(ctx, avd_av1_image_fmt(run->seq)) ||
 	    !avd_ix_picture_fits(ctx, run->frame->upscaled_width,
-				 run->frame->frame_height_minus_1 + 1, false))
+				 run->frame->frame_height_minus_1 + 1,
+				 avd_av1_is_mono(run->seq)))
 		return -EINVAL;
 
 	if (avd_av1_validate_refs(ctx, run))
@@ -1581,6 +1588,9 @@ static int avd_av1_run(struct avd_ctx *ctx)
 	dst = vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf);
 	update_dec_buf_info(dst, run.seq, run.frame);
 	dst->av1.has_seg_map = run.seg_valid;
+	dst->av1.chroma_offset = run.base.uv_out - run.base.y_out;
+	dst->av1.chroma_size =
+		avd_av1_is_mono(run.seq) ? dst->av1.chroma_offset / 2 : 0;
 
 	set_header(ctx, &run);
 	set_tiles(ctx, &run);
@@ -1703,9 +1713,6 @@ static void avd_av1_adjust_decoded_fmt(struct avd_ctx *ctx,
 static int avd_av1_validate_sequence(struct avd_ctx *ctx,
 				     struct v4l2_ctrl_av1_sequence *seq)
 {
-	if (seq->flags & V4L2_AV1_SEQUENCE_FLAG_MONO_CHROME)
-		return -EINVAL; /* 4:0:0 (not supported?) */
-
 	/* OrderHintBits: 1 to 8, 0 without order hints */
 	if (seq->order_hint_bits > 8)
 		return -EINVAL;
@@ -1721,6 +1728,34 @@ static void avd_av1_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 	if (result == VB2_BUF_STATE_ERROR && dst_buf)
 		vb2_to_avd_decoded_buf(&dst_buf->vb2_buf)->av1.has_seg_map =
 			false;
+}
+
+/*
+ * The decoder leaves zeros for a monochrome picture's chroma, which is green:
+ * neutral instead. Here and not once a buffer: whether it writes them with
+ * each frame is not known.
+ */
+static void avd_av1_finish(struct avd_ctx *ctx, struct vb2_buffer *vb)
+{
+	struct avd_av1_decoded_buffer_info *info =
+		&vb2_to_avd_decoded_buf(vb)->av1;
+	void *plane;
+
+	if (!info->chroma_size || vb->state != VB2_BUF_STATE_DONE)
+		return;
+
+	plane = vb2_plane_vaddr(vb, 0);
+	if (!plane) {
+		dev_warn_once(ctx->dev->dev,
+			      "no mapping for a monochrome picture's chroma\n");
+		return;
+	}
+
+	if (info->bit_depth > 8)
+		memset16(plane + info->chroma_offset, 0x8000,
+			 info->chroma_size / 2);
+	else
+		memset(plane + info->chroma_offset, 0x80, info->chroma_size);
 }
 
 static int avd_av1_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)
@@ -1740,6 +1775,7 @@ const struct avd_coded_fmt_ops avd_av1_fmt_ops = {
 	.stop = avd_av1_stop,
 	.run = avd_av1_run,
 	.done = avd_av1_done,
+	.finish = avd_av1_finish,
 	.submit = avd_av1_submit,
 	.try_ctrl = avd_av1_try_ctrl,
 	.get_image_fmt = avd_av1_get_image_fmt,
