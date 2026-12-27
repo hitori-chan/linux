@@ -38,6 +38,23 @@ __rust_helper void rust_helper_mmap_read_unlock(struct mm_struct *mm)
 	mmap_read_unlock(mm);
 }
 
+__rust_helper void rust_helper_add_mm_counter(struct mm_struct *mm, int member,
+					      long value)
+{
+	add_mm_counter(mm, member, value);
+}
+
+__rust_helper void rust_helper_update_hiwater_rss(struct mm_struct *mm)
+{
+	update_hiwater_rss(mm);
+}
+
+__rust_helper unsigned long
+rust_helper_mm_pages_from_kernel(const struct mm_struct *mm, unsigned long nr)
+{
+	return mm_pages_from_kernel(mm, nr);
+}
+
 __rust_helper struct vm_area_struct *
 rust_helper_vma_lookup(struct mm_struct *mm, unsigned long addr)
 {
