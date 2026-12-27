@@ -248,9 +248,11 @@ static void ave_work(struct work_struct *work)
 		ctx->enc_ns = ktime_to_ns(ktime_sub(ctx->done_at, ctx->cur->sent));
 		if (!ret)
 			state = VB2_BUF_STATE_DONE;
+		/* the cores are off before the client may change a frame's buffers */
+		if (ret && ret != -ENOSPC)
+			ave_session_abort(ctx);
 		ave_pair_done(ctx, state, bytes, keyframe);
 		if (ret && ret != -ENOSPC) {
-			ave_session_abort(ctx);
 			for (i = 0; i < sent; i++)
 				ave_pair_done(ctx, VB2_BUF_STATE_ERROR, 0, false);
 			break;
@@ -258,22 +260,29 @@ static void ave_work(struct work_struct *work)
 		ret = 0;
 	}
 out:
-	v4l2_m2m_job_finish(ctx->ave->m2m_dev, m2m_ctx);
+	WRITE_ONCE(ctx->working, false);
+	v4l2_m2m_try_schedule(m2m_ctx);
 }
 
+/*
+ * The mem2mem core runs one job at a time on a node, and this one has two cores:
+ * its job is to start the file's work, which goes on by itself. No other is due
+ * for the file meanwhile, and streamoff waits for the work (ave_stop_streaming).
+ */
 static void ave_device_run(void *priv)
 {
 	struct apple_ave_ctx *ctx = priv;
 
+	WRITE_ONCE(ctx->working, true);
 	queue_work(ctx->ave->wq, &ctx->work);
+	v4l2_m2m_job_finish(ctx->node->m2m_dev, ctx->fh.m2m_ctx);
 }
 
-/* streamoff and close: the job sends no more frames, those in flight end (v4l2_m2m_cancel_job) */
-static void ave_job_abort(void *priv)
+static int ave_job_ready(void *priv)
 {
 	struct apple_ave_ctx *ctx = priv;
 
-	WRITE_ONCE(ctx->stop_feed, true);
+	return !READ_ONCE(ctx->working);
 }
 
 static int ave_queue_setup(struct vb2_queue *q, unsigned int *nbuffers, unsigned int *nplanes,
@@ -367,7 +376,7 @@ static void ave_return_bufs(struct vb2_queue *q, enum vb2_buffer_state state)
 static int ave_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct apple_ave_ctx *ctx = vb2_get_drv_priv(q);
-	struct apple_ave *ave = ctx->ave;
+	int ret;
 
 	if (ctx->cap_fmt.pixelformat == V4L2_PIX_FMT_H264 &&
 	    DIV_ROUND_UP(ctx->out_fmt.width, 16) * DIV_ROUND_UP(ctx->out_fmt.height, 16) >
@@ -376,13 +385,18 @@ static int ave_start_streaming(struct vb2_queue *q, unsigned int count)
 		return -EINVAL;
 	}
 
-	if (cmpxchg(&ave->owner, NULL, ctx) && READ_ONCE(ave->owner) != ctx) {
+	/* with both queues on their sizes stand: the second core, where the frame needs it, is had now or not at all */
+	ret = ave_claim_core(ctx);
+	if (!ret && vb2_is_streaming(V4L2_TYPE_IS_OUTPUT(q->type) ? v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx) :
+				     v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)))
+		ret = ave_claim_peer(ctx);
+	if (ret) {
 		ave_return_bufs(q, VB2_BUF_STATE_QUEUED);
-		return -EBUSY;
+		return ret;
 	}
 
 	v4l2_m2m_update_start_streaming_state(ctx->fh.m2m_ctx, q);
-	/* a job_abort at the last streamoff no longer holds */
+	/* the last streamoff's no longer holds */
 	WRITE_ONCE(ctx->stop_feed, false);
 	if (V4L2_TYPE_IS_OUTPUT(q->type))
 		ctx->out_seq = 0;
@@ -395,7 +409,10 @@ static void ave_stop_streaming(struct vb2_queue *q)
 {
 	struct apple_ave_ctx *ctx = vb2_get_drv_priv(q);
 	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
-	struct apple_ave *ave = ctx->ave;
+
+	/* v4l2_m2m_cancel_job() has left the file no job to start: the frames in flight end */
+	WRITE_ONCE(ctx->stop_feed, true);
+	flush_work(&ctx->work);
 
 	ave_return_bufs(q, VB2_BUF_STATE_ERROR);
 	v4l2_m2m_update_stop_streaming_state(m2m_ctx, q);
@@ -411,10 +428,9 @@ static void ave_stop_streaming(struct vb2_queue *q)
 	if (ctx->running)
 		ave_session_stop(ctx);
 	/* vb2 clears this queue's streaming flag after this returns */
-	if (ave->owner == ctx &&
-	    !vb2_is_streaming(V4L2_TYPE_IS_OUTPUT(q->type) ? v4l2_m2m_get_dst_vq(m2m_ctx) :
+	if (!vb2_is_streaming(V4L2_TYPE_IS_OUTPUT(q->type) ? v4l2_m2m_get_dst_vq(m2m_ctx) :
 			      v4l2_m2m_get_src_vq(m2m_ctx)))
-		WRITE_ONCE(ave->owner, NULL);
+		ave_release_cores(ctx);
 }
 
 static const struct vb2_ops ave_qops = {
@@ -447,8 +463,8 @@ static int ave_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue
 	src_vq->ops = &ave_qops;
 	src_vq->mem_ops = &vb2_dma_contig_memops;
 	src_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
-	src_vq->lock = &ctx->ave->lock;
-	src_vq->dev = ctx->ave->dev;
+	src_vq->lock = &ctx->lock;
+	src_vq->dev = ctx->node->dev;
 	src_vq->min_reqbufs_allocation = AVE_MIN_BUFS;
 
 	ret = vb2_queue_init(src_vq);
@@ -463,8 +479,8 @@ static int ave_queue_init(void *priv, struct vb2_queue *src_vq, struct vb2_queue
 	dst_vq->ops = &ave_qops;
 	dst_vq->mem_ops = &vb2_vmalloc_memops;
 	dst_vq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
-	dst_vq->lock = &ctx->ave->lock;
-	dst_vq->dev = ctx->ave->dev;
+	dst_vq->lock = &ctx->lock;
+	dst_vq->dev = ctx->node->dev;
 	dst_vq->min_reqbufs_allocation = AVE_MIN_BUFS;
 
 	return vb2_queue_init(dst_vq);
@@ -542,6 +558,7 @@ static int ave_s_fmt_vid_out(struct file *file, void *priv, struct v4l2_format *
 {
 	struct apple_ave_ctx *ctx = file_to_ctx(file);
 
+	guard(mutex)(&ctx->lock);
 	if (vb2_is_busy(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
 
@@ -559,6 +576,7 @@ static int ave_s_fmt_vid_cap(struct file *file, void *priv, struct v4l2_format *
 {
 	struct apple_ave_ctx *ctx = file_to_ctx(file);
 
+	guard(mutex)(&ctx->lock);
 	if (vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
 
@@ -612,6 +630,7 @@ static int ave_encoder_cmd(struct file *file, void *priv, struct v4l2_encoder_cm
 	if (ret < 0)
 		return ret;
 
+	guard(mutex)(&ctx->lock);
 	if (!vb2_is_streaming(v4l2_m2m_get_src_vq(m2m_ctx)))
 		return 0;
 
@@ -744,9 +763,12 @@ static int ave_open(struct file *file)
 	if (!ctx)
 		return -ENOMEM;
 
+	ctx->node = ave;
 	ctx->ave = ave;
 	ctx->tpf = AVE_DEF_TPF;
 	INIT_WORK(&ctx->work, ave_work);
+	mutex_init(&ctx->lock);
+	mutex_init(&ctx->src_lock);
 	ctx->out_fmt.width = AVE_DEF_WIDTH;
 	ctx->out_fmt.height = AVE_DEF_HEIGHT;
 	ave_fill_out(&ctx->out_fmt);
@@ -783,8 +805,10 @@ static int ave_release(struct file *file)
 	struct apple_ave *ave = video_drvdata(file);
 	struct apple_ave_ctx *ctx = file_to_ctx(file);
 
-	mutex_lock(&ave->lock);
+	mutex_lock(&ctx->lock);
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
+	mutex_unlock(&ctx->lock);
+	mutex_lock(&ave->lock);
 	v4l2_fh_del(&ctx->fh, file);
 	v4l2_fh_exit(&ctx->fh);
 	v4l2_ctrl_handler_free(&ctx->ctrls);
@@ -804,7 +828,7 @@ static const struct v4l2_file_operations ave_fops = {
 
 static const struct v4l2_m2m_ops ave_m2m_ops = {
 	.device_run = ave_device_run,
-	.job_abort = ave_job_abort,
+	.job_ready = ave_job_ready,
 };
 
 int ave_v4l2_register(struct apple_ave *ave)
@@ -849,8 +873,6 @@ err_v4l2:
 void ave_v4l2_unregister(struct apple_ave *ave)
 {
 	video_unregister_device(&ave->vdev);
-	v4l2_m2m_suspend(ave->m2m_dev);
-	flush_workqueue(ave->wq);
 	v4l2_m2m_release(ave->m2m_dev);
 	v4l2_device_unregister(&ave->v4l2_dev);
 }

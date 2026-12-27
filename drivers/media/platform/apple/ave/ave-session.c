@@ -125,7 +125,7 @@ static bool ave_two_fits(struct apple_ave_ctx *ctx, dma_addr_t dva, size_t size)
 	return false;
 }
 
-/* The table's pages on both cores' DARTs at dva */
+/* The table's pages on the DARTs of the session's cores at dva */
 static int ave_window_map(struct apple_ave_ctx *ctx, dma_addr_t dva, struct sg_table *sgt,
 			  size_t size)
 {
@@ -282,6 +282,7 @@ static void ave_free_mem(struct apple_ave_ctx *ctx)
 	ctx->mem.dva = 0;
 }
 
+/* What it got before an error is the caller's to free, once the firmwares are down */
 static int ave_alloc(struct apple_ave_ctx *ctx)
 {
 	u32 w = ctx->mbw * 16, h = ctx->height16;
@@ -342,10 +343,8 @@ static int ave_alloc(struct apple_ave_ctx *ctx)
 #undef AVE_ALLOC
 
 	ret = ave_alloc_mem(ctx, off);
-	if (ret) {
-		ave_free_mem(ctx);
+	if (ret)
 		return ret;
-	}
 	for (i = 0, ret = 0; i < ctx->out_sets && !ret; i++) {
 		struct ave_out *o = &ctx->out[i];
 
@@ -357,10 +356,8 @@ static int ave_alloc(struct apple_ave_ctx *ctx)
 		if (!ret && ctx->codec->slice_bits_size)
 			ret = ave_alloc_cpu(ctx, &o->slice_bits, ctx->codec->slice_bits_size);
 	}
-	if (ret) {
-		ave_session_free(ctx);
+	if (ret)
 		return ret;
-	}
 
 	base = ctx->mem.dva;
 	for (i = 0; i < AVE_NUM_SLOTS; i++) {
@@ -421,14 +418,11 @@ void ave_session_free(struct apple_ave_ctx *ctx)
 	ctx->fl_n = 0;
 	ctx->cur = NULL;
 	ave_free_cpu(ctx, &ctx->iopipc);
-	if (ctx->peer) {
-		WRITE_ONCE(ctx->peer->owner, NULL);
-		ctx->peer = NULL;
-	}
 }
 
 /*
- * The source on both cores' DARTs for the session, through its pages. A buffer
+ * The source on the DARTs of the session's cores, through its pages: the DMA API
+ * has it on the node's alone. A buffer
  * keeps its place in the window: a client may import another DMA-BUF at each
  * QBUF, and a place for each would use the window up.
  */
@@ -438,7 +432,7 @@ static int ave_map_src(struct apple_ave_ctx *ctx, struct vb2_buffer *vb, dma_add
 	bool import = vb->memory == VB2_MEMORY_DMABUF;
 	/* the whole of an import is mapped, which the client may give a shorter length */
 	size_t size = import ? vb->planes[0].dbuf->size : PAGE_ALIGN(vb2_plane_size(vb, 0));
-	struct device *dev = ctx->ave->dev;
+	struct device *dev = ctx->node->dev;
 	dma_addr_t iova = vb2_dma_contig_plane_dma_addr(vb, 0);
 	struct dma_buf_attachment *att = NULL;
 	struct sg_table own, *sgt = &own;
@@ -486,6 +480,7 @@ done:
 
 void ave_session_unmap_src(struct apple_ave_ctx *ctx, unsigned int index)
 {
+	guard(mutex)(&ctx->src_lock);
 	if (!ctx->src_size[index])
 		return;
 	ave_window_unmap(ctx, ctx->src_dva[index], ctx->src_size[index]);
@@ -630,16 +625,48 @@ static int ave_core_start(struct apple_ave_ctx *ctx, struct apple_ave *ave)
 }
 
 /*
- * The other core, for a frame too large for one or as macOS would ask for it;
- * both run the firmware iBoot preloaded, so the same one
+ * A free core for a stream, the node's first, whose DART has the source buffers
+ * already; the other core's needs the window for them (ave_map_src). Firmware
+ * and macOS run several clients on a core, this driver one.
  */
-static int ave_claim_peer(struct apple_ave_ctx *ctx)
+int ave_claim_core(struct apple_ave_ctx *ctx)
+{
+	int i;
+
+	if (READ_ONCE(ctx->ave->owner) == ctx)
+		return 0;
+	for (i = 0; i < 2; i++) {
+		struct apple_ave *ave = ave_core(ctx->node->instance ^ i);
+
+		if (!ave || (ave != ctx->node && !ave_two_window_reserved(ave->dev)))
+			continue;
+		if (!cmpxchg(&ave->owner, NULL, ctx)) {
+			ctx->ave = ave;
+			return 0;
+		}
+	}
+	return -EBUSY;
+}
+
+/*
+ * The other core, for a frame too large for one or as macOS would ask for it;
+ * both run the firmware iBoot preloaded, so the same one. The stream keeps it to
+ * its end, from STREAMON on, or from the first session that finds it free where
+ * one core does as well.
+ */
+int ave_claim_peer(struct apple_ave_ctx *ctx)
 {
 	struct apple_ave *peer = ave_core(!ctx->ave->instance);
-	u32 mbs = ctx->mbw * ctx->mbh;
+	u32 mbs = DIV_ROUND_UP(ctx->out_fmt.width, 16) * DIV_ROUND_UP(ctx->out_fmt.height, 16);
 
-	ctx->peer = NULL;
-	if (mbs < AVE_TWO_MIN_MBS)
+	if (mbs < AVE_TWO_MIN_MBS) {
+		/* a larger frame's, with the raw queue alone stopped since */
+		if (ctx->peer)
+			WRITE_ONCE(ctx->peer->owner, NULL);
+		ctx->peer = NULL;
+		return 0;
+	}
+	if (ctx->peer)
 		return 0;
 	if (peer && peer->fw == ctx->ave->fw &&
 	    !(ave_two_window_reserved(ctx->ave->dev) && ave_two_window_reserved(peer->dev))) {
@@ -653,6 +680,16 @@ static int ave_claim_peer(struct apple_ave_ctx *ctx)
 		return 0;
 	}
 	return mbs > AVE_ONE_MAX_MBS ? -EBUSY : 0;
+}
+
+/* The stream's end: its cores are anyone's */
+void ave_release_cores(struct apple_ave_ctx *ctx)
+{
+	if (ctx->peer)
+		WRITE_ONCE(ctx->peer->owner, NULL);
+	ctx->peer = NULL;
+	if (READ_ONCE(ctx->ave->owner) == ctx)
+		WRITE_ONCE(ctx->ave->owner, NULL);
 }
 
 /* The session up to its first frame: on the second core first, as macOS */
@@ -685,10 +722,10 @@ int ave_session_start(struct apple_ave_ctx *ctx)
 	ctx->out_sets = ctx->inflight > 1 ? ctx->inflight + 1 : 1;
 	ctx->fl_first = 0;
 	ctx->fl_n = 0;
+	ctx->dva_next = AVE_TWO_DVA;
 
 	if (ctx->peer) {
 		/* One IOPIPC surface for both firmwares, at one address, as macOS */
-		ctx->dva_next = AVE_TWO_DVA;
 		ret = ave_alloc_cpu(ctx, &ctx->iopipc, AVE_IOPIPC_SIZE);
 		if (ret)
 			goto err_peer;
@@ -702,7 +739,7 @@ int ave_session_start(struct apple_ave_ctx *ctx)
 
 	ret = ave_alloc(ctx);
 	if (ret)
-		goto err_off;
+		goto err_free;
 
 	if (ctx->peer) {
 		ret = ave_core_start(ctx, cores[1]);
@@ -728,17 +765,11 @@ err_free:
 		ave_fw_shutdown(cores[1], false);
 	ave_session_free(ctx);
 	return ret;
-err_off:
-	ave_fw_shutdown(cores[0], false);
 err_peer_off:
 	if (cores[1])
 		ave_fw_shutdown(cores[1], false);
 err_peer:
 	ave_free_cpu(ctx, &ctx->iopipc);
-	if (ctx->peer) {
-		WRITE_ONCE(ctx->peer->owner, NULL);
-		ctx->peer = NULL;
-	}
 	return ret;
 }
 
@@ -880,7 +911,7 @@ int ave_session_send(struct apple_ave_ctx *ctx, struct vb2_buffer *src)
 		ctx->idr_id ^= 1;
 	}
 
-	if (ctx->peer) {
+	if (ctx->peer || ctx->ave != ctx->node) {
 		ret = ave_map_src(ctx, src, &src_dva);
 		if (ret)
 			return ret;

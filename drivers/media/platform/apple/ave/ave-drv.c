@@ -16,8 +16,9 @@
 
 #include "ave.h"
 
-/* By instance, the two-core mode's way to the other core */
+/* By instance; ave_node: the one with the V4L2 node */
 static struct apple_ave *ave_cores[2];
+struct apple_ave *ave_node;
 
 struct apple_ave *ave_core(u32 instance)
 {
@@ -109,64 +110,79 @@ static int apple_ave_probe(struct platform_device *pdev)
 	if (!ave->wq)
 		return -ENOMEM;
 
-	ret = ave_v4l2_register(ave);
-	if (ret) {
-		destroy_workqueue(ave->wq);
-		return ret;
-	}
 	if (ave->instance < ARRAY_SIZE(ave_cores))
 		WRITE_ONCE(ave_cores[ave->instance], ave);
-	return 0;
+	/* one node for both cores: a stream gets a free one (ave_claim_core) */
+	if (cmpxchg(&ave_node, NULL, ave))
+		return 0;
+	ret = ave_v4l2_register(ave);
+	if (ret) {
+		WRITE_ONCE(ave_node, NULL);
+		if (ave->instance < ARRAY_SIZE(ave_cores))
+			WRITE_ONCE(ave_cores[ave->instance], NULL);
+		destroy_workqueue(ave->wq);
+	}
+	return ret;
 }
 
 static void apple_ave_remove(struct platform_device *pdev)
 {
 	struct apple_ave *ave = platform_get_drvdata(pdev);
 
-	if (!ave->m2m_dev)
+	if (!ave->wq)
 		return;
+	/* at the module's end alone, with no file open */
+	if (ave == ave_node) {
+		ave_v4l2_unregister(ave);
+		WRITE_ONCE(ave_node, NULL);
+	}
 	if (ave->instance < ARRAY_SIZE(ave_cores))
 		WRITE_ONCE(ave_cores[ave->instance], NULL);
-	ave_v4l2_unregister(ave);
 	destroy_workqueue(ave->wq);
 }
 
 /* A session does not survive the power domains: the next frame starts one, with an IDR */
 static int apple_ave_suspend(struct device *dev)
 {
-	struct apple_ave *ave = dev_get_drvdata(dev);
+	struct apple_ave *ave = dev_get_drvdata(dev), *node = ave_node;
 	struct apple_ave_ctx *ctx;
 
-	if (!ave->m2m_dev)
+	if (!ave->wq || !node)
 		return 0;
 	/* a job with frames queued would run on: it ends with those in flight */
 	WRITE_ONCE(ave->pausing, true);
-	v4l2_m2m_suspend(ave->m2m_dev);
+	atomic_inc(&node->paused);
+	v4l2_m2m_suspend(node->m2m_dev);
 	flush_workqueue(ave->wq);
 	ctx = READ_ONCE(ave->owner);
 	if (!ctx)
 		return 0;
-	/* a two-core session may be the other core's node's */
+	/* a two-core session's work is on its first core's queue */
 	if (ctx->ave != ave) {
 		WRITE_ONCE(ctx->ave->pausing, true);
-		v4l2_m2m_suspend(ctx->ave->m2m_dev);
 		flush_workqueue(ctx->ave->wq);
 	}
-	mutex_lock(&ctx->ave->lock);
+	mutex_lock(&ctx->lock);
 	if (ctx->running)
 		ave_session_stop(ctx);
-	mutex_unlock(&ctx->ave->lock);
+	mutex_unlock(&ctx->lock);
 	return 0;
 }
 
 static int apple_ave_resume(struct device *dev)
 {
-	struct apple_ave *ave = dev_get_drvdata(dev);
+	struct apple_ave *ave = dev_get_drvdata(dev), *node = ave_node;
+	int i;
 
-	if (ave->m2m_dev) {
-		WRITE_ONCE(ave->pausing, false);
-		v4l2_m2m_resume(ave->m2m_dev);
-	}
+	if (!ave->wq || !node)
+		return 0;
+	/* a stream may be on either core, and each one's sleep pauses both: once both are back */
+	if (!atomic_dec_and_test(&node->paused))
+		return 0;
+	for (i = 0; i < ARRAY_SIZE(ave_cores); i++)
+		if (ave_cores[i])
+			WRITE_ONCE(ave_cores[i]->pausing, false);
+	v4l2_m2m_resume(node->m2m_dev);
 	return 0;
 }
 

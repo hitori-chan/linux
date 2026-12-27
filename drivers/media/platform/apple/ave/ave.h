@@ -190,14 +190,16 @@ struct apple_ave {
 	u32 p_slot[AVE_REPLY_RING], p_status[AVE_REPLY_RING];
 	u64 seq;
 
+	/* the node both cores' streams come through, on the first core that probed */
 	struct v4l2_device v4l2_dev;
 	struct video_device vdev;
 	struct v4l2_m2m_dev *m2m_dev;
-	/* the V4L2 ioctls and the firmware's owner */
-	struct mutex lock;
+	struct mutex lock;	/* its ioctls but the queues' (apple_ave_ctx::lock) */
+	atomic_t paused;	/* the cores asleep: no job until none is */
+
 	spinlock_t hw_lock;
 	struct workqueue_struct *wq;
-	struct apple_ave_ctx *owner;	/* cmpxchg: the other core's two-core session claims this */
+	struct apple_ave_ctx *owner;	/* cmpxchg: the stream that has the core (ave_claim_core) */
 	bool pausing;		/* system sleep: a job sends no more frames (ave_work) */
 };
 
@@ -220,27 +222,31 @@ struct ave_flight {
 
 struct apple_ave_ctx {
 	struct v4l2_fh fh;
-	struct apple_ave *ave;
+	struct mutex lock;	/* the file's queues: one stream's end holds up no other's */
+	struct apple_ave *node;	/* whose the buffers are */
+	struct apple_ave *ave;	/* the stream's core, from STREAMON on */
 	struct v4l2_pix_format_mplane out_fmt, cap_fmt;
 	struct v4l2_ctrl_handler ctrls;
 	struct v4l2_ctrl *hevc_profile;
 	struct v4l2_fract tpf;
 	struct work_struct work;
+	bool working;		/* work is queued or runs (ave_job_ready) */
 	u32 out_seq, cap_seq;
 	u32 bitrate;
 
 	/* the encoding session, from the first frame to the stream's end */
 	const struct ave_codec *codec;
-	struct apple_ave *peer;	/* the second core, in the two-core mode */
+	struct apple_ave *peer;	/* the second core, in the two-core mode: the stream's, as ave is */
 	dma_addr_t dva_next;
 	struct ave_buf iopipc;
 	struct ave_buf mem_part[AVE_MEM_PARTS];	/* two cores: the pieces of mem */
 	u32 mem_parts;
-	/* two cores: each source buffer's place in the window, and what is mapped there */
+	/* not the node's core alone: each source buffer's place in the window, and what is mapped there */
 	dma_addr_t src_dva[VIDEO_MAX_FRAME];
 	size_t src_room[VIDEO_MAX_FRAME], src_size[VIDEO_MAX_FRAME];
+	struct mutex src_lock;	/* their unmapping: a client's new import, or the session's end (ave_work) */
 	bool running;
-	bool stop_feed;		/* the job aborted: it sends no more frames (ave_work) */
+	bool stop_feed;		/* streamoff: the job sends no more frames (ave_work) */
 	ktime_t done_at;	/* the last frame's end, and its encode's time (ave_work) */
 	s64 enc_ns;
 	u32 frame;		/* frames since the IDR */
@@ -305,6 +311,9 @@ void ave_put_words(u8 *b, const u32 *t, size_t n);
 void ave_cmd_header(struct apple_ave_ctx *ctx, struct apple_ave *ave, u8 *b, u16 id, u32 slot,
 		    u32 x20, u32 x30);
 void ave_session_free(struct apple_ave_ctx *ctx);
+int ave_claim_core(struct apple_ave_ctx *ctx);
+int ave_claim_peer(struct apple_ave_ctx *ctx);
+void ave_release_cores(struct apple_ave_ctx *ctx);
 int ave_session_start(struct apple_ave_ctx *ctx);
 void ave_session_stop(struct apple_ave_ctx *ctx);
 void ave_session_abort(struct apple_ave_ctx *ctx);
@@ -314,6 +323,7 @@ int ave_session_finish(struct apple_ave_ctx *ctx, u8 *dst, size_t dst_size, size
 		       bool *keyframe);
 void ave_session_unmap_src(struct apple_ave_ctx *ctx, unsigned int index);
 struct apple_ave *ave_core(u32 instance);
+extern struct apple_ave *ave_node;
 
 /* 9013: AVE_CalcBufSizeOfEntropyCodingHeader, (height + 0x7f) & ~0x7f bytes after the data */
 static inline u32 ave9_entropy_hdr_size(const struct apple_ave_ctx *ctx)
