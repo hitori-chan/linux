@@ -56,6 +56,8 @@ pub(crate) const EVENT_PAGE_SIZE: usize = 0xede0;
 /// The event page's word set to 1 by the base `initFirmwareData` (`MOV
 /// W9,#0x51B4` at 0xfffffe0008b9587c; was +0x45c4, T).
 pub(crate) const EVENT_PAGE_ONE: usize = 0x51b4;
+/// The power-assertion commands the firmware has consumed (T).
+pub(crate) const EVENT_PAGE_ASSERTS: usize = 0xedc8;
 /// The event page's memory-descriptor ring head and storage fields (was
 /// +0x4568/+0x4570; `AGXArmFirmware::init`, T).
 pub(crate) const EVENT_PAGE_MEMDESC_HEAD: usize = 0x5168;
