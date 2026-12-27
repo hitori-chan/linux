@@ -196,6 +196,8 @@ struct avd_vp9_ctx {
 		struct avd_buf probs;
 	} bufs;
 	bool seg_map_valid;
+	/* a frame was not decoded, and none has reset the contexts since */
+	bool state_lost;
 	struct avd_vp9_frame_info cur;
 	struct avd_vp9_frame_info last;
 	/* the frame's tiles in the coded buffer (avd_vp9_check_tiles) */
@@ -874,6 +876,15 @@ static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
 	return 0;
 }
 
+/* Whether a frame needs nothing that the ones before it left behind. */
+static bool avd_vp9_resets_state(const struct v4l2_ctrl_vp9_frame *dec_params)
+{
+	return dec_params->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
+				    V4L2_VP9_FRAME_FLAG_ERROR_RESILIENT) ||
+	       (dec_params->flags & V4L2_VP9_FRAME_FLAG_INTRA_ONLY &&
+		dec_params->reset_frame_context == V4L2_VP9_RESET_FRAME_CTX_ALL);
+}
+
 /* Returns with the controls' lock held, whatever it returns. */
 static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 {
@@ -903,6 +914,17 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	if (ret)
 		return ret;
 
+	/*
+	 * A frame is coded with the probabilities that the ones before it left,
+	 * and its motion vectors with the last one's. After a frame that was
+	 * not decoded it is no bitstream to the block, which stops on it until
+	 * the watchdog, every client's time. So none is taken before one that
+	 * resets all contexts, as AppleAVD goes on at the next key frame
+	 * (CAVDLghDecoder::VADecodeFrame 0xfffffe0008feca28).
+	 */
+	if (vp9_ctx->state_lost && !avd_vp9_resets_state(dec_params))
+		return -EINVAL;
+
 	ret = avd_vp9_find_refs(ctx, run, dec_params);
 	if (ret)
 		return ret;
@@ -920,6 +942,7 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	vp9_ctx->cur.tx_mode = run->prob_updates->tx_mode;
 
 	fctx_idx = v4l2_vp9_reset_frame_ctx(dec_params, vp9_ctx->frame_context);
+	vp9_ctx->state_lost = false;
 	vp9_ctx->cur.frame_context_idx = fctx_idx;
 
 	vp9_ctx->probability_tables = vp9_ctx->frame_context[fctx_idx];
@@ -983,9 +1006,10 @@ static void avd_vp9_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 	struct avd_vp9_ctx *vp9_ctx = ctx->priv;
 	unsigned int fctx_idx;
 
-	/* v4l2-specific stuff */
+	/* v4l2-specific stuff; a refused frame's too */
 	if (result == VB2_BUF_STATE_ERROR) {
 		vp9_ctx->seg_map_valid = false;
+		vp9_ctx->state_lost = true;
 		goto out_update_last;
 	}
 
