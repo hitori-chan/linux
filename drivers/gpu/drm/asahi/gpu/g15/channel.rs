@@ -1205,15 +1205,15 @@ impl GpuManager::ver {
                     // worker takes its batch in order and a host stop leaves
                     // it pending (only the worker and the firmware's init
                     // clear it: `sub_FFFFFC000003D504` 0x3d6f8,
-                    // `AGFA_InitDataGrab` 0x3356c), so a late event holds
-                    // every later killed channel until it comes.
-                    if d.chans().any(|c| c.lock().kill_unsure)
-                        && self.g15.perf.kills_done.load(Ordering::Relaxed)
-                            < self.g15.perf.kills_sent.load(Ordering::Relaxed)
+                    // `AGFA_InitDataGrab` 0x3356c).
+                    let kills = self.g15.kills.lock();
+                    if d.chans()
+                        .any(|c| kills.iter().any(|(_, k)| Arc::ptr_eq(k, c)))
                     {
                         i += 1;
                         continue;
                     }
+                    drop(kills);
                     // A stopped or restarting firmware drops new entries
                     // (`g15_fw_flush`): the release waits until it runs
                     // again, or until the host stop that makes it needless.
@@ -1417,12 +1417,21 @@ impl GpuManager::ver {
         if !busy.contains(&true) {
             return 0;
         }
-        let epoch = self.g15.reset_gen.load(Ordering::Relaxed);
         let mut sent = 0;
         let mut end = None;
         for (c, _) in chans.iter().zip(busy).filter(|&(_, b)| b) {
             let mut ch = c.lock();
-            if ch.epoch != epoch {
+            // The kill's event may come as soon as it is sent, and finds it
+            // in the list, whose order is the ring's: held over the send.
+            let mut kills = self.g15.kills.lock();
+            if kills.reserve(1, GFP_KERNEL).is_err() {
+                break;
+            }
+            // A host stop moves the generation under this lock
+            // (`g15_host_reinit`): past it the object names no job index, or
+            // one of before the stop, and the restart fails the job itself.
+            let _rings = self.g15.rings.lock();
+            if ch.epoch != self.g15.reset_gen.load(Ordering::Relaxed) {
                 continue;
             }
             let p = ch.job_slot.raw_ptr();
@@ -1433,7 +1442,7 @@ impl GpuManager::ver {
                 continue;
             }
             ch.kill_unsure = true;
-            let cookie = self.g15.perf.kills_sent.fetch_add(1, Ordering::Relaxed);
+            let cookie = self.g15.perf.kills_sent.load(Ordering::Relaxed);
             let mut b = [0u8; CTL::ver.entry];
             {
                 b[0..4].copy_from_slice(&0x29u32.to_le_bytes());
@@ -1446,12 +1455,13 @@ impl GpuManager::ver {
             }
             match self.g15_ctl_send(&w) {
                 Ok(e) => {
+                    self.g15.perf.kills_sent.fetch_add(1, Ordering::Relaxed);
+                    let _ = kills.push_within_capacity((cookie, c.clone()));
                     end = Some(e);
                     sent += 1;
                 }
                 Err(e) => {
                     ch.kill_unsure = false;
-                    self.g15.perf.kills_sent.fetch_sub(1, Ordering::Relaxed);
                     dev_err!(
                         self.dev.as_ref(),
                         "G15: a kill command was not sent ({e:?})\n"
@@ -1473,6 +1483,41 @@ impl GpuManager::ver {
         }
         // 27.2: a killed channel stays dead (above).
         sent
+    }
+
+    /// Takes the event of the kill `cookie` (device control 0x29): the
+    /// firmware is through with it, and its channel may go.
+    ///
+    /// A kill whose job-slot object named no job index any more, the job done
+    /// and the index taken back since the host read it, has its event at once,
+    /// ahead of earlier ones in the worker's batch (27.3:
+    /// `sub_FFFFFC00000035E4`, its case 0x29, 0xFF at the object's +0x01). The
+    /// worker's own events come in order, after it has set the object's +0x34
+    /// (`sub_FFFFFC000003D504`), which is 0 in an object with no index
+    /// (`sub_FFFFFC0000015318` clears it): with it set, no earlier kill is
+    /// still to come. One of those a host stop's restart skipped in the
+    /// control ring (`sub_FFFFFC0000003350`) has no event of its own. A 0 of a
+    /// killed object, its index taken back since or its channel set up again,
+    /// leaves the earlier ones to the next kill.
+    pub(super) fn g15_killed(&self, cookie: u64) {
+        let ch = {
+            let kills = self.g15.kills.lock();
+            let Some((_, ch)) = kills.iter().find(|(c, _)| *c == cookie) else {
+                return;
+            };
+            ch.clone()
+        };
+        let by_worker = {
+            let ch = ch.lock();
+            let p = ch.job_slot.raw_ptr().cast_const();
+            crate::mem::dc_civac(p, 0x38);
+            // SAFETY: an in-bounds u32 read of the 0x38-byte job-slot object.
+            unsafe { p.add(0x34).cast::<u32>().read_volatile() != 0 }
+        };
+        self.g15
+            .kills
+            .lock()
+            .retain(|(c, _)| *c != cookie && !(by_worker && *c < cookie));
     }
 
     /// Keeps an idle compute channel for reuse; it is never freed.
