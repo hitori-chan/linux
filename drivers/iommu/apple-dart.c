@@ -673,9 +673,32 @@ static int apple_dart_hw_reset(struct apple_dart *dart)
 	return dart->hw->invalidate_tlb(&stream_map);
 }
 
+/*
+ * Only a DART that is on has a TLB to flush: its resume resets it, the TLB with it
+ * (apple_dart_hw_reset()). A locked one may come back as it was, so it is woken. In
+ * the part of a system sleep without runtime PM the status stands still.
+ *
+ * Return: 1 with a reference on the DART, 0 if there is nothing to flush, or a
+ * negative error, its registers not to be touched.
+ */
+static int apple_dart_get_to_flush(struct apple_dart *dart)
+{
+	int ret;
+
+	if (!dart->locked) {
+		ret = pm_runtime_get_if_active(dart->dev);
+		if (ret != -EINVAL)
+			return ret;
+		if (pm_runtime_status_suspended(dart->dev))
+			return 0;
+	}
+	ret = pm_runtime_resume_and_get(dart->dev);
+	return ret < 0 ? ret : 1;
+}
+
 static int apple_dart_domain_flush_tlb(struct apple_dart_domain *domain)
 {
-	int i, j, ret = 0;
+	int i, j, on, ret = 0;
 	struct apple_dart_atomic_stream_map *domain_stream_map;
 	struct apple_dart_stream_map stream_map;
 	struct io_pgtable_cfg *pgtbl_cfg =
@@ -687,7 +710,11 @@ static int apple_dart_domain_flush_tlb(struct apple_dart_domain *domain)
 		for (j = 0; j < BITS_TO_LONGS(stream_map.dart->num_streams); j++)
 			stream_map.sidmap[j] = atomic_long_read(&domain_stream_map->sidmap[j]);
 
-		WARN_ON(pm_runtime_get_sync(stream_map.dart->dev) < 0);
+		on = apple_dart_get_to_flush(stream_map.dart);
+		if (on <= 0) {
+			ret = on ?: ret;
+			continue;
+		}
 
 		if (stream_map.dart->locked)
 			apple_dart_hw_sync_locked(pgtbl_cfg, &stream_map);
@@ -923,6 +950,34 @@ static int apple_dart_domain_add_streams(struct apple_dart_domain *domain,
 				      true);
 }
 
+static void apple_dart_put_streams(struct apple_dart_master_cfg *cfg)
+{
+	struct apple_dart_stream_map *stream_map;
+	int i;
+
+	for_each_stream_map(i, cfg, stream_map)
+		pm_runtime_put(stream_map->dart->dev);
+}
+
+/* Every DART of a master on, or none of them held */
+static int apple_dart_get_streams(struct apple_dart_master_cfg *cfg)
+{
+	struct apple_dart_stream_map *stream_map;
+	int i, ret;
+
+	for_each_stream_map(i, cfg, stream_map) {
+		ret = pm_runtime_resume_and_get(stream_map->dart->dev);
+		if (ret < 0)
+			goto err;
+	}
+	return 0;
+
+err:
+	while (i--)
+		pm_runtime_put(cfg->stream_maps[i].dart->dev);
+	return ret;
+}
+
 static int apple_dart_attach_dev_paging(struct iommu_domain *domain,
 					struct device *dev,
 					struct iommu_domain *old)
@@ -932,8 +987,9 @@ static int apple_dart_attach_dev_paging(struct iommu_domain *domain,
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
 	struct apple_dart_domain *dart_domain = to_dart_domain(domain);
 
-	for_each_stream_map(i, cfg, stream_map)
-		WARN_ON(pm_runtime_get_sync(stream_map->dart->dev) < 0);
+	ret = apple_dart_get_streams(cfg);
+	if (ret)
+		return ret;
 
 	ret = apple_dart_finalize_domain(dart_domain, cfg);
 	if (ret)
@@ -952,8 +1008,7 @@ static int apple_dart_attach_dev_paging(struct iommu_domain *domain,
 	}
 
 err:
-	for_each_stream_map(i, cfg, stream_map)
-		pm_runtime_put(stream_map->dart->dev);
+	apple_dart_put_streams(cfg);
 	return ret;
 }
 
@@ -963,7 +1018,7 @@ static int apple_dart_attach_dev_identity(struct iommu_domain *domain,
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
 	struct apple_dart_stream_map *stream_map;
-	int i;
+	int i, ret;
 
 	if (!cfg->supports_bypass)
 		return -EINVAL;
@@ -971,14 +1026,14 @@ static int apple_dart_attach_dev_identity(struct iommu_domain *domain,
 	if (cfg->locked)
 		return -EINVAL;
 
-	for_each_stream_map(i, cfg, stream_map)
-		WARN_ON(pm_runtime_get_sync(stream_map->dart->dev) < 0);
+	ret = apple_dart_get_streams(cfg);
+	if (ret)
+		return ret;
 
 	for_each_stream_map(i, cfg, stream_map)
 		apple_dart_hw_enable_bypass(stream_map);
 
-	for_each_stream_map(i, cfg, stream_map)
-		pm_runtime_put(stream_map->dart->dev);
+	apple_dart_put_streams(cfg);
 	return 0;
 }
 
@@ -997,19 +1052,23 @@ static int apple_dart_attach_dev_blocked(struct iommu_domain *domain,
 {
 	struct apple_dart_master_cfg *cfg = dev_iommu_priv_get(dev);
 	struct apple_dart_stream_map *stream_map;
-	int i;
+	struct apple_dart *dart;
+	int i, sid;
 
 	if (cfg->locked)
 		return -EINVAL;
 
-	for_each_stream_map(i, cfg, stream_map)
-		WARN_ON(pm_runtime_get_sync(stream_map->dart->dev) < 0);
-
-	for_each_stream_map(i, cfg, stream_map)
+	/* cannot fail: a DART that does not come on translates nothing, nor after its next resume */
+	for_each_stream_map(i, cfg, stream_map) {
+		dart = stream_map->dart;
+		if (pm_runtime_resume_and_get(dart->dev) < 0) {
+			for_each_set_bit(sid, stream_map->sidmap, dart->num_streams)
+				dart->save_tcr[sid] = dart->hw->tcr_disabled;
+			continue;
+		}
 		apple_dart_hw_disable_dma(stream_map);
-
-	for_each_stream_map(i, cfg, stream_map)
-		pm_runtime_put(stream_map->dart->dev);
+		pm_runtime_put(dart->dev);
+	}
 	return 0;
 }
 
@@ -1463,7 +1522,8 @@ static irqreturn_t apple_dart_irq(int irq, void *dev)
 	irqreturn_t ret;
 	struct apple_dart *dart = dev;
 
-	WARN_ON(pm_runtime_get_sync(dart->dev) < 0);
+	if (pm_runtime_resume_and_get(dart->dev) < 0)
+		return IRQ_NONE;
 	ret = dart->hw->irq_handler(irq, dev);
 	pm_runtime_put(dart->dev);
 	return ret;
