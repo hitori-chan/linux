@@ -366,12 +366,15 @@ void avd_run_postamble(struct avd_ctx *ctx, struct avd_run *run);
 /*
  * A VP9 or AV1 frame the driver refused: its buffer may have the layout of one
  * size and hold a picture of another. To the frames that name it, it is a
- * missing reference (avd_get_ref_buf()), and they go on.
+ * missing reference (avd_stand_in()), and they go on.
  */
 static inline void avd_forget_frame(struct avd_run *run)
 {
 	run->bufs.dst->vb2_buf.copied_timestamp = 0;
 }
+
+int avd_stand_in(struct avd_ctx *ctx, struct avd_decoded_buffer **refs,
+		 unsigned int num, struct avd_decoded_buffer *other);
 
 extern const struct avd_coded_fmt_ops avd_h264_fmt_ops;
 extern const struct avd_coded_fmt_ops avd_hevc_fmt_ops;

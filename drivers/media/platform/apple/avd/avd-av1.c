@@ -203,6 +203,8 @@
 struct avd_av1_run {
 	struct avd_run base;
 
+	/* an inter frame's, as ref_frame_idx orders them */
+	struct avd_decoded_buffer *refs[V4L2_AV1_REFS_PER_FRAME];
 	struct {
 		dma_addr_t probs_out;
 		dma_addr_t color;
@@ -397,8 +399,7 @@ static void set_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 			ref = dst;
 		} else {
 			ref_idx = i + V4L2_AV1_REF_LAST_FRAME;
-			ref = avd_get_ref_buf(ctx, &dst->base.vb,
-					      avd_av1_ref_ts(frame, i));
+			ref = run->refs[i];
 		}
 		addr = ref->addr + ref->comp.start_offset;
 
@@ -1369,10 +1370,10 @@ static int avd_av1_validate_frame(struct avd_ctx *ctx,
  * 6.8.6: a reference is at most twice the frame's size and at least a
  * sixteenth of it. A buffer nothing was decoded into has no size: refused.
  */
-static int avd_av1_validate_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
+static int avd_av1_find_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 {
 	const struct v4l2_ctrl_av1_frame *frame = run->frame;
-	struct avd_decoded_buffer *dst, *ref;
+	struct avd_decoded_buffer *dst, *ref, *other = NULL;
 	u32 w = frame->frame_width_minus_1 + 1;
 	u32 h = frame->frame_height_minus_1 + 1;
 	u32 ref_w, ref_h;
@@ -1384,20 +1385,21 @@ static int avd_av1_validate_refs(struct avd_ctx *ctx, struct avd_av1_run *run)
 
 	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
 
+	/* the sizes and what is missing as VP9's (avd_vp9_find_refs()) */
 	for (i = 0; i < V4L2_AV1_REFS_PER_FRAME; i++) {
 		ref = avd_get_ref_buf(ctx, &dst->base.vb,
 				      avd_av1_ref_ts(frame, i));
-		if (ref == dst)
-			continue;
-
 		ref_w = ref->av1.upscaled_width;
 		ref_h = ref->av1.height + 1;
-		if (2 * w < ref_w || 2 * h < ref_h || w > 16 * ref_w ||
-		    h > 16 * ref_h)
-			return -EINVAL;
+		if (ref == dst || 2 * w < ref_w || 2 * h < ref_h ||
+		    w > 16 * ref_w || h > 16 * ref_h)
+			ref = NULL;
+		if (!other)
+			other = ref;
+		run->refs[i] = ref;
 	}
 
-	return 0;
+	return avd_stand_in(ctx, run->refs, V4L2_AV1_REFS_PER_FRAME, other);
 }
 
 /* Returns with the controls' lock held, whatever it returns. */
@@ -1441,7 +1443,7 @@ static int avd_av1_run_preamble(struct avd_ctx *ctx, struct avd_av1_run *run)
 				 avd_av1_is_mono(run->seq)))
 		return -EINVAL;
 
-	if (avd_av1_validate_refs(ctx, run))
+	if (avd_av1_find_refs(ctx, run))
 		return -EINVAL;
 
 	dst_len = avd_plane_end(&run->base.bufs.dst->vb2_buf);
