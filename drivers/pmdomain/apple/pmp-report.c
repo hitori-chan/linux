@@ -797,6 +797,7 @@ struct apple_pmp_report_entry {
 	bool owed;	/* left as its block was not on, for late_look to ask */
 	bool late;	/* on for genpd, its request without an answer */
 	u8 told;	/* PMP_TOLD_*: in the log since the last request that was answered */
+	bool missed;	/* an end without an answer: the next goes by the word's time */
 	u8 looks;	/* times late_look was queued since the last answer */
 	struct delayed_work late_look;
 	u32 dvfs_idx;
@@ -1036,15 +1037,20 @@ static int apple_pmp_report_entry_power_off(struct generic_pm_domain *genpd)
 		apple_pmp_report_entry_vote(ent, 0);
 	ent->on = false;
 	ent->owed = false;
-	ret = ent->late ? apple_pmp_report_withdraw(ent) : apple_pmp_report_set_state(genpd, false);
+	/* after an end without an answer, a word without the bit may still be that end's */
+	ret = ent->late || ent->missed ? apple_pmp_report_withdraw(ent) :
+					 apple_pmp_report_set_state(genpd, false);
 	if (ret) {
-		if (!ent->late)
+		if (!ent->late) {
 			WRITE_ONCE(ent->left, true);
+			ent->missed = true;
+		}
 		apple_pmp_report_tell(ent, PMP_TOLD_END,
 				      "no answer from the PMP to the request's end: its block stays on");
 		apple_pmp_report_look(ent);
 		return ret;
 	}
+	ent->missed = false;
 	ent->looks = 0;
 	WRITE_ONCE(ent->left, false);
 	WRITE_ONCE(ent->late, false);
