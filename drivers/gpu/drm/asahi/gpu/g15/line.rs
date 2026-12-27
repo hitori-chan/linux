@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
-//! The line for a render channel pair.
+//! The lines for a render channel pair and for a place at the firmware.
 //!
 //! Render pairs are few (63 parameter buffer IDs, 127 stamp indices), and a
 //! queue keeps its own while it submits (`g15_rd_steal`). Once all are busy,
@@ -11,6 +11,10 @@
 //! submission is held back behind those in line, and the pair goes once the
 //! passes rung on it are done. So every pass gets its turn, whatever the
 //! other clients keep busy.
+//!
+//! The firmware runs no more than 19 3D jobs of clients at once, and with many
+//! more render queues busy than that some get next to nothing. So `G15Places`
+//! lets only so many have passes there, in a line of the same rules.
 
 use super::*;
 
@@ -156,5 +160,105 @@ impl G15Place {
             .iter()
             .find(|e| e.id == self.id)
             .map_or(Delta::ZERO, |e| e.since.elapsed())
+    }
+}
+
+/// How many render queues may have passes at the firmware at once.
+///
+/// It gives a 3D job one of 21 slots, two of them kept from a job above stage
+/// 0 (27.3: `sub_FFFFFC0000016810`): with no more busy queues than the 19 that
+/// are left each finds one. Past them it stores jobs to run others and tries
+/// the queues with none started first (`sub_FFFFFC0000021600`). Measured, 26
+/// busy queues still got equal shares, while 4 of 28, 8 of 32 and 26 of 63 got
+/// next to nothing; which rule leaves those out is not known. Compute queues
+/// all had theirs, up to 63, so they have no limit.
+const G15_RD_PLACES: u32 = 18;
+
+/// The places at the firmware for render queues.
+pub(super) struct G15Places {
+    /// How many queues have one.
+    taken: AtomicU32,
+    /// The queues that wait for one or are to give theirs up.
+    pub(super) line: Arc<G15Line>,
+}
+
+impl G15Places {
+    pub(super) fn new() -> Result<Arc<G15Places>> {
+        Ok(Arc::new(
+            G15Places {
+                taken: AtomicU32::new(0),
+                line: G15Line::new()?,
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    pub(super) fn taken(&self) -> u32 {
+        self.taken.load(Ordering::Relaxed)
+    }
+}
+
+/// A queue's passes at the firmware, and the runs that ring them: with any,
+/// the queue has a place.
+pub(super) struct G15Passes {
+    n: AtomicU32,
+    places: Arc<G15Places>,
+}
+
+impl G15Passes {
+    pub(super) fn new(places: Arc<G15Places>) -> Result<Arc<G15Passes>> {
+        Ok(Arc::new(
+            G15Passes {
+                n: AtomicU32::new(0),
+                places,
+            },
+            GFP_KERNEL,
+        )?)
+    }
+
+    pub(super) fn any(&self) -> bool {
+        self.n.load(Ordering::Relaxed) != 0
+    }
+}
+
+/// One of a queue's passes at the firmware, or a run that rings them. The
+/// queue's place goes with the last. No lock: a pass that ends and one that
+/// begins meet in the two counts alone, where the place of the first may still
+/// count as the second takes one, which then waits for the poller's next pass.
+pub(crate) struct G15Busy(Arc<G15Passes>);
+
+impl G15Busy {
+    /// One more of a queue whose work is `w`, whose lock the caller holds, and
+    /// whether the queue took a place for it. None when it needs one and none
+    /// is free, unless it is of a stage-0 priority: its jobs may take any slot
+    /// and are never stored, so it only counts.
+    pub(super) fn new(w: &Arc<G15Passes>, stage0: bool) -> Option<(G15Busy, bool)> {
+        let first = w.n.fetch_add(1, Ordering::Relaxed) == 0;
+        if first {
+            let room = |n: u32| (stage0 || n < G15_RD_PLACES).then_some(n + 1);
+            let r = w
+                .places
+                .taken
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, room);
+            if r.is_err() {
+                w.n.fetch_sub(1, Ordering::Relaxed);
+                return None;
+            }
+        }
+        Some((G15Busy(w.clone()), first))
+    }
+
+    /// One more, of the same queue.
+    pub(super) fn again(&self) -> G15Busy {
+        self.0.n.fetch_add(1, Ordering::Relaxed);
+        G15Busy(self.0.clone())
+    }
+}
+
+impl Drop for G15Busy {
+    fn drop(&mut self) {
+        if self.0.n.fetch_sub(1, Ordering::Relaxed) == 1 {
+            self.0.places.taken.fetch_sub(1, Ordering::Relaxed);
+        }
     }
 }

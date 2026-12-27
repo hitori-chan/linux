@@ -121,6 +121,9 @@ pub(super) struct G15Run {
     xq: KVec<gpu::G15After>,
     xq_cl: bool,
     xq_rd: bool,
+    /// Its queue's place at the firmware (`G15Places`), from its first render
+    /// pass to its end: what it still rings then waits for none.
+    busy: Option<gpu::G15Busy>,
     /// Cancelled: its fence never gets the stamps (`JobFence::g15_mark`).
     cancelled: bool,
 }
@@ -136,15 +139,22 @@ impl Drop for G15Run::ver {
 
 #[versions(AGX)]
 impl G15Run::ver {
-    /// Takes what `step` needs, for a render pass its queue's channels and
+    /// Takes what the next step needs, for a render pass (`pass`) a place at
+    /// the firmware (`g15_rd_place`) and then its queue's channels and
     /// parameter buffer (`g15_rd_res_get`); returns what it still waits for,
     /// those or room in its channels' stamp tables. The queue gives them up
     /// only before the run's first pass (`g15_rd_gives`).
-    fn acquire(&self, step: &G15Step) -> Option<gpu::G15Hold> {
-        let room = match (step, &self.chan, &self.rd) {
-            (G15Step::Cl { .. }, Some(chan), _) => chan.stamp_room(),
-            (G15Step::Rd { .. }, _, Some(rd)) => {
+    fn acquire(&mut self, pass: bool) -> Option<gpu::G15Hold> {
+        let room = match (pass, &self.chan, &self.rd) {
+            (false, Some(chan), _) => chan.stamp_room(),
+            (true, _, Some(rd)) => {
                 let mut rd = rd.lock();
+                if self.busy.is_none() {
+                    self.busy = self.gpu.g15_rd_place(&mut rd);
+                    if self.busy.is_none() {
+                        return Some(gpu::G15Hold::Place);
+                    }
+                }
                 if !self.xq_rd && self.gpu.g15_rd_gives(&mut rd)
                     || matches!(self.gpu.g15_rd_res_get(&mut rd), Err(e) if e == EBUSY)
                 {
@@ -248,6 +258,7 @@ impl G15Run::ver {
                     done,
                     bell,
                     wait,
+                    self.busy.as_ref().ok_or(EIO)?,
                 )?;
                 Ok(match rung {
                     gpu::G15Rung::Rung(row, class) => {
@@ -272,6 +283,7 @@ impl G15Run::ver {
         if let Some(rd) = self.rd.as_ref() {
             self.gpu.g15_rd_leave(&mut rd.lock());
         }
+        self.busy = None;
         for _ in self.next..self.steps.len() {
             self.fence.set_error(err);
             self.fence.command_complete();
@@ -312,7 +324,10 @@ impl G15Run::ver {
             if self.next >= self.steps.len() {
                 break None;
             }
-            match self.steps[self.next].as_ref().and_then(|s| self.acquire(s)) {
+            let pass = self.steps[self.next]
+                .as_ref()
+                .map(|s| matches!(s, G15Step::Rd { .. }));
+            match pass.and_then(|pass| self.acquire(pass)) {
                 None => {}
                 Some(gpu::G15Hold::Table) if wait && self.gpu.g15_stamp_wait(&mut since) => {
                     continue;
@@ -474,6 +489,7 @@ impl QueueJob::ver {
             xq: core::mem::take(&mut job.g15_xq_after),
             xq_cl: false,
             xq_rd: false,
+            busy: None,
             cancelled: false,
         };
         let held = job.g15_held.clone().ok_or(EIO)?;
@@ -1132,7 +1148,8 @@ impl Queue::ver {
                     rd_rq_blocks,
                 )?;
             }
-            let q = gpu.g15_rd_queue_new(&self.inner.ualloc, self.g15_uma.clone(), self.g15_prio);
+            let q =
+                gpu.g15_rd_queue_new(&self.inner.ualloc, self.g15_uma.clone(), self.g15_prio)?;
             let rd = Arc::pin_init(new_mutex!(q, "g15_rd_queue"), GFP_KERNEL)?;
             gpu.g15_rd_queue_add(&rd)?;
             self.g15_rd = Some(rd);

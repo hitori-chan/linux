@@ -572,8 +572,7 @@ impl GpuManager::ver {
         drop(pending);
         for p in Iterator::chain(orphans.iter_mut(), left.iter_mut()) {
             if !p.signaled {
-                p.signaled = true;
-                (p.done)(Some(ECANCELED));
+                p.end(Some(ECANCELED));
             }
             self.g15_chan_fresh(&mut p.chan.lock());
             if let Some((tc, _)) = p.ta.as_ref() {

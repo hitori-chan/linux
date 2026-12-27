@@ -315,11 +315,19 @@ pub(crate) struct G15RdQueue {
     /// whether it still has one, which it gives up.
     place: Option<G15Place>,
     gives: bool,
+    /// Its passes at the firmware, which give it its place there (`G15Busy`),
+    /// when it last took one, in jiffies, and its place in that line, with
+    /// whether it still has the one and gives it up.
+    passes_at: Arc<G15Passes>,
+    placed: u64,
+    turn: Option<G15Place>,
+    yields: bool,
 }
 
-/// How long a render queue keeps its pair before it gives it up to one in
-/// line (`G15Line`), busy or not. The taker starts a parameter buffer anew, so
-/// turns are not to follow each other pass by pass.
+/// How long a render queue keeps its pair, or its place at the firmware
+/// (`G15Places`), before it gives it up to one in line (`G15Line`), busy or
+/// not. The taker starts a parameter buffer anew, so turns are not to follow
+/// each other pass by pass.
 const G15_RD_TURN_MS: u32 = 20;
 
 /// How long a render queue keeps its resources after it last used them, its
@@ -696,8 +704,8 @@ impl GpuManager::ver {
         ualloc: &Arc<Mutex<alloc::DefaultAllocator>>,
         uma: Option<Arc<G15Uma>>,
         prio: G15Prio,
-    ) -> G15RdQueue {
-        G15RdQueue {
+    ) -> Result<G15RdQueue> {
+        Ok(G15RdQueue {
             uma,
             res: None,
             passes: 0,
@@ -714,7 +722,11 @@ impl GpuManager::ver {
             since: 0,
             place: None,
             gives: false,
-        }
+            passes_at: G15Passes::new(self.g15.places.clone())?,
+            placed: 0,
+            turn: None,
+            yields: false,
+        })
     }
 
     /// Adds a new queue's render state to the live ones.
@@ -750,14 +762,14 @@ impl GpuManager::ver {
     }
 
     /// Takes the channel pair of a live queue that has not used it for
-    /// `G15_RD_STEAL_MS`, or gives it up to those in line (`g15_rd_gives`),
-    /// and whose jobs have all retired and completed (as
-    /// their fences saw it: the queue's next compute command after a render
-    /// one waits for nothing once the pair has gone); that queue takes
-    /// a set again at its next pass. Its parameter buffer goes, and the
-    /// buffer's ID with the last pass that holds it. The caller's own queue,
-    /// which it has locked, is passed over, and so is a pair whose kill was
-    /// not seen consumed (`G15ClChannel::kill_unsure`), as
+    /// `G15_RD_STEAL_MS`, waits for a place at the firmware or gives the pair
+    /// up to those in line (`g15_rd_gives`), and whose jobs have all retired
+    /// and completed (as their fences saw it: the queue's next compute command
+    /// after a render one waits for nothing once the pair has gone); that
+    /// queue takes a set again at its next pass. Its parameter buffer goes,
+    /// and the buffer's ID with the last pass that holds it. The caller's own
+    /// queue, which it has locked, is passed over, and so is a pair whose kill
+    /// was not seen consumed (`G15ClChannel::kill_unsure`), as
     /// `g15_rd_chans_keep` never reuses one.
     pub(super) fn g15_rd_steal(&self, ok: impl Fn(G15Prio) -> bool) -> Option<G15RdChans> {
         let res = {
@@ -770,7 +782,9 @@ impl GpuManager::ver {
                 let Some(r) = q.res.as_ref() else {
                     continue;
                 };
+                // One that waits for a place at the firmware runs nothing.
                 if !q.gives
+                    && q.turn.as_ref().is_none_or(|_| q.passes_at.any())
                     && g15_jiffies().wrapping_sub(q.used)
                         < kernel::time::msecs_to_jiffies(G15_RD_STEAL_MS) as u64
                     || !{
@@ -850,6 +864,73 @@ impl GpuManager::ver {
     pub(crate) fn g15_rd_leave(&self, q: &mut G15RdQueue) {
         q.gives = false;
         q.place = None;
+        q.yields = false;
+        q.turn = None;
+    }
+
+    /// A place at the firmware (`G15Places`) for a run of queue `q`, before its
+    /// first pass, or None while it waits for one, in line. It comes before
+    /// the queue's pair, which is lent meanwhile.
+    ///
+    /// The rule is a queue with passes there, or a free place, and none in
+    /// line. A queue that had its place for `G15_RD_TURN_MS` without a pause
+    /// gives it up if one more is owed, as a pair (`g15_rd_gives`): the run is
+    /// held back until its passes are done and those before it had theirs.
+    /// One of a stage-0 priority counts and never waits.
+    pub(crate) fn g15_rd_place(&self, q: &mut G15RdQueue) -> Option<G15Busy> {
+        let stage0 = q.prio.row() == 0;
+        let line = &self.g15.places.line;
+        if !stage0 && !line.is_empty() {
+            if q.passes_at.any() {
+                let over = q.yields
+                    || g15_jiffies().wrapping_sub(q.placed)
+                        >= kernel::time::msecs_to_jiffies(G15_RD_TURN_MS) as u64;
+                if over && line.owed(q.turn.as_ref(), q.prio) {
+                    if !q.yields {
+                        q.turn = line.join(q.prio, Some(q.prio)).ok();
+                        q.yields = q.turn.is_some();
+                    }
+                    if q.yields {
+                        return None;
+                    }
+                    // With no memory for a place in line it runs on.
+                } else {
+                    // Those before it were served by others.
+                    q.turn = None;
+                    q.yields = false;
+                }
+            } else {
+                if core::mem::take(&mut q.yields) {
+                    if let Some(p) = q.turn.as_ref() {
+                        p.gave();
+                    }
+                }
+                if !line.first(q.turn.as_ref(), q.prio) {
+                    if q.turn.is_none() {
+                        q.turn = line.join(q.prio, None).ok();
+                    }
+                    return None;
+                }
+            }
+        }
+        let Some((busy, first)) = G15Busy::new(&q.passes_at, stage0) else {
+            // With no memory for a place in line, at a later try.
+            if q.turn.is_none() {
+                q.turn = line.join(q.prio, None).ok();
+            }
+            return None;
+        };
+        if first {
+            q.placed = g15_jiffies();
+        }
+        q.yields = false;
+        if let Some(p) = q.turn.take() {
+            self.g15
+                .perf
+                .place_max_us
+                .fetch_max(p.waited().as_micros_ceil() as u64, Ordering::Relaxed);
+        }
+        Some(busy)
     }
 
     /// Gives queue `q` a channel pair and a parameter buffer if it has none
@@ -1063,6 +1144,7 @@ impl GpuManager::ver {
         done: G15Done,
         bell: bool,
         wait: bool,
+        busy: &G15Busy,
     ) -> Result<G15Rung<(G15Rt, G15Done)>> {
         let ctx = vm.slot();
         self.g15_rd_res_get(q)?;
@@ -1303,6 +1385,7 @@ impl GpuManager::ver {
                     late: false,
                     kicks,
                     looks: G15Looks::new(),
+                    busy: Some(busy.again()),
                 },
                 d3.epoch,
                 old_ntf,

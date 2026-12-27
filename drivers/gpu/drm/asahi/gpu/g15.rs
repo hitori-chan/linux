@@ -72,6 +72,7 @@ pub(crate) use self::{
     compute::{
         g15_ray_query, g15_rq_pool_blocks, G15ClJob, G15ClRq, G15RqStage, G15_RQ_MAX_THREAD_STACK,
     },
+    line::G15Busy,
     pb::{G15_PB_AHEAD, G15_PB_AHEAD_SET, G15_PB_FULL},
     perf::G15Hold,
     render::{g15_jiffies, G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
@@ -237,6 +238,8 @@ pub(crate) struct G15State {
     rd_live: Mutex<KVec<Arc<Mutex<G15RdQueue>>>>,
     /// Those short of a render pair, once all are busy.
     line: Arc<G15Line>,
+    /// The places at the firmware for the queues with render passes there.
+    places: Arc<G15Places>,
     /// Starts the driver's completion poller (set at probe), and with true
     /// brings a queued pass forward to the next jiffy (`g15_kick`). A job's
     /// stamps and event record can trail the interrupt that announces them,
@@ -545,6 +548,7 @@ impl G15State {
             free_rd_chans <- new_mutex!(KVec::new(), "g15_free_rd_chans"),
             rd_live <- new_mutex!(KVec::new(), "g15_rd_live"),
             line: G15Line::new()?,
+            places: G15Places::new()?,
             kick <- new_mutex!(None, "g15_kick"),
             deferred <- new_mutex!(KVec::new(), "g15_deferred"),
             deferred_out: AtomicUsize::new(0),

@@ -231,6 +231,9 @@ pub(crate) struct G15ClPending {
     pub(super) kicks: u32,
     /// What the looks for a hang saw of it (`g15_look`).
     pub(super) looks: G15Looks,
+    /// A render pass's share of its queue's place at the firmware, until it is
+    /// complete.
+    pub(super) busy: Option<G15Busy>,
 }
 
 /// What the looks saw of a job (`g15_look`), in ms. Each time counts from the
@@ -257,6 +260,15 @@ impl G15Looks {
             stuck: None,
             slot_at: Instant::<Monotonic>::now(),
         }
+    }
+}
+
+impl G15ClPending {
+    /// Runs its completion, with the error that ended it, if any.
+    pub(super) fn end(&mut self, err: Option<Error>) {
+        self.signaled = true;
+        self.busy = None;
+        (self.done)(err);
     }
 }
 
@@ -347,8 +359,7 @@ impl GpuManager::ver {
                 self.g15_chan_fresh(&mut tc.lock());
             }
         }
-        p.signaled = true;
-        (p.done)(Some(e));
+        p.end(Some(e));
         if e == ENOMEM {
             core::mem::forget(p);
         } else {
@@ -566,7 +577,6 @@ impl GpuManager::ver {
             p.n,
             p.stamp
         );
-        p.signaled = true;
         self.g15.perf.completed_by[by as usize].fetch_add(1, Ordering::Relaxed);
         if fresh && matches!(by, G15Retirer::Poll) {
             self.g15.perf.poll_first.fetch_add(1, Ordering::Relaxed);
@@ -575,7 +585,8 @@ impl GpuManager::ver {
         if let Some((ta, stamp)) = &p.ta {
             ta.shared.complete(*stamp);
         }
-        (p.done)(p.error.take());
+        let err = p.error.take();
+        p.end(err);
     }
 
     /// Locks the pending list, with the jobs tracked since it was last taken
@@ -861,8 +872,7 @@ impl GpuManager::ver {
             // teardown waits out its timeout.
             for p in self.g15_pending().iter_mut() {
                 if !p.signaled {
-                    p.signaled = true;
-                    (p.done)(Some(ENODEV));
+                    p.end(Some(ENODEV));
                 }
             }
             self.g15_run_deferred();

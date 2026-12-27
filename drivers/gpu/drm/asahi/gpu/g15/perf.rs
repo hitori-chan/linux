@@ -198,11 +198,13 @@ pub(crate) struct G15Perf {
     pub(super) poll_first: AtomicU64,
     /// Submissions held back on the host, by what their first held command
     /// waits for (`G15Hold`).
-    pub(super) held: [AtomicU64; 3],
+    pub(super) held: [AtomicU64; 4],
     /// The render pairs busy queues gave up to those in line (`G15Line`), and
     /// the longest a queue was in line for one.
     pub(super) line_given: AtomicU64,
     pub(super) line_max_us: AtomicU64,
+    /// The longest wait for a place at the firmware.
+    pub(super) place_max_us: AtomicU64,
     /// Render passes whose target memory was a block of its own, the
     /// queue's ring full-grown and without a free instance, and the times
     /// that a ring grew.
@@ -248,9 +250,10 @@ impl G15Perf {
             host_stamp_after_max_us: AtomicU64::new(0),
             completed_by: [const { AtomicU64::new(0) }; 3],
             poll_first: AtomicU64::new(0),
-            held: [const { AtomicU64::new(0) }; 3],
+            held: [const { AtomicU64::new(0) }; 4],
             line_given: AtomicU64::new(0),
             line_max_us: AtomicU64::new(0),
+            place_max_us: AtomicU64::new(0),
             rt_own: AtomicU64::new(0),
             rt_grown: AtomicU64::new(0),
             irqs: AtomicU64::new(0),
@@ -519,12 +522,14 @@ impl G15Perf {
 
 /// What a submission held back on the host waits for: its render queue's
 /// channels and parameter buffer, an earlier held-back submission of its
-/// queue, or room in a channel's stamp table.
+/// queue, room in a channel's stamp table, or a place at the firmware for its
+/// queue's passes (`G15Places`).
 #[derive(Clone, Copy)]
 pub(crate) enum G15Hold {
     Res,
     Behind,
     Table,
+    Place,
 }
 
 #[versions(AGX)]
@@ -633,12 +638,15 @@ impl GpuManager::ver {
         let h = |i: usize| g.perf.held[i].load(Ordering::Relaxed);
         writeln!(
             f,
-            "held res {} behind {} table {} given {} line_max_us {}",
+            "held res {} behind {} table {} given {} line_max_us {} place {} place_max_us {} places {}",
             h(0),
             h(1),
             h(2),
             g.perf.line_given.load(Ordering::Relaxed),
-            g.perf.line_max_us.load(Ordering::Relaxed)
+            g.perf.line_max_us.load(Ordering::Relaxed),
+            h(3),
+            g.perf.place_max_us.load(Ordering::Relaxed),
+            g.places.taken()
         )?;
         writeln!(
             f,
