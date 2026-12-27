@@ -1071,13 +1071,8 @@ impl Drop for KernelMapping {
 
         // SAFETY: the owner is a Vm's GPUVM, and Vm::new() drops the UniqueRefGpuVm
         // GpuVm::new() returns, so none exists.
-        let mut vm_exec = unsafe {
-            self.1
-                 .0
-                .exec_lock(None, false)
-                .expect("exec_lock failed in KernelMapping::drop")
-        };
-        let owner = vm_exec.unique_gpuvm.data();
+        let mut vm = unsafe { self.1 .0.resv_lock() };
+        let owner = vm.unique_gpuvm.data();
 
         if self.0.prot.is_cached_noncoherent() {
             mod_pr_debug!(
@@ -1469,10 +1464,8 @@ impl Vm {
 
         // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
         // returns.
-        let mut vm_exec = unsafe {
-            self.gpuvm.exec_lock(/*Some(gem)*/ None, false)?
-        };
-        let inner = vm_exec.unique_gpuvm.data();
+        let mut vm = unsafe { self.gpuvm.resv_lock() };
+        let inner = vm.unique_gpuvm.data();
 
         let mut vm_bo_guard = vm_bo.data().segments.lock();
         if vm_bo_guard.is_none() {
@@ -1501,7 +1494,7 @@ impl Vm {
             mm::InsertMode::Best,
         );
         let ret = ret.and_then(|node| inner.map_node(&node, prot).map(|()| node));
-        core::mem::drop(vm_exec);
+        core::mem::drop(vm);
         Ok(KernelMapping(ret?, owner))
     }
 
@@ -1529,15 +1522,9 @@ impl Vm {
             pin_init!(VmBoData { segments <- new_mutex!(None), last_bind: AtomicU64::new(0) }),
         )?;
 
-        // SAFETY: no other UniqRefGpuVm exists so `GpuVm::exec_lock()` is safe
-        let mut vm_exec = unsafe {
-            self.gpuvm
-                .exec_lock(/*Some(&gem)*/ None, false)
-                .inspect_err(|_| {
-                    dev_err!(self.dev, "map_at(): Failed to exec_lock gpuvm\n");
-                })?
-        };
-        let inner = vm_exec.unique_gpuvm.data();
+        // SAFETY: as in map_in_range().
+        let mut vm = unsafe { self.gpuvm.resv_lock() };
+        let inner = vm.unique_gpuvm.data();
 
         let mut vm_bo_guard = vm_bo.data().segments.lock();
         if vm_bo_guard.is_none() {
@@ -1563,7 +1550,7 @@ impl Vm {
             0,
         );
         let ret = ret.and_then(|node| inner.map_node(&node, prot).map(|()| node));
-        core::mem::drop(vm_exec);
+        core::mem::drop(vm);
         Ok(KernelMapping(ret?, owner))
     }
 
@@ -1679,7 +1666,7 @@ impl Vm {
     ) -> Result<KernelMapping> {
         // SAFETY: no UniqueRefGpuVm exists: Vm::new() drops the one GpuVm::new()
         // returns.
-        let mut vm_exec = unsafe { self.gpuvm.exec_lock(None, false)? };
+        let mut vm = unsafe { self.gpuvm.resv_lock() };
 
         if (iova as usize | phys | size) & UAT_PGMSK != 0 {
             dev_err!(
@@ -1694,7 +1681,7 @@ impl Vm {
 
         dev_info!(dev, "MMU: IO map: {:#x}:{:#x} -> {:#x}\n", phys, size, iova);
 
-        let inner = vm_exec.unique_gpuvm.data();
+        let inner = vm.unique_gpuvm.data();
         let uat_inner = inner.uat_inner.clone();
         let ret = inner.mm.reserve_node(
             KernelMappingInner {
@@ -1718,7 +1705,7 @@ impl Vm {
                 .map_pages(range, phys as PhysicalAddr, prot, false)
                 .map(|()| node)
         });
-        core::mem::drop(vm_exec);
+        core::mem::drop(vm);
         Ok(KernelMapping(ret?, MappingOwner(self.gpuvm.clone())))
     }
 

@@ -642,7 +642,7 @@ impl UatPageTable {
             prot
         );
         let flags = encode_pte_flags(self.region(), prot.options());
-        self.with_pages(iova_range, true, false, |iova, ptes| {
+        self.with_pages(iova_range, false, false, |iova, ptes| {
             for (idx, pte) in ptes.iter().enumerate() {
                 let ptev = pte.load(Ordering::Relaxed);
                 if ptev & PTE_TYPE_BITS != PTE_TYPE_LEAF_TABLE {
