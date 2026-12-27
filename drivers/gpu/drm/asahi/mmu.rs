@@ -735,6 +735,7 @@ impl VmInner {
 pub(crate) struct Vm {
     dev: ARef<device::Device>,
     id: u64,
+    is_kernel: bool,
     gpuvm: ARef<gpuvm::GpuVm<VmInner>>,
     dummy_obj: ARef<gem::Object>,
     binding: Arc<Mutex<VmBinding>>,
@@ -1322,6 +1323,11 @@ impl Vm {
         self
     }
 
+    /// Whether this VM is the kernel's own, and not a client's.
+    pub(crate) fn is_kernel(&self) -> bool {
+        self.is_kernel
+    }
+
     /// Create a new virtual memory address space, whose page tables count as `owner`'s
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1398,6 +1404,7 @@ impl Vm {
         Ok(Vm {
             dev: dev.as_ref().as_ref().into(),
             id,
+            is_kernel,
             gpuvm,
             dummy_obj: dummy_obj.gem.clone(),
             binding,

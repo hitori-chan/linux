@@ -65,6 +65,12 @@ __rust_helper void rust_helper_mm_dec_nr_ptes(struct mm_struct *mm)
 	mm_dec_nr_ptes(mm);
 }
 
+__rust_helper struct mem_cgroup *
+rust_helper_set_active_memcg(struct mem_cgroup *memcg)
+{
+	return set_active_memcg(memcg);
+}
+
 __rust_helper struct vm_area_struct *
 rust_helper_vma_lookup(struct mm_struct *mm, unsigned long addr)
 {

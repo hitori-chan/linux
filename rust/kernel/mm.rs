@@ -25,6 +25,24 @@ use virt::VmaRef;
 pub use mmput_async::MmWithUserAsync;
 mod mmput_async;
 
+/// Runs `f`, whose allocations are charged to the root cgroup instead of the caller's, which has no
+/// limit.
+///
+/// For memory of a driver's own that whoever comes first has to make under a lock that all need: a
+/// charge to a cgroup over its `memory.high` sleeps.
+pub fn uncharged<R>(f: impl FnOnce() -> R) -> R {
+    // SAFETY: The root cgroup is there before any driver, and for good.
+    #[cfg(CONFIG_MEMCG)]
+    let old = unsafe { bindings::set_active_memcg(bindings::root_mem_cgroup) };
+    let ret = f();
+    // SAFETY: This was the task's before, and whoever set it holds it.
+    #[cfg(CONFIG_MEMCG)]
+    unsafe {
+        bindings::set_active_memcg(old)
+    };
+    ret
+}
+
 /// A wrapper for the kernel's `struct mm_struct`.
 ///
 /// This represents the address space of a userspace process, so each process has one `Mm`
