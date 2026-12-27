@@ -1003,6 +1003,12 @@ impl KernelMapping {
         //          - lock handoff dekker
         //              change TTB
 
+        // Not registered, before or after its time: no one to ask.
+        let dev = owner.dev.clone();
+        let Some(guard) = dev.registration_guard() else {
+            return;
+        };
+
         // Lock this flush slot, and write the range to it
         let flush = self.0.uat_inner.lock_flush(flush_slot);
         let pages = self.size() >> UAT_PGBIT;
@@ -1022,9 +1028,6 @@ impl KernelMapping {
             page_count: pages as u16,
             unk_12: 2, // ?
         };
-
-        let dev = owner.dev.clone();
-        let guard = dev.registration_guard().expect("Device is not registered!");
 
         // Tell the firmware to do a cache flush
         guard.registration_data_with(|reg_data| {
@@ -1074,7 +1077,9 @@ impl Drop for KernelMapping {
         let mut vm = unsafe { self.1 .0.resv_lock() };
         let owner = vm.unique_gpuvm.data();
 
-        if self.0.prot.is_cached_noncoherent() {
+        // G15's firmware has no firmware-control ring to ask (`g15_fw_flush`
+        // cleans its cache before a heap gives a block back).
+        if self.0.prot.is_cached_noncoherent() && !self.0.uat_inner.lock().g15 {
             mod_pr_debug!(
                 "MMU: remap as uncached {:#x}:{:#x}\n",
                 self.iova(),
@@ -1117,8 +1122,9 @@ impl Drop for KernelMapping {
 struct UatShared {
     kernel_ttb1: u64,
     map_kernel_to_user: bool,
-    /// G15: the GPU caches each slot's TTBA pair (`Self::ttba_inval`).
-    ttba_cache: bool,
+    /// G15: the GPU caches each slot's TTBA pair (`Self::ttba_clear`), and the
+    /// firmware has no firmware-control ring.
+    g15: bool,
     handoff_rgn: UatRegion,
     ttbs_rgn: UatRegion,
 }
@@ -1153,7 +1159,7 @@ impl UatShared {
         let ttbs = self.ttbs();
         ttbs[idx].ttb0.store(0, Ordering::SeqCst);
         ttbs[idx].ttb1.store(0, Ordering::SeqCst);
-        if !self.ttba_cache {
+        if !self.g15 {
             return;
         }
         if let Some(guard) = dev.registration_guard() {
@@ -2150,7 +2156,7 @@ impl Uat {
                     UatShared {
                         kernel_ttb1: 0,
                         map_kernel_to_user: false,
-                        ttba_cache: false,
+                        g15: false,
                         handoff_rgn,
                         ttbs_rgn,
                     },
@@ -2236,7 +2242,7 @@ impl Uat {
 
         inner.map_kernel_to_user = map_kernel_to_user;
         inner.kernel_ttb1 = ttb1;
-        inner.ttba_cache = cfg.gpu_gen == hw::GpuGen::G15;
+        inner.g15 = cfg.gpu_gen == hw::GpuGen::G15;
 
         inner.handoff().init(ppl_magic)?;
 
