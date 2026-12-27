@@ -736,7 +736,7 @@ static int validate_dec_params(struct avd_ctx *ctx,
 static int avd_vp9_find_refs(struct avd_ctx *ctx, struct avd_vp9_run *run,
 			     const struct v4l2_ctrl_vp9_frame *dec_params)
 {
-	struct avd_decoded_buffer *dst, *ref;
+	struct avd_decoded_buffer *dst, *ref, *other = NULL;
 	unsigned int width = dec_params->frame_width_minus_1 + 1;
 	unsigned int height = dec_params->frame_height_minus_1 + 1;
 	const u64 ts[] = { dec_params->last_frame_ts,
@@ -744,7 +744,6 @@ static int avd_vp9_find_refs(struct avd_ctx *ctx, struct avd_vp9_run *run,
 			   dec_params->alt_frame_ts };
 	bool inter = !(dec_params->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
 					    V4L2_VP9_FRAME_FLAG_INTRA_ONLY));
-	unsigned int refused = 0;
 
 	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
 
@@ -752,29 +751,23 @@ static int avd_vp9_find_refs(struct avd_ctx *ctx, struct avd_vp9_run *run,
 	 * A VP9 reference is at most twice the frame's size and at least a
 	 * sixteenth of it. A frame may name one that is not, and not use it: a
 	 * layer of a spatially scalable stream names the pictures of the
-	 * others. As libvpx, only a frame with no other is refused. The
-	 * hardware never gets a scale no block may use: the frame's own buffer
-	 * is in its place, as in a missing reference's.
+	 * others. Nor need each one be there: a refused frame's is not.
+	 * Another of the frame's own takes its place (avd_stand_in()).
 	 */
 	for (int i = 0; i < ARRAY_SIZE(ts); i++) {
 		ref = avd_get_ref_buf(ctx, &dst->base.vb, ts[i]);
-		if (inter && ref != dst &&
-		    (2 * width < ref->vp9.width ||
+		if (inter &&
+		    (ref == dst || 2 * width < ref->vp9.width ||
 		     2 * height < ref->vp9.height ||
 		     width > 16 * ref->vp9.width ||
-		     height > 16 * ref->vp9.height)) {
-			ref = dst;
-			refused++;
-		}
+		     height > 16 * ref->vp9.height))
+			ref = NULL;
+		if (!other)
+			other = ref;
 		run->refs[i] = ref;
 	}
 
-	if (refused < ARRAY_SIZE(ts))
-		return 0;
-
-	dev_err(ctx->dev->dev, "no reference of a size for a %ux%u frame\n",
-		width, height);
-	return -EINVAL;
+	return avd_stand_in(ctx, run->refs, ARRAY_SIZE(ts), other);
 }
 
 /* As avd_buf_alloc(), what the buffer holds kept in the larger one. */

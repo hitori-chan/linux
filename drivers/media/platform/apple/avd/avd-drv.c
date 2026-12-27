@@ -162,6 +162,29 @@ avd_get_ref_buf(struct avd_ctx *ctx, struct vb2_v4l2_buffer *dst, u64 timestamp)
 	return vb2_to_avd_decoded_buf(buf);
 }
 
+/*
+ * A frame's references that are not there or cannot be used, NULL in REFS:
+ * OTHER, one of its own that can, stands in. The frame is wrong where it used
+ * the lost one, and those after it go on. AppleAVD refuses the frame and all
+ * up to the next key frame (LGH_RLM::Update_Frame_Bufs 0xfffffe0008fe12a4,
+ * CAVDLghDecoder::VADecodeFrame 0xfffffe0008feca28); so is one here with no
+ * reference at all. Never the picture being written.
+ */
+int avd_stand_in(struct avd_ctx *ctx, struct avd_decoded_buffer **refs,
+		 unsigned int num, struct avd_decoded_buffer *other)
+{
+	if (!other) {
+		dev_err_ratelimited(ctx->dev->dev,
+				    "a frame with none of its references\n");
+		return -EINVAL;
+	}
+
+	for (unsigned int i = 0; i < num; i++)
+		refs[i] = refs[i] ?: other;
+
+	return 0;
+}
+
 static int avd_wait_submission_queue(struct avd_ctx *ctx, int vp)
 {
 	struct avd_dev *avd = ctx->dev;
