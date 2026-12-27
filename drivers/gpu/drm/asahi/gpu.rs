@@ -1105,7 +1105,9 @@ impl GpuManager::ver {
             for slot in 0..G15_UMA_POOLS {
                 g15_uma.push(
                     {
-                        let mem = G15UmaMem::new(&mut alloc.gpu, G15_UMA_DEVICE_BLOCKS)?;
+                        let mem = G15UmaMem::new(G15_UMA_DEVICE_BLOCKS, |len, tag| {
+                            alloc.gpu.array_empty_tagged(len, tag)
+                        })?;
                         let lay = &G15_UMA_V27_2;
                         Arc::new(G15Uma::new(&mut alloc, mem, slot, false, lay)?, GFP_KERNEL)?
                     },

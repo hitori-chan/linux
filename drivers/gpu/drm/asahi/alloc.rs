@@ -17,7 +17,8 @@ use kernel::{
     error::Result,
     io::Io,
     prelude::*,
-    str::CString, //
+    str::CString,
+    sync::Mutex, //
 };
 
 use crate::debug::*;
@@ -229,6 +230,10 @@ pub(crate) trait Allocator {
     /// ahead with no lock held (`gem::new_ready_object_in`) and handed over by `lend`, the
     /// allocation need not wait for its pages. Optional.
     fn needs_block(&mut self, _size: usize, _align: usize) -> Option<usize> {
+        None
+    }
+    /// As `needs_block`, with what it takes to make the block. Optional.
+    fn new_block(&mut self, _size: usize, _align: usize) -> Option<NewBlock> {
         None
     }
     /// No allocation crosses a multiple of `line`, a power of two that no allocation is larger
@@ -458,6 +463,63 @@ pub(crate) trait Allocator {
 
         let alloc = self.alloc_generic(size, align, None)?;
         GpuOnlyArray::<T, GenericAlloc<T, Self::Raw>>::new(alloc, count)
+    }
+}
+
+/// A block that a heap needs for an allocation, to be made with the heap unlocked
+/// (`Allocator::new_block`).
+pub(crate) struct NewBlock {
+    dev: AsahiDevRef,
+    vm: mmu::Vm,
+    range: Range<u64>,
+}
+
+impl NewBlock {
+    /// Makes the block, of `had` if that has its size, and the page tables of its place.
+    fn make(&self, had: Option<crate::gem::ObjectRef>) -> Result<crate::gem::ObjectRef> {
+        let size = self.range.range() as usize;
+        let block = match had.filter(|b| b.size() == size) {
+            Some(b) => b,
+            None => crate::gem::new_ready_object_in(&self.dev, size, &self.vm)?,
+        };
+        self.vm.make_tables(self.range.clone())?;
+        Ok(block)
+    }
+}
+
+/// Allocates `size` bytes from a client's heap, making the block it needs with the heap unlocked.
+///
+/// A block that the client's own task makes is charged to its cgroup: over `memory.high` that sleeps
+/// for up to 2 s each 128 pages, and a TA that waits on the GPU for more of its parameter buffer
+/// would wait for the heap all that time. A kworker's is charged to no one.
+pub(crate) fn alloc_ahead(
+    heap: &Mutex<DefaultAllocator>,
+    size: usize,
+    tag: Option<&[u8; 4]>,
+) -> Result<GenericAlloc<u8, DefaultAllocation>> {
+    let tag = tag.map(|t| u32::from_le_bytes(*t));
+    let mut made: Option<(Range<u64>, crate::gem::ObjectRef)> = None;
+    // Another thread of the client can take the place meanwhile. After a few of those the heap
+    // makes what is still missing itself.
+    let mut tries = 3;
+    loop {
+        let mut g = heap.lock();
+        let need = g
+            .new_block(size, 1)
+            .filter(|n| tries > 0 && made.as_ref().is_none_or(|(at, _)| *at != n.range));
+        let Some(need) = need else {
+            g.lend(made.map(|(_, block)| block));
+            let ret = g.alloc_generic(size, 1, tag);
+            // One not taken is freed with the heap unlocked.
+            let left = g.lend(None);
+            drop(g);
+            drop(left);
+            return ret;
+        };
+        drop(g);
+        tries -= 1;
+        let block = need.make(made.take().map(|(_, block)| block))?;
+        made = Some((need.range, block));
     }
 }
 
@@ -1050,9 +1112,10 @@ impl HeapAllocator {
     }
 
     /// Backs `size` bytes at `start` with a new block. The kernel's own heaps are every client's,
-    /// and locked meanwhile: the one whose submission needs the block is not charged for it.
+    /// and locked meanwhile: the one whose submission needs the block is not charged for it. Nor
+    /// is a client for the little that is left to make of a block made ahead (`alloc_ahead`).
     fn back(&mut self, start: u64, size: usize) -> Result {
-        if self.vm.is_kernel() {
+        if self.vm.is_kernel() || self.lent.as_ref().is_some_and(|b| b.size() == size) {
             kernel::mm::uncharged(|| self.back_charged(start, size))
         } else {
             self.back_charged(start, size)
@@ -1474,6 +1537,11 @@ impl Allocator for HeapAllocator {
     }
 
     fn needs_block(&mut self, size: usize, align: usize) -> Option<usize> {
+        self.new_block(size, align)
+            .map(|b| b.range.range() as usize)
+    }
+
+    fn new_block(&mut self, size: usize, align: usize) -> Option<NewBlock> {
         if align != 0 && !align.is_power_of_two() {
             return None;
         }
@@ -1484,12 +1552,18 @@ impl Allocator for HeapAllocator {
         let start = node.start();
         let end = start + node.size();
         drop(node);
-        if end > self.top {
-            Some(self.top_block(end).next_multiple_of(mmu::UAT_PGSZ))
+        let range = if end > self.top {
+            let size = self.top_block(end).next_multiple_of(mmu::UAT_PGSZ);
+            self.top..self.top + size as u64
         } else {
             let i = self.dormant_at(start)?;
-            Some((self.carve_end(i, end) - self.dormant[i].0) as usize)
-        }
+            self.dormant[i].0..self.carve_end(i, end)
+        };
+        Some(NewBlock {
+            dev: self.dev.clone(),
+            vm: self.vm.clone(),
+            range,
+        })
     }
 
     fn keep_within(&mut self, line: u64) {

@@ -82,23 +82,24 @@ pub(crate) struct G15UmaMem {
 }
 
 impl G15UmaMem {
-    /// Allocates `blocks` blocks and the two lists from `a`.
-    pub(crate) fn new(a: &mut alloc::DefaultAllocator, blocks: usize) -> Result<G15UmaMem> {
+    /// Allocates `blocks` blocks and the two lists by `array`, which gets each one's length and
+    /// tag.
+    pub(crate) fn new(
+        blocks: usize,
+        mut array: impl FnMut(usize, &[u8; 4]) -> Result<fw::types::GpuArray<u8>>,
+    ) -> Result<G15UmaMem> {
         let mut mem = KVec::new();
         for _ in 0..blocks {
-            mem.push(
-                a.array_empty_tagged::<u8>(G15_UMA_BLOCK_PAGES * 0x1000, b"UMAM")?,
-                GFP_KERNEL,
-            )?;
+            mem.push(array(G15_UMA_BLOCK_PAGES * 0x1000, b"UMAM")?, GFP_KERNEL)?;
         }
         let cap = (blocks * G15_UMA_BLOCK_PAGES)
             .next_power_of_two()
             .max(G15_UMA_CAPACITY);
         Ok(G15UmaMem {
             blocks: mem,
-            pages: a.array_empty_tagged::<u8>(cap * 8, b"UMAL")?,
+            pages: array(cap * 8, b"UMAL")?,
             cap,
-            backup: a.array_empty_tagged::<u8>(blocks * 0x40, b"UMAB")?,
+            backup: array(blocks * 0x40, b"UMAB")?,
         })
     }
 
@@ -569,7 +570,9 @@ impl GpuManager::ver {
             // (`g15_uma_reap`), as a client's memory may be long in coming;
             // the VM may have a pool by then.
             drop(pools);
-            mem = Some(G15UmaMem::new(&mut vm.lock(), blocks));
+            mem = Some(G15UmaMem::new(blocks, |len, tag| {
+                fw::types::GpuArray::empty(alloc::alloc_ahead(vm, len, Some(tag))?, len)
+            }));
         };
         // A gone queue's pool kept for its VM's next queue makes room at
         // once when the firmware is done with it: the bound is the pools'
