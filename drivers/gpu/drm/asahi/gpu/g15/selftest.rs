@@ -91,7 +91,7 @@ impl GpuManager::ver {
         const ROW: usize = G15Prio::Medium.row();
         const CL_RING: usize = fw::g15::ring(ROW, 2);
         let dev = self.dev.as_ref();
-        let mut ch = match self.g15_cl_channel_new(true, G15Prio::Medium) {
+        let mut ch = match self.g15_cl_channel_new(G15Prio::Medium) {
             Ok(ch) => ch,
             Err(e) => {
                 dev_err!(dev, "G15 compute self-test: channel alloc {e:?}\n");

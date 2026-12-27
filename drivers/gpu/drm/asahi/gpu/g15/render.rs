@@ -657,7 +657,8 @@ impl GpuManager::ver {
         Ok((kicks, transit))
     }
 
-    /// Allocates a render queue's TA and 3D channels.
+    /// Allocates a render queue's TA and 3D channels, or fails with `EBUSY` for
+    /// want of two indices.
     ///
     /// They share one notifier list, as on macOS
     /// (`AGXCommandQueue::allocate3DWorkQueue`), so that the 3D job's
@@ -666,8 +667,12 @@ impl GpuManager::ver {
     /// the notifier unflushed: the firmware stamp moves, the host stamp
     /// never does and no completion event comes.
     pub(super) fn g15_rd_chans_new(&self, prio: G15Prio) -> Result<(G15ClChannel, G15ClChannel)> {
-        let ta = self.g15_cl_channel_new(false, prio)?;
-        let mut d3 = self.g15_cl_channel_new(false, prio)?;
+        let ids = &self.g15.stamp_ids;
+        let [ta, d3] = ids.lock().take_pair()?;
+        let ta = self
+            .g15_channel_new(ta, false, prio)
+            .inspect_err(|_| ids.lock().give(d3))?;
+        let mut d3 = self.g15_channel_new(d3, false, prio)?;
         d3.list_va = ta.chan_list.gpu_va().get();
         // SAFETY: +0x10, the notifier-list header's VA, is an in-bounds u64
         // of the 3D channel's own state block.

@@ -505,19 +505,34 @@ impl G15StampIds {
         self.cl.count_ones() + n <= G15_CL_CHANS_MAX
     }
 
-    /// Takes a free index, or `EBUSY`.
-    fn take(&mut self, compute: bool) -> Result<u32> {
+    /// Takes a free index for a compute channel, or `EBUSY`.
+    fn take(&mut self) -> Result<u32> {
         let i = (!self.used).trailing_zeros();
-        if i == u128::BITS || (compute && !self.cl_room(1)) {
+        if i == u128::BITS || !self.cl_room(1) {
             return Err(EBUSY);
         }
         self.used |= 1 << i;
-        self.cl |= u128::from(compute) << i;
+        self.cl |= 1 << i;
         Ok(i)
     }
 
+    /// Takes a render pair's two free indices, or `EBUSY` and neither: with one
+    /// left, each try would make the TA channel, and use up a firmware stamp
+    /// line for it (`g15_fw_word_take`), before it found none for the 3D's.
+    pub(super) fn take_pair(&mut self) -> Result<[u32; 2]> {
+        let free = !self.used;
+        let i = free.trailing_zeros();
+        let rest = free & free.wrapping_sub(1);
+        if rest == 0 {
+            return Err(EBUSY);
+        }
+        let pair = [i, rest.trailing_zeros()];
+        self.used |= pair.iter().fold(0u128, |m, i| m | 1 << i);
+        Ok(pair)
+    }
+
     /// Gives index `i` back.
-    fn give(&mut self, i: u32) {
+    pub(super) fn give(&mut self, i: u32) {
         self.used &= !(1 << i);
         self.cl &= !(1 << i);
     }
@@ -723,11 +738,20 @@ impl G15Notifier {
 
 #[versions(AGX)]
 impl GpuManager::ver {
-    /// Creates a channel (`AGXChannel::resetChannelState`), with a context
-    /// store for compute.
-    pub(super) fn g15_cl_channel_new(&self, compute: bool, prio: G15Prio) -> Result<G15ClChannel> {
-        // A channel keeps its index until it is freed.
-        let stamp_index = self.g15.stamp_ids.lock().take(compute)?;
+    /// Creates a compute channel, or fails with `EBUSY` for want of an index.
+    pub(super) fn g15_cl_channel_new(&self, prio: G15Prio) -> Result<G15ClChannel> {
+        let index = self.g15.stamp_ids.lock().take()?;
+        self.g15_channel_new(index, true, prio)
+    }
+
+    /// Creates a channel (`AGXChannel::resetChannelState`) of index
+    /// `stamp_index`, just taken, with a context store for compute.
+    pub(super) fn g15_channel_new(
+        &self,
+        stamp_index: u32,
+        compute: bool,
+        prio: G15Prio,
+    ) -> Result<G15ClChannel> {
         // Until the channel holds it (its `Drop` gives it back), the index
         // goes back if an allocation below fails: one lost per `ENOMEM`
         // would be lost until the reboot.
@@ -1014,7 +1038,7 @@ impl GpuManager::ver {
                 Self::g15_chan_own(&ch.lock());
                 return Ok(ch);
             }
-            match self.g15_cl_channel_new(true, prio) {
+            match self.g15_cl_channel_new(prio) {
                 Ok(ch) => {
                     let shared = ch.shared.clone();
                     return Arc::pin_init(
