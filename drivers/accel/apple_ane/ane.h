@@ -117,7 +117,8 @@ struct apple_ane {
 	void __iomem *regs;
 	void __iomem *regs_ctl;
 	int irq;
-	struct dev_pm_domain_list *pd_list;
+	struct dev_pm_domain_list *pd_list;	/* ANE_SYS first */
+	bool gone;	/* no power at two tries: nothing boots till the module loads again */
 	struct iommu_domain *domain;
 
 	/*
@@ -235,6 +236,8 @@ void ane_fw_unload(struct apple_ane *ane);
 int ane_fw_boot(struct apple_ane *ane);
 void ane_fw_shutdown(struct apple_ane *ane);
 void ane_fw_kill(struct apple_ane *ane);
+void ane_sys_hold(struct apple_ane *ane);
+void ane_sys_release(struct apple_ane *ane);
 irqreturn_t ane_fw_irq(int irq, void *data);
 irqreturn_t ane_fw_irq_thread(int irq, void *data);
 
