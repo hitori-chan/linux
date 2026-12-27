@@ -25,7 +25,9 @@ static int ane_debugfs_boot_set(void *data, u64 val)
 	int ret = 0;
 
 	mutex_lock(&ane->lock);
-	if (val && !ane->running)
+	if (val && ane->asleep)
+		ret = -EBUSY;
+	else if (val && !ane->running)
 		ret = ane_fw_boot(ane);
 	else if (!val && ane->running) {
 		ane_job_stop(ane);
@@ -142,27 +144,8 @@ static void apple_ane_remove(struct platform_device *pdev)
 	mutex_unlock(&ane->lock);
 }
 
-static int apple_ane_suspend(struct device *dev)
-{
-	struct apple_ane *ane = dev_get_drvdata(dev);
-
-	ane_accel_suspend(ane);
-	return pm_runtime_force_suspend(dev);
-}
-
-static int apple_ane_resume(struct device *dev)
-{
-	struct apple_ane *ane = dev_get_drvdata(dev);
-	int ret;
-
-	ret = pm_runtime_force_resume(dev);
-	if (ret)
-		return ret;
-	ane_accel_resume(ane);
-	return 0;
-}
-
-static DEFINE_SIMPLE_DEV_PM_OPS(apple_ane_pm, apple_ane_suspend, apple_ane_resume);
+/* The firmware has stopped by then: ane_pm_notify() */
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_ane_pm, pm_runtime_force_suspend, pm_runtime_force_resume);
 
 static const struct of_device_id apple_ane_of_match[] = {
 	{ .compatible = "apple,t6031-ane" },

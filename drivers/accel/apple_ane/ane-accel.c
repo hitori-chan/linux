@@ -32,9 +32,11 @@
 #include <linux/delay.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-resv.h>
+#include <linux/freezer.h>
 #include <linux/iommu.h>
 #include <linux/moduleparam.h>
 #include <linux/slab.h>
+#include <linux/suspend.h>
 #include <linux/xarray.h>
 
 #include "ane.h"
@@ -202,6 +204,15 @@ static int ane_ioctl_program_create(struct drm_device *drm, void *data, struct d
 
 	cancel_delayed_work_sync(&ane->idle_work);
 	mutex_lock(&ane->lock);
+	while (ane->asleep) {
+		mutex_unlock(&ane->lock);
+		ret = wait_event_freezable(ane->awake, !READ_ONCE(ane->asleep));
+		if (ret) {
+			kfree(up);
+			goto out;
+		}
+		mutex_lock(&ane->lock);
+	}
 	ane->fw_users++;
 	ret = 0;
 	if (!ane->running) {
@@ -797,6 +808,104 @@ const struct drm_driver ane_drm_driver = {
 	 */
 };
 
+/*
+ * A system sleep powers the engine's domains off under its firmware. So the calls drain (the one the
+ * firmware holds ends within its timeout; a call it never answers fails), the firmware stops, and after
+ * the sleep it boots again with every program loaded again: a client sees a pause. The lab's debugfs boot,
+ * with no program of a client, is not booted again.
+ *
+ * All of it before the first device suspends: from then on genpd turns no domain off, and the firmware's
+ * memory would be unmapped with its CPU on, a hung one's under its accesses. The clients still run here
+ * and a new program waits for the sleep's end, a new call in the scheduler's queue.
+ *
+ * The timeout is stopped with the queues: with the free worker stopped a call that ends stays the
+ * scheduler's first pending job and its timer runs on.
+ */
+static void ane_accel_suspend(struct apple_ane *ane)
+{
+	struct ane_job *j, *t;
+	bool idle = false;
+	LIST_HEAD(lost);
+	int i;
+
+	mutex_lock(&ane->lock);
+	WRITE_ONCE(ane->asleep, true);
+	mutex_unlock(&ane->lock);
+	cancel_delayed_work_sync(&ane->idle_work);
+	drm_sched_wqueue_stop(&ane->sched);
+	ane->sched_timeout = drm_sched_suspend_timeout(&ane->sched);
+	for (i = 0; i < ANE_JOB_TIMEOUT_MS / 10; i++) {
+		spin_lock(&ane->job_lock);
+		idle = list_empty(&ane->inflight);
+		spin_unlock(&ane->job_lock);
+		if (idle)
+			break;
+		usleep_range(10000, 11000);
+	}
+
+	mutex_lock(&ane->lock);
+	ane->sleep_boot = ane->running && ane->fw_users;
+	if (ane->running) {
+		ane_job_stop(ane);
+		if (idle)
+			ane_fw_shutdown(ane);
+		else
+			ane_fw_kill(ane);
+	}
+	ane->accel_booted = false;
+	mutex_unlock(&ane->lock);
+
+	spin_lock(&ane->job_lock);
+	list_splice_init(&ane->inflight, &lost);
+	spin_unlock(&ane->job_lock);
+	list_for_each_entry_safe(j, t, &lost, node) {
+		list_del_init(&j->node);
+		dma_fence_set_error(j->done, -ETIMEDOUT);
+		dma_fence_signal(j->done);
+	}
+}
+
+static void ane_accel_resume(struct apple_ane *ane)
+{
+	int ret;
+
+	mutex_lock(&ane->lock);
+	WRITE_ONCE(ane->asleep, false);
+	/* a program may have gone since */
+	if (ane->sleep_boot && ane->fw_users) {
+		ret = ane_fw_boot(ane);
+		if (ret) {
+			dev_err(ane->dev, "the firmware's boot after the sleep: %d; its programs are lost\n", ret);
+		} else {
+			ane->accel_booted = true;
+			ane_progs_reload(ane, NULL);
+		}
+	}
+	mutex_unlock(&ane->lock);
+	wake_up_all(&ane->awake);
+	drm_sched_resume_timeout(&ane->sched, ane->sched_timeout);
+	drm_sched_wqueue_start(&ane->sched);
+}
+
+static int ane_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct apple_ane *ane = container_of(nb, struct apple_ane, pm_nb);
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		ane_accel_suspend(ane);
+		break;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		ane_accel_resume(ane);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
 int ane_accel_init(struct apple_ane *ane)
 {
 	const struct drm_sched_init_args args = {
@@ -820,9 +929,20 @@ int ane_accel_init(struct apple_ane *ane)
 	ret = drm_sched_init(&ane->sched, &args);
 	if (ret)
 		return ret;
+	init_waitqueue_head(&ane->awake);
+	ane->pm_nb.notifier_call = ane_pm_notify;
+	ret = register_pm_notifier(&ane->pm_nb);
+	if (ret)
+		goto err_sched;
 	ret = drm_dev_register(&ane->drm, 0);
 	if (ret)
-		drm_sched_fini(&ane->sched);
+		goto err_pm;
+	return 0;
+
+err_pm:
+	unregister_pm_notifier(&ane->pm_nb);
+err_sched:
+	drm_sched_fini(&ane->sched);
 	return ret;
 }
 
@@ -830,77 +950,7 @@ int ane_accel_init(struct apple_ane *ane)
 void ane_accel_fini(struct apple_ane *ane)
 {
 	drm_dev_unregister(&ane->drm);
+	unregister_pm_notifier(&ane->pm_nb);
 	drm_sched_fini(&ane->sched);
 	cancel_delayed_work_sync(&ane->idle_work);
-}
-
-/*
- * A system sleep powers the engine's domains off under its firmware. So the calls drain (the one the
- * firmware holds ends within its timeout; a call it never answers fails), the firmware stops, and at the
- * resume it boots again with every program loaded again: a client sees a pause. The lab's debugfs boot,
- * with no program of a client, is not booted again.
- *
- * The timeout is stopped with the queues until the resume: with the free worker stopped a call that
- * ends stays the scheduler's first pending job and its timer runs on, and a timeout's restart would
- * boot the firmware and start the queues again in the middle of the sleep. The drain bounds the
- * wait for the calls in flight instead.
- */
-void ane_accel_suspend(struct apple_ane *ane)
-{
-	struct ane_job *j, *t;
-	LIST_HEAD(lost);
-	int i;
-
-	cancel_delayed_work_sync(&ane->idle_work);
-	drm_sched_wqueue_stop(&ane->sched);
-	ane->sched_timeout = drm_sched_suspend_timeout(&ane->sched);
-	for (i = 0; i < ANE_JOB_TIMEOUT_MS / 10; i++) {
-		bool idle;
-
-		spin_lock(&ane->job_lock);
-		idle = list_empty(&ane->inflight);
-		spin_unlock(&ane->job_lock);
-		if (idle)
-			break;
-		usleep_range(10000, 11000);
-	}
-
-	mutex_lock(&ane->lock);
-	ane->sleep_boot = ane->running && ane->fw_users;
-	if (ane->running) {
-		ane_job_stop(ane);
-		ane_fw_shutdown(ane);
-	}
-	if (!ane->sleep_boot)
-		ane->accel_booted = false;
-	mutex_unlock(&ane->lock);
-
-	spin_lock(&ane->job_lock);
-	list_splice_init(&ane->inflight, &lost);
-	spin_unlock(&ane->job_lock);
-	list_for_each_entry_safe(j, t, &lost, node) {
-		list_del_init(&j->node);
-		dma_fence_set_error(j->done, -ETIMEDOUT);
-		dma_fence_signal(j->done);
-	}
-}
-
-void ane_accel_resume(struct apple_ane *ane)
-{
-	int ret;
-
-	mutex_lock(&ane->lock);
-	if (ane->sleep_boot) {
-		ane->sleep_boot = false;
-		ret = ane_fw_boot(ane);
-		if (ret) {
-			dev_err(ane->dev, "the firmware's boot after the sleep: %d; its programs are lost\n", ret);
-		} else {
-			ane->accel_booted = true;
-			ane_progs_reload(ane, NULL);
-		}
-	}
-	mutex_unlock(&ane->lock);
-	drm_sched_resume_timeout(&ane->sched, ane->sched_timeout);
-	drm_sched_wqueue_start(&ane->sched);
 }

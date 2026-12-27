@@ -187,6 +187,9 @@ struct apple_ane {
 	bool accel_booted;		/* the firmware started for them */
 	struct delayed_work idle_work;
 	struct list_head progs;		/* every program loaded, under lock: loaded again after a sleep */
+	struct notifier_block pm_nb;
+	bool asleep;			/* from before a system sleep to after it, under lock: no boot */
+	wait_queue_head_t awake;
 	bool sleep_boot;		/* the firmware ran for programs when the system slept */
 	unsigned long sched_timeout;	/* the timeout's time left when the system slept */
 };
@@ -204,8 +207,6 @@ void ane_job_event(struct apple_ane *ane, const u8 *m);
 extern const struct drm_driver ane_drm_driver;
 int ane_accel_init(struct apple_ane *ane);
 void ane_accel_fini(struct apple_ane *ane);
-void ane_accel_suspend(struct apple_ane *ane);
-void ane_accel_resume(struct apple_ane *ane);
 void ane_accel_event(struct apple_ane *ane, u64 cookie, u32 event);
 
 /* The engine's address spaces (ane-vm.c) */
