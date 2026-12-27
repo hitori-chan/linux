@@ -431,6 +431,8 @@ static int stream_slice(struct avd_ctx *ctx, struct avd_h264_run *run)
 		if (idx < ARRAY_SIZE(decode->dpb))
 			col = vb2_find_buffer(&ctx->fh.m2m_ctx->cap_q_ctx.q,
 					      decode->dpb[idx].reference_ts);
+		if (col)
+			vb2_to_avd_decoded_buf(col)->run_id = ctx->run_id;
 		use_col = !col || !vb2_to_avd_decoded_buf(col)->h264.no_motion;
 	}
 

@@ -1174,13 +1174,11 @@ static int avd_av1_set_prob(struct avd_ctx *ctx, struct avd_av1_run *run)
 			ref = NULL;
 	}
 
-	mutex_lock(&ctx->ref_lock);
 	if (ref && ref->av1_cdfs.cpu)
 		memcpy(av1_ctx->bufs.probs.cpu, ref->av1_cdfs.cpu,
 		       sizeof(struct avd_av1_cdfs));
 	else
 		ref = NULL;
-	mutex_unlock(&ctx->ref_lock);
 
 	if (!ref) {
 		avd_av1_default_coeff_probs(run->frame->quantization.base_q_idx,
@@ -1236,7 +1234,6 @@ static int avd_av1_set_seg(struct avd_ctx *ctx, struct avd_av1_run *run)
 		ref = avd_get_ref_buf(ctx, &dst->base.vb,
 				      avd_av1_ref_ts(frame,
 						     frame->primary_ref_frame));
-		mutex_lock(&ctx->ref_lock);
 		if (ref != dst && ref->av1.has_seg_map && ref->av1_seg &&
 		    ref->av1_seg->buf.size >= size &&
 		    ref->av1.width >> 3 == (w - 1) >> 3 &&
@@ -1244,7 +1241,6 @@ static int avd_av1_set_seg(struct avd_ctx *ctx, struct avd_av1_run *run)
 			prev = ref->av1_seg;
 			kref_get(&prev->ref);
 		}
-		mutex_unlock(&ctx->ref_lock);
 	}
 
 	/* held until the next job, whatever becomes of the reference */
