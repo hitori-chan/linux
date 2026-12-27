@@ -719,6 +719,7 @@ impl GpuManager::ver {
                 late: false,
                 kicks: job_kicks,
                 looks: G15Looks::new(),
+                hung: false,
                 busy: None,
             },
             epoch,

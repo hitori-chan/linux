@@ -68,7 +68,9 @@ pub(crate) use self::{
         G15After, G15Chan, G15ClChannel, G15Dead, G15Prio, G15_CL_CHANS_MAX, G15_CL_ORDER,
         G15_CL_ORDER_WAITS, G15_XQ_MAX,
     },
-    completion::{G15Done, G15Rung, G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS},
+    completion::{
+        G15Done, G15Loss, G15Rung, G15_IDLE_RELEASES, G15_IDLE_RELEASE_MS, G15_POLL_SLOW_MS,
+    },
     compute::{
         g15_ray_query, g15_rq_pool_blocks, G15ClJob, G15ClRq, G15RqStage, G15_RQ_MAX_THREAD_STACK,
     },
@@ -102,6 +104,10 @@ struct G15Poll {
     /// When the poller last looked which jobs hold a hardware slot
     /// (`g15_look`).
     looked: Option<Instant<Monotonic>>,
+    /// The looks since the progress word last moved.
+    still: u32,
+    /// The firmware's resumes (`G15State::resumes`) when it was last read.
+    resumes: u64,
     /// The next look's clean of the firmware's cache (`g15_look_clean`): its
     /// control entry once sent, since when it is due, and `reset_gen` then.
     clean: Option<(Option<u32>, Instant<Monotonic>, u32)>,
@@ -163,6 +169,10 @@ pub(crate) struct G15State {
     resumes: Mutex<u64>,
     #[pin]
     resume_cv: CondVar,
+    /// The last times the firmware ended a job for standing still in a way
+    /// that honest ones meet too: its VM, and when (`g15_often`).
+    #[pin]
+    excused: Mutex<[(u64, Option<Instant<Monotonic>>); 8]>,
     /// A suspend to RAM closed submission (`g15_run_gate`): from
     /// `g15_s2r_stop` to its end.
     asleep: AtomicBool,
@@ -523,6 +533,7 @@ impl G15State {
             irq_lines: [const { fw_rings::G15IrqLine::new() }; 2],
             resumes <- new_mutex!(0, "g15_resumes"),
             resume_cv <- kernel::new_condvar!("g15_resume_cv"),
+            excused <- new_mutex!([(0, None); 8], "g15_excused"),
             asleep: AtomicBool::new(false),
             running: AtomicU32::new(0),
             fw_asleep: AtomicBool::new(false),
@@ -577,6 +588,8 @@ impl G15State {
                     progress: (0, Instant::<Monotonic>::now()),
                     host_stop: None,
                     looked: None,
+                    still: 0,
+                    resumes: 0,
                     clean: None,
                     idle_since: None,
                 },

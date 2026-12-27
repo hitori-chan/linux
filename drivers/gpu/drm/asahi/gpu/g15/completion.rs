@@ -69,6 +69,14 @@ impl G15Work {
             G15Work::Rd(p) => &p.notifier,
         }
     }
+
+    /// Whether the firmware is known to kill an honest job of this kind: a ray
+    /// query beside another compute job, whose context store has not landed
+    /// after 40 of its ticks (cl-kill.md, the trigger; Cyberpunk 2077).
+    /// `G15_CL_ORDER` keeps the two apart in one VM only.
+    pub(super) fn excused(&self) -> bool {
+        matches!(self, G15Work::Cl(j) if j.rq)
+    }
 }
 
 /// A channel error (event 7, faults.md): the firmware killed a job (kind 1,
@@ -182,8 +190,29 @@ impl Drop for G15Transit<'_> {
     }
 }
 
-/// A job's completion: run once, with the error that ended it, if any.
-pub(crate) type G15Done = KBox<dyn FnMut(Option<Error>) + Send>;
+/// Why a job ended without its work.
+#[derive(Copy, Clone)]
+pub(crate) struct G15Loss {
+    pub(crate) err: Error,
+    /// It was its own doing, said only where that is certain (`own`): its
+    /// client may give up its device for it.
+    pub(crate) own: bool,
+}
+
+impl G15Loss {
+    pub(super) fn own(err: Error) -> G15Loss {
+        G15Loss { err, own: true }
+    }
+}
+
+impl From<Error> for G15Loss {
+    fn from(err: Error) -> G15Loss {
+        G15Loss { err, own: false }
+    }
+}
+
+/// A job's completion: run once, with what ended it before its end, if anything.
+pub(crate) type G15Done = KBox<dyn FnMut(Option<G15Loss>) + Send>;
 
 /// What came of a submission: its entries staged, with the row and class of
 /// the doorbell rung or owed; or nothing staged, as the firmware is stopped,
@@ -216,7 +245,7 @@ pub(crate) struct G15ClPending {
     pub(super) done: G15Done,
     pub(super) signaled: bool,
     /// The job's failure, set by a recovery that caught it.
-    pub(super) error: Option<Error>,
+    pub(super) error: Option<G15Loss>,
     /// When the job was submitted.
     pub(super) since: Instant<Monotonic>,
     /// When the firmware stamp word was first seen at the job's stamp.
@@ -231,6 +260,9 @@ pub(crate) struct G15ClPending {
     pub(super) kicks: u32,
     /// What the looks for a hang saw of it (`g15_look`).
     pub(super) looks: G15Looks,
+    /// The host stop on its way is for it, and it alone can be the cause
+    /// (`g15_look`, `g15_stood`).
+    pub(super) hung: bool,
     /// A render pass's share of its queue's place at the firmware, until it is
     /// complete.
     pub(super) busy: Option<G15Busy>,
@@ -243,8 +275,15 @@ pub(super) struct G15Looks {
     /// part of that time.
     held: Option<u32>,
     charged: u32,
-    /// Whether it is kicked or started, at the last look.
+    /// The looks that found it in a hardware slot.
+    seen: u32,
+    /// Whether, while it was that oldest job, one of another context was in a
+    /// slot at more than one look.
+    beside: bool,
+    /// Whether it is kicked or started, and whether in a slot, at the last
+    /// look.
     kicked: bool,
+    in_slot: bool,
     /// How long it has been its context's oldest job and waited for nothing.
     stuck: Option<u32>,
     /// When it was last seen in a hardware slot, or else submitted.
@@ -256,7 +295,10 @@ impl G15Looks {
         G15Looks {
             held: None,
             charged: 0,
+            seen: 0,
+            beside: false,
             kicked: false,
+            in_slot: false,
             stuck: None,
             slot_at: Instant::<Monotonic>::now(),
         }
@@ -264,11 +306,11 @@ impl G15Looks {
 }
 
 impl G15ClPending {
-    /// Runs its completion, with the error that ended it, if any.
-    pub(super) fn end(&mut self, err: Option<Error>) {
+    /// Runs its completion, with what ended it before its end, if anything.
+    pub(super) fn end(&mut self, loss: Option<G15Loss>) {
         self.signaled = true;
         self.busy = None;
-        (self.done)(err);
+        (self.done)(loss);
     }
 }
 
@@ -359,7 +401,7 @@ impl GpuManager::ver {
                 self.g15_chan_fresh(&mut tc.lock());
             }
         }
-        p.end(Some(e));
+        p.end(Some(e.into()));
         if e == ENOMEM {
             core::mem::forget(p);
         } else {
@@ -585,8 +627,8 @@ impl GpuManager::ver {
         if let Some((ta, stamp)) = &p.ta {
             ta.shared.complete(*stamp);
         }
-        let err = p.error.take();
-        p.end(err);
+        let loss = p.error.take();
+        p.end(loss);
     }
 
     /// Locks the pending list, with the jobs tracked since it was last taken
@@ -792,49 +834,77 @@ impl GpuManager::ver {
         walked
     }
 
+    /// Whether this is the third time in `G15_EXCUSED_MS` that the firmware
+    /// ends a job of VM `vm` in a way that an honest one can meet: its own hang
+    /// stop, or a kill (`G15Work::excused`). Once costs a program a frame and
+    /// must not cost it its device; one that goes on so does hang. All within a
+    /// second of one that counted are that one: a heavy frame can have several.
+    pub(super) fn g15_often(&self, vm: u64) -> bool {
+        const G15_EXCUSED_MS: i64 = 30_000;
+        let now = Instant::<Monotonic>::now();
+        let mut last = self.g15.excused.lock();
+        let within = |last: &[(u64, Option<Instant<Monotonic>>)], ms| {
+            let recent = |t| now - t < Delta::from_millis(ms);
+            last.iter()
+                .filter(|(v, t)| *v == vm && t.is_some_and(recent))
+                .count()
+        };
+        if within(&last[..], 1000) == 0 {
+            last.rotate_right(1);
+            last[0] = (vm, Some(now));
+        }
+        within(&last[..], G15_EXCUSED_MS) >= 3
+    }
+
+    /// Fails the job a channel error names (event 7), as the kext's
+    /// `drainFirmwareEventRing` does. At the record's drain: a killed job's
+    /// stamps come right after it, and a walk that saw them first would end the
+    /// job well.
+    pub(super) fn g15_chan_err(&self, e: &G15ChanErr) {
+        // One channel lock at a time: a submission takes the TA's before the
+        // 3D's.
+        let is = |c: &Arc<G15Chan>, stamp: u32| stamp == e.stamp && c.lock().stamp_index == e.index;
+        let mut pending = self.g15_pending();
+        let Some(p) = pending
+            .iter_mut()
+            .find(|p| is(&p.chan, p.stamp) || p.ta.as_ref().is_some_and(|(c, st)| is(c, *st)))
+        else {
+            dev_err!(self.dev.as_ref(), "G15:   it names no job in flight\n");
+            return;
+        };
+        let loss = match e.kind {
+            // The memory it asked for is the host's to give.
+            0 => ENOMEM.into(),
+            1 if p.work.excused() && !self.g15_often(p._vm.id()) => ETIMEDOUT.into(),
+            1 => G15Loss::own(ETIMEDOUT),
+            _ => G15Loss::own(EIO),
+        };
+        p.error.get_or_insert(loss);
+    }
+
     /// Answers the channel errors (event 7) as the kext's
-    /// `drainFirmwareEventRing` does: fails the job the error names and sends
-    /// device control 9 (`{9, data master, the channel state's firmware VA,
-    /// stamp}` at +0x00, +0x04, +0x08 and +0x10), which lowers the stall
-    /// count the error raised and wakes the data master's scheduler. The
-    /// channel is the one of the record's stamp index: a killed job whose
-    /// stamp a walk saw first is no longer in the list, and its channel would
-    /// stay stalled. Runs in the poller.
+    /// `drainFirmwareEventRing` does: sends device control 9 (`{9, data master,
+    /// the channel state's firmware VA, stamp}` at +0x00, +0x04, +0x08 and
+    /// +0x10), which lowers the stall count the error raised and wakes the data
+    /// master's scheduler. The channel is the one of the record's stamp index: a
+    /// killed job whose stamp a walk saw first is no longer in the list, and its
+    /// channel would stay stalled. Runs in the poller.
     pub(super) fn g15_chan_errs_pending(&self) {
         // Held to the last answer: a host stop forgets the list first, and its
         // restart skips what the control ring has by then, so that no answer
         // comes to a channel set up again.
         let mut errs = self.g15.chan_errs.lock();
         for e in errs.drain_all() {
-            let err = match e.kind {
-                0 => ENOMEM,
-                1 => ETIMEDOUT,
-                _ => EIO,
-            };
-            // One channel lock at a time: a submission takes the TA's before
-            // the 3D's.
-            let is =
-                |c: &Arc<G15Chan>, stamp: u32| stamp == e.stamp && c.lock().stamp_index == e.index;
-            let mut pending = self.g15_pending();
-            let job = pending
-                .iter_mut()
-                .find(|p| is(&p.chan, p.stamp) || p.ta.as_ref().is_some_and(|(c, st)| is(c, *st)));
-            let known = job.map(|p| p.error.get_or_insert(err)).is_some();
-            drop(pending);
             let ids = self.g15.stamp_ids.lock();
             let va = ids.states.get(e.index as usize).copied().unwrap_or(0);
             drop(ids);
-            if !known || va == 0 {
-                let what = if va == 0 { "channel" } else { "job" };
+            if va == 0 {
                 dev_err!(
                     self.dev.as_ref(),
-                    "G15: channel error at stamp index {} stamp {:#x}: no such {}\n",
+                    "G15: channel error at stamp index {} stamp {:#x}: no such channel\n",
                     e.index,
-                    e.stamp,
-                    what
+                    e.stamp
                 );
-            }
-            if va == 0 {
                 continue;
             }
             let mut msg = [0u32; CTL::ver.words];
@@ -867,7 +937,7 @@ impl GpuManager::ver {
             // teardown waits out its timeout.
             for p in self.g15_pending().iter_mut() {
                 if !p.signaled {
-                    p.end(Some(ENODEV));
+                    p.end(Some(ENODEV.into()));
                 }
             }
             self.g15_run_deferred();
@@ -1027,7 +1097,10 @@ impl GpuManager::ver {
     fn g15_look(&self, oldest: Delta) -> Option<&'static str> {
         match self.g15_look_clean(oldest) {
             Some(true) => {}
-            Some(false) => return Some("the firmware takes no commands"),
+            Some(false) => {
+                self.g15_pending().iter_mut().for_each(|p| p.hung = false);
+                return Some("the firmware takes no commands");
+            }
             None => return None,
         }
         let now = Instant::<Monotonic>::now();
@@ -1036,8 +1109,11 @@ impl GpuManager::ver {
         // hardware slot.
         const NONE: u32 = u32::MAX;
         let (mut first, mut slot) = ([NONE; 64], [NONE; 64]);
+        // In a bit each, those with a job found in one before.
+        let mut long = 0u64;
         for i in 0..pending.list.len() {
             let p = &mut pending.list[i];
+            p.hung = false;
             let ctx = p.ctx as usize;
             if p.signaled || ctx >= first.len() {
                 continue;
@@ -1049,8 +1125,13 @@ impl GpuManager::ver {
                 in_slot |= s;
             }
             p.looks.kicked = kicked;
+            p.looks.in_slot = in_slot;
             if in_slot {
                 p.looks.slot_at = now;
+                p.looks.seen += 1;
+            }
+            if p.looks.seen > 1 {
+                long |= 1 << ctx;
             }
             let age = now - p.since;
             for (e, is) in [(&mut first[ctx], true), (&mut slot[ctx], in_slot)] {
@@ -1066,8 +1147,7 @@ impl GpuManager::ver {
                 continue;
             };
             let o = &pending.list[*l as usize];
-            if Arc::ptr_eq(p.work.notifier(), o.work.notifier()) && now - p.since < now - o.since
-            {
+            if Arc::ptr_eq(p.work.notifier(), o.work.notifier()) && now - p.since < now - o.since {
                 *l = i as u32;
             }
         }
@@ -1131,6 +1211,7 @@ impl GpuManager::ver {
                     if ms != 0 {
                         l.charged += G15_LOOK_MS / sharing;
                     }
+                    l.beside |= long & !(1 << ctx) != 0;
                     (ms, l.charged >= G15_TIMEOUT_MS || ms >= G15_HELD_MAX_MS)
                 };
                 let why = match (over, stuck) {
@@ -1152,10 +1233,41 @@ impl GpuManager::ver {
                 p.looks.stuck.unwrap_or(0),
                 (now - p.since).as_millis()
             );
+                // Nothing a client does makes a job that waits for nothing, a
+                // destroyed queue's is not over its time yet, and one that had
+                // a slot too long may have had little of the GPU meanwhile.
+                p.hung = !stuck && p.looks.charged >= G15_TIMEOUT_MS && !p.looks.beside;
                 hung = Some(why);
             }
         }
         hung
+    }
+
+    /// Lays the host stop for a GPU at a stand, `looks` looks after its last
+    /// progress, to the oldest job in a slot at the last one, if the slots hold
+    /// one context's alone. The first of those looks can be from before the last
+    /// job that got one, so it takes two. A job beside it is as likely the
+    /// cause, and how long each had its slot says nothing: the honest one may
+    /// have had it before. Nor is it laid to a job if the firmware ended one
+    /// before in a way that is nobody's fault, as the stand can come of that.
+    fn g15_stood(&self, looks: u32) {
+        let mut pending = self.g15_pending();
+        let (mut at, mut one) = (None::<(u32, Instant<Monotonic>, usize)>, looks > 1);
+        for (i, p) in pending.list.iter_mut().enumerate() {
+            p.hung = false;
+            if p.signaled || !p.looks.in_slot {
+                continue;
+            }
+            one &= p.error.is_none_or(|l| l.own);
+            match at {
+                Some((ctx, _, _)) if ctx != p.ctx => one = false,
+                Some((_, since, _)) if p.since - since >= Delta::from_millis(0) => {}
+                _ => at = Some((p.ctx, p.since, i)),
+            }
+        }
+        if let Some((_, _, i)) = at.filter(|_| one) {
+            pending.list[i].hung = true;
+        }
     }
 
     /// Whether a look is due and the firmware's cache clean for it: the
@@ -1190,6 +1302,7 @@ impl GpuManager::ver {
             self.g15.perf.fw_flushes.fetch_add(1, Ordering::Relaxed);
             poll.clean = None;
             poll.looked = Some(now);
+            poll.still += 1;
             return Some(true);
         }
         poll.clean = Some((end, since, epoch));
@@ -1255,6 +1368,7 @@ impl GpuManager::ver {
         // event stops the firmware so) waits for a resume no record will
         // bring: take it as a host stop.
         const G15_SILENT_STOP_MS: i64 = 500;
+        let resumes = *self.g15.resumes.lock();
         let mut poll = self.g15.poll.lock();
         if self.g15_fw_stop_flag() && !self.g15.restarting.load(Ordering::Acquire) {
             let silent = poll
@@ -1284,9 +1398,12 @@ impl GpuManager::ver {
         poll.stop_seen = None;
         // The word stays put while the GPU is idle, and the poller, which
         // stops then, last saw it before: the stall counts from the later of
-        // its last move and the oldest unfinished job's submission.
-        if poll.progress.0 != progress || !unfinished {
+        // its last move and the oldest unfinished job's submission. Nor does a
+        // stopped firmware move it.
+        if poll.progress.0 != progress || !unfinished || poll.resumes != resumes {
             poll.progress = (progress, Instant::<Monotonic>::now());
+            poll.still = 0;
+            poll.resumes = resumes;
         }
         if !unfinished {
             poll.clean = None;
@@ -1311,7 +1428,11 @@ impl GpuManager::ver {
             return;
         }
         poll.host_stop = Some(Instant::<Monotonic>::now());
+        let looks = poll.still;
         drop(poll);
+        if stalled {
+            self.g15_stood(looks);
+        }
         // The pending jobs at the first hang only: the dump takes every
         // channel's lock.
         static DUMPED: AtomicBool = AtomicBool::new(false);

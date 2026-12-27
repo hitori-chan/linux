@@ -217,6 +217,15 @@ pub(crate) enum Object {
     TimestampBuffer(Arc<mmu::KernelMapping>),
 }
 
+/// A queue, and beside its lock, which a submission can hold for long, what it
+/// has lost.
+#[pin_data]
+struct FileQueue {
+    lost: Arc<queue::QueueLost>,
+    #[pin]
+    queue: Mutex<KBox<dyn queue::Queue>>,
+}
+
 /// State associated with a client.
 // #[pin_data]
 pub(crate) struct File {
@@ -228,7 +237,7 @@ pub(crate) struct File {
     // #[pin]
     vms: xarray::XArray<KBox<Vm>>,
     // #[pin]
-    queues: xarray::XArray<Arc<Mutex<KBox<dyn queue::Queue>>>>,
+    queues: xarray::XArray<Arc<FileQueue>>,
     // #[pin]
     objects: xarray::XArray<KBox<Object>>,
 }
@@ -320,10 +329,8 @@ impl File {
                 xarray::XArray::<KBox<Vm>>::new(xarray::AllocKind::Alloc1).__init(raw_vms)?;
 
                 let raw_queues = addr_of_mut!((*slot).queues);
-                xarray::XArray::<Arc<Mutex<KBox<dyn queue::Queue>>>>::new(
-                    xarray::AllocKind::Alloc1,
-                )
-                .__init(raw_queues)?;
+                xarray::XArray::<Arc<FileQueue>>::new(xarray::AllocKind::Alloc1)
+                    .__init(raw_queues)?;
 
                 let raw_objects = addr_of_mut!((*slot).objects);
                 xarray::XArray::<KBox<Object>>::new(xarray::AllocKind::Alloc1)
@@ -342,7 +349,7 @@ impl File {
     }
 
     #[allow(clippy::type_complexity)]
-    fn queues(self: Pin<&Self>) -> Pin<&xarray::XArray<Arc<Mutex<KBox<dyn queue::Queue>>>>> {
+    fn queues(self: Pin<&Self>) -> Pin<&xarray::XArray<Arc<FileQueue>>> {
         // SAFETY: Structural pinned projection for queues.
         // We never move out of this field.
         unsafe { self.map_unchecked(|s| &s.queues) }
@@ -365,6 +372,9 @@ impl File {
 
         let gpu = &reg_data.gpu;
 
+        if data.param_group == uapi::DRM_ASAHI_PARAM_GROUP_QUEUE_STATE && data.pad == 0 {
+            return Self::queue_state(data, file);
+        }
         if data.param_group != 0 || data.pad != 0 {
             cls_pr_debug!(Errors, "get_params: Invalid arguments\n");
             return Err(EINVAL);
@@ -407,6 +417,7 @@ impl File {
         }
         if gpu.get_dyncfg().id.gpu_gen == hw::GpuGen::G15 {
             params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_MESH_PAYLOAD);
+            params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_QUEUE_STATE);
         }
         if crate::gpu::g15_ray_query(gpu.get_dyncfg()) {
             params.features |= u64::from(uapi::drm_asahi_feature_DRM_ASAHI_FEATURE_RAY_QUERY);
@@ -426,6 +437,32 @@ impl File {
             core::slice::from_raw_parts((&raw const params).cast::<u8>(), size)
         })?;
 
+        Ok(0)
+    }
+
+    /// `DRM_ASAHI_PARAM_GROUP_QUEUE_STATE`: what a queue has lost. A lost GPU's
+    /// queues tell it too. It takes no lock that a submission or a recovery holds.
+    fn queue_state(data: &uapi::drm_asahi_get_params, file: &DrmFile) -> Result<u32> {
+        const SIZE: usize = core::mem::size_of::<uapi::drm_asahi_queue_state>();
+        if data.size != SIZE as u64 {
+            return Err(EINVAL);
+        }
+        let ptr = UserPtr::from_addr(data.pointer as usize);
+        let (mut reader, mut writer) = UserSlice::new(ptr, SIZE).reader_writer();
+        let (queue_id, state) = (reader.read::<u32>()?, reader.read::<u32>()?);
+        if state != 0 {
+            return Err(EINVAL);
+        }
+        let lost = file
+            .inner()
+            .queues()
+            .lock()
+            .get(queue_id.try_into()?)
+            .ok_or(ENOENT)?
+            .lost
+            .clone();
+        writer.write(&queue_id)?;
+        writer.write(&lost.get())?;
         Ok(0)
     }
 
@@ -1102,7 +1139,13 @@ impl File {
         )?;
 
         data.queue_id = resv.index().try_into()?;
-        resv.fill(Arc::pin_init(new_mutex!(queue), GFP_KERNEL)?)?;
+        resv.fill(Arc::pin_init(
+            pin_init!(FileQueue {
+                lost: queue.lost(),
+                queue <- new_mutex!(queue),
+            }),
+            GFP_KERNEL,
+        )?)?;
 
         Ok(0)
     }
@@ -1146,7 +1189,7 @@ impl File {
         gpu.update_globals();
 
         // Upgrade to Arc<T> to drop the XArray lock early
-        let queue: Arc<Mutex<KBox<dyn queue::Queue>>> = file
+        let queue: Arc<FileQueue> = file
             .inner()
             .queues()
             .lock()
@@ -1204,11 +1247,11 @@ impl File {
         // With its share of commands in flight the queue takes no more yet. The
         // wait is interruptible, and so is that of any other thread that submits
         // to the queue meanwhile: none holds its lock.
-        let mut queue_locked = queue.lock();
+        let mut queue_locked = queue.queue.lock();
         while let Some(fence) = queue_locked.full() {
             core::mem::drop(queue_locked);
             fence.wait_timeout(true, kernel::time::Jiffies::MAX)?;
-            queue_locked = queue.lock();
+            queue_locked = queue.queue.lock();
         }
 
         let objects = file.inner().objects();

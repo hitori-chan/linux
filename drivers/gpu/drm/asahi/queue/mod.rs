@@ -134,8 +134,32 @@ fn reg_gpu(dev: &AsahiDevRef) -> Option<Arc<dyn gpu::GpuManager>> {
 /// submits some 230 commands a frame.
 const INFLIGHT_MAX: usize = 4096;
 
+/// What a queue has lost (`DRM_ASAHI_QUEUE_LOST_*`), for its client to ask: no
+/// wait tells it, as a sync object's returns success for a fence with an error.
+#[derive(Default)]
+pub(crate) struct QueueLost(AtomicU32);
+
+impl QueueLost {
+    pub(crate) fn get(&self) -> u32 {
+        self.0.load(Ordering::Acquire)
+    }
+
+    /// Before the job's fence signals.
+    fn add(&self, own: bool) {
+        let bit = if own {
+            uapi::DRM_ASAHI_QUEUE_LOST_OWN
+        } else {
+            uapi::DRM_ASAHI_QUEUE_LOST_OTHER
+        };
+        self.0.fetch_or(bit, Ordering::Release);
+    }
+}
+
 /// Trait implemented by all versioned queues.
 pub(crate) trait Queue: Send + Sync {
+    /// What the queue has lost, for the file to read without its lock.
+    fn lost(&self) -> Arc<QueueLost>;
+
     /// With [`INFLIGHT_MAX`] commands in flight, the oldest submission's fence:
     /// the caller waits for it before it submits, with the queue unlocked. It is
     /// submitted already, so it signals with no help of the caller's.
@@ -227,6 +251,8 @@ pub(crate) struct Queue {
     g15_held: Arc<Mutex<g15::G15Held::ver>>,
     /// The G15 job fences not signalled yet, in their jobs' order.
     g15_order: Arc<Mutex<g15::G15Order::ver>>,
+    /// What it has lost.
+    lost: Arc<QueueLost>,
     /// The queue's priority: its G15 channels' form and ring row.
     g15_prio: gpu::G15Prio,
     /// The finished fences of the submissions that may still be running, each
@@ -269,6 +295,8 @@ pub(crate) struct JobFence {
     /// job left on its channels, for other queues' jobs (`G15_XQ`).
     g15_vm: usize,
     g15_marks: G15XqMarks,
+    /// What its queue has lost.
+    lost: Option<Arc<QueueLost>>,
 }
 
 #[versions(AGX)]
@@ -303,8 +331,17 @@ impl JobFence::ver {
         self.pending.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A command of it did not run to its end, before its `command_complete`.
+    fn fail(self: &FenceObject<Self>, loss: gpu::G15Loss) {
+        if let Some(lost) = &self.lost {
+            lost.add(loss.own);
+        }
+        self.set_error(loss.err);
+    }
+
     fn command_complete(self: &FenceObject<Self>) {
-        let remain = self.pending.fetch_sub(1, Ordering::Relaxed) - 1;
+        // The one that signals has what every other's `fail` told.
+        let remain = self.pending.fetch_sub(1, Ordering::AcqRel) - 1;
         mod_pr_debug!(
             "JobFence[{}]: Command complete (remain: {})\n",
             self.id,
@@ -712,6 +749,7 @@ impl Queue::ver {
                 ),
                 GFP_KERNEL,
             )?,
+            lost: Arc::new(QueueLost::default(), GFP_KERNEL)?,
             g15_order: Arc::pin_init(
                 new_mutex!(g15::G15Order::ver::default(), "g15_order"),
                 GFP_KERNEL,
@@ -851,6 +889,10 @@ fn build_attachments(reader: &mut Reader<'_>, size: usize) -> Result<microseq::A
 
 #[versions(AGX)]
 impl Queue for Queue::ver {
+    fn lost(&self) -> Arc<QueueLost> {
+        self.lost.clone()
+    }
+
     fn full(&mut self) -> Option<Fence> {
         self.inflight
             .retain(|(f, _)| !matches!(f.wait_timeout(false, 0), Ok(1..)));
@@ -940,6 +982,7 @@ impl Queue for Queue::ver {
                     order: None,
                     g15_vm: 0,
                     g15_marks: Default::default(),
+                    lost: Some(self.lost.clone()),
                 },
             )?
             .into();

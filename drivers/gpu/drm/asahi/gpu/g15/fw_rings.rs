@@ -152,6 +152,7 @@ impl GpuManager::ver {
                                 e.index,
                                 e.stamp
                             );
+                                self.g15_chan_err(&e);
                                 // One of before a host stop gets no answer
                                 // (`g15_chan_errs_drop`).
                                 if n >= old

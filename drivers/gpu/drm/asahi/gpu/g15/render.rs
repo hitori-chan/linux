@@ -1385,6 +1385,7 @@ impl GpuManager::ver {
                     late: false,
                     kicks,
                     looks: G15Looks::new(),
+                    hung: false,
                     busy: Some(busy.again()),
                 },
                 d3.epoch,
