@@ -384,7 +384,9 @@ pub(crate) struct PBTable {
     pub(crate) submit_count: AtomicU32,
     /// +0x88…+0x93 `updatePowerInterfaceTarget(0/1/2)` (was +0x78, T)
     pub(crate) pwr_target: [u32; 3],
-    /// +0x94 `overrideControllerValue`, 0 at init (was +0x84, T)
+    /// +0x94 the power controller's target, not the utilization controller's
+    /// (`overrideControllerValue("power", "target")`), 0 at init (was +0x84,
+    /// T)
     pub(crate) override_controller: u32,
     /// +0x98 `chip+0x6bc` if nonzero (also copied to the transfer field
     /// +0xb0), +0x9c 100 × the perf-state cap (`updatePerfStateCap`) (was
