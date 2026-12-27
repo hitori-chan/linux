@@ -488,8 +488,7 @@ impl GpuManager::ver {
         Ok(())
     }
 
-    /// Allocates a notifier for `kicks` kicks under `key`: a pointer to the
-    /// kick count, the key, the flush threshold and no stale cutoff.
+    /// Allocates a notifier for `kicks` kicks under `key`.
     pub(crate) fn g15_notifier_new(&self, key: u32, kicks: u32) -> Result<G15Notifier> {
         let (node, count) = {
             let mut guard = self.alloc.lock();
@@ -498,24 +497,14 @@ impl GpuManager::ver {
                 .array_empty_tagged::<u8>(NTF::ver.size, b"NTFY")?;
             (node, guard.fw_nc.array_empty_tagged::<u8>(4, b"NTFC")?)
         };
-        let f = W::of(&node);
-        W::of(&count).u32(0, kicks);
-        f.u64(0, va(&count));
-        f.u32(0x08, key);
-        f.u32(0x0C, 0);
-        f.u32(0x10, 80);
-        f.u32(0x94, 0);
-        // The node is `job_fw`, write-back for the firmware, whose fills snoop:
-        // no clean (`g15_rd_stage`). The kick count is `fw_nc` (Attr2, read
-        // without a snoop): cleaned, with its own barrier, not the publish's:
-        // a compute job's notifier is made in the submit ioctl, on another
-        // CPU than its publish may run on.
-        crate::mem::dc_civac(count.raw_ptr().cast_const(), 4);
-        Ok(G15Notifier {
+        let n = G15Notifier {
             node,
             count,
             key: core::sync::atomic::AtomicU32::new(key),
-        })
+            epoch: core::sync::atomic::AtomicU32::new(0),
+        };
+        n.start(key, kicks);
+        Ok(n)
     }
 
     /// Stages `job` on `ch`: its records into the channel's record slots,

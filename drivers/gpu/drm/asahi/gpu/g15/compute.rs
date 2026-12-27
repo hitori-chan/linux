@@ -530,13 +530,25 @@ impl GpuManager::ver {
         self.g15_ring_room(cl_ring, rings[cl_ring], ch, ch.submitted_records, records)?;
         let transit = self.g15_transit();
         // The notifier's first job takes its key, in ring order.
-        let mut key = job.notifier.key.load(Ordering::Relaxed);
+        let ntf = &job.notifier;
+        let mut key = ntf.key.load(Ordering::Relaxed);
+        // A host stop's rebuild forgot the jobs staged under it before: it
+        // would never be done, as they are never counted, and its node, which
+        // still says listed, goes on no list again (the insert, 27.3's
+        // `sub_FFFFFC0000024C10`). It starts over, as a render queue takes a
+        // new one: the restart is over (`g15_ring_room`), so nothing reads
+        // the node, and those jobs have failed.
+        if key != 0 && ntf.epoch.load(Ordering::Relaxed) != ch.epoch {
+            ntf.start(0, 0);
+            key = 0;
+        }
         let first = key == 0;
         if first {
             key = self.g15.ntf_keys.fetch_add(1, Ordering::Relaxed);
-            job.notifier.key.store(key, Ordering::Relaxed);
+            ntf.key.store(key, Ordering::Relaxed);
+            ntf.epoch.store(ch.epoch, Ordering::Relaxed);
         }
-        job.kicks = job.notifier.add_kicks(1);
+        job.kicks = ntf.add_kicks(1);
         let slot = ch.submitted_records;
         job.n = n;
         job.stamp = stamp;
