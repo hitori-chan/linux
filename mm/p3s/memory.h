@@ -41,11 +41,16 @@ static inline int p3s_remap_pfn_range_size(struct vm_area_struct *vma,
 	return 0;
 }
 
-/* Insert or verify the slices of a native PFN that lie in this VMA. */
+/*
+ * Insert or verify the slices of a native PFN that lie in this VMA. With
+ * @mkwrite they are writable and dirty, all of them: the caller has done for
+ * the native page what its pfn_mkwrite() would, and a slice mapped alone
+ * would have the next fault on the others find a partial window.
+ */
 static inline vm_fault_t p3s_insert_pfn_prot(struct vm_area_struct *vma,
 					      unsigned long addr,
 					      unsigned long pfn,
-					      pgprot_t prot)
+					      pgprot_t prot, bool mkwrite)
 {
 	struct mm_struct *mm = vma->vm_mm;
 	unsigned long offset, first, end;
@@ -126,25 +131,35 @@ static inline vm_fault_t p3s_insert_pfn_prot(struct vm_area_struct *vma,
 			goto out;
 		present++;
 	}
-	if (present == count) {
-		ret = VM_FAULT_NOPAGE;
+	if (present && present != count)
 		goto out;
-	}
-	if (present)
+	ret = VM_FAULT_NOPAGE;
+	if (present && !mkwrite)
 		goto out;
 
 	for (i = 0; i < count; i++) {
 		unsigned long page_addr = first + i * PAGE_SIZE_4KB;
-		pte_t entry = pte_mkspecial(mm_frame_pte(mm,
-				(pfn << P3S_SLICE_SHIFT) + first_slice + i,
-				prot));
+		pte_t entry;
 
 		pte = i < first_count ? table[0] + i :
 					table[1] + i - first_count;
-		set_pte_at(mm, page_addr, pte, entry);
+		if (present)
+			entry = ptep_get(pte);
+		else
+			entry = pte_mkspecial(mm_frame_pte(mm,
+				(pfn << P3S_SLICE_SHIFT) + first_slice + i,
+				prot));
+		if (mkwrite) {
+			entry = pte_mkyoung(entry);
+			entry = maybe_mkwrite(pte_mkdirty(entry), vma);
+		}
+
+		if (!present)
+			set_pte_at(mm, page_addr, pte, entry);
+		else if (!ptep_set_access_flags(vma, page_addr, pte, entry, 1))
+			continue;
 		update_mmu_cache(vma, page_addr, pte);
 	}
-	ret = VM_FAULT_NOPAGE;
 out:
 	if (split) {
 		if (high_ptl != low_ptl)
