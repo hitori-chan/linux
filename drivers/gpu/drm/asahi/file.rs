@@ -186,7 +186,7 @@ impl SyncItem {
             .checked_add(out_count)
             .filter(|c| *c <= MAX_SYNCS_PER_SUBMISSION)
             .ok_or(EINVAL)?;
-        let mut vec = KVec::with_capacity(count as usize, GFP_KERNEL)?;
+        let mut vec = KVec::with_capacity(count as usize, GFP_KERNEL_ACCOUNT)?;
 
         const STRIDE: usize = core::mem::size_of::<uapi::drm_asahi_sync>();
         let size = STRIDE * count as usize;
@@ -205,7 +205,10 @@ impl SyncItem {
             // SAFETY: All bit patterns in the struct are valid
             let sync = unsafe { sync.assume_init() };
 
-            vec.push(SyncItem::parse_one(file, sync, i >= in_count)?, GFP_KERNEL)?;
+            vec.push(
+                SyncItem::parse_one(file, sync, i >= in_count)?,
+                GFP_KERNEL_ACCOUNT,
+            )?;
         }
 
         Ok(vec)
@@ -910,7 +913,12 @@ impl File {
             return Err(EINVAL);
         }
 
-        vm.unmap_range(Some(device.as_ref().as_ref()), range.start, range.range())?;
+        vm.unmap_range(
+            Some(device.as_ref().as_ref()),
+            range.start,
+            range.range(),
+            GFP_KERNEL_ACCOUNT,
+        )?;
 
         vm.bo_deferred_cleanup();
 
@@ -1022,13 +1030,18 @@ impl File {
         // The handle first: an insert that fails would drop the mapping, which
         // takes the VM's lock and sleeps, under the xarray's spinlock.
         let objects = file.inner().objects();
-        let resv = objects.lock().reserve_limit(1..=u32::MAX, GFP_KERNEL)?;
+        let resv = objects
+            .lock()
+            .reserve_limit(1..=u32::MAX, GFP_KERNEL_ACCOUNT)?;
         let mapping = Arc::new(
             reg_data.gpu.map_timestamp_buffer(bo, offset..end_offset)?,
-            GFP_KERNEL,
+            GFP_KERNEL_ACCOUNT,
         )?;
         data.object_handle = resv.index().try_into()?;
-        resv.fill(KBox::new(Object::TimestampBuffer(mapping), GFP_KERNEL)?)?;
+        resv.fill(KBox::new(
+            Object::TimestampBuffer(mapping),
+            GFP_KERNEL_ACCOUNT,
+        )?)?;
 
         Ok(0)
     }
@@ -1234,7 +1247,7 @@ impl File {
             data.cmdbuf_size as usize,
         )
         .reader();
-        reader.read_all(&mut vec, GFP_KERNEL)?;
+        reader.read_all(&mut vec, GFP_KERNEL_ACCOUNT)?;
 
         // With its share of commands in flight the client takes no more yet,
         // whatever queue they are on. How many these are is known once they are

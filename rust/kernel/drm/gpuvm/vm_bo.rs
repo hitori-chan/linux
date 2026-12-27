@@ -93,7 +93,8 @@ impl<T: DriverGpuVm> GpuVmBo<T> {
     ///
     /// Always safe to call.
     unsafe extern "C" fn vm_bo_alloc() -> *mut bindings::drm_gpuvm_bo {
-        let raw_ptr = KBox::<Self>::new_uninit(GFP_KERNEL | __GFP_ZERO)
+        // Charged: a client makes one for each object it binds in each of its VMs.
+        let raw_ptr = KBox::<Self>::new_uninit(GFP_KERNEL_ACCOUNT | __GFP_ZERO)
             .map(KBox::into_raw)
             .unwrap_or(ptr::null_mut());
 

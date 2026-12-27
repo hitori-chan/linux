@@ -27,6 +27,7 @@ use kernel::{
         DmaAddr,
         PhysicalAddr, //
     },
+    alloc::Flags,
     c_str,
     device::{
         self, //
@@ -1306,13 +1307,14 @@ impl HandoffFlush {
 fn prefetch_sgt_segments(
     dev: &device::Device<Bound>,
     gem: &gem::Object,
+    flags: Flags,
 ) -> Result<KVVec<(DmaAddr, ResourceSize)>> {
     let sgt = gem.sg_table(dev)?;
 
     // self.segments.
-    let mut segments = KVVec::with_capacity(sgt.iter().size_hint().0, GFP_KERNEL)?;
+    let mut segments = KVVec::with_capacity(sgt.iter().size_hint().0, flags)?;
     for sgt_entry in sgt.iter() {
-        segments.push((sgt_entry.dma_address(), sgt_entry.dma_len()), GFP_KERNEL)?;
+        segments.push((sgt_entry.dma_address(), sgt_entry.dma_len()), flags)?;
     }
 
     Ok(segments)
@@ -1465,7 +1467,7 @@ impl Vm {
         if vm_bo_guard.is_none() {
             // SAFETY: as for the sg table above.
             let dev = unsafe { self.dev.as_bound() };
-            let segments = prefetch_sgt_segments(dev, gem)?;
+            let segments = prefetch_sgt_segments(dev, gem, GFP_KERNEL)?;
             vm_bo_guard.replace(segments);
         }
         core::mem::drop(vm_bo_guard);
@@ -1532,7 +1534,7 @@ impl Vm {
         if vm_bo_guard.is_none() {
             // SAFETY: as for the sg table above.
             let dev = unsafe { self.dev.as_bound() };
-            let segments = prefetch_sgt_segments(dev, gem)?;
+            let segments = prefetch_sgt_segments(dev, gem, GFP_KERNEL)?;
             vm_bo_guard.replace(segments);
         }
         core::mem::drop(vm_bo_guard);
@@ -1582,9 +1584,9 @@ impl Vm {
 
         let mut resources = VmOpResources {
             preallocated_gpuvas: [
-                Some(GpuVaAlloc::<VmInner>::new(GFP_KERNEL)?),
-                Some(GpuVaAlloc::<VmInner>::new(GFP_KERNEL)?),
-                Some(GpuVaAlloc::<VmInner>::new(GFP_KERNEL)?),
+                Some(GpuVaAlloc::<VmInner>::new(GFP_KERNEL_ACCOUNT)?),
+                Some(GpuVaAlloc::<VmInner>::new(GFP_KERNEL_ACCOUNT)?),
+                Some(GpuVaAlloc::<VmInner>::new(GFP_KERNEL_ACCOUNT)?),
             ],
         };
 
@@ -1608,7 +1610,7 @@ impl Vm {
         if vm_bo_guard.is_none() {
             // SAFETY: as for the sg table above.
             let dev = unsafe { self.dev.as_bound() };
-            let segments = prefetch_sgt_segments(dev, gem)?;
+            let segments = prefetch_sgt_segments(dev, gem, GFP_KERNEL_ACCOUNT)?;
             vm_bo_guard.replace(segments);
         }
         core::mem::drop(vm_bo_guard);
@@ -1711,19 +1713,22 @@ impl Vm {
         Ok(KernelMapping(ret?, MappingOwner(self.gpuvm.clone())))
     }
 
-    /// Unmap everything in an address range.
+    /// Unmap everything in an address range. `flags` are for the GPUVAs a
+    /// split keeps: a client's request is charged for them; a teardown, which
+    /// splits nothing and must not fail at a cgroup's limit, is not.
     pub(crate) fn unmap_range<'drm>(
         &self,
         dev: Option<&'drm device::Device<Bound>>,
         iova: u64,
         size: u64,
+        flags: Flags,
     ) -> Result {
         // Unmapping a range can only do a single split, so just preallocate
         // two GPUVAs.
         let mut resources = VmOpResources {
             preallocated_gpuvas: [
-                Some(GpuVaAlloc::<VmInner>::new(GFP_KERNEL)?),
-                Some(GpuVaAlloc::<VmInner>::new(GFP_KERNEL)?),
+                Some(GpuVaAlloc::<VmInner>::new(flags)?),
+                Some(GpuVaAlloc::<VmInner>::new(flags)?),
                 None,
             ],
         };
@@ -1818,7 +1823,7 @@ impl Vm {
         if self.defer(|| DeferredUnmap::Range(iova, size))? {
             return Ok(());
         }
-        self.unmap_range(None, iova, size)
+        self.unmap_range(None, iova, size, GFP_KERNEL)
     }
 
     /// Queue an unmap if a job runs in this Vm; true if queued. It waits for the
@@ -1872,7 +1877,9 @@ impl Vm {
             for op in ops.iter() {
                 let ret = match op {
                     DeferredUnmap::Bo(gem, closed) => self.drop_mappings_since(gem, *closed),
-                    DeferredUnmap::Range(iova, size) => self.unmap_range(None, *iova, *size),
+                    DeferredUnmap::Range(iova, size) => {
+                        self.unmap_range(None, *iova, *size, GFP_KERNEL)
+                    }
                 };
                 if ret.is_err() {
                     pr_err!("Vm: a deferred unmap failed\n");
