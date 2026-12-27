@@ -1023,6 +1023,7 @@ impl GpuManager::ver {
                 .or_else(|| self.g15_rd_from_cl(|p| p.serves(want)))
                 .or_else(|| self.g15_rd_steal(|p| p.serves(want)))
                 .ok_or_else(|| {
+                    self.g15_release_unfit(want, false);
                     self.g15_rd_busy("127 stamp indices");
                     EBUSY
                 })?,
