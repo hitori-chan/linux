@@ -288,6 +288,19 @@
 			apple,dvfs-index = <0xd>;
 			apple,dvfs-levels = <1 0>, <2 0>;
 		};
+
+		/* The Neural Engine: with the request the PMP raises the fabric
+		 * by the engine's own traffic (the ADT's ane-fast-af-bw and
+		 * ane-slow-af-bw thresholds). It counts that in the block, so
+		 * only with ANE_SYS on (its parent). macOS votes no level.
+		 */
+		pmp_report_ane: report@e {
+			compatible = "apple,t6000-pmp-v2-report-entry";
+			reg = <0xe>;
+			label = "pmp-ane";
+			#power-domain-cells = <0>;
+			power-domains = <&ps_ane_sys>;
+		};
 	};
 
 	/* reg[0]: the whole firmware region (the nub's region-size): 27.2's
@@ -432,4 +445,11 @@
 
 &avd {
 	power-domains = <&pmp_report_avd>;
+};
+
+/* The engine's DARTs and its restart need ANE_SYS without the request */
+&ane0 {
+	power-domains = <&ps_ane_sys>, <&ps_ane_cpu>, <&ps_ane_td>,
+		<&ps_ane_base>, <&pmp_report_ane>;
+	power-domain-names = "sys", "cpu", "td", "base", "pmp";
 };
