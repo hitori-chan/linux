@@ -6,8 +6,8 @@
 //! Spec: parameter-buffer.md.
 
 use super::*;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize};
-use kernel::sync::SetOnce;
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize};
+use kernel::{new_mutex, sync::SetOnce};
 
 /// The GPU's clusters and the tiling segments
 /// (`halGetGtpScalingSegmentIdRangeMaxSegments` for this chip).
@@ -284,8 +284,8 @@ pub(crate) struct G15RtShared {
     /// jobs run one at a time, so its passes share it.
     pub(super) meshpay: SetOnce<fw::types::GpuArray<u8>>,
     /// The recovery generation (`G15State::rt_gen`) the TA-only buffers were
-    /// last zeroed for.
-    epoch: AtomicU32,
+    /// last zeroed for. Held while they are.
+    epoch: Pin<KBox<Mutex<u32>>>,
 }
 
 impl G15RtShared {
@@ -303,10 +303,17 @@ impl G15RtShared {
     /// zeroes a queue's resource B at its first submission after any
     /// restart. Only while no TA job of the set runs: at a recovery, the
     /// firmware stopped, or before the first pass staged after it.
+    ///
+    /// A pass may come with the generation of before a recovery that has
+    /// cleared the set since and let its next TA job run: it clears nothing
+    /// (and is built again, `g15_rd_submit_pass`). A recovery that finds a
+    /// pass clearing the set waits for its end, ahead of the resume.
     pub(super) fn clear_ta_state(&self, epoch: u32) -> bool {
-        if self.epoch.swap(epoch, Ordering::Relaxed) == epoch {
+        let mut last = self.epoch.lock();
+        if epoch.wrapping_sub(*last).cast_signed() <= 0 {
             return false;
         }
+        *last = epoch;
         for a in [
             &self.tpc,
             &self.cl_tilemaps,
@@ -465,7 +472,10 @@ impl GpuManager::ver {
             scissor: g.array_empty_tagged::<u8>(0x100, b"SCIS")?,
             dbias: g.array_empty_tagged::<u8>(0x100, b"DBIA")?,
             meshpay: SetOnce::new(),
-            epoch: AtomicU32::new(self.g15.rt_gen.load(Ordering::Relaxed)),
+            epoch: KBox::pin_init(
+                new_mutex!(self.g15.rt_gen.load(Ordering::Relaxed), "g15_rt_set"),
+                GFP_KERNEL,
+            )?,
         };
         W::of(&sh.vdm).u32(0, 0xC000_0000);
         // As `rt_array`'s, the rest cleaned once zeroed and written: the CPU
