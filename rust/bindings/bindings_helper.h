@@ -103,6 +103,7 @@
 #include <linux/serdev.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/mailbox.h>
+#include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/soc/apple/s2ram.h>
 #include <linux/sys_soc.h>

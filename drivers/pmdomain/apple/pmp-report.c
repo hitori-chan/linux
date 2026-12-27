@@ -15,12 +15,17 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
 #include <linux/sched/topology.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/s2ram.h>
 #include <asm/sysreg.h>
 
 #define PMP_REPORT_READY 0x1
+/* an entry's second half, its last write's time from bit 10 up (_readPTD, ApplePMGR_273 0xfffffe0009c280d8) */
+#define PMP_ENTRY_STAMP 8
+#define PMP_STAMP_SHIFT 10
 #define PMP_REPORT_ONLINE_TIMEOUT_US (60 * USEC_PER_SEC)
 
 #define PMP_DVFS_VALID BIT_ULL(61)
@@ -39,6 +44,8 @@ struct apple_pmp_report_offsets {
 	 * in place before it starts.
 	 */
 	bool wait_online;
+	/* the entries carry the time of their last write: apple_pmp_report_withdraw() */
+	bool stamped;
 	/* SOC-DEV-DVFS's write map: a device's DCS and fabric level floor */
 	u32 dvfs_write;
 };
@@ -686,6 +693,7 @@ static const struct apple_pmp_report_offsets apple_pmp_offsets_t6031 = {
 	.actual = 0x2080,
 	.status = 0x10,
 	.wait_online = true,
+	.stamped = true,
 	.dvfs_write = 0x11080,
 };
 
@@ -784,12 +792,19 @@ struct apple_pmp_report_entry {
 	bool probed_on;	/* always on by the probe's request, genpd has not turned it on yet */
 	bool on;
 	bool used;	/* on for genpd as the system sleep began */
-	bool left;	/* on for genpd since a suspend to RAM, its request left to its first use */
+	bool left;	/* on for genpd, its request left to its first use */
+	bool late;	/* on for genpd, its request without an answer */
+	u8 told;	/* PMP_TOLD_*: in the log since the last request that was answered */
+	bool looked;	/* late_look is queued or has run since the last answer */
+	struct delayed_work late_look;
 	u32 dvfs_idx;
 	unsigned int nstate;
 	unsigned int pstate;
 	u64 dvfs_word[PMP_ENTRY_MAX_STATES + 1];	/* [0]: no vote */
 };
+
+#define PMP_TOLD_REQUEST BIT(0)
+#define PMP_TOLD_END BIT(1)
 
 #define genpd_to_apple_pmp_report_entry(_genpd) \
 	container_of(_genpd, struct apple_pmp_report_entry, genpd)
@@ -842,6 +857,61 @@ static int apple_pmp_report_set_state(struct generic_pm_domain *genpd, bool enab
 		50000);
 }
 
+/* One line a kind, not one a use: a crashed PMP answers none of a video's frames */
+static void apple_pmp_report_tell(struct apple_pmp_report_entry *ent, u8 what, const char *text)
+{
+	if (!(ent->told & what))
+		dev_err(ent->dev, "%s\n", text);
+	ent->told |= what;
+}
+
+/* The read of an entry's word latches its stamp, for one read of it: alone it reads as 0 */
+static u64 apple_pmp_report_stamp(void __iomem *entry)
+{
+	readq(entry);
+	return readq(entry + PMP_ENTRY_STAMP) >> PMP_STAMP_SHIFT;
+}
+
+/*
+ * Takes back a request that got no answer. Its bit in the answer is 0 already, which
+ * says nothing: the PMP may be about to touch the block for it. But it writes its
+ * answer again for each write of the requests it has seen, one that changes nothing
+ * included, and not before it is done with the block (t6031pmp_273 0x100d5ec), and an
+ * entry carries the time of its last write. So the answer has to be the later one, and
+ * without the bit: one to an earlier word may come first.
+ */
+static int apple_pmp_report_withdraw(struct apple_pmp_report_entry *ent)
+{
+	struct apple_pmp_report *rep = dev_get_drvdata(ent->dev->parent);
+	void __iomem *req = rep->base + rep->offsets->tgt_read;
+	void __iomem *ack = rep->base + rep->offsets->actual;
+	u64 bit = BIT_ULL(ent->id), before, since, stamp;
+	unsigned long flags;
+	int ret;
+
+	if (!rep->offsets->stamped)
+		return apple_pmp_report_set_state(&ent->genpd, false);
+	if (apple_s2ram_pmp_lost())
+		return 0;
+
+	spin_lock_irqsave(&rep->lock, flags);
+	before = apple_pmp_report_stamp(req);
+	writeq(readq(req) & ~bit, rep->base + rep->offsets->tgt_write);
+	ret = read_poll_timeout_atomic(apple_pmp_report_stamp, since,
+				       since != before && !(readq(req) & bit), 1, 100, false, req);
+	/* again, now that the word read is the one written here */
+	since = apple_pmp_report_stamp(req);
+	spin_unlock_irqrestore(&rep->lock, flags);
+	if (ret)
+		return ret;
+	/* the latch was another reader's: every answer would seem the later one */
+	if (!since)
+		return -EAGAIN;
+
+	return read_poll_timeout_atomic(apple_pmp_report_stamp, stamp,
+					stamp > since && !(readq(ack) & bit), 100, 50000, false, ack);
+}
+
 static void apple_pmp_report_entry_vote(struct apple_pmp_report_entry *ent, u64 word)
 {
 	struct apple_pmp_report *rep = dev_get_drvdata(ent->dev->parent);
@@ -863,42 +933,130 @@ static int apple_pmp_report_entry_set_performance_state(struct generic_pm_domain
 
 	if (state > ent->nstate)
 		return -EINVAL;
-	if (ent->left && state && !apple_s2ram_pmp_lost()) {
-		apple_pmp_report_write(dev_get_drvdata(ent->dev->parent), BIT_ULL(ent->id), true);
-		ent->left = false;
-		ent->on = true;
-	}
 	if (ent->on && state != ent->pstate)
 		apple_pmp_report_entry_vote(ent, ent->dvfs_word[state]);
 	ent->pstate = state;
 	return 0;
 }
 
+/*
+ * A request without an answer: the PMP may still take it, and then touches the block.
+ * On an error genpd would turn the block off at once. So the domain counts as on, which
+ * holds the block's, and apple_pmp_report_entry_start(), next in genpd's order, gives
+ * the device the error. genpd then turns the domain off, which takes the request back.
+ */
 static int apple_pmp_report_entry_power_on(struct generic_pm_domain *genpd)
 {
 	struct apple_pmp_report_entry *ent = genpd_to_apple_pmp_report_entry(genpd);
 	int ret;
 
 	ret = apple_pmp_report_set_state(genpd, true);
+	if (ret == -ETIMEDOUT && !ent->always_on) {
+		apple_pmp_report_tell(ent, PMP_TOLD_REQUEST, "no answer from the PMP to the request");
+		WRITE_ONCE(ent->left, false);
+		WRITE_ONCE(ent->late, true);
+		return 0;
+	}
 	if (ret)
 		return ret;
 	ent->probed_on = false;
-	ent->left = false;
+	ent->told = 0;
+	ent->looked = false;
+	WRITE_ONCE(ent->left, false);
+	WRITE_ONCE(ent->late, false);
 	ent->on = true;
 	if (ent->pstate)
 		apple_pmp_report_entry_vote(ent, ent->dvfs_word[ent->pstate]);
 	return 0;
 }
 
+/* genpd's call before a device's runtime resume, its domain on: under no lock */
+static int apple_pmp_report_entry_start(struct device *dev)
+{
+	struct generic_pm_domain *genpd = pd_to_genpd(dev->pm_domain);
+	struct apple_pmp_report_entry *ent = genpd_to_apple_pmp_report_entry(genpd);
+	int ret = 0;
+
+	if (!READ_ONCE(ent->late) && !READ_ONCE(ent->left))
+		return 0;
+	/* its resume may not sleep, and genpd never turns its domain off */
+	if (pm_runtime_is_irq_safe(dev))
+		return 0;
+
+	mutex_lock(&genpd->mlock);
+	/* the display's has its own time: apple_pmp_report_disp() */
+	if (ent->left && ent->id != PMP_REPORT_T6031_DISPINT)
+		ret = apple_pmp_report_entry_power_on(genpd);
+	if (!ret && ent->late)
+		ret = -ETIMEDOUT;
+	mutex_unlock(&genpd->mlock);
+	return ret;
+}
+
+/*
+ * On an error genpd keeps the domain on, and the block's with it, and does not try
+ * again by itself: once more a second later, then after its next use. For a request
+ * that got no answer that use fails too.
+ */
 static int apple_pmp_report_entry_power_off(struct generic_pm_domain *genpd)
 {
 	struct apple_pmp_report_entry *ent = genpd_to_apple_pmp_report_entry(genpd);
+	int ret;
 
 	if (ent->on && ent->pstate)
 		apple_pmp_report_entry_vote(ent, 0);
 	ent->on = false;
-	ent->left = false;
-	return apple_pmp_report_set_state(genpd, false);
+	ret = ent->late ? apple_pmp_report_withdraw(ent) : apple_pmp_report_set_state(genpd, false);
+	if (ret) {
+		if (!ent->late)
+			WRITE_ONCE(ent->left, true);
+		apple_pmp_report_tell(ent, PMP_TOLD_END,
+				      "no answer from the PMP to the request's end: its block stays on");
+		if (!ent->looked)
+			queue_delayed_work(pm_wq, &ent->late_look, HZ);
+		ent->looked = true;
+		return ret;
+	}
+	ent->looked = false;
+	WRITE_ONCE(ent->left, false);
+	WRITE_ONCE(ent->late, false);
+	return 0;
+}
+
+/*
+ * For a driver without runtime PM, which genpd does not call start for: in its probe,
+ * before it touches the block. A request without an answer is taken back and made once
+ * more, as a deferred probe may see no other try, and one that is left goes out.
+ * -EPROBE_DEFER if @dev's own domain is one of these and its request is not answered;
+ * the detach then takes it back.
+ */
+int apple_pmp_report_answered(struct device *dev)
+{
+	struct apple_pmp_report_entry *ent;
+	struct generic_pm_domain *genpd;
+
+	if (!dev->pm_domain)
+		return 0;
+	genpd = pd_to_genpd(dev->pm_domain);
+	if (genpd->power_on != apple_pmp_report_entry_power_on)
+		return 0;
+	ent = genpd_to_apple_pmp_report_entry(genpd);
+
+	mutex_lock(&genpd->mlock);
+	if (ent->late && !apple_pmp_report_entry_power_off(genpd) &&
+	    apple_pmp_report_entry_power_on(genpd))
+		WRITE_ONCE(ent->left, true);
+	mutex_unlock(&genpd->mlock);
+	return apple_pmp_report_entry_start(dev) ? -EPROBE_DEFER : 0;
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_answered);
+
+static void apple_pmp_report_entry_late_look(struct work_struct *work)
+{
+	struct apple_pmp_report_entry *ent = container_of(to_delayed_work(work),
+							  struct apple_pmp_report_entry, late_look);
+
+	queue_work(pm_wq, &ent->genpd.power_off_work);
 }
 
 /* In the devices' suspend: genpd drops no domain any more, and its noirq phases are still ahead */
@@ -946,8 +1104,9 @@ void apple_pmp_report_ask(void)
 
 		mutex_lock(&ent->genpd.mlock);
 		held = ent->probed_on || ent->genpd.status == GENPD_STATE_ON;
-		ent->left = held && (ent->id == PMP_REPORT_T6031_DISPINT ||
+		ent->left = held && (ent->id == PMP_REPORT_T6031_DISPINT || ent->late ||
 				     (ent->nstate && !ent->used && !ent->pstate));
+		ent->late = false;
 		ask = held && !ent->left &&
 		      (ent->id != PMP_REPORT_T6031_GFX || apple_s2ram_gfx_on());
 		if (ask)
@@ -1103,6 +1262,8 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 	ent->genpd.name = name;
 	ent->genpd.power_on = apple_pmp_report_entry_power_on;
 	ent->genpd.power_off = apple_pmp_report_entry_power_off;
+	ent->genpd.dev_ops.start = apple_pmp_report_entry_start;
+	INIT_DELAYED_WORK(&ent->late_look, apple_pmp_report_entry_late_look);
 	ret = apple_pmp_report_entry_dvfs(ent);
 	if (ret)
 		return dev_err_probe(dev, ret, "bad apple,dvfs-index or apple,dvfs-levels\n");
@@ -1143,6 +1304,7 @@ static int apple_pmp_report_entry_probe(struct platform_device *pdev)
 	return 0;
 err_remove:
 	of_genpd_del_provider(node);
+	cancel_delayed_work_sync(&ent->late_look);
 	pm_genpd_remove(&ent->genpd);
 	return ret;
 }
