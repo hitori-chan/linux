@@ -273,6 +273,10 @@ pub(crate) struct G15State {
     /// past their release (None when they needed none).
     #[pin]
     releasing: Mutex<KVec<(G15Dead, Option<Option<u32>>)>>,
+    /// The kill commands the firmware may still act on, in the order sent:
+    /// each one's cookie and channel (`g15_kill_queue`, `g15_killed`).
+    #[pin]
+    kills: Mutex<KVec<(u64, Arc<G15Chan>)>>,
     /// The device's UMA page pools, one per data master (`G15UmaDm`); a
     /// queue's TA and 3D jobs use its own render pool instead when it has
     /// one.
@@ -547,6 +551,7 @@ impl G15State {
             cl_order <- new_mutex!((), "g15_cl_order"),
             dead_chans <- new_mutex!(KVec::new(), "g15_dead_chans"),
             releasing <- new_mutex!(KVec::new(), "g15_releasing"),
+            kills <- new_mutex!(KVec::new(), "g15_kills"),
             uma,
             uma_pools <- new_mutex!(KVec::new(), "g15_uma_pools"),
             uma_slot_next: AtomicU32::new(0),
