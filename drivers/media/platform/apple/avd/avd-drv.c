@@ -201,6 +201,13 @@ int avd_init_job(struct avd_ctx *ctx, enum avd_codec codec, size_t segments)
 	return ret;
 }
 
+/* A job never submitted; the slices of its picture still to come are refused. */
+void avd_drop_job(struct avd_ctx *ctx)
+{
+	kvfree(ctx->job.segments);
+	ctx->job.segments = NULL;
+}
+
 int avd_submit_job(struct avd_ctx *ctx)
 {
 	struct avd_dev *avd = ctx->dev;
