@@ -649,6 +649,7 @@ impl GpuManager::ver {
                 self.dev.as_ref(),
                 "G15:   the firmware's restart done after {ms} ms\n"
             );
+            self.g15_ctl_even();
         } else {
             dev_err!(
                 self.dev.as_ref(),

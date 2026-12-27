@@ -1868,6 +1868,33 @@ impl GpuManager::ver {
         Ok(end)
     }
 
+    /// Sets the host's count of the power-assertion commands
+    /// (`ctl_asserts_272`) to the firmware's, for the entries a host stop's
+    /// restart skipped (27.3: `sub_FFFFFC0000003350`), which the firmware
+    /// never counts: with the two apart it powers the GPU on ahead of every
+    /// later command that finds it off. Only with the ring consumed: the
+    /// firmware counts an entry before it moves the read index past it.
+    pub(super) fn g15_ctl_even(&self) {
+        let ring = self.initdata.ring_area.raw_ptr();
+        let rp = ring.wrapping_add(fw::g15::RING_REGION2_OFF + 0xC0);
+        let n = self.initdata.event_page.raw_ptr().cast::<u8>();
+        let n = n.wrapping_add(fw::g15_272::EVENT_PAGE_ASSERTS);
+        let c = ring.wrapping_add(fw::g15_272::PWR_ASSERT_CTR_OFF);
+        let next = self.g15.ctl_next.lock();
+        crate::mem::dc_civac(rp.cast_const(), 4);
+        // SAFETY: in-bounds u32s of the ring area and the event page; only
+        // the control ring's senders write the counter, under `ctl_next`.
+        unsafe {
+            if rp.cast::<u32>().read_volatile() % 256 != *next {
+                return;
+            }
+            crate::mem::dc_civac(n.cast_const(), 4);
+            c.cast::<u32>()
+                .write_volatile(n.cast::<u32>().read_volatile());
+        }
+        crate::mem::dc_civac(c.cast_const(), 4);
+    }
+
     /// Rings the device-control doorbell if the ring holds entries.
     pub(super) fn g15_ctl_ring(&self) {
         let next = *self.g15.ctl_next.lock();
