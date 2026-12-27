@@ -50,6 +50,8 @@
 #define ANE_HS_HOST		0xf7fbdff9
 #define ANE_HS_POLL_US		1000
 #define ANE_HS_TIMEOUT_US	(1000 * ANE_HS_POLL_US)
+/* between two tries to power the engine: over the PMGR's longest wait for a domain, 8 ms */
+#define ANE_POWER_RETRY_MS	20
 
 #define ANE_DMM_SIZE		0x40000
 #define ANE_BOOT_BLOCK_SIZE	0x174
@@ -606,12 +608,28 @@ static int ane_handshake(struct apple_ane *ane)
 }
 
 /*
- * The engine's domains off before the next boot. A put only queues its suppliers' idle
- * (rpm_suspend_suppliers), so a resume right after one can find ANE_CPU still powered, its
- * firmware still in an assert's loop: RUN does not restart it and the handshake reads SCRATCH 0.
- * Each domain's device is idled here and must read suspended; the kext likewise power-cycles the
- * engine before each ANE_Init (DisableANEClocksAndPower, rda AppleH11ANEInterface
- * 0xfffffe00097867a0). ANE_SYS stays up while its DARTs are active.
+ * ANE_SYS, and its power cluster above it, held on while the firmware goes down and, in a restart, till it
+ * runs again. Cut for 0.1 ms between the two, the cluster stayed busy after one of 63 such cuts, and
+ * ANE_SYS did not come on again before the machine's next boot (r274). Only while the firmware's device
+ * is up.
+ */
+void ane_sys_hold(struct apple_ane *ane)
+{
+	if (ane->pd_list)
+		pm_runtime_get_noresume(ane->pd_list->pd_devs[0]);
+}
+
+void ane_sys_release(struct apple_ane *ane)
+{
+	if (ane->pd_list)
+		pm_runtime_put_sync(ane->pd_list->pd_devs[0]);
+}
+
+/*
+ * The firmware's CPU, TD and BASE off, ANE_SYS held by the caller. A put only queues its suppliers' idle
+ * (rpm_suspend_suppliers), so a resume right after one can find ANE_CPU still powered, its firmware still
+ * in an assert's loop: RUN does not restart it and the handshake reads SCRATCH 0. Each domain's device is
+ * idled here and must read suspended.
  */
 static void ane_power_off(struct apple_ane *ane)
 {
@@ -621,7 +639,7 @@ static void ane_power_off(struct apple_ane *ane)
 	if (ane->engine)
 		pm_runtime_put_sync(ane->engine);
 	pm_runtime_put_sync(ane->dev);
-	for (i = 0; ane->pd_list && i < ane->pd_list->num_pds; i++) {
+	for (i = 1; ane->pd_list && i < ane->pd_list->num_pds; i++) {
 		struct device *pd = ane->pd_list->pd_devs[i];
 		int ret = 0;
 
@@ -634,16 +652,40 @@ static void ane_power_off(struct apple_ane *ane)
 	}
 }
 
+/*
+ * The firmware's CPU off, then its memory unmapped: a firmware that hung still runs. With the unmap first
+ * LLT faulted on its __DATA, once in 69 restarts (r274).
+ */
+static void ane_off_and_free(struct apple_ane *ane)
+{
+	ane_sys_hold(ane);
+	ane_power_off(ane);
+	ane_free_all(ane);
+	ane_sys_release(ane);
+}
+
 int ane_fw_boot(struct apple_ane *ane)
 {
 	u8 buf[0x68];
 	int ret;
 
+	if (ane->gone)
+		return -ENODEV;
 	ret = ane_fw_load(ane);
 	if (ret)
 		return ret;
 
 	ret = pm_runtime_resume_and_get(ane->dev);
+	if (ret == -ETIMEDOUT) {
+		/* a domain that is only slow is on by now, its target was left at on */
+		msleep(ANE_POWER_RETRY_MS);
+		ret = pm_runtime_resume_and_get(ane->dev);
+	}
+	if (ret == -ETIMEDOUT) {
+		ane->gone = true;
+		dev_err(ane->dev, "no power, twice: the engine is gone until the module loads again\n");
+		return -ENODEV;
+	}
 	if (ret)
 		return ret;
 	/*
@@ -702,9 +744,12 @@ int ane_fw_boot(struct apple_ane *ane)
 err_irq:
 	disable_irq(ane->irq);
 err_free:
-	ane_free_all(ane);
+	ane_off_and_free(ane);
+	return ret;
 err_rpm:
+	ane_sys_hold(ane);
 	ane_power_off(ane);
+	ane_sys_release(ane);
 	return ret;
 }
 
@@ -745,8 +790,7 @@ static void ane_fw_down(struct apple_ane *ane, bool answers)
 		ane_fw_stop(ane);
 	disable_irq(ane->irq);
 	ane->running = false;
-	ane_free_all(ane);
-	ane_power_off(ane);
+	ane_off_and_free(ane);
 }
 
 void ane_fw_shutdown(struct apple_ane *ane)

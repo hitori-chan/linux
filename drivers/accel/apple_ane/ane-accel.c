@@ -445,7 +445,8 @@ static struct dma_fence *ane_run_job(struct drm_sched_job *sj)
 	spin_unlock(&ane->job_lock);
 
 	mutex_lock(&ane->lock);
-	ret = ane_vm_attach(job->vm);
+	/* a firmware that did not come back: no DART is woken for it */
+	ret = ane->running ? ane_vm_attach(job->vm) : -ENODEV;
 	if (!ret)
 		ret = ane_prog_call(ane, job->prog->p, job->proc, job->cookie, job->info, job->dva, job->n);
 	mutex_unlock(&ane->lock);
@@ -502,6 +503,7 @@ static enum drm_gpu_sched_stat ane_timedout_job(struct drm_sched_job *sj)
 	struct apple_ane *ane = job->ane;
 	LIST_HEAD(lost);
 	int ret = 0, i;
+	bool held;
 
 	if (dma_fence_is_signaled(&sj->s_fence->finished))
 		return DRM_GPU_SCHED_STAT_NO_HANG;
@@ -513,7 +515,9 @@ static enum drm_gpu_sched_stat ane_timedout_job(struct drm_sched_job *sj)
 	list_splice_init(&ane->inflight, &lost);
 	spin_unlock(&ane->job_lock);
 	mutex_lock(&ane->lock);
-	if (ane->running) {
+	held = ane->running;
+	if (held) {
+		ane_sys_hold(ane);
 		ane_job_stop(ane);
 		ane_fw_kill(ane);
 	}
@@ -522,14 +526,17 @@ static enum drm_gpu_sched_stat ane_timedout_job(struct drm_sched_job *sj)
 		dma_fence_set_error(j->done, -ETIMEDOUT);
 		dma_fence_signal(j->done);
 	}
-	for (i = 0; ane->fw_users && i < 2; i++) {
+	for (i = 0; ane->fw_users && !ane->gone && i < 2; i++) {
 		ret = ane_fw_boot(ane);
 		if (!ret) {
 			ane_progs_reload(ane, job->vm);
 			break;
 		}
-		dev_err(ane->dev, "the firmware's restart %d: %d\n", i + 1, ret);
+		if (!ane->gone)
+			dev_err(ane->dev, "the firmware's restart %d: %d\n", i + 1, ret);
 	}
+	if (held)
+		ane_sys_release(ane);
 	mutex_unlock(&ane->lock);
 	drm_sched_start(&ane->sched, 0);
 	return DRM_GPU_SCHED_STAT_RESET;
