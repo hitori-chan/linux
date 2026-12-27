@@ -40,6 +40,7 @@ use kernel::{
     prelude::*,
     soc::apple::rtkit,
     sync::{
+        aref::ARef,
         lock::{
             mutex::MutexBackend,
             Guard, //
@@ -1790,7 +1791,9 @@ impl GpuManager for GpuManager::ver {
     }
 
     fn new_vm(&self, kernel_range: Range<u64>) -> Result<mmu::Vm> {
-        self.uat.new_vm(self.ids.vm.next(), kernel_range)
+        // Its page tables count as the caller's, whichever task fills or frees them later.
+        let owner = current!().mm().map(|mm| ARef::from(&**mm));
+        self.uat.new_vm(self.ids.vm.next(), kernel_range, owner)
     }
 
     fn bind_vm(&self, vm: &mmu::Vm) -> Result<mmu::VmBind> {

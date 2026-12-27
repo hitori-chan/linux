@@ -55,6 +55,7 @@ use kernel::{
         self,
         ResourceSize, //
     },
+    mm::Mm,
     new_mutex,
     prelude::*,
     static_lock_class,
@@ -1324,7 +1325,8 @@ impl Vm {
         self
     }
 
-    /// Create a new virtual memory address space
+    /// Create a new virtual memory address space, whose page tables count as `owner`'s
+    #[allow(clippy::too_many_arguments)]
     fn new(
         dev: driver::AsahiDevice,
         uat_inner: Arc<UatInner>,
@@ -1333,12 +1335,13 @@ impl Vm {
         fw_tables: [Range<PhysicalAddr>; 2],
         is_kernel: bool,
         id: u64,
+        owner: Option<ARef<Mm>>,
     ) -> Result<Vm> {
         let dummy_obj = gem::new_kernel_object(&dev, UAT_PGSZ)?;
         let page_table = if is_kernel {
             UatPageTable::new_with_ttb(fw_tables, IOVA_KERN_RANGE, cfg.uat_oas)?
         } else {
-            UatPageTable::new(cfg.uat_oas, fw_tables)?
+            UatPageTable::new(cfg.uat_oas, fw_tables, owner)?
         };
 
         let (va_range, gpuvm_range) = if is_kernel {
@@ -2117,8 +2120,13 @@ impl Uat {
         Ok(())
     }
 
-    /// Creates a new `Vm` linked to this UAT.
-    pub(crate) fn new_vm(&self, id: u64, kernel_range: Range<u64>) -> Result<Vm> {
+    /// Creates a new `Vm` linked to this UAT, for the process `owner` or the kernel's own use.
+    pub(crate) fn new_vm(
+        &self,
+        id: u64,
+        kernel_range: Range<u64>,
+        owner: Option<ARef<Mm>>,
+    ) -> Result<Vm> {
         Vm::new(
             self.dev.clone(),
             self.inner.clone(),
@@ -2127,6 +2135,7 @@ impl Uat {
             self.fw_tables.clone(),
             false,
             id,
+            owner,
         )
     }
 
@@ -2201,6 +2210,7 @@ impl Uat {
             fw_tables.clone(),
             false,
             1,
+            None,
         )?;
         let kernel_vm = Vm::new(
             dev.clone(),
@@ -2210,6 +2220,7 @@ impl Uat {
             fw_tables.clone(),
             true,
             0,
+            None,
         )?;
 
         dev_info!(dev.as_ref(), "MMU: Kernel page tables created\n");
