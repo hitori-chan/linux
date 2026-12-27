@@ -84,8 +84,7 @@ impl GpuManager::ver {
 
     /// The GPU is lost: every job fails, those at the gate included.
     fn g15_sleep_lost(&self) {
-        self.crashed.store(true, Ordering::Relaxed);
-        self.event_manager.fail_all(workqueue::WorkError::NoDevice);
+        self.g15_lost();
         self.g15.fw_asleep.store(false, Ordering::Release);
         self.g15_sleep_open();
         self.g15_kick(true);
