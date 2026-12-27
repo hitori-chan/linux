@@ -1795,7 +1795,10 @@ impl Vm {
         if self.defer(|| DeferredUnmap::Bo(ARef::from(gem), closed))? {
             return Ok(());
         }
-        self.drop_mappings_since(gem, closed)
+        let ret = self.drop_mappings_since(gem, closed);
+        // The mappings' `GpuVmBo` holds the object, and its pages, until this
+        self.bo_deferred_cleanup();
+        ret
     }
 
     /// Whether `gem` has a mapping in this Vm, under the exec lock an unmap

@@ -835,7 +835,7 @@ impl File {
             return Err(EINVAL);
         }
 
-        vm.bind_object(
+        let ret = vm.bind_object(
             device,
             &bo,
             data.addr,
@@ -843,11 +843,12 @@ impl File {
             data.offset,
             prot,
             single_page,
-        )?;
+        );
 
+        // A refused bind leaves a `GpuVmBo` too, which holds the object
         vm.bo_deferred_cleanup();
 
-        Ok(0)
+        ret.map(|()| 0)
     }
 
     pub(crate) fn do_gem_unbind(
@@ -913,16 +914,16 @@ impl File {
             return Err(EINVAL);
         }
 
-        vm.unmap_range(
+        let ret = vm.unmap_range(
             Some(device.as_ref().as_ref()),
             range.start,
             range.range(),
             GFP_KERNEL_ACCOUNT,
-        )?;
+        );
 
         vm.bo_deferred_cleanup();
 
-        Ok(0)
+        ret.map(|()| 0)
     }
 
     pub(crate) fn unbind_gem_object(file: &DrmFile, bo: &gem::Object) -> Result {
