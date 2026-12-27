@@ -1814,6 +1814,7 @@ impl GpuManager for GpuManager::ver {
         priority: u32,
         usc_exec_base: u64,
     ) -> Result<KBox<dyn queue::Queue>> {
+        let lists = buffer::Lists::new(&ualloc_priv)?;
         let mut kalloc = self.alloc();
         let id = self.ids.queue.next();
         Ok(KBox::new(
@@ -1822,6 +1823,7 @@ impl GpuManager for GpuManager::ver {
                 reg_data,
                 vm,
                 &mut kalloc,
+                lists,
                 ualloc,
                 ualloc_priv,
                 self.event_manager.clone(),

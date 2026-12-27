@@ -664,6 +664,7 @@ impl Queue::ver {
         reg_data: &AsahiRegData<'drm>,
         vm: mmu::Vm,
         alloc: &mut gpu::KernelAllocators,
+        lists: buffer::Lists,
         ualloc: Arc<Mutex<alloc::DefaultAllocator>>,
         ualloc_priv: Arc<Mutex<alloc::DefaultAllocator>>,
         event_manager: Arc<event::EventManager>,
@@ -718,8 +719,14 @@ impl Queue::ver {
         )?;
         let entity = sched::Entity::new(&sched, sched::Priority::Kernel)?;
 
-        let buffer =
-            buffer::Buffer::ver::new(&*reg_data.gpu, alloc, ualloc.clone(), ualloc_priv, mgr)?;
+        let buffer = buffer::Buffer::ver::new(
+            &*reg_data.gpu,
+            alloc,
+            lists,
+            ualloc.clone(),
+            ualloc_priv,
+            mgr,
+        )?;
 
         let mut ret = Queue::ver {
             dev: dev.clone(),

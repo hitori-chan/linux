@@ -546,17 +546,31 @@ impl GpuManager::ver {
         if mode == 0 {
             return Ok(None);
         }
-        let mut pools = self.g15.uma_pools.lock();
-        Self::g15_uma_sweep(&mut pools);
-        if mode == 2 {
-            if let Some(e) = pools.iter_mut().find(|e| {
-                Arc::ptr_eq(&e.vm, vm) && e.cl == cl && e.class == class && e.uma.blocks() >= blocks
-            }) {
-                e.users += 1;
-                e.gone = None;
-                return Ok(Some(e.uma.clone()));
+        let mut mem = None;
+        let mut pools = loop {
+            let mut pools = self.g15.uma_pools.lock();
+            Self::g15_uma_sweep(&mut pools);
+            if mode == 2 {
+                if let Some(e) = pools.iter_mut().find(|e| {
+                    Arc::ptr_eq(&e.vm, vm)
+                        && e.cl == cl
+                        && e.class == class
+                        && e.uma.blocks() >= blocks
+                }) {
+                    e.users += 1;
+                    e.gone = None;
+                    return Ok(Some(e.uma.clone()));
+                }
             }
-        }
+            if mem.is_some() {
+                break pools;
+            }
+            // With the list unlocked, which the poller looks at
+            // (`g15_uma_reap`), as a client's memory may be long in coming;
+            // the VM may have a pool by then.
+            drop(pools);
+            mem = Some(G15UmaMem::new(&mut vm.lock(), blocks));
+        };
         // A gone queue's pool kept for its VM's next queue makes room at
         // once when the firmware is done with it: the bound is the pools'
         // memory, and waiting out their hold (r238) cost each new VM up to
@@ -597,10 +611,9 @@ impl GpuManager::ver {
             .uma_slot_next
             .store((slot - G15_UMA_POOLS + 1) % n, Ordering::Relaxed);
         pools.reserve(1, GFP_KERNEL)?;
-        // One allocator lock at a time.
-        let mem = G15UmaMem::new(&mut vm.lock(), blocks);
         let uma_lay = &G15_UMA_V27_2;
         let made = mem
+            .unwrap_or(Err(ENOMEM))
             .and_then(|mem| G15Uma::new(&mut self.alloc.lock(), mem, slot, cl, uma_lay))
             .and_then(|u| Ok(Arc::new(u, GFP_KERNEL)?));
         match made {
