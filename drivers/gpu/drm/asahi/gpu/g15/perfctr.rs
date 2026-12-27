@@ -1110,7 +1110,7 @@ impl GpuManager::ver {
         };
         let vm = self
             .uat
-            .new_vm(self.ids.vm.next(), RING_VA..RING_VA + RING_BYTES as u64)?;
+            .new_vm(self.ids.vm.next(), RING_VA..RING_VA + RING_BYTES as u64, None)?;
         let mut ring = gem::new_kernel_object(&self.dev, RING_BYTES)?;
         let rp = ring.vmap()?.addr as usize;
         let ring_map = ring.map_at(&vm, RING_VA, mmu::PROT_GPU_SHARED_RW, false)?;

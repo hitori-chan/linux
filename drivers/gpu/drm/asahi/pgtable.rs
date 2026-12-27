@@ -17,11 +17,15 @@ use core::sync::atomic::{
 use kernel::{
     addr::PhysicalAddr,
     error::Result,
+    mm::Mm,
     page::Page,
     prelude::*,
-    sync::barrier::{
-        dma_mb,
-        Write, //
+    sync::{
+        aref::ARef,
+        barrier::{
+            dma_mb,
+            Write, //
+        }, //
     }, //
 };
 
@@ -301,6 +305,9 @@ impl Default for Prot {
 pub(crate) struct UatPageTable {
     ttb: PhysicalAddr,
     ttb_owned: bool,
+    /// The process these tables are for, in whose `VmPTE` each of them counts, or None for the
+    /// kernel's own. The struct is held, not the address space, which may go before them.
+    mm: Option<ARef<Mm>>,
     /// The firmware's regions, its page tables and its shared L2: the tables it built
     /// there are its own, linked under the kernel's TTB and under the kernel's lower one,
     /// and a drop frees only the tables `with_pages` allocated.
@@ -310,13 +317,17 @@ pub(crate) struct UatPageTable {
 }
 
 impl UatPageTable {
-    pub(crate) fn new(oas: u32, fw_tables: [Range<PhysicalAddr>; 2]) -> Result<Self> {
+    /// Empty page tables, counted as `mm`'s.
+    pub(crate) fn new(
+        oas: u32,
+        fw_tables: [Range<PhysicalAddr>; 2],
+        mm: Option<ARef<Mm>>,
+    ) -> Result<Self> {
         mod_pr_debug!("UATPageTable::new: oas={}\n", oas);
-        let ttb_page = Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?;
-        let ttb = Page::into_phys(ttb_page);
         Ok(UatPageTable {
-            ttb,
+            ttb: Self::alloc_table(mm.as_deref())?,
             ttb_owned: true,
+            mm,
             fw_tables,
             va_range: 0..(1u64 << UAT_IAS),
             oas_mask: (1u64 << oas) - 1,
@@ -365,10 +376,41 @@ impl UatPageTable {
         Ok(UatPageTable {
             ttb,
             ttb_owned: false,
+            mm: None,
             fw_tables,
             va_range,
             oas_mask: (1u64 << oas) - 1,
         })
+    }
+
+    /// Allocates an empty table of `mm`'s. A process's is charged to the cgroup of the task that
+    /// asks for it, so that the limit it meets is its own.
+    fn alloc_table(mm: Option<&Mm>) -> Result<PhysicalAddr> {
+        let gfp = if mm.is_some() {
+            GFP_KERNEL_ACCOUNT
+        } else {
+            GFP_KERNEL
+        };
+        let page = Page::alloc_page(gfp | __GFP_ZERO)?;
+        page.mod_secondary_pagetable(1);
+        if let Some(mm) = mm {
+            mm.inc_nr_ptes();
+        }
+        Ok(Page::into_phys(page))
+    }
+
+    /// Frees a table of this tree, from any task: the page knows its cgroup.
+    ///
+    /// # Safety
+    ///
+    /// `phys` comes from `alloc_table` with this tree's `mm`, and nothing uses it any more.
+    unsafe fn drop_table(&self, phys: PhysicalAddr) {
+        // SAFETY: `alloc_table` made it with Page::into_phys(), and this is its last use.
+        let page = unsafe { Page::from_phys(phys) };
+        page.mod_secondary_pagetable(-1);
+        if let Some(mm) = &self.mm {
+            mm.dec_nr_ptes();
+        }
     }
 
     /// Frees `level`'s table at `iova`, linked from the table at `parent`, if `with_pages`
@@ -398,9 +440,9 @@ impl UatPageTable {
             crate::mem::tlbi_all();
             crate::mem::sync();
         }
-        // SAFETY: a table outside the firmware's regions was allocated by `with_pages`
-        // with Page::into_phys(), and the walk that frees it drops its last reference.
-        unsafe { Page::from_phys(phys) };
+        // SAFETY: a table outside the firmware's regions was allocated by `with_pages`, and the
+        // walk that frees it drops its last reference.
+        unsafe { self.drop_table(phys) };
     }
 
     pub(crate) fn ttb(&self) -> PhysicalAddr {
@@ -510,9 +552,8 @@ impl UatPageTable {
                             let mut upte_val = shared.unwrap_or(upte.load(Ordering::Relaxed));
                             // Allocate if requested
                             if upte_val == 0 && alloc {
-                                let pt_page = Page::alloc_page(GFP_KERNEL | __GFP_ZERO)?;
-                                mod_pr_debug!("UATPageTable::with_pages: alloc PT at {:#x}\n", pt_page.phys());
-                                let pt_paddr = Page::into_phys(pt_page);
+                                let pt_paddr = Self::alloc_table(self.mm.as_deref())?;
+                                mod_pr_debug!("UATPageTable::with_pages: alloc PT at {:#x}\n", pt_paddr);
                                 upte_val = pt_paddr | PTE_TYPE_LEAF_TABLE;
                                 // The GPU may walk here at any time: the table's zeroes come before
                                 // its address, for an observer outside the inner shareable domain.
@@ -700,10 +741,8 @@ impl Drop for UatPageTable {
         }
         if self.ttb_owned {
             mod_pr_debug!("UATPageTable::drop: Free TTB {:#x}\n", self.ttb);
-            // SAFETY: If we own the ttb, it was allocated with Page::into_phys().
-            unsafe {
-                Page::from_phys(self.ttb);
-            }
+            // SAFETY: If we own the ttb, `new` allocated it, and the tables under it are gone.
+            unsafe { self.drop_table(self.ttb) };
         }
     }
 }
