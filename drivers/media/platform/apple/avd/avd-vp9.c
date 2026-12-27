@@ -173,6 +173,8 @@ struct avd_vp9_run {
 
 	const struct v4l2_ctrl_vp9_frame *decode_params;
 	const struct v4l2_ctrl_vp9_compressed_hdr *prob_updates;
+	/* last, golden and alt (avd_vp9_find_refs()) */
+	struct avd_decoded_buffer *refs[3];
 };
 
 struct avd_vp9_ctx {
@@ -206,17 +208,11 @@ struct avd_vp9_ctx {
 
 static void set_refs(struct avd_ctx *ctx, struct avd_vp9_run *run)
 {
-	const struct v4l2_ctrl_vp9_frame *frame = run->decode_params;
-	struct avd_decoded_buffer *dst, *ref_buf[4];
+	struct avd_decoded_buffer *dst, **ref_buf = run->refs;
 	dma_addr_t addr;
 	int xscale, yscale;
 
 	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
-
-	ref_buf[0] = avd_get_ref_buf(ctx, &dst->base.vb, frame->last_frame_ts);
-	ref_buf[1] =
-		avd_get_ref_buf(ctx, &dst->base.vb, frame->golden_frame_ts);
-	ref_buf[2] = avd_get_ref_buf(ctx, &dst->base.vb, frame->alt_frame_ts);
 
 	push(0, "");
 	push(0, "");
@@ -254,9 +250,9 @@ static u32 make_flags1(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	bool seg_map_lost;
 
 	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
-	last = avd_get_ref_buf(ctx, &dst->base.vb, frame->last_frame_ts);
-	golden = avd_get_ref_buf(ctx, &dst->base.vb, frame->golden_frame_ts);
-	alt = avd_get_ref_buf(ctx, &dst->base.vb, frame->alt_frame_ts);
+	last = run->refs[0];
+	golden = run->refs[1];
+	alt = run->refs[2];
 
 	/*
 	 * i have only seen V4L2_VP9_SIGN_BIAS_ALT, im simply guessing the
@@ -737,8 +733,8 @@ static int validate_dec_params(struct avd_ctx *ctx,
 	return 0;
 }
 
-static int validate_refs(struct avd_ctx *ctx, struct avd_vp9_run *run,
-			 const struct v4l2_ctrl_vp9_frame *dec_params)
+static int avd_vp9_find_refs(struct avd_ctx *ctx, struct avd_vp9_run *run,
+			     const struct v4l2_ctrl_vp9_frame *dec_params)
 {
 	struct avd_decoded_buffer *dst, *ref;
 	unsigned int width = dec_params->frame_width_minus_1 + 1;
@@ -746,34 +742,39 @@ static int validate_refs(struct avd_ctx *ctx, struct avd_vp9_run *run,
 	const u64 ts[] = { dec_params->last_frame_ts,
 			   dec_params->golden_frame_ts,
 			   dec_params->alt_frame_ts };
-
-	if (dec_params->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
-				 V4L2_VP9_FRAME_FLAG_INTRA_ONLY))
-		return 0;
+	bool inter = !(dec_params->flags & (V4L2_VP9_FRAME_FLAG_KEY_FRAME |
+					    V4L2_VP9_FRAME_FLAG_INTRA_ONLY));
+	unsigned int refused = 0;
 
 	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
 
 	/*
 	 * A VP9 reference is at most twice the frame's size and at least a
-	 * sixteenth of it. Refuse any other rather than program the hardware
-	 * with a scale no valid stream gives it.
+	 * sixteenth of it. A frame may name one that is not, and not use it: a
+	 * layer of a spatially scalable stream names the pictures of the
+	 * others. As libvpx, only a frame with no other is refused. The
+	 * hardware never gets a scale no block may use: the frame's own buffer
+	 * is in its place, as in a missing reference's.
 	 */
 	for (int i = 0; i < ARRAY_SIZE(ts); i++) {
 		ref = avd_get_ref_buf(ctx, &dst->base.vb, ts[i]);
-		if (ref == dst)
-			continue;
-
-		if (2 * width < ref->vp9.width || 2 * height < ref->vp9.height ||
-		    width > 16 * ref->vp9.width ||
-		    height > 16 * ref->vp9.height) {
-			dev_err(ctx->dev->dev,
-				"reference %d of %ux%u for a %ux%u frame\n", i,
-				ref->vp9.width, ref->vp9.height, width, height);
-			return -EINVAL;
+		if (inter && ref != dst &&
+		    (2 * width < ref->vp9.width ||
+		     2 * height < ref->vp9.height ||
+		     width > 16 * ref->vp9.width ||
+		     height > 16 * ref->vp9.height)) {
+			ref = dst;
+			refused++;
 		}
+		run->refs[i] = ref;
 	}
 
-	return 0;
+	if (refused < ARRAY_SIZE(ts))
+		return 0;
+
+	dev_err(ctx->dev->dev, "no reference of a size for a %ux%u frame\n",
+		width, height);
+	return -EINVAL;
 }
 
 static int avd_vp9_alloc_bufs(struct avd_ctx *ctx)
@@ -883,7 +884,7 @@ static int avd_vp9_run_preamble(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	if (ret)
 		return ret;
 
-	ret = validate_refs(ctx, run, dec_params);
+	ret = avd_vp9_find_refs(ctx, run, dec_params);
 	if (ret)
 		return ret;
 
