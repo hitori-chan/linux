@@ -150,8 +150,8 @@ pub(crate) struct G15State {
     drained: AtomicU64,
     /// GPU interrupt lines 0 and 4 (`g15_irq_drain`).
     irq_lines: [fw_rings::G15IrqLine; 2],
-    /// Resumes from a firmware stop so far; `resume_cv` is signalled at
-    /// each.
+    /// Resumes from a firmware stop so far, each counted before the firmware
+    /// goes on; `resume_cv` is signalled after each.
     #[pin]
     resumes: Mutex<u64>,
     #[pin]

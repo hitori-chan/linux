@@ -41,8 +41,13 @@ impl GpuManager::ver {
     /// Handles a recovery stop: waits for the stop past stop count `count`,
     /// logs what the firmware caught, marks the caught jobs failed, resets
     /// the unfinished TA jobs and resumes the firmware. Does nothing if the
-    /// firmware is not stopped.
+    /// firmware is not stopped, or the GPU is lost. The drain's lock is held.
     pub(super) fn g15_recovery(&self, count: u64, guilty: u32) {
+        // Lost while the caller waited for the drain's lock: the recovery that
+        // held it got no answer (below).
+        if self.is_crashed() {
+            return;
+        }
         let dev = self.dev.as_ref();
         let e = self.initdata.event_page.raw_ptr().cast::<u8>();
         let ev = &EVP::ver;
@@ -485,7 +490,17 @@ impl GpuManager::ver {
         // (`resumeFirmwarePostRecovery`). The host's work between the two
         // in the kext (a walk over its work queues' stamps, not decoded) is
         // not done.
-        self.g15_resume_272(e, ev.stopped);
+        // Counted before the flag clears: a host stop the poller sends once
+        // the firmware runs again would else take this recovery for one that
+        // came after its message, and leave its own stop to nobody
+        // (`g15_check_progress`).
+        *self.g15.resumes.lock() += 1;
+        if !self.g15_resume_272(e, ev.stopped) {
+            // It is stopped for good, and would be found so at every pass of
+            // the poller: the device is lost, as after a failed wake.
+            self.g15_lost();
+            self.g15_kick(true);
+        }
         if host {
             // The submissions keep waiting, for the firmware's restart
             // (`g15_check_restart`), and the failed jobs' buffers stay until
@@ -503,8 +518,8 @@ impl GpuManager::ver {
             }
         }
         // Wake the submissions that met the stop, after the flag is clear and
-        // under the lock they check it with.
-        *self.g15.resumes.lock() += 1;
+        // once none is between its check and its wait, which the lock covers.
+        drop(self.g15.resumes.lock());
         self.g15.resume_cv.notify_all();
         self.g15_irq_unmask();
     }
@@ -692,8 +707,8 @@ impl GpuManager::ver {
     // 27.2's resume (`g15_recovery`): the stopped flag at `stopped` of the
     // event page `e` to 2, then, once the firmware has set it to 3, to 0.
     // A firmware that does not reach 3 within `G15_RESUME_WAIT_MS` is left
-    // at 2 and logged.
-    fn g15_resume_272(&self, e: *mut u8, stopped: usize) {
+    // at 2 and logged: false.
+    fn g15_resume_272(&self, e: *mut u8, stopped: usize) -> bool {
         let w = e.wrapping_add(stopped).cast::<u32>();
         // SAFETY: an in-bounds u32 store into the event page.
         unsafe { w.write_volatile(2) };
@@ -709,9 +724,9 @@ impl GpuManager::ver {
             if start.elapsed() >= Delta::from_millis(G15_RESUME_WAIT_MS) {
                 dev_err!(
                     self.dev.as_ref(),
-                    "G15:   the firmware did not stop for the post-recovery\n"
+                    "G15:   the firmware did not stop for the post-recovery: the GPU is lost\n"
                 );
-                return;
+                return false;
             }
             kernel::time::delay::fsleep(Delta::from_micros(10));
         }
@@ -719,6 +734,14 @@ impl GpuManager::ver {
         unsafe { w.write_volatile(0) };
         core::sync::atomic::fence(Ordering::SeqCst);
         crate::mem::dc_civac(w.cast::<u8>().cast_const(), 4);
+        true
+    }
+
+    /// The GPU is lost until a reboot: every job fails from now on. The
+    /// caller kicks the poller, which fails those in flight.
+    pub(super) fn g15_lost(&self) {
+        self.crashed.store(true, Ordering::Relaxed);
+        self.event_manager.fail_all(workqueue::WorkError::NoDevice);
     }
 
     /// The event page's stopped flag alone.
@@ -741,6 +764,8 @@ impl GpuManager::ver {
     /// submission instead would fail innocent processes' jobs at every stop.
     /// Fails after `G15_RESUME_WAIT_MS` or once the firmware has crashed.
     pub(super) fn g15_wait_resume(&self) -> Result {
+        // The poller, which may be parked, ends a stop that left no record.
+        self.g15_kick(true);
         let start = Instant::<Monotonic>::now();
         let mut resumes = self.g15.resumes.lock();
         loop {

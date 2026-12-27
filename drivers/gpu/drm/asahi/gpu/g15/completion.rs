@@ -882,12 +882,13 @@ impl GpuManager::ver {
             (!pending.is_empty(), trailing)
         };
         // What the firmware or the host still owes: a held-back submission,
-        // an answer, a restart.
+        // an answer, a restart, a resume (a stop that left no record is this
+        // poller's to find).
         let owed = trailing
             || !self.g15.deferred.lock().is_empty()
             || !self.g15.pb_grow_reqs.lock().is_empty()
             || !self.g15.chan_errs.lock().is_empty()
-            || self.g15.restarting.load(Ordering::Relaxed);
+            || self.g15_fw_stopped();
         if owed || pending {
             // Work again: an idle release's spell starts over.
             self.g15.poll.lock().idle_since = None;
