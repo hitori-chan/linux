@@ -488,13 +488,14 @@ impl QueueJob::ver {
         // for the early-wake timeout (PB +0x9c4, 5 ms) at every idle that
         // finds the word raised (spec: spec/agx-g15c/README.md), so a count held
         // to the job's free kept the GPU on 5 ms after every job.
-        let sip = {
-            if gpu.is_crashed() {
-                return Err(ENODEV);
-            }
+        // A lost GPU's job is no exception to what follows: `advance` fails it,
+        // and its fence signals behind those of the jobs before it, which the
+        // poller fails. An error returned here would have the scheduler finish
+        // the job at once, ahead of them.
+        let sip = !gpu.is_crashed();
+        if sip {
             gpu.g15_submit_in_progress(true);
-            true
-        };
+        }
         let t = Instant::<Monotonic>::now();
         let mut run = G15Run::ver {
             gpu: gpu.clone(),
