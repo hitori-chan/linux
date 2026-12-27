@@ -13,11 +13,13 @@
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/mfd/syscon.h>
 #include <linux/reset-controller.h>
 #include <linux/module.h>
 #include <linux/soc/apple/s2ram.h>
+#include <linux/workqueue.h>
 
 #define APPLE_PMGR_RESET        BIT(31)
 #define APPLE_PMGR_AUTO_ENABLE  BIT(28)
@@ -38,6 +40,8 @@
 #define APPLE_PMGR_PS_PWRGATE   0x0
 
 #define APPLE_PMGR_PS_SET_TIMEOUT 100
+/* from a power-on that ran out to the look at what became of it, over a driver's second try */
+#define APPLE_PMGR_LATE_LOOK HZ
 /* macOS's: 0x2ee00 ticks of 24 MHz (ApplePMGR::_setPSLevel, writeReg32) */
 #define APPLE_PMGR_PS_LONG_TIMEOUT 8000
 
@@ -88,6 +92,9 @@ struct apple_pmgr_ps {
 	bool cluster;
 	/* the waits that ran out once: apple_pmgr_ps_wait() */
 	bool busy_told, off_told, on_told, auto_told, down_told, up_told;
+	/* its power-on ran out, and it has not come on or gone off since: apple_pmgr_ps_power_on() */
+	bool late;
+	struct delayed_work late_look;
 	struct regmap *tvm;
 	struct regmap *pwrgate;
 	u32 pwrgate_offset, pwrgate_ff, pwrgate_mem;
@@ -340,9 +347,66 @@ static bool apple_pmgr_ps_is_active(struct apple_pmgr_ps *ps)
 		 reg & APPLE_PMGR_AUTO_ENABLE));
 }
 
+/*
+ * genpd counts a domain whose power-on ran out as off, and turns its parents off at
+ * once, its power cluster among them, under a domain that is still on its way up.
+ * macOS ignores the time-out (waitReg32, 27.3 fffffe0009bf409c): the target stays at
+ * on, and the parents on with it. So here: the domain is marked as late, and a parent
+ * with such a child refuses to go off.
+ *
+ * The mark is written under the domain's lock, before genpd drops the parents' counts.
+ */
 static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 {
-	return apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE, true);
+	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
+	int ret = apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_ACTIVE, true);
+
+	WRITE_ONCE(ps->late, ret == -ETIMEDOUT);
+	if (ps->late)
+		mod_delayed_work(pm_wq, &ps->late_look, APPLE_PMGR_LATE_LOOK);
+	return ret;
+}
+
+/*
+ * Nobody tried a late domain again: once it has settled it goes off as any other, and
+ * then its parents, which genpd does not try again by itself. One that has not settled
+ * by now stays as it is, on its way to on, and they stay on until its next use.
+ *
+ * A system resume counts a late domain as on: settled, it is.
+ */
+static void apple_pmgr_ps_late_look(struct work_struct *work)
+{
+	struct apple_pmgr_ps *ps = container_of(to_delayed_work(work), struct apple_pmgr_ps,
+						late_look);
+	struct gpd_link *link;
+	unsigned long flags;
+	bool settled;
+	u32 reg = 0;
+
+	spin_lock_irqsave(&ps->genpd.slock, flags);
+	if (!ps->late)
+		goto out;
+
+	regmap_read(ps->regmap, ps->offset, &reg);
+	if (ps->cluster)
+		settled = FIELD_GET(APPLE_PMGR_CLUSTER_STATE, reg) == APPLE_PMGR_PS_ACTIVE;
+	else
+		settled = !(reg & APPLE_PMGR_BUSY);
+	if (ps->genpd.status == GENPD_STATE_ON) {
+		if (settled)
+			WRITE_ONCE(ps->late, false);
+		goto out;
+	}
+	if (!settled || apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_PWRGATE, false)) {
+		dev_err(ps->dev, "PS %s: stuck (now: 0x%x), its parents stay on\n",
+			ps->genpd.name, reg);
+		goto out;
+	}
+	WRITE_ONCE(ps->late, false);
+	list_for_each_entry(link, &ps->genpd.child_links, child_node)
+		queue_work(pm_wq, &link->parent->power_off_work);
+out:
+	spin_unlock_irqrestore(&ps->genpd.slock, flags);
 }
 
 /*
@@ -357,11 +421,41 @@ static bool apple_pmgr_ps_held(struct generic_pm_domain *genpd)
 	       match_string(held, ARRAY_SIZE(held), genpd->name) >= 0;
 }
 
+/*
+ * Under the parent's lock, which its list of children takes too, but not always the
+ * child's. A suspend to RAM takes the power of all of them, whatever their state.
+ */
+static bool apple_pmgr_ps_child_late(struct generic_pm_domain *genpd)
+{
+	struct gpd_link *link;
+
+	/* the marks after the count of children that are on, which genpd has found to be 0 */
+	smp_rmb();
+	list_for_each_entry(link, &genpd->parent_links, parent_node) {
+		struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(link->child);
+
+		if (link->child->power_on != apple_pmgr_ps_power_on || !READ_ONCE(ps->late))
+			continue;
+		if (!apple_s2ram_entering())
+			return true;
+		WRITE_ONCE(ps->late, false);
+	}
+	return false;
+}
+
 static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 {
+	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
+	int ret;
+
 	if (apple_pmgr_ps_held(genpd))
 		return 0;
-	return apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false);
+	if (apple_pmgr_ps_child_late(genpd))
+		return -EBUSY;
+	ret = apple_pmgr_ps_set(genpd, APPLE_PMGR_PS_PWRGATE, false);
+	if (!ret)
+		WRITE_ONCE(ps->late, false);
+	return ret;
 }
 
 #ifdef CONFIG_APPLE_S2RAM
@@ -542,6 +636,7 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	ps->genpd.name = name;
 	ps->genpd.power_on = apple_pmgr_ps_power_on;
 	ps->genpd.power_off = apple_pmgr_ps_power_off;
+	INIT_DELAYED_WORK(&ps->late_look, apple_pmgr_ps_late_look);
 
 	/* a cluster's word has neither auto-PM, a minimum state nor a reset */
 	ps->cluster = of_device_is_compatible(node, "apple,t6031-pmgr-cluster");
@@ -594,7 +689,7 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 		if (!active) {
 			dev_warn(dev, "always-on domain %s is not on at boot\n", name);
 			/* Turn it on so pm_genpd_init does not fail */
-			active = apple_pmgr_ps_power_on(&ps->genpd) == 0;
+			active = apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_ACTIVE, true) == 0;
 		}
 	} else {
 		/*
@@ -673,6 +768,7 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	return 0;
 err_remove:
 	of_genpd_del_provider(node);
+	cancel_delayed_work_sync(&ps->late_look);
 	pm_genpd_remove(&ps->genpd);
 	return ret;
 }
