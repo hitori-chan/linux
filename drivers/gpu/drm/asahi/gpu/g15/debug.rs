@@ -145,11 +145,7 @@ impl GpuManager::ver {
         ch: &G15ClChannel,
         stamp: u32,
     ) {
-        let e = ch
-            .stamp_table
-            .raw_ptr()
-            .wrapping_add(0x48 * ((stamp >> 8) & 0x7F) as usize);
-        crate::mem::dc_civac(e.cast_const(), 0x48);
+        let e = ch.shared.entry(stamp);
         // SAFETY: in-bounds u32 reads of the 128 × 0x48-byte stamp table.
         let w = |i: usize| unsafe { (e.add(i * 4) as *const u32).read_volatile() };
         dev_warn!(

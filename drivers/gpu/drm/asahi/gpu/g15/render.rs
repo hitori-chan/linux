@@ -1302,6 +1302,7 @@ impl GpuManager::ver {
                     host_at: None,
                     late: false,
                     kicks,
+                    looks: G15Looks::new(),
                 },
                 d3.epoch,
                 old_ntf,

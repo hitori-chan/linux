@@ -269,10 +269,6 @@ pub(crate) struct JobFence {
     /// job left on its channels, for other queues' jobs (`G15_XQ`).
     g15_vm: usize,
     g15_marks: G15XqMarks,
-    /// G15: the job's commands not rung yet, and the jiffies when the last was
-    /// rung (`g15_not_hung`).
-    g15_left: AtomicU64,
-    g15_rung: AtomicU64,
 }
 
 #[versions(AGX)]
@@ -585,38 +581,13 @@ impl sched::JobImpl for QueueJob::ver {
     }
 
     fn timed_out(job: &mut sched::Job<Self>) -> sched::Status {
-        // A job that waits on the host for its queue's channels is no hang
-        // (`g15_not_hung`): it gets its time again.
-        //
-        // Log the pending G15 jobs at the first timeout only (the dump takes
-        // every channel's lock), and stop the firmware: the hung job fails
-        // with every other in flight. The job goes back on the scheduler's
-        // pending list (`NoHang`), which frees it once its fence signals;
-        // the scheduler took it off, and with `NoDevice` it would leak, its
-        // buffers with it.
-        static DUMPED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        // G15's poller finds the hangs, and its host stop fails their jobs
+        // (`g15_check_progress`): a job here may wait on the host for its
+        // queue's channels, or in the firmware for a slot, behind any number of
+        // others. It goes back on the scheduler's pending list (`NoHang`), which
+        // frees it once its fence signals; the scheduler took it off, and with
+        // `NoDevice` it would leak, its buffers with it.
         if job.g15_chan.is_some() || job.g15_rd.is_some() {
-            if let Some(Ok(gpu)) =
-                reg_gpu(&job.dev).map(|g| g.arc_as_any().downcast::<gpu::GpuManager::ver>())
-            {
-                // Its run waits for the end of a suspend to RAM, while the
-                // other devices resume: it gets its time again.
-                if gpu.g15_sleeping() || job.g15_not_hung() {
-                    return sched::Status::NoHang;
-                }
-                dev_err!(
-                    job.dev.as_ref(),
-                    "QueueJob {}: Job timed out on the DRM scheduler (ran: {})\n",
-                    job.id,
-                    job.did_run
-                );
-                if !DUMPED.swap(true, Ordering::Relaxed) {
-                    gpu.g15_cl_dump_pending();
-                }
-                gpu.g15_ask_stop();
-            }
-            // Without a registration too: the scheduler's teardown cancels
-            // and frees what is on its list.
             return sched::Status::NoHang;
         }
         // FIXME: Handle timeouts properly
@@ -692,10 +663,7 @@ impl Queue::ver {
             GFP_KERNEL,
         )?;
 
-        // A G15 shader that spins keeps the firmware's progress word moving, so
-        // neither the firmware nor the host stop's 10 s window catches it, and
-        // every other queue's work waits behind it: the scheduler's timeout is
-        // the only bound, and the same 10 s.
+        // On G15 the poller finds a hang (`g15_look`): this only fires.
         #[ver(G == G15)]
         let timeout_ms = gpu::G15_TIMEOUT_MS;
         #[ver(G != G15)]
@@ -972,8 +940,6 @@ impl Queue for Queue::ver {
                     order: None,
                     g15_vm: 0,
                     g15_marks: Default::default(),
-                    g15_left: Default::default(),
-                    g15_rung: Default::default(),
                 },
             )?
             .into();

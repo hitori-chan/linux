@@ -98,6 +98,12 @@ struct G15Poll {
     progress: (u32, Instant<Monotonic>),
     /// When the last host stop was asked for.
     host_stop: Option<Instant<Monotonic>>,
+    /// When the poller last looked which jobs hold a hardware slot
+    /// (`g15_look`).
+    looked: Option<Instant<Monotonic>>,
+    /// The next look's clean of the firmware's cache (`g15_look_clean`): its
+    /// control entry once sent, since when it is due, and `reset_gen` then.
+    clean: Option<(Option<u32>, Instant<Monotonic>, u32)>,
     /// Since when nothing has been pending, while the idle release waits
     /// out its spell (`G15_IDLE_RELEASE_MS`).
     idle_since: Option<Instant<Monotonic>>,
@@ -309,9 +315,6 @@ pub(crate) struct G15State {
     /// The progress check's state.
     #[pin]
     poll: Mutex<G15Poll>,
-    /// Set by a DRM scheduler timeout: the next progress check stops the
-    /// firmware.
-    stop_asked: AtomicBool,
     /// Set while the poller waits out the idle release's spell, its last
     /// pass having found nothing pending: the next kick brings its pass
     /// forward (`g15_kick`).
@@ -565,11 +568,12 @@ impl G15State {
                     stop_seen: None,
                     progress: (0, Instant::<Monotonic>::now()),
                     host_stop: None,
+                    looked: None,
+                    clean: None,
                     idle_since: None,
                 },
                 "g15_poll"
             ),
-            stop_asked: AtomicBool::new(false),
             poll_parked: AtomicBool::new(false),
             awake_released: AtomicBool::new(false),
             perf <- G15Perf::new(),
@@ -625,8 +629,26 @@ const G15_CL_WAIT_MS: i64 = 1000;
 /// counts as late (`asahi/perf`).
 const G15_HOST_STAMP_LATE_MS: i64 = 5;
 
-/// The scheduler's timeout of a job (`Queue::new`).
+/// How long a job may have the GPU before it counts as hung (`g15_look`). The
+/// time it waits for a hardware slot does not count: the firmware gives the
+/// slots by turns that leave some clients out while more are busy than it has
+/// slots, and a job may wait behind any number of others. In its slot it
+/// shares the GPU with the other contexts that have one, so it is charged its
+/// part of the time, but no job may hold a slot for longer than
+/// `G15_HELD_MAX_MS`: a hang beside any number of busy clients is found then.
+/// Each counts from the look that first saw the job in its slot.
 pub(crate) const G15_TIMEOUT_MS: u32 = 10_000;
+pub(crate) const G15_HELD_MAX_MS: u32 = 2 * G15_TIMEOUT_MS;
+
+/// How often the poller looks which jobs hold a slot, from the time the oldest
+/// is `G15_LOOK_AFTER_MS` old.
+const G15_LOOK_MS: u32 = 1000;
+const G15_LOOK_AFTER_MS: u32 = 2000;
+
+/// How long a job may be without a slot before a line in the log says so,
+/// once: it is no hang for the looks, but nothing known makes one wait so long,
+/// save an endless one that was stored.
+const G15_NO_SLOT_MS: i64 = 30_000;
 
 /// How long the host waits for the firmware to stop, in steps of 1 ms, and
 /// then for its restart after the resume.
@@ -635,12 +657,14 @@ const G15_RESTART_MS: u32 = 2000;
 
 /// How long a submission waits for a context slot while the jobs of 63 other
 /// VMs hold them all: longer than a hang lasts, which gives back its VM's. A
-/// hung job is found `G15_TIMEOUT_MS` after its queue's last job began, or at
-/// the next timeout when it was held back (`g15_not_hung`), then come the stop
-/// and the restart, and the same again for the poller and the steps' own
-/// slack. A VM whose jobs wait for fences or for channels holds its slot as
-/// long as they do: past this, `EBUSY`.
-pub(super) const G15_SLOT_WAIT_MS: u32 = 2 * G15_TIMEOUT_MS + 2 * (G15_STOP_MS + G15_RESTART_MS);
+/// hung job is found once it has held a hardware slot for `G15_HELD_MAX_MS` at
+/// most from the look that first saw it, `G15_LOOK_AFTER_MS` and a look's time
+/// after it began, then come the stop and the restart, and the same again for
+/// its wait for the slot and the steps' own slack. A VM whose jobs wait for
+/// fences or for channels holds its slot as long as they do: past this,
+/// `EBUSY`.
+pub(super) const G15_SLOT_WAIT_MS: u32 =
+    G15_HELD_MAX_MS + G15_LOOK_AFTER_MS + G15_LOOK_MS + 2 * (G15_STOP_MS + G15_RESTART_MS);
 
 /// How long a job may stay unfinished with the firmware's progress word
 /// unmoved before the host stops the firmware: the kext's progress timer,
@@ -649,13 +673,14 @@ pub(super) const G15_SLOT_WAIT_MS: u32 = 2 * G15_TIMEOUT_MS + 2 * (G15_STOP_MS +
 /// request (HwDataB +0x2720).
 pub(crate) const G15_PROGRESS_MS: i64 = 5000;
 
-/// How long a destroyed queue's job may stay unfinished before the host
-/// stops the firmware. Nothing waits for the job, and the firmware's CL kill
-/// scan counts only a slot with a context store pending, which nothing asks
-/// for a dead queue's job but `g15_kill_queue`'s command; a job past its
-/// notifiers or a 3D job whose store does not land is not killed either. A
-/// compute job that never ends moves the progress word, so without this it
-/// would run on and keep its process's memory for good.
+/// How long after its queue's end a job may hold a hardware slot, or wait for
+/// nothing (`g15_look`), before the host stops the firmware. Nothing waits for
+/// the job, and the firmware's CL kill scan counts only a slot with a context
+/// store pending, which nothing asks for a dead queue's job but
+/// `g15_kill_queue`'s command; a job past its notifiers or a 3D job whose store
+/// does not land is not killed either. A compute job that never ends moves the
+/// progress word, so without this it would run on and keep its process's memory
+/// for good.
 const G15_DEAD_MS: i64 = 2000;
 
 /// The `isHWSoftFaultEnabled` word of the job streams: 1 when userspace is

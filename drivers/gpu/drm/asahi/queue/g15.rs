@@ -276,8 +276,6 @@ impl G15Run::ver {
             self.fence.set_error(err);
             self.fence.command_complete();
         }
-        // After them: a timeout meanwhile finds the job held back still.
-        self.fence.g15_left.store(0, Ordering::Release);
         self.next = self.steps.len();
     }
 
@@ -328,12 +326,6 @@ impl G15Run::ver {
                 };
                 let left = self.steps.len() - self.next - 1;
                 let bell = jobs >= BELL_JOBS || left == 0;
-                // Before the command can hang, the time first
-                // (`g15_not_hung`).
-                self.fence
-                    .g15_rung
-                    .store(gpu::g15_jiffies(), Ordering::Relaxed);
-                self.fence.g15_left.store(left as u64, Ordering::Release);
                 match self.submit(step, bell, wait) {
                     // A ring covers every entry published before it.
                     Ok(gpu::G15Rung::Rung(..)) if bell => {
@@ -341,14 +333,10 @@ impl G15Run::ver {
                         owed = None;
                     }
                     Ok(gpu::G15Rung::Rung(row, class)) => owed = Some((row, class)),
-                    // Not rung after all: back in the count, or a timeout
-                    // would have it for a hang. The reason goes nowhere: only
-                    // a run's first hold is counted, never the poller's.
+                    // Not rung after all. The reason goes nowhere: only a
+                    // run's first hold is counted, never the poller's.
                     Ok(gpu::G15Rung::Stopped(step)) => {
                         self.steps[self.next] = Some(step);
-                        self.fence
-                            .g15_left
-                            .store(left as u64 + 1, Ordering::Release);
                         break Some(gpu::G15Hold::Table);
                     }
                     Err(e) => {
@@ -447,29 +435,6 @@ impl QueueJob::ver {
         None
     }
 
-    /// Whether a job the scheduler timed out is none the GPU hangs on: held
-    /// back on the host with every command it rang complete, or rung only
-    /// lately. The timeout counts from the job's `run`, so a pass held back
-    /// for its queue's channels had it for a hang, and the host stop failed
-    /// every client's jobs but the held one, again every 10 s. A command that
-    /// hangs is caught by its own job's timeout, or by the next of this one.
-    ///
-    /// It takes no lock: the queue's held-back list is locked by a run that
-    /// may itself wait behind the hang (`G15Run::advance`).
-    pub(super) fn g15_not_hung(&self) -> bool {
-        // A command leaves this count before it is rung, and the pending one
-        // once it is complete: no more pending than left, none is on the GPU.
-        let left = self.fence.g15_left.load(Ordering::Acquire);
-        if self.fence.pending.load(Ordering::Relaxed) <= left {
-            return true;
-        }
-        // The timer starts just before the job's run: a second's margin, so
-        // that a job rung there is due.
-        let rung = self.fence.g15_rung.load(Ordering::Relaxed);
-        gpu::g15_jiffies().wrapping_sub(rung)
-            < kernel::time::msecs_to_jiffies(gpu::G15_TIMEOUT_MS - 1000) as u64
-    }
-
     /// Runs a G15 job: rings its commands in order, holding back from the
     /// first that waits for the other kind's work. Each command signals its
     /// share of the job's fence once complete.
@@ -530,9 +495,9 @@ impl QueueJob::ver {
         if let Some(h) = hold {
             gpu.g15_held(h);
             // A run that cannot be held back fails its commands not rung:
-            // dropped, they would never complete, the job would time out and
-            // its host stop would fail every client's jobs; left in the list
-            // with no deferral, it would hold back the queue for good.
+            // dropped, they would never complete, and the job never end; left
+            // in the list with no deferral, it would hold back the queue for
+            // good.
             if list.runs.reserve(1, GFP_KERNEL).is_err() {
                 run.cancel(ENOMEM);
             } else {
@@ -1217,8 +1182,6 @@ impl Queue::ver {
                         .then(|| self.g15_order.clone()),
                     g15_vm: vm_id,
                     g15_marks: Default::default(),
-                    g15_left: Default::default(),
-                    g15_rung: Default::default(),
                 },
             )?
             .into();
@@ -1319,7 +1282,6 @@ impl Queue::ver {
             };
             steps.push(Some(step), GFP_KERNEL)?;
             fence.add_command();
-            fence.g15_left.fetch_add(1, Ordering::Relaxed);
         }
 
         let mut job = self.entity.new_job(

@@ -188,9 +188,6 @@ pub(crate) struct G15ClChannel {
     pub(crate) chan_uncached: fw::types::GpuArray<u8>,
     /// The 256 record slots of 8 bytes, each the GPU VA of a job state.
     pub(crate) chan_cached: fw::types::GpuArray<u8>,
-    /// The table of 128 stamp entries of 0x48 bytes, zeroed once; each job's
-    /// registration rewrites its entry.
-    pub(crate) stamp_table: fw::types::GpuArray<u8>,
     /// The 0x38-byte job-slot object, created empty (the firmware allocates
     /// a slot on use).
     pub(crate) job_slot: fw::types::GpuArray<u8>,
@@ -321,6 +318,9 @@ pub(crate) struct G15ChanShared {
     /// word, which the post-process writes after the retire. None: `words`
     /// +0x04, once `fw_words` is used up.
     pub(crate) fw_word: Option<(Arc<fw::types::GpuArray<u8>>, usize)>,
+    /// The table of 128 stamp entries of 0x48 bytes, zeroed once; each job's
+    /// registration rewrites its entry.
+    pub(super) stamp_table: fw::types::GpuArray<u8>,
     /// The stamp of the last job whose fence completed (`g15_cl_retire`), a
     /// TA channel's with its pass's, which moves only forward but at a reset
     /// (`g15_chan_reset`). Every channel's moves, a TA channel's too, though
@@ -348,16 +348,30 @@ impl G15ChanShared {
     pub(super) fn new(
         words: fw::types::GpuArray<u8>,
         fw_word: Option<(Arc<fw::types::GpuArray<u8>>, usize)>,
+        stamp_table: fw::types::GpuArray<u8>,
     ) -> Result<Arc<Self>> {
         Ok(Arc::new(
             Self {
                 words,
                 fw_word,
+                stamp_table,
                 completed: AtomicU32::new(0),
                 seen: AtomicU32::new(0),
             },
             GFP_KERNEL,
         )?)
+    }
+
+    /// The stamp entry of the job at `stamp`, as memory has it: the firmware
+    /// keeps it in its cache (`g15_fw_flush`).
+    pub(super) fn entry(&self, stamp: u32) -> *const u8 {
+        let e = self
+            .stamp_table
+            .raw_ptr()
+            .wrapping_add(0x48 * ((stamp >> 8) & 0x7F) as usize)
+            .cast_const();
+        crate::mem::dc_civac(e, 0x48);
+        e
     }
 
     /// The host stamp word and the firmware's, as the firmware wrote them
@@ -775,16 +789,16 @@ impl GpuManager::ver {
         };
         let chan_uncached = guard.fw_nc.array_empty_tagged::<u8>(0x100, b"UCMN")?;
         let shared = &mut guard.shared;
+        let stamp_table = shared.array_empty_tagged::<u8>(128 * 0x48, b"STMP")?;
         let ch = G15ClChannel {
             state: shared.array_empty_tagged::<u8>(0x24C0, b"STTE")?,
             chan_uncached,
             chan_cached: shared.array_empty_tagged::<u8>(G15_CHAN_SLOTS as usize * 8, b"CCMN")?,
-            stamp_table: shared.array_empty_tagged::<u8>(128 * 0x48, b"STMP")?,
             job_slot: shared.array_empty_tagged::<u8>(0x40, b"JSLO")?,
             ctx_store,
             chan_list,
             list_va,
-            shared: G15ChanShared::new(words, fw_word)?,
+            shared: G15ChanShared::new(words, fw_word, stamp_table)?,
             preempt,
             submitted: g15_chan_start(),
             ta_floor: 0,
@@ -839,7 +853,7 @@ impl GpuManager::ver {
         Self::g15_chan_stage(ch);
         let unc_va = ch.chan_uncached.gpu_va().get();
         let cached_va = ch.chan_cached.gpu_va().get();
-        let stamp_va = ch.stamp_table.gpu_va().get();
+        let stamp_va = ch.shared.stamp_table.gpu_va().get();
         let job_slot_va = ch.job_slot.gpu_va().get();
         let chan_list_va = ch.chan_list.gpu_va().get();
         let c = W::of(&ch.state);
@@ -916,7 +930,7 @@ impl GpuManager::ver {
             &ch.state,
             &ch.chan_uncached,
             &ch.chan_cached,
-            &ch.stamp_table,
+            &ch.shared.stamp_table,
             &ch.job_slot,
             &ch.chan_list,
         ];
@@ -1208,11 +1222,11 @@ impl GpuManager::ver {
     /// +0x30 = 4, which no executor stage runs. The firmware's 1 ms tick
     /// stores the CL slots of the queues over their share and kicks them
     /// again, except at stage 0 (`HIGH`, `REALTIME`), where a compute kick
-    /// runs to its end and every other client's work waits behind it, past
-    /// the scheduler's timeout under load: the ioctl gives stage 0 only to a
-    /// privileged process. The stores stop the GPU unless each client's
-    /// compute pool is marked shared (`G15Uma::new`). 27.2's tick bills only
-    /// with PB +0x62 (QoS billing) set, as the driver and macOS set it.
+    /// runs to its end and every other client's work waits behind it: the ioctl
+    /// gives stage 0 only to a privileged process. The stores stop the GPU
+    /// unless each client's compute pool is marked shared (`G15Uma::new`).
+    /// 27.2's tick bills only with PB +0x62 (QoS billing) set, as the driver
+    /// and macOS set it.
     fn g15_chan_stage(ch: &G15ClChannel) {
         let (stage, mask, flag, _) = ch.prio.form();
         // 27.2 copies the stage to +0x34 and widens the flag (+0x40) to a
@@ -1430,14 +1444,7 @@ impl GpuManager::ver {
     /// `arm_do_whole_dcache(1, 1)` (`AGFA_ChannelConsumer+0x1198`), as M1's
     /// `DestroyContext` with no context.
     pub(crate) fn g15_fw_flush(&self) -> Result {
-        // A stopped or restarting firmware drops new entries.
-        if self.g15_fw_stopped() {
-            return Err(EBUSY);
-        }
-        let mut w = [0u32; CTL::ver.words];
-        w[0] = CTL::ver.release;
-        w[2] = 0xff << 8 | 0xff << 16;
-        let end = self.g15_ctl_send(&w)?;
+        let end = self.g15_fw_flush_send()?;
         let start = Instant::<Monotonic>::now();
         while !self.g15_ctl_consumed(Some(end)) {
             if self.g15_fw_stopped() || start.elapsed() >= Delta::from_millis(G15_RING_WAIT_MS) {
@@ -1447,6 +1454,19 @@ impl GpuManager::ver {
         }
         self.g15.perf.fw_flushes.fetch_add(1, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Sends the command of `g15_fw_flush` and returns its entry, for
+    /// `g15_ctl_consumed`.
+    pub(super) fn g15_fw_flush_send(&self) -> Result<u32> {
+        // A stopped or restarting firmware drops new entries.
+        if self.g15_fw_stopped() {
+            return Err(EBUSY);
+        }
+        let mut w = [0u32; CTL::ver.words];
+        w[0] = CTL::ver.release;
+        w[2] = 0xff << 8 | 0xff << 16;
+        self.g15_ctl_send(&w)
     }
 
     /// Ends the jobs still running on a destroyed queue's channels, its
@@ -1676,7 +1696,7 @@ impl GpuManager::ver {
     /// A step of 100 us of a run's wait for room in a stamp table
     /// (`G15Chan::stamp_room`), its first at `since`. False, at once, when the
     /// run is to be held back instead: after `G15_RING_WAIT_MS`, and for a
-    /// firmware that is stopped, crashed or about to be stopped.
+    /// firmware that is stopped or crashed.
     pub(crate) fn g15_stamp_wait(&self, since: &mut Option<Instant<Monotonic>>) -> bool {
         // The clock is read only once there is a wait: a pass's checks
         // read it about five times, each a counter read behind an ISB.
@@ -1686,7 +1706,6 @@ impl GpuManager::ver {
             now
         });
         if now - start >= Delta::from_millis(G15_RING_WAIT_MS)
-            || self.g15.stop_asked.load(Ordering::Relaxed)
             || self.g15_fw_stopped()
             || self.is_crashed()
         {

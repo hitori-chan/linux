@@ -718,6 +718,7 @@ impl GpuManager::ver {
                 host_at: None,
                 late: false,
                 kicks: job_kicks,
+                looks: G15Looks::new(),
             },
             epoch,
             transit,

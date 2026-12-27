@@ -229,6 +229,35 @@ pub(crate) struct G15ClPending {
     /// The notifier's kicks with this job's: a job with later kicks under its
     /// notifier waits for them for its host word.
     pub(super) kicks: u32,
+    /// What the looks for a hang saw of it (`g15_look`).
+    pub(super) looks: G15Looks,
+}
+
+/// What the looks saw of a job (`g15_look`), in ms. Each time counts from the
+/// look that first saw the job so: before that is not known.
+pub(super) struct G15Looks {
+    /// How long it was its context's oldest job in a hardware slot, and its
+    /// part of that time.
+    held: Option<u32>,
+    charged: u32,
+    /// Whether it is kicked or started, at the last look.
+    kicked: bool,
+    /// How long it has been its context's oldest job and waited for nothing.
+    stuck: Option<u32>,
+    /// When it was last seen in a hardware slot, or else submitted.
+    slot_at: Instant<Monotonic>,
+}
+
+impl G15Looks {
+    pub(super) fn new() -> G15Looks {
+        G15Looks {
+            held: None,
+            charged: 0,
+            kicked: false,
+            stuck: None,
+            slot_at: Instant::<Monotonic>::now(),
+        }
+    }
 }
 
 #[versions(AGX)]
@@ -958,20 +987,238 @@ impl GpuManager::ver {
             .fetch_max(us, Ordering::Relaxed);
     }
 
-    /// Asks the poller for a host stop, for a job the DRM scheduler timed
-    /// out: it fails every job in flight, the hung one included.
-    pub(crate) fn g15_ask_stop(&self) {
-        self.g15.stop_asked.store(true, Ordering::Relaxed);
-        self.g15_kick(true);
+    /// Looks which jobs hold a hardware slot, every `G15_LOOK_MS` while the
+    /// oldest unfinished one, `oldest` old, is past `G15_LOOK_AFTER_MS`, and
+    /// returns what a hung one has done:
+    /// - had the GPU for `G15_TIMEOUT_MS`, or a slot for `G15_HELD_MAX_MS`;
+    /// - waited for nothing for `G15_TIMEOUT_MS`;
+    /// - either still at a second look, `G15_DEAD_MS` after its queue's end.
+    ///
+    /// The firmware runs several jobs of an engine at once and stores one
+    /// that runs past its share to run others (`sub_FFFFFC000003A098`), so
+    /// the others' completions say nothing about it, nor does its own age: a
+    /// job may have waited for a slot all along. Its stamp entry says which:
+    /// the state (+0x00: 0 registered, 1 kicked, 2 started, 3 retired) and the
+    /// slot (+0x44, 0xFF for none; a store takes it, `sub_FFFFFC0000016EA8`).
+    /// The firmware keeps the entry in its cache, which a command has it clean
+    /// first (`g15_look_clean`).
+    ///
+    /// A job in a slot can wait for another, whose slot is then in its kick's
+    /// mask (`sub_FFFFFC0000017BA0`): one rung before it, of its own context.
+    /// So only a context's oldest job in a slot is charged with the time, and
+    /// each with its part: how the GPU shares itself among them is not known,
+    /// and even parts are taken.
+    ///
+    /// A job without a slot waits for one if it is kicked or started. In the
+    /// other states it waits for one of its context rung before it, or for a
+    /// later kick under its notifier, on its own channel: a job that waits for
+    /// more than that, a fence, a place or a channel, is held back on the host,
+    /// not rung. So a context's oldest job waits for nothing if neither it, nor
+    /// one tracked within a look after the last under its notifier (two queues'
+    /// may be rung the other way round), nor one of its channel is kicked or
+    /// started. Not seen: a shader that never ends and that the firmware
+    /// stored, before it has a slot again, and a kicked job that it never
+    /// picks.
+    fn g15_look(&self, oldest: Delta) -> Option<&'static str> {
+        match self.g15_look_clean(oldest) {
+            Some(true) => {}
+            Some(false) => return Some("the firmware takes no commands"),
+            None => return None,
+        }
+        let now = Instant::<Monotonic>::now();
+        let mut pending = self.g15_pending();
+        // By context slot: its oldest unfinished job, and its oldest in a
+        // hardware slot.
+        const NONE: u32 = u32::MAX;
+        let (mut first, mut slot) = ([NONE; 64], [NONE; 64]);
+        for i in 0..pending.list.len() {
+            let p = &mut pending.list[i];
+            let ctx = p.ctx as usize;
+            if p.signaled || ctx >= first.len() {
+                continue;
+            }
+            let (mut kicked, mut in_slot) = Self::g15_job_at(&p.chan.shared, p.stamp);
+            if let Some((c, st)) = &p.ta {
+                let (k, s) = Self::g15_job_at(&c.shared, *st);
+                kicked |= k;
+                in_slot |= s;
+            }
+            p.looks.kicked = kicked;
+            if in_slot {
+                p.looks.slot_at = now;
+            }
+            let age = now - p.since;
+            for (e, is) in [(&mut first[ctx], true), (&mut slot[ctx], in_slot)] {
+                if is && (*e == NONE || age > now - pending.list[*e as usize].since) {
+                    *e = i as u32;
+                }
+            }
+        }
+        // The last tracked under the notifier of each oldest one.
+        let mut last = first;
+        for (i, p) in pending.list.iter().enumerate().filter(|(_, p)| !p.signaled) {
+            let Some(l) = last.get_mut(p.ctx as usize) else {
+                continue;
+            };
+            let o = &pending.list[*l as usize];
+            if Arc::ptr_eq(p.work.notifier(), o.work.notifier()) && now - p.since < now - o.since
+            {
+                *l = i as u32;
+            }
+        }
+        // In a bit whether the oldest may wait for one that is kicked or started.
+        let mut waits = 0u64;
+        for p in pending
+            .list
+            .iter()
+            .filter(|p| !p.signaled && p.looks.kicked)
+        {
+            let Some(l) = last
+                .get(p.ctx as usize)
+                .and_then(|&i| pending.list.get(i as usize))
+            else {
+                continue;
+            };
+            if Arc::ptr_eq(&p.chan, &l.chan)
+                || p.since - l.since < Delta::from_millis(i64::from(G15_LOOK_MS))
+            {
+                waits |= 1 << p.ctx;
+            }
+        }
+        let sharing = slot.iter().filter(|&&i| i != NONE).count() as u32;
+        let again = |t: &mut Option<u32>| {
+            let ms = t.map_or(0, |t| t + G15_LOOK_MS);
+            *t = Some(ms);
+            ms
+        };
+        let mut hung = None;
+        for (ctx, (first, slot)) in first.into_iter().zip(slot).enumerate() {
+            if first == NONE {
+                continue;
+            }
+            let stuck = waits & (1 << ctx) == 0;
+            if !stuck {
+                let p = &mut pending.list[first as usize];
+                p.looks.stuck = None;
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if now - p.looks.slot_at >= Delta::from_millis(G15_NO_SLOT_MS)
+                    && !WARNED.swap(true, Ordering::Relaxed)
+                {
+                    dev_warn!(
+                        self.dev.as_ref(),
+                        "G15: a job of pid {} (ctx {ctx}, stamp {:#x}) has had no hardware slot for {G15_NO_SLOT_MS} ms\n",
+                        p.pid,
+                        p.stamp
+                    );
+                }
+            }
+            for (i, stuck) in [(if stuck { first } else { NONE }, true), (slot, false)] {
+                if i == NONE {
+                    continue;
+                }
+                let p = &mut pending.list[i as usize];
+                let l = &mut p.looks;
+                let (ms, over) = if stuck {
+                    let ms = again(&mut l.stuck);
+                    (ms, ms >= G15_TIMEOUT_MS)
+                } else {
+                    let ms = again(&mut l.held);
+                    if ms != 0 {
+                        l.charged += G15_LOOK_MS / sharing;
+                    }
+                    (ms, l.charged >= G15_TIMEOUT_MS || ms >= G15_HELD_MAX_MS)
+                };
+                let why = match (over, stuck) {
+                    (true, false) => "a job had the GPU past its time",
+                    (true, true) => "a job waits for nothing and does not end",
+                    _ if ms != 0 && self.g15_chan_dead(&p.chan) => {
+                        "a destroyed queue's job does not end"
+                    }
+                    _ => continue,
+                };
+                dev_err!(
+                self.dev.as_ref(),
+                "G15: {why}: pid {} ctx {} stamp {:#x}, {} ms in a slot, {} ms of the GPU, {} ms stuck, rung {} ms ago\n",
+                p.pid,
+                p.ctx,
+                p.stamp,
+                p.looks.held.unwrap_or(0),
+                p.looks.charged,
+                p.looks.stuck.unwrap_or(0),
+                (now - p.since).as_millis()
+            );
+                hung = Some(why);
+            }
+        }
+        hung
+    }
+
+    /// Whether a look is due and the firmware's cache clean for it: the
+    /// command for that (`g15_fw_flush_send`) goes at one pass of the poller
+    /// and the look is at a later one, which finds it taken, so that the
+    /// poller never waits. False once the firmware has not taken it for
+    /// `G15_TIMEOUT_MS`. A GPU whose jobs all end in time gets none.
+    fn g15_look_clean(&self, oldest: Delta) -> Option<bool> {
+        let epoch = self.g15.reset_gen.load(Ordering::Relaxed);
+        let now = Instant::<Monotonic>::now();
+        let mut poll = self.g15.poll.lock();
+        if oldest < Delta::from_millis(i64::from(G15_LOOK_AFTER_MS)) {
+            poll.clean = None;
+            return None;
+        }
+        // A host stop's restart skips the ring's entries.
+        let (mut end, since) = match poll.clean {
+            Some((end, since, e)) if e == epoch => (end, since),
+            _ if poll
+                .looked
+                .is_some_and(|t| now - t < Delta::from_millis(i64::from(G15_LOOK_MS))) =>
+            {
+                return None;
+            }
+            _ => (None, now),
+        };
+        if end.is_none() {
+            // A full ring is as one whose entry is not taken.
+            end = self.g15_fw_flush_send().ok();
+        }
+        if end.is_some() && self.g15_ctl_consumed(end) {
+            self.g15.perf.fw_flushes.fetch_add(1, Ordering::Relaxed);
+            poll.clean = None;
+            poll.looked = Some(now);
+            return Some(true);
+        }
+        poll.clean = Some((end, since, epoch));
+        (now - since >= Delta::from_millis(i64::from(G15_TIMEOUT_MS))).then_some(false)
+    }
+
+    /// The job at `stamp` of a channel, by its stamp entry (`g15_look`):
+    /// whether it is kicked or started, and whether it has a hardware slot too.
+    /// An entry the firmware has not registered the job in yet is the last
+    /// one's, retired, or zero.
+    fn g15_job_at(c: &G15ChanShared, stamp: u32) -> (bool, bool) {
+        let e = c.entry(stamp);
+        // SAFETY: in-bounds reads of the stamp entry's 0x48 bytes: the state's
+        // u32 and the slot's byte.
+        let (state, slot) =
+            unsafe { (e.cast::<u32>().read_volatile(), e.add(0x44).read_volatile()) };
+        let kicked = matches!(state, 1 | 2);
+        (kicked, kicked && slot != 0xFF)
+    }
+
+    /// Whether `ch` is of a queue destroyed `G15_DEAD_MS` ago or before.
+    fn g15_chan_dead(&self, ch: &Arc<G15Chan>) -> bool {
+        self.g15.dead_chans.lock().iter().any(|(d, t)| {
+            t.elapsed() >= Delta::from_millis(G15_DEAD_MS) && d.chans().any(|c| Arc::ptr_eq(c, ch))
+        })
     }
 
     /// The host's progress check (the kext's progress timer): a job left
     /// unfinished while the firmware's progress word (event page `+0x45C0`,
     /// `AGXArmFirmware::checkGPUProgress`) stays put for `G15_PROGRESS_MS` is
-    /// a hang the firmware did not catch, and so is a destroyed queue's job
-    /// left unfinished for `G15_DEAD_MS` (the firmware raises the word for
-    /// every CL slot whose counters move, so a shader that spins forever
-    /// moves it) and a job the DRM scheduler timed out. The host then stops
+    /// a hang the firmware did not catch, and so is a job that keeps its
+    /// hardware slot or waits for nothing (`g15_look`): the firmware raises the word for every CL
+    /// slot whose counters move, so a shader that spins forever moves it, as
+    /// does any other client's work. The host then stops
     /// the firmware (`stopFirmwareForRecoveryInspection`: message 0x85 with
     /// the stop count), at most once per `G15_PROGRESS_MS`, and waits for
     /// the stop, which posts no record: the stop count passes the one sent
@@ -1036,21 +1283,22 @@ impl GpuManager::ver {
         if poll.progress.0 != progress || !unfinished {
             poll.progress = (progress, Instant::<Monotonic>::now());
         }
+        if !unfinished {
+            poll.clean = None;
+        }
         let stalled = oldest.is_some_and(|a| {
             a.min(poll.progress.1.elapsed()) >= Delta::from_millis(G15_PROGRESS_MS)
         });
-        let dead = self
-            .g15
-            .dead_chans
-            .lock()
-            .iter()
-            .any(|(_, t)| t.elapsed() >= Delta::from_millis(G15_DEAD_MS));
-        // A request a recovery or another host stop overtakes is dropped:
-        // either failed the job too.
-        let asked = self.g15.stop_asked.swap(false, Ordering::Relaxed) && unfinished;
-        if !(stalled || dead || asked) || self.g15_fw_stopped() {
+        drop(poll);
+        let hung = if stalled {
+            None
+        } else {
+            oldest.and_then(|a| self.g15_look(a))
+        };
+        if !(stalled || hung.is_some()) || self.g15_fw_stopped() {
             return;
         }
+        let mut poll = self.g15.poll.lock();
         if poll
             .host_stop
             .is_some_and(|t| t.elapsed() < Delta::from_millis(G15_PROGRESS_MS))
@@ -1059,22 +1307,26 @@ impl GpuManager::ver {
         }
         poll.host_stop = Some(Instant::<Monotonic>::now());
         drop(poll);
-        if stalled {
-            dev_err!(
-                self.dev.as_ref(),
-                "G15: no GPU progress for {G15_PROGRESS_MS} ms with a job unfinished: host stop (stop count {count})\n"
-            );
-        } else if dead {
-            dev_err!(
-                self.dev.as_ref(),
-                "G15: a destroyed queue's job unfinished for {G15_DEAD_MS} ms: host stop (stop count {count})\n"
-            );
-        } else {
-            dev_err!(
-                self.dev.as_ref(),
-                "G15: a job timed out on the DRM scheduler: host stop (stop count {count})\n"
-            );
+        // The pending jobs at the first hang only: the dump takes every
+        // channel's lock.
+        static DUMPED: AtomicBool = AtomicBool::new(false);
+        if hung.is_some() && !DUMPED.swap(true, Ordering::Relaxed) {
+            self.g15_cl_dump_pending();
         }
+        self.g15_host_stop(
+            count,
+            hung.unwrap_or("no GPU progress with a job unfinished"),
+        );
+    }
+
+    /// Stops the firmware, whose stop count is `count`, for `why`, and has the
+    /// recovery set things up again (`g15_check_progress`).
+    pub(super) fn g15_host_stop(&self, count: u64, why: &str) {
+        let e = self.initdata.event_page.raw_ptr().cast::<u8>();
+        dev_err!(
+            self.dev.as_ref(),
+            "G15: {why}: host stop (stop count {count})\n"
+        );
         // A stop of the firmware's own (a fault's, or its own timeout's) can
         // come after the message went and before the firmware acts on it:
         // the count sent is then stale and the firmware ignores the message
