@@ -482,7 +482,7 @@ static void apple_jpeg_set_pointers(struct apple_jpeg_dev *jpeg,
 				    const struct apple_jpeg_job *job)
 {
 	bool two_planes = job->fmt->vsub;
-	dma_addr_t rd = job->src + job->data_offset;
+	dma_addr_t rd = job->src;
 	dma_addr_t rd_end = job->src + job->src_size - 1;
 	dma_addr_t wr0 = job->dst;
 	dma_addr_t wr1 = two_planes ? job->dst + job->plane1_offset : job->dst;
@@ -511,7 +511,7 @@ static void apple_jpeg_set_pointers(struct apple_jpeg_dev *jpeg,
 int apple_jpeg_hw_decode(struct apple_jpeg_dev *jpeg,
 			 const struct apple_jpeg_job *job)
 {
-	u32 mode = job->fmt->mode, run, i;
+	u32 mode = job->fmt->mode, run;
 	struct apple_jpeg_boundary b;
 	int ret;
 
@@ -521,8 +521,6 @@ int apple_jpeg_hw_decode(struct apple_jpeg_dev *jpeg,
 	ret = apple_jpeg_boundary(job, &b);
 	if (ret)
 		return ret;
-	if (job->hdr_len > JPEG_HDR_WINDOW_SIZE || job->hdr_len % 4)
-		return -EINVAL;
 
 	jpeg_write(jpeg, JPEG_CTRL, JPEG_CTRL_SETUP);
 	jpeg_write(jpeg, JPEG_START, 0);
@@ -542,15 +540,11 @@ int apple_jpeg_hw_decode(struct apple_jpeg_dev *jpeg,
 	jpeg_write(jpeg, JPEG_SCALE, apple_jpeg_scale_code(job->scale));
 	apple_jpeg_set_pointers(jpeg, job);
 
-	for (i = 0; i < job->hdr_len; i += 4)
-		jpeg_write(jpeg, JPEG_HDR_WINDOW + i,
-			   get_unaligned_le32(job->hdr + i));
-
 	/* a single slice; no crop (the reset cleared JPEG_CROP_*) */
 	jpeg_write(jpeg, JPEG_SLICE_INDEX, 0);
 	jpeg_write(jpeg, JPEG_SLICE_MORE, 0);
-	jpeg_write(jpeg, JPEG_SLICE_BYTES, job->slice_bytes);
-	jpeg_write(jpeg, JPEG_HDR_BYTES, job->hdr_len);
+	jpeg_write(jpeg, JPEG_SLICE_BYTES, 0);
+	jpeg_write(jpeg, JPEG_HDR_BYTES, 0);
 	jpeg_write(jpeg, JPEG_MCU_IMG_W, 0);
 	jpeg_write(jpeg, JPEG_MCU_IMG_H, 0);
 
