@@ -537,6 +537,15 @@ impl GpuManager::ver {
     /// bound (the kext unbinds them), and HwDataA and the power block keep
     /// their values (the kext writes its boot values again).
     fn g15_host_reinit(&self) -> KVec<G15ClPending> {
+        // The list is held from here until it is taken below: a submission
+        // sets its channel up again from the new generation on, which moves
+        // the stamp words to the channel's last stamp, and a walk would then
+        // signal jobs that never ran as complete.
+        let mut pending = self.g15_pending();
+        // The stopped firmware writes no word: a job complete by now, its
+        // event not seen yet or lost, is no job in flight. Read before the
+        // new generation and before any channel below is set up again.
+        self.g15_signal_reached(&mut pending);
         // Under the rings lock: a submission publishes either before the new
         // generation, which its `g15_track` then finds (unless the job is
         // already in the list taken below), or after it, where
@@ -548,7 +557,10 @@ impl GpuManager::ver {
             // new generation finds the restart too (`g15_orphan`).
             self.g15.reset_gen.fetch_add(1, Ordering::Release);
         }
-        let (mut orphans, mut left) = self.g15_pending().take();
+        // With those tracked meanwhile.
+        self.g15_pending_more(&mut pending);
+        let (mut orphans, mut left) = pending.take();
+        drop(pending);
         for p in Iterator::chain(orphans.iter_mut(), left.iter_mut()) {
             if !p.signaled {
                 p.signaled = true;

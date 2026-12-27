@@ -553,10 +553,34 @@ impl GpuManager::ver {
     /// moved in (`G15State::incoming`). If the list cannot grow, the guard
     /// holds the incoming list too, so no reader misses a job.
     pub(super) fn g15_pending(&self) -> G15Pending<'_> {
-        let mut list = self.g15.pending.lock();
-        let mut incoming = self.g15.incoming.lock();
-        let left = (!Self::g15_merge(&mut list, &mut incoming)).then_some(incoming);
-        G15Pending { list, left }
+        let mut pending = G15Pending {
+            list: self.g15.pending.lock(),
+            left: None,
+        };
+        self.g15_pending_more(&mut pending);
+        pending
+    }
+
+    /// Moves the jobs tracked since `pending` was locked in, as `g15_pending`.
+    pub(super) fn g15_pending_more<'a>(&'a self, pending: &mut G15Pending<'a>) {
+        if pending.left.is_none() {
+            let mut incoming = self.g15.incoming.lock();
+            if !Self::g15_merge(&mut pending.list, &mut incoming) {
+                pending.left = Some(incoming);
+            }
+        }
+    }
+
+    /// Completes the jobs of `pending` whose host stamp word has reached
+    /// their stamp, each with its own error, as the retire walk does.
+    pub(super) fn g15_signal_reached(&self, pending: &mut G15Pending<'_>) {
+        let mut words = G15WalkWords::new();
+        for p in pending.iter_mut() {
+            if !p.signaled && reached(words.words(&p.chan).0, p.stamp) {
+                self.g15_host_after(p);
+                self.g15_signal(p, G15Retirer::Poll, false);
+            }
+        }
     }
 
     /// Moves the incoming jobs onto the pending list; false when the list
