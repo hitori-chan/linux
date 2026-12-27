@@ -53,6 +53,13 @@ static int apple_ane_probe(struct platform_device *pdev)
 		.pd_names = pd_names,
 		.num_pd_names = ARRAY_SIZE(pd_names),
 	};
+	/* no link: ane-fw.c asks and ends by itself, as the engine runs without it too */
+	static const char * const pmp_names[] = { "pmp" };
+	const struct dev_pm_domain_attach_data pmp_data = {
+		.pd_names = pmp_names,
+		.num_pd_names = ARRAY_SIZE(pmp_names),
+		.pd_flags = PD_FLAG_NO_DEV_LINK,
+	};
 	struct device *dev = &pdev->dev;
 	struct apple_ane *ane;
 	struct resource *res;
@@ -107,6 +114,11 @@ static int apple_ane_probe(struct platform_device *pdev)
 	ret = devm_pm_domain_attach_list(dev, &pd_data, &ane->pd_list);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "cannot attach the power domains\n");
+	if (of_property_match_string(dev->of_node, "power-domain-names", "pmp") >= 0) {
+		ret = devm_pm_domain_attach_list(dev, &pmp_data, &ane->pmp);
+		if (ret < 0)
+			return dev_err_probe(dev, ret, "cannot attach the PMP's request\n");
+	}
 
 	/*
 	 * Nothing resumes the device before its first model, so say that it is suspended: the

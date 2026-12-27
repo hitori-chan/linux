@@ -631,10 +631,45 @@ void ane_sys_release(struct apple_ane *ane)
 }
 
 /*
- * The firmware's CPU, TD and BASE off, ANE_SYS held by the caller. A put only queues its suppliers' idle
- * (rpm_suspend_suppliers), so a resume right after one can find ANE_CPU still powered, its firmware still
- * in an assert's loop: RUN does not restart it and the handshake reads SCRATCH 0. Each domain's device is
- * idled here and must read suspended.
+ * The request to the PMP, with ANE_SYS on: it lets the PMP raise the fabric by the engine's traffic. The
+ * engine runs without it as well, so two tries without an answer end the request and not the engine
+ * (macOS waits 15 s and panics).
+ */
+static void ane_pmp_ask(struct apple_ane *ane)
+{
+	struct device *pmp;
+	int ret;
+
+	if (!ane->pmp || ane->pmp_silent)
+		return;
+	pmp = ane->pmp->pd_devs[0];
+	ret = pm_runtime_resume_and_get(pmp);
+	if (ret) {
+		msleep(ANE_POWER_RETRY_MS);
+		ret = pm_runtime_resume_and_get(pmp);
+	}
+	ane->pmp_asked = !ret;
+	if (!ret)
+		return;
+	ane->pmp_silent = true;
+	dev_warn(ane->dev, "no request to the PMP (%d): the engine goes on without until the module loads again\n",
+		 ret);
+}
+
+/* Its end, answered before this returns; without an answer ANE_SYS stays on until there is one */
+static void ane_pmp_end(struct apple_ane *ane)
+{
+	if (!ane->pmp_asked)
+		return;
+	ane->pmp_asked = false;
+	pm_runtime_put_sync(ane->pmp->pd_devs[0]);
+}
+
+/*
+ * The firmware's CPU, TD and BASE off, then the request to the PMP, as macOS has it; ANE_SYS held by the
+ * caller. A put only queues its suppliers' idle (rpm_suspend_suppliers), so a resume right after one can
+ * find ANE_CPU still powered, its firmware still in an assert's loop: RUN does not restart it and the
+ * handshake reads SCRATCH 0. Each domain's device is idled here and must read suspended.
  */
 static void ane_power_off(struct apple_ane *ane)
 {
@@ -655,6 +690,7 @@ static void ane_power_off(struct apple_ane *ane)
 		if (!pm_runtime_status_suspended(pd))
 			dev_warn(ane->dev, "power domain %u still on: %d\n", i, ret);
 	}
+	ane_pmp_end(ane);
 }
 
 /*
@@ -723,6 +759,7 @@ static int ane_fw_try(struct apple_ane *ane, unsigned int first_us, bool *held)
 			return ret;
 		}
 	}
+	ane_pmp_ask(ane);
 
 	ret = ane_map_segments(ane);
 	if (ret)

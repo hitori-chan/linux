@@ -118,6 +118,9 @@ struct apple_ane {
 	void __iomem *regs_ctl;
 	int irq;
 	struct dev_pm_domain_list *pd_list;	/* ANE_SYS first */
+	struct dev_pm_domain_list *pmp;		/* the request to the PMP, on top of ANE_SYS; NULL without */
+	bool pmp_asked;
+	bool pmp_silent;	/* no answer at two tries: not asked again till the module loads again */
 	bool gone;	/* no power at two tries: nothing boots till the module loads again */
 	struct iommu_domain *domain;
 
