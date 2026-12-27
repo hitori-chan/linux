@@ -513,14 +513,27 @@ impl GpuManager::ver {
 
     /// Creates a parameter buffer with hardware ID `id` on `blocks`
     /// ([`pb_first_blocks`]); `ids` takes the ID back when it goes. On an
-    /// error the ID stays taken. The device allocator is locked without the
-    /// buffer states held.
+    /// error the ID stays taken, and the caller gives it back. The device
+    /// allocator is locked without the buffer states held.
     pub(super) fn g15_pb_new(
         &self,
         blocks: fw::types::GpuArray<u8>,
         id: u32,
         ids: Option<Arc<Mutex<u64>>>,
     ) -> Result<G15Pb> {
+        // A client's VM puts them where it likes. Refused before the ID's
+        // state is touched: after a buffer that skipped the cleanup
+        // ([`G15_PB_AHEAD`]) the firmware's registry still has its info, and
+        // the walk after a GPU fault (`sub_3C8F4`) follows the counter's
+        // address in it.
+        let base = blocks.gpu_va().get();
+        if !pb_blocks_fit(base, PB_BLOCKS) {
+            dev_err!(
+                self.dev.as_ref(),
+                "G15: parameter buffer blocks at {base:#x}: not in [64 GiB, 576 GiB) or 32 KiB-aligned\n"
+            );
+            return Err(EINVAL);
+        }
         let more = Arc::pin_init(new_mutex!(KVec::new(), "g15_pb_more"), GFP_KERNEL)?;
         let max = self.g15.pb_cap + 1;
         // The info's fields from +0x24 sit 8 bytes on, past the page list's
@@ -593,7 +606,7 @@ impl GpuManager::ver {
                 st
             }
         };
-        let mut pb = G15Pb {
+        let pb = G15Pb {
             id,
             ids,
             st,
@@ -605,15 +618,6 @@ impl GpuManager::ver {
         };
         let n = PB_BLOCKS as u32;
         pb.published.store(n, Ordering::Relaxed);
-        let base = pb.blocks.gpu_va().get();
-        if !pb_blocks_fit(base, PB_BLOCKS) {
-            dev_err!(
-                self.dev.as_ref(),
-                "G15: parameter buffer blocks at {base:#x}: not in [64 GiB, 576 GiB) or 32 KiB-aligned\n"
-            );
-            pb.ids = None;
-            return Err(EINVAL);
-        }
         let pl = va(&pb.page_list);
         // The block list (8 bytes per block: the u32 va40(VA) >> 15) and
         // the page list (four u32 per block, its four 32 KiB pages).
