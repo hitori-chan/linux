@@ -58,6 +58,7 @@ struct apple_pmp_report {
 	spinlock_t lock;
 	struct apple_pmp_floor *floor;
 	struct list_head entries;	/* grows at their probes, none in a system sleep */
+	u64 requests;	/* the requests' word as last written: apple_pmp_report_write_locked() */
 	u64 asked;	/* the requests of apple_pmp_report_ask() */
 };
 
@@ -813,17 +814,31 @@ struct apple_pmp_report_entry {
 #define genpd_to_apple_pmp_report_entry(_genpd) \
 	container_of(_genpd, struct apple_pmp_report_entry, genpd)
 
-static void apple_pmp_report_write(struct apple_pmp_report *rep, u64 bits, bool enable)
+/*
+ * The PMP finds a written word by its entry's mark of new data (t6031pmp_273 0x10291bc),
+ * and a read of the word takes the mark, the AP's read too: a request that is read before
+ * the PMP has looked is one it never sees. So this is the only read of the requests, with
+ * a write behind it that has all of them and a new mark. rep->requests is for the rest.
+ */
+static void apple_pmp_report_write_locked(struct apple_pmp_report *rep, u64 bits, bool enable)
 {
-	unsigned long flags;
 	u64 val;
 
-	spin_lock_irqsave(&rep->lock, flags);
+	lockdep_assert_held(&rep->lock);
 	val = readq(rep->base + rep->offsets->tgt_read);
 	val &= ~bits;
 	if (enable)
 		val |= bits;
+	WRITE_ONCE(rep->requests, val);
 	writeq(val, rep->base + rep->offsets->tgt_write);
+}
+
+static void apple_pmp_report_write(struct apple_pmp_report *rep, u64 bits, bool enable)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&rep->lock, flags);
+	apple_pmp_report_write_locked(rep, bits, enable);
 	spin_unlock_irqrestore(&rep->lock, flags);
 }
 
@@ -869,27 +884,57 @@ static void apple_pmp_report_tell(struct apple_pmp_report_entry *ent, u8 what, c
 	ent->told |= what;
 }
 
-/* The read of an entry's word latches its stamp, for one read of it: alone it reads as 0 */
-static u64 apple_pmp_report_stamp(void __iomem *entry)
+/*
+ * When the PMP last wrote its answer. The read of an entry's word latches its stamp, for
+ * one read of it: alone it reads as 0. Under the lock, or two could take one latch.
+ */
+static u64 apple_pmp_report_answer_locked(struct apple_pmp_report *rep)
 {
-	readq(entry);
-	return readq(entry + PMP_ENTRY_STAMP) >> PMP_STAMP_SHIFT;
+	void __iomem *ack = rep->base + rep->offsets->actual;
+
+	lockdep_assert_held(&rep->lock);
+	readq(ack);
+	return readq(ack + PMP_ENTRY_STAMP) >> PMP_STAMP_SHIFT;
+}
+
+static u64 apple_pmp_report_answer(struct apple_pmp_report *rep)
+{
+	unsigned long flags;
+	u64 stamp;
+
+	spin_lock_irqsave(&rep->lock, flags);
+	stamp = apple_pmp_report_answer_locked(rep);
+	spin_unlock_irqrestore(&rep->lock, flags);
+	return stamp;
 }
 
 /*
  * Takes back a request that got no answer. Its bit in the answer is 0 already, which
- * says nothing: the PMP may be about to touch the block for it. But it writes its
- * answer again for each write of the requests it has seen, one that changes nothing
- * included, and not before it is done with the block (t6031pmp_273 0x100d5ec), and an
- * entry carries the time of its last write. So the answer has to be the later one, and
- * without the bit: one to an earlier word may come first.
+ * says nothing: the PMP may be about to touch the block for it. But it answers each
+ * write of the requests it has seen, one that changes nothing included, and not before
+ * it is done with the block (t6031pmp_273 0x100d5ec), and an entry carries the time of
+ * its last write.
+ *
+ * A later answer than the one before the write is not enough: it may be to a word from
+ * before the request, which the PMP reads next. So the word is written a second time,
+ * after that answer: one later still is to a word the PMP read after it, and without the
+ * bit to one that was taken back. No sample is taken behind a write, where an answer that
+ * comes at once would count as the old one and none would follow (#1120, 1 of 20).
+ *
+ * A reader outside the lock (/dev/mem) can take the latch, and the sample is 0: then the
+ * answer that stands is the first one, a sample behind the write, with the second to come.
+ *
+ * 50 ms at most, in a loop that does not sleep, as the noirq phases need it. The
+ * domain's lock is held for all of it, rep->lock for each access alone, so the other
+ * domains go on. A use of this domain that starts meanwhile waits for the lock. Then it
+ * finds the domain off and asks anew; or still on, and asks anew after an end without an
+ * answer, but fails while the request is the one without (apple_pmp_report_entry_start()).
  */
 static int apple_pmp_report_withdraw(struct apple_pmp_report_entry *ent)
 {
 	struct apple_pmp_report *rep = dev_get_drvdata(ent->dev->parent);
-	void __iomem *req = rep->base + rep->offsets->tgt_read;
 	void __iomem *ack = rep->base + rep->offsets->actual;
-	u64 bit = BIT_ULL(ent->id), before, since, stamp;
+	u64 bit = BIT_ULL(ent->id), before, first, stamp;
 	unsigned long flags;
 	int ret;
 
@@ -899,21 +944,19 @@ static int apple_pmp_report_withdraw(struct apple_pmp_report_entry *ent)
 		return 0;
 
 	spin_lock_irqsave(&rep->lock, flags);
-	before = apple_pmp_report_stamp(req);
-	writeq(readq(req) & ~bit, rep->base + rep->offsets->tgt_write);
-	ret = read_poll_timeout_atomic(apple_pmp_report_stamp, since,
-				       since != before && !(readq(req) & bit), 1, 100, false, req);
-	/* again, now that the word read is the one written here */
-	since = apple_pmp_report_stamp(req);
+	before = apple_pmp_report_answer_locked(rep);
+	apple_pmp_report_write_locked(rep, bit, false);
 	spin_unlock_irqrestore(&rep->lock, flags);
+
+	ret = read_poll_timeout_atomic(apple_pmp_report_answer, first, first > before,
+				       100, 25000, false, rep);
 	if (ret)
 		return ret;
-	/* the latch was another reader's: every answer would seem the later one */
-	if (!since)
-		return -EAGAIN;
-
-	return read_poll_timeout_atomic(apple_pmp_report_stamp, stamp,
-					stamp > since && !(readq(ack) & bit), 100, 50000, false, ack);
+	apple_pmp_report_write(rep, bit, false);
+	/* the word after its stamp: as new, or newer */
+	return read_poll_timeout_atomic(apple_pmp_report_answer, stamp,
+					stamp > first && !(readq(ack) & bit),
+					100, 25000, false, rep);
 }
 
 /* late_look a second from now, then each time after twice as long, up to 17 min, until the PMP answers */
@@ -1225,8 +1268,8 @@ bool apple_pmp_report_gfx(void)
 
 	if (!rep || apple_s2ram_pmp_lost())
 		return false;
-	return readq(rep->base + rep->offsets->tgt_read) &
-	       readq(rep->base + rep->offsets->actual) & BIT_ULL(PMP_REPORT_T6031_GFX);
+	return READ_ONCE(rep->requests) & readq(rep->base + rep->offsets->actual) &
+	       BIT_ULL(PMP_REPORT_T6031_GFX);
 }
 EXPORT_SYMBOL_GPL(apple_pmp_report_gfx);
 #endif
