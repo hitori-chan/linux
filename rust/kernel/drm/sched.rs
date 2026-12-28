@@ -9,8 +9,9 @@ use crate::{
     dma_fence::*,
     error::{to_result, Result},
     prelude::*,
-    sync::{Arc, UniqueArc},
+    sync::Arc,
     time::{self, msecs_to_jiffies},
+    types::Opaque,
 };
 use core::marker::PhantomData;
 use core::mem::MaybeUninit;
@@ -127,10 +128,22 @@ unsafe extern "C" fn cancel_job_cb<T: JobImpl>(sched_job: *mut bindings::drm_sch
     }
 }
 
+/// The C scheduler's memory. A job of a killed entity that waits for another queue's fence is freed
+/// when that signals, which may be after the scheduler's teardown, and reads its scheduler's ops
+/// then: each job holds this, and the teardown waits for none.
+struct SchedulerMem(Opaque<bindings::drm_gpu_scheduler>);
+
+// SAFETY: The C scheduler has its own locks, and may be used from any thread.
+unsafe impl Send for SchedulerMem {}
+// SAFETY: As above.
+unsafe impl Sync for SchedulerMem {}
+
 /// A DRM scheduler job.
 pub struct Job<T: JobImpl> {
     job: bindings::drm_sched_job,
     inner: T,
+    // the last field: dropped after `job` is cleaned up and `inner` is gone
+    _mem: Arc<SchedulerMem>,
 }
 
 impl<T: JobImpl> Deref for Job<T> {
@@ -310,7 +323,7 @@ impl<T: JobImpl> Entity<T> {
         let mut entity: KBox<MaybeUninit<EntityInner<T>>> =
             KBox::new_uninit(GFP_KERNEL | __GFP_ZERO)?;
 
-        let mut sched_ptr = &sched.0.sched as *const _ as *mut _;
+        let mut sched_ptr = sched.0.mem.0.get();
 
         // SAFETY: The Box is allocated above and valid.
         to_result(unsafe {
@@ -359,6 +372,8 @@ impl<T: JobImpl> Entity<T> {
 
         // SAFETY: The Box pointer is valid, and this initializes the inner member.
         unsafe { addr_of_mut!((*job.as_mut_ptr()).inner).write(inner) };
+        // SAFETY: As above, for the scheduler's memory.
+        unsafe { addr_of_mut!((*job.as_mut_ptr())._mem).write(self.0.sched.mem.clone()) };
 
         // SAFETY: All fields of the Job<T> are now initialized.
         Ok(PendingJob(unsafe { job.assume_init() }, PhantomData))
@@ -367,12 +382,13 @@ impl<T: JobImpl> Entity<T> {
 
 /// DRM scheduler inner data
 pub struct SchedulerInner<T: JobImpl> {
-    sched: bindings::drm_gpu_scheduler,
+    mem: Arc<SchedulerMem>,
     _p: PhantomData<T>,
 }
 
 impl<T: JobImpl> Drop for SchedulerInner<T> {
     fn drop(&mut self) {
+        let sched = self.mem.0.get();
         // The time-out's work holds a job off the pending list while it asks the driver and may
         // put it back. drm_sched_stop() would not see it, and drm_sched_fini() would free it with
         // the scheduler's callback still on its hardware fence. So that work ends first, after the
@@ -380,13 +396,15 @@ impl<T: JobImpl> Drop for SchedulerInner<T> {
         // SAFETY: The scheduler is valid, and its time-out's work was initialised with it. It is
         // not dropped from its own time-out, which drm_sched_fini() waits for too.
         unsafe {
-            bindings::drm_sched_wqueue_stop(&mut self.sched);
-            bindings::cancel_delayed_work_sync(&mut self.sched.work_tdr);
+            bindings::drm_sched_wqueue_stop(sched);
+            bindings::cancel_delayed_work_sync(addr_of_mut!((*sched).work_tdr));
         }
         // SAFETY: The scheduler is valid. This assumes drm_sched_fini() will take care of
         // freeing all in-progress jobs.
-        unsafe { bindings::drm_sched_stop(&mut self.sched, core::ptr::null_mut()) };
-        unsafe { bindings::drm_sched_fini(&mut self.sched) };
+        unsafe { bindings::drm_sched_stop(sched, core::ptr::null_mut()) };
+        // SAFETY: As above. The jobs of a killed entity that still wait for a fence are not among
+        // them; they need the scheduler's memory alone, which they hold.
+        unsafe { bindings::drm_sched_fini(sched) };
     }
 }
 
@@ -416,14 +434,8 @@ impl<T: JobImpl> Scheduler<T> {
         timeout_ms: time::Msecs,
         name: &'static CStr,
     ) -> Result<Scheduler<T>> {
-        let mut sched: UniqueArc<MaybeUninit<SchedulerInner<T>>> =
-            UniqueArc::new_uninit(GFP_KERNEL)?;
-
-        // SAFETY: zero sched->sched_rq as drm_sched_init() uses it to exit early withoput initialisation
-        // TODO: allocate sched zzeroed instead
-        unsafe {
-            (*sched.as_mut_ptr()).sched.sched_rq = core::ptr::null_mut();
-        };
+        // zeroed: drm_sched_init() takes a sched_rq that is not NULL for a scheduler made already
+        let mem = Arc::new(SchedulerMem(Opaque::zeroed()), GFP_KERNEL)?;
 
         let init_ops = bindings::drm_sched_init_args {
             ops: &Self::OPS,
@@ -440,14 +452,13 @@ impl<T: JobImpl> Scheduler<T> {
 
         // SAFETY: The drm_sched pointer is valid and pinned as it was just allocated above.
         //         `device` is valid by its type invarants
-        to_result(unsafe {
-            bindings::drm_sched_init(
-                addr_of_mut!((*sched.as_mut_ptr()).sched),
-                addr_of!(init_ops),
-            )
-        })?;
+        to_result(unsafe { bindings::drm_sched_init(mem.0.get(), addr_of!(init_ops)) })?;
 
-        // SAFETY: All fields of SchedulerInner are now initialized.
-        Ok(Scheduler(unsafe { sched.assume_init() }.into()))
+        // Without memory here the scheduler just made is torn down
+        let inner = SchedulerInner {
+            mem,
+            _p: PhantomData,
+        };
+        Ok(Scheduler(Arc::new(inner, GFP_KERNEL)?))
     }
 }
