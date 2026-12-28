@@ -91,6 +91,25 @@ pub(crate) struct G15ChanErr {
     pub(crate) stamp: u32,
 }
 
+impl G15ChanErr {
+    /// The error of an event ring's record.
+    ///
+    /// # Safety
+    ///
+    /// `rec` is a channel error's record in the driver's event ring.
+    pub(super) unsafe fn read(rec: *const u32) -> G15ChanErr {
+        // SAFETY: the caller's: five words of the record.
+        unsafe {
+            G15ChanErr {
+                kind: rec.add(1).read_volatile(),
+                dm: rec.add(2).read_volatile(),
+                index: rec.add(3).read_volatile(),
+                stamp: rec.add(4).read_volatile(),
+            }
+        }
+    }
+}
+
 /// What a walk of the pending jobs left (`g15_cl_retire`).
 #[derive(Clone, Copy)]
 pub(super) struct G15Walked {
@@ -656,6 +675,9 @@ impl GpuManager::ver {
     /// Completes the jobs of `pending` whose host stamp word has reached
     /// their stamp, each with its own error, as the retire walk does.
     pub(super) fn g15_signal_reached(&self, pending: &mut G15Pending<'_>) {
+        self.g15_chan_errs_unread(|e| {
+            self.g15_chan_err_in(e, pending.iter_mut());
+        });
         let mut words = G15WalkWords::new();
         for p in pending.iter_mut() {
             if !p.signaled && reached(words.words(&p.chan).0, p.stamp) {
@@ -725,8 +747,22 @@ impl GpuManager::ver {
         // after the drain began, behind eight of them (pass272's ftrace,
         // 27.2). The host word says the job is complete, and also retired
         // (`gone` below).
+        // Which they are is settled before the unread channel errors are
+        // looked at: a job seen complete after them could have been killed.
+        let mut done = false;
         for p in pending.iter_mut() {
-            if p.signaled || !reached(words.words(&p.chan).0, p.stamp) {
+            if !p.signaled && p.host_at.is_none() && reached(words.words(&p.chan).0, p.stamp) {
+                p.host_at = Some(Instant::<Monotonic>::now());
+                done = true;
+            }
+        }
+        if done {
+            self.g15_chan_errs_unread(|e| {
+                self.g15_chan_err_in(e, pending.iter_mut());
+            });
+        }
+        for p in pending.iter_mut() {
+            if p.signaled || p.host_at.is_none() {
                 continue;
             }
             let fresh = p.fw_at.is_none();
@@ -785,12 +821,8 @@ impl GpuManager::ver {
                     .fetch_add(1, Ordering::Relaxed);
                 p.late = true;
             }
-            if host {
-                self.g15_host_after(p);
-            }
-            if host && !p.signaled {
-                self.g15_signal(p, by, fresh);
-            }
+            // One whose host word came since the look above is the next
+            // walk's to signal.
             if p.signaled && p.host_at.is_none() {
                 p.host_at = Some(Instant::<Monotonic>::now());
             }
@@ -861,16 +893,25 @@ impl GpuManager::ver {
     /// stamps come right after it, and a walk that saw them first would end the
     /// job well.
     pub(super) fn g15_chan_err(&self, e: &G15ChanErr) {
+        if !self.g15_chan_err_in(e, self.g15_pending().iter_mut()) {
+            dev_err!(self.dev.as_ref(), "G15:   it names no job in flight\n");
+        }
+    }
+
+    /// Marks the job of `jobs`, the pending list's, that `e` names; false
+    /// without one.
+    fn g15_chan_err_in<'a>(
+        &self,
+        e: &G15ChanErr,
+        mut jobs: impl Iterator<Item = &'a mut G15ClPending>,
+    ) -> bool {
         // One channel lock at a time: a submission takes the TA's before the
         // 3D's.
         let is = |c: &Arc<G15Chan>, stamp: u32| stamp == e.stamp && c.lock().stamp_index == e.index;
-        let mut pending = self.g15_pending();
-        let Some(p) = pending
-            .iter_mut()
+        let Some(p) = jobs
             .find(|p| is(&p.chan, p.stamp) || p.ta.as_ref().is_some_and(|(c, st)| is(c, *st)))
         else {
-            dev_err!(self.dev.as_ref(), "G15:   it names no job in flight\n");
-            return;
+            return false;
         };
         let loss = match e.kind {
             // The memory it asked for is the host's to give.
@@ -880,6 +921,7 @@ impl GpuManager::ver {
             _ => G15Loss::own(EIO),
         };
         p.error.get_or_insert(loss);
+        true
     }
 
     /// Answers the channel errors (event 7) as the kext's

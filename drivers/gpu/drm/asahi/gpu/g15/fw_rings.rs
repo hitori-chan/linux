@@ -62,8 +62,9 @@ impl G15IrqLine {
 unsafe fn store_read_index(p: *mut u32, v: u32) {
     core::sync::atomic::fence(Ordering::Release);
     crate::mem::dc_civac(p.cast::<u8>().cast_const(), 4);
-    // SAFETY: the caller's.
-    unsafe { p.write_volatile(v) };
+    // SAFETY: the caller's. Atomic for `g15_chan_errs_unread`, which reads the
+    // event ring's without the drain's lock.
+    unsafe { AtomicU32::from_ptr(p) }.store(v, Ordering::Relaxed);
     crate::mem::dc_civac(p.cast::<u8>().cast_const(), 4);
 }
 
@@ -138,12 +139,7 @@ impl GpuManager::ver {
                                 // a 3D job hit a memory failure, and the channel
                                 // stays stalled until the host answers. The
                                 // poller does.
-                                let e = G15ChanErr {
-                                    kind: rec.add(1).read_volatile(),
-                                    dm: rec.add(2).read_volatile(),
-                                    index: rec.add(3).read_volatile(),
-                                    stamp: rec.add(4).read_volatile(),
-                                };
+                                let e = G15ChanErr::read(rec);
                                 dev_err!(
                                 dev,
                                 "G15: channel error {}: data master {}, stamp index {}, stamp {:#x}\n",
@@ -349,6 +345,41 @@ impl GpuManager::ver {
             self.g15_kick(false);
         }
         total + u64::from(logged)
+    }
+
+    /// Runs `f` for each channel error in the event ring that no drain has
+    /// answered for yet. The firmware writes a killed job's error, the ring's
+    /// write index and then the job's stamps, so a walk that has read the stamps finds
+    /// the error here, or the drain has moved the read index past it, which it
+    /// does once `g15_chan_err` has marked the job. One that a drain works on
+    /// can come both ways.
+    pub(super) fn g15_chan_errs_unread(&self, mut f: impl FnMut(&G15ChanErr)) {
+        let rings = &self.initdata.fw_rings;
+        let (state, storage) = (rings[0].raw_ptr(), rings[1].raw_ptr());
+        let stride = FW_RINGS::ver.event;
+        crate::mem::dc_civac(state.cast_const(), 0x40);
+        let p = state.cast::<u32>();
+        // SAFETY: in-bounds u32s of the event ring's state, as the drain's; a
+        // drain may store the read index meanwhile (`store_read_index`).
+        let (mut read, write) = unsafe {
+            (
+                AtomicU32::from_ptr(p).load(Ordering::Acquire) & 0xFF,
+                p.add(8).read_volatile() & 0xFF,
+            )
+        };
+        while read != write {
+            // SAFETY: a record of the ring's 256; the firmware writes none
+            // that is unread.
+            let e = unsafe {
+                let rec = storage.add(read as usize * stride) as *const u32;
+                crate::mem::dc_civac(rec.cast::<u8>(), stride);
+                (rec.read_volatile() == EV_CHAN_ERR::ver).then(|| G15ChanErr::read(rec))
+            };
+            if let Some(e) = e {
+                f(&e);
+            }
+            read = (read + 1) & 0xFF;
+        }
     }
 
     /// Forgets the channel errors of before a host stop, those still in the
