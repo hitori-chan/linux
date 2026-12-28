@@ -4,12 +4,14 @@
  * (drivers/gpu/drm/apple/spare.c), kept where the GPU driver
  * (drivers/gpu/drm/asahi) reads it: either may be a module or missing.
  */
+#include <linux/atomic.h>
 #include <linux/export.h>
 #include <linux/ktime.h>
 #include <linux/soc/apple/frame-spare.h>
 
 static ktime_t spare_until;
 static ktime_t late_until;
+static atomic_t shown;
 
 /*
  * SOME and LATE hold for ms, LATE before SOME. NONE ends SOME alone, and LATE
@@ -36,3 +38,17 @@ enum apple_frame_spare apple_frame_spare(void)
 	return APPLE_FRAME_SPARE_NONE;
 }
 EXPORT_SYMBOL_GPL(apple_frame_spare);
+
+/* A new picture on any display, not a cursor's step */
+void apple_frame_shown(void)
+{
+	atomic_inc(&shown);
+}
+EXPORT_SYMBOL_GPL(apple_frame_shown);
+
+/* How many there have been; it wraps */
+u32 apple_frames_shown(void)
+{
+	return atomic_read(&shown);
+}
+EXPORT_SYMBOL_GPL(apple_frames_shown);

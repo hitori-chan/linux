@@ -19,6 +19,7 @@ config DRM_ASAHI
 	select APPLE_FRAME_SPARE
 	select APPLE_PMP_REPORT
 	select HWMON
+	select POWER_SUPPLY
 	select RUST_DRM_SCHED
 	select RUST_DRM_GEM_SHMEM_HELPER
 	select RUST_DRM_GPUVM

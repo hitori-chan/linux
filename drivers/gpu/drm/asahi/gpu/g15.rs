@@ -81,7 +81,10 @@ pub(crate) use self::{
     perf::G15Hold,
     render::{g15_jiffies, G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
     rt::{G15Rt, G15RtShared},
-    spare::{G15_SPARE, G15_SPARE_LATE, G15_SPARE_RAISED},
+    spare::{
+        G15Mains, G15_SPARE, G15_SPARE_LATE, G15_SPARE_LIFTED, G15_SPARE_MAINS, G15_SPARE_RAISED,
+        G15_SPARE_TRIED,
+    },
     uma::{G15Uma, G15UmaMem, G15_UMA_DEVICE_BLOCKS, G15_UMA_POOLS, G15_UMA_V27_2},
 };
 

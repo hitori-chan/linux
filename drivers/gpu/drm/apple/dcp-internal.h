@@ -12,6 +12,7 @@
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/scatterlist.h>
+#include <linux/soc/apple/frame-spare.h>
 #include <linux/usb/typec_mux.h>
 
 #include "dptxep.h"

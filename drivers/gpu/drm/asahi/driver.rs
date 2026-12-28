@@ -109,9 +109,11 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// as such, waited for whole and met with stamp barriers so far (last, as
     /// `ab.sh`'s proof reads a counter).
     _xq: Pin<KBox<debugfs::File<()>>>,
-    /// debugfs `asahi/g15_spare`: the busy target follows the display's frames
-    /// (1, `gpu::G15_SPARE`) or stays (0); read, with how often it was
-    /// raised and how often a late frame took it back.
+    /// debugfs `asahi/g15_spare`: bit 0, the busy target follows the display's
+    /// frames; bit 1, the SE governor is lifted where it costs pictures
+    /// (`gpu::G15_SPARE`); read, with how often the target was raised and a
+    /// late frame took it back, the governor was tried and lifted, and whether
+    /// the charger feeds the machine, without which it is not tried.
     _spare: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_util_target`: the busy share the firmware's clock
     /// controller holds the GPU at, in %, set at runtime (0: the device tree's
@@ -148,6 +150,8 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// Stops the CPU ceiling's windows and drops its requests, after the
     /// poller's stop takes the kick that queues them.
     _ceiling: crate::cpuceil::CpuCeilingStop,
+    /// The power supplies' word on the charger, for the governor's trial.
+    _mains: Pin<KBox<gpu::G15Mains>>,
     /// G15's interrupts 0 and 4, freed after the DRM device goes.
     _irqs: Pin<KBox<G15Irqs<'bound>>>,
     /// The GPU's way through a suspend to RAM.
@@ -832,7 +836,10 @@ impl platform::Driver for AsahiPlatformDriver {
                     let v = gpu::G15_SPARE.load(Ordering::Relaxed);
                     let n = gpu::G15_SPARE_RAISED.load(Ordering::Relaxed);
                     let late = gpu::G15_SPARE_LATE.load(Ordering::Relaxed);
-                    writeln!(f, "{v} {n} {late}")
+                    let tried = gpu::G15_SPARE_TRIED.load(Ordering::Relaxed);
+                    let lifted = gpu::G15_SPARE_LIFTED.load(Ordering::Relaxed);
+                    let mains = u32::from(gpu::G15_SPARE_MAINS.load(Ordering::Relaxed));
+                    writeln!(f, "{v} {n} {late} {tried} {lifted} {mains}")
                 },
                 &|(): &(), r| {
                     let mut buf = [0u8; 12];
@@ -846,7 +853,7 @@ impl platform::Driver for AsahiPlatformDriver {
                         .trim()
                         .parse::<u32>()
                         .map_err(|_| EINVAL)?;
-                    if v > 1 {
+                    if v > 3 {
                         return Err(EINVAL);
                     }
                     gpu::G15_SPARE.store(v, core::sync::atomic::Ordering::Relaxed);
@@ -1141,6 +1148,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _reg: reg,
             _poller: stop,
             _ceiling: ceiling_stop,
+            _mains: gpu::G15Mains::new()?,
             _irqs: irqs,
             s2r,
         };

@@ -2419,6 +2419,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->clear = 1;
 	}
 
+	if (picture)
+		apple_frame_shown();
 	if (picture && !dcp_has_panel(dcp)) {
 		dcp_spare_other();
 		picture = false;
