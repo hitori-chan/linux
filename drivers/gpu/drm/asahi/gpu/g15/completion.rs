@@ -300,6 +300,8 @@ pub(super) struct G15Looks {
     /// Whether, while it was that oldest job, one of another context was in a
     /// slot at more than one look.
     beside: bool,
+    /// At the last look it had a slot past its time, and no other had.
+    pub(super) alone: bool,
     /// Whether it is kicked or started, and whether in a slot, at the last
     /// look.
     kicked: bool,
@@ -317,6 +319,7 @@ impl G15Looks {
             charged: 0,
             seen: 0,
             beside: false,
+            alone: false,
             kicked: false,
             in_slot: false,
             stuck: None,
@@ -870,26 +873,28 @@ impl GpuManager::ver {
         walked
     }
 
-    /// Whether this is the third time in `G15_EXCUSED_MS` that the firmware
-    /// ends a job of VM `vm` in a way that an honest one can meet: its own hang
-    /// stop, or a kill (`G15Work::excused`). Once costs a program a frame and
-    /// must not cost it its device; one that goes on so does hang. All within a
-    /// second of one that counted are that one: a heavy frame can have several.
-    pub(super) fn g15_often(&self, vm: u64) -> bool {
-        const G15_EXCUSED_MS: i64 = 30_000;
+    /// Whether this is the third time in `ms` that a job of VM `vm` ends in a
+    /// way that an honest one can meet: by the firmware's own hang stop or a
+    /// kill (`G15Work::excused`; `G15_EXCUSED_MS`), or by the driver's stop with
+    /// others' jobs beside it (`G15_BESIDE_MS`). Once costs a program a frame
+    /// and must not cost it its device; one that goes on so does hang. All
+    /// within a second of one that counted are that one: a heavy frame can have
+    /// several.
+    pub(super) fn g15_often(&self, vm: u64, ms: i64) -> bool {
         let now = Instant::<Monotonic>::now();
         let mut last = self.g15.excused.lock();
-        let within = |last: &[(u64, Option<Instant<Monotonic>>)], ms| {
-            let recent = |t| now - t < Delta::from_millis(ms);
-            last.iter()
-                .filter(|(v, t)| *v == vm && t.is_some_and(recent))
-                .count()
-        };
-        if within(&last[..], 1000) == 0 {
-            last.rotate_right(1);
-            last[0] = (vm, Some(now));
+        last.retain(|(_, ms, t)| now - *t < Delta::from_millis(*ms));
+        let mine = |(v, m, _): &&(u64, i64, _)| (*v, *m) == (vm, ms);
+        if !last
+            .iter()
+            .filter(mine)
+            .any(|(.., t)| now - *t < Delta::from_millis(1000))
+        {
+            // No waiting for memory: fences wait for this. One that is not
+            // noted is excused.
+            let _ = last.push((vm, ms, now), GFP_NOWAIT | __GFP_NOWARN);
         }
-        within(&last[..], G15_EXCUSED_MS) >= 3
+        last.iter().filter(mine).count() >= 3
     }
 
     /// Fails the job a channel error names (event 7), as the kext's
@@ -952,7 +957,9 @@ impl GpuManager::ver {
         let loss = match e.kind {
             // The memory it asked for is the host's to give.
             0 => ENOMEM.into(),
-            1 if p.work.excused() && !self.g15_often(p._vm.id()) => ETIMEDOUT.into(),
+            1 if p.work.excused() && !self.g15_often(p._vm.id(), G15_EXCUSED_MS) => {
+                ETIMEDOUT.into()
+            }
             1 => G15Loss::own(ETIMEDOUT),
             _ => G15Loss::own(EIO),
         };
@@ -1181,7 +1188,9 @@ impl GpuManager::ver {
         match self.g15_look_clean(oldest) {
             Some(true) => {}
             Some(false) => {
-                self.g15_pending().iter_mut().for_each(|p| p.hung = false);
+                self.g15_pending()
+                    .iter_mut()
+                    .for_each(|p| (p.hung, p.looks.alone) = (false, false));
                 return Some("the firmware takes no commands");
             }
             None => return None,
@@ -1196,7 +1205,7 @@ impl GpuManager::ver {
         let mut long = 0u64;
         for i in 0..pending.list.len() {
             let p = &mut pending.list[i];
-            p.hung = false;
+            (p.hung, p.looks.alone) = (false, false);
             let ctx = p.ctx as usize;
             if p.signaled || ctx >= first.len() {
                 continue;
@@ -1260,6 +1269,9 @@ impl GpuManager::ver {
             ms
         };
         let mut hung = None;
+        // How many had a slot past their time or their queue's end, and the
+        // last one with a queue.
+        let (mut late, mut lately) = (0, NONE);
         for (ctx, (first, slot)) in first.into_iter().zip(slot).enumerate() {
             if first == NONE {
                 continue;
@@ -1320,8 +1332,19 @@ impl GpuManager::ver {
                 // destroyed queue's is not over its time yet, and one that had
                 // a slot too long may have had little of the GPU meanwhile.
                 p.hung = !stuck && p.looks.charged >= G15_TIMEOUT_MS && !p.looks.beside;
+                if !stuck {
+                    late += 1;
+                    if !self.g15_chan_dead(&p.chan) {
+                        lately = i;
+                    }
+                }
                 hung = Some(why);
             }
+        }
+        // A job that waits in its slot for the hung one is past its time with
+        // it.
+        if late == 1 && lately != NONE {
+            pending.list[lately as usize].looks.alone = true;
         }
         hung
     }
@@ -1337,7 +1360,7 @@ impl GpuManager::ver {
         let mut pending = self.g15_pending();
         let (mut at, mut one) = (None::<(u32, Instant<Monotonic>, usize)>, looks > 1);
         for (i, p) in pending.list.iter_mut().enumerate() {
-            p.hung = false;
+            (p.hung, p.looks.alone) = (false, false);
             if p.signaled || !p.looks.in_slot {
                 continue;
             }

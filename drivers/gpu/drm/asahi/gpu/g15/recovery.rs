@@ -382,7 +382,7 @@ impl GpuManager::ver {
             3 => fault.map(|f| f.vm_slot),
             0 => alone
                 .then(|| caught.trailing_zeros())
-                .filter(|_| vm.is_some_and(|vm| self.g15_often(vm))),
+                .filter(|_| vm.is_some_and(|vm| self.g15_often(vm, G15_EXCUSED_MS))),
             _ => None,
         };
         // Nor is a fault surely its context's doing in the memory that the driver
@@ -632,9 +632,14 @@ impl GpuManager::ver {
         let (mut lost, mut begun) = (0, 0);
         let mut pids: KVec<u32> = KVec::new();
         for p in Iterator::chain(orphans.iter_mut(), left.iter_mut()).filter(|p| !p.signaled) {
-            let loss = p.error.take().unwrap_or_else(|| match p.hung {
-                true => G15Loss::own(ETIMEDOUT),
-                false => ECANCELED.into(),
+            let loss = p.error.take().unwrap_or_else(|| {
+                // One stop beside others' jobs does not say whose doing it is:
+                // the only job past its time at three of them hangs.
+                let often = |vm: u64| self.g15_often(vm, G15_BESIDE_MS);
+                match p.hung || p.looks.alone && often(p._vm.id()) {
+                    true => G15Loss::own(ETIMEDOUT),
+                    false => ECANCELED.into(),
+                }
             });
             if !loss.own {
                 lost += 1;

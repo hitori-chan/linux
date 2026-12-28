@@ -169,10 +169,11 @@ pub(crate) struct G15State {
     resumes: Mutex<u64>,
     #[pin]
     resume_cv: CondVar,
-    /// The last times the firmware ended a job for standing still in a way
-    /// that honest ones meet too: its VM, and when (`g15_often`).
+    /// The last times a job was ended for standing still in a way that honest
+    /// ones meet too (`g15_often`): its VM, how long that counts, in ms, and
+    /// when.
     #[pin]
-    excused: Mutex<[(u64, Option<Instant<Monotonic>>); 8]>,
+    excused: Mutex<KVec<(u64, i64, Instant<Monotonic>)>>,
     /// A suspend to RAM closed submission (`g15_run_gate`): from
     /// `g15_s2r_stop` to its end.
     asleep: AtomicBool,
@@ -540,7 +541,7 @@ impl G15State {
             irq_lines: [const { fw_rings::G15IrqLine::new() }; 2],
             resumes <- new_mutex!(0, "g15_resumes"),
             resume_cv <- kernel::new_condvar!("g15_resume_cv"),
-            excused <- new_mutex!([(0, None); 8], "g15_excused"),
+            excused <- new_mutex!(KVec::new(), "g15_excused"),
             asleep: AtomicBool::new(false),
             running: AtomicU32::new(0),
             fw_asleep: AtomicBool::new(false),
@@ -671,6 +672,12 @@ const G15_HOST_STAMP_LATE_MS: i64 = 5;
 /// Each counts from the look that first saw the job in its slot.
 pub(crate) const G15_TIMEOUT_MS: u32 = 10_000;
 pub(crate) const G15_HELD_MAX_MS: u32 = 2 * G15_TIMEOUT_MS;
+
+/// Within which three jobs ended by the firmware for standing still are their
+/// program's own doing (`g15_often`), and three that the driver stopped the
+/// GPU for, each at most `G15_HELD_MAX_MS` and a restart after the last.
+pub(super) const G15_EXCUSED_MS: i64 = 30_000;
+pub(super) const G15_BESIDE_MS: i64 = 120_000;
 
 /// How often the poller looks which jobs hold a slot, from the time the oldest
 /// is `G15_LOOK_AFTER_MS` old.
