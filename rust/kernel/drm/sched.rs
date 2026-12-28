@@ -373,6 +373,16 @@ pub struct SchedulerInner<T: JobImpl> {
 
 impl<T: JobImpl> Drop for SchedulerInner<T> {
     fn drop(&mut self) {
+        // The time-out's work holds a job off the pending list while it asks the driver and may
+        // put it back. drm_sched_stop() would not see it, and drm_sched_fini() would free it with
+        // the scheduler's callback still on its hardware fence. So that work ends first, after the
+        // workers that arm it again.
+        // SAFETY: The scheduler is valid, and its time-out's work was initialised with it. It is
+        // not dropped from its own time-out, which drm_sched_fini() waits for too.
+        unsafe {
+            bindings::drm_sched_wqueue_stop(&mut self.sched);
+            bindings::cancel_delayed_work_sync(&mut self.sched.work_tdr);
+        }
         // SAFETY: The scheduler is valid. This assumes drm_sched_fini() will take care of
         // freeing all in-progress jobs.
         unsafe { bindings::drm_sched_stop(&mut self.sched, core::ptr::null_mut()) };
