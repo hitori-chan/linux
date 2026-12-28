@@ -11,6 +11,7 @@
 //! Spec: parameter-buffer.md.
 
 use super::*;
+use kernel::pr_err_once;
 use kernel::workqueue::system_dfl;
 
 /// The parameter buffer's blocks: 128 KiB each, 64 of them (8 MiB) to start
@@ -95,12 +96,20 @@ pub(super) const PB_GROW_MAX: usize = 128;
 pub(crate) type G15PbGrow = (Arc<G15Pb>, Arc<Mutex<alloc::DefaultAllocator>>);
 
 /// A new parameter buffer's blocks, from `ualloc` (the jobs' VM, in
-/// [64 GiB, 576 GiB)).
+/// [64 GiB, 576 GiB)). A client puts its VM's kernel range where it likes:
+/// the passes of one that no block list can hold fail here, before they take
+/// what others may use.
 pub(super) fn pb_first_blocks(
     ualloc: &Mutex<alloc::DefaultAllocator>,
 ) -> Result<fw::types::GpuArray<u8>> {
     let len = PB_BLOCKS * PB_BLOCK_SIZE;
-    fw::types::GpuArray::empty(alloc::alloc_ahead(ualloc, len, Some(b"PBBK"))?, len)
+    let blocks: fw::types::GpuArray<u8> =
+        fw::types::GpuArray::empty(alloc::alloc_ahead(ualloc, len, Some(b"PBBK"))?, len)?;
+    if !pb_blocks_fit(blocks.gpu_va().get(), PB_BLOCKS) {
+        pr_err_once!("G15: a VM's kernel range outside [64 GiB, 576 GiB): its passes fail\n");
+        return Err(EINVAL);
+    }
+    Ok(blocks)
 }
 
 /// The blocks for the parameter buffer of a pass the poller runs, which does
@@ -297,10 +306,20 @@ impl G15PbState {
         }
     }
 
-    /// Zeroes every buffer, for a new parameter buffer with this ID.
+    /// Zeroes every buffer, for a new parameter buffer with this ID, but for
+    /// the counter's address in the info, the ID's for good: after a buffer
+    /// that skipped the cleanup ([`G15_PB_AHEAD`]) the firmware's registry
+    /// still has the info, and the walk after a GPU fault (`sub_3C8F4`)
+    /// follows it.
     pub(crate) fn clear(&self) {
+        let (info, at) = (self.info.raw_ptr().cast::<u8>(), self.io(0x58));
+        // SAFETY: the bytes before and after an in-bounds u64 of the info,
+        // which this state owns.
+        unsafe {
+            core::ptr::write_bytes(info, 0, at);
+            core::ptr::write_bytes(info.add(at + 8), 0, self.info.len() - at - 8);
+        }
         for a in [
-            &self.info,
             &self.block_ctl,
             &self.counter,
             &self.block_list,
@@ -521,19 +540,7 @@ impl GpuManager::ver {
         id: u32,
         ids: Option<Arc<Mutex<u64>>>,
     ) -> Result<G15Pb> {
-        // A client's VM puts them where it likes. Refused before the ID's
-        // state is touched: after a buffer that skipped the cleanup
-        // ([`G15_PB_AHEAD`]) the firmware's registry still has its info, and
-        // the walk after a GPU fault (`sub_3C8F4`) follows the counter's
-        // address in it.
         let base = blocks.gpu_va().get();
-        if !pb_blocks_fit(base, PB_BLOCKS) {
-            dev_err!(
-                self.dev.as_ref(),
-                "G15: parameter buffer blocks at {base:#x}: not in [64 GiB, 576 GiB) or 32 KiB-aligned\n"
-            );
-            return Err(EINVAL);
-        }
         let more = Arc::pin_init(new_mutex!(KVec::new(), "g15_pb_more"), GFP_KERNEL)?;
         let max = self.g15.pb_cap + 1;
         // The info's fields from +0x24 sit 8 bytes on, past the page list's

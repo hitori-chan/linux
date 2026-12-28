@@ -377,8 +377,15 @@ impl G15RdQueue {
         }
         let (blocks, ualloc) = (self.blocks.clone(), self.valloc.clone());
         system_dfl().try_spawn(GFP_KERNEL, move || {
-            let made = pb_first_blocks(&ualloc);
-            *blocks.lock() = G15PbBlocks::Made(made);
+            let made = G15PbBlocks::Made(pb_first_blocks(&ualloc));
+            let mut b = blocks.lock();
+            // Not over those `blocks_make` made meanwhile: these can have failed.
+            let old = match &*b {
+                G15PbBlocks::Made(Ok(_)) => made,
+                _ => core::mem::replace(&mut *b, made),
+            };
+            drop(b);
+            drop(old);
         })?;
         *b = G15PbBlocks::Asked(g15_jiffies());
         Err(EAGAIN)
@@ -393,6 +400,18 @@ impl G15RdQueue {
         !self.dead
             && self.res.is_none()
             && matches!(*self.blocks.lock(), G15PbBlocks::Asked(t) if late(t))
+    }
+
+    /// Makes the blocks of the queue's next buffer, without those made or
+    /// asked for.
+    fn blocks_make(&self) -> Result {
+        if let G15PbBlocks::Made(Ok(_)) = &*self.blocks.lock() {
+            return Ok(());
+        }
+        let made = G15PbBlocks::Made(Ok(pb_first_blocks(&self.valloc)?));
+        let old = core::mem::replace(&mut *self.blocks.lock(), made);
+        drop(old);
+        Ok(())
     }
 
     /// The blocks of the queue's next buffer: those made for it, else new
@@ -1032,7 +1051,10 @@ impl GpuManager::ver {
     /// (`g15_rd_from_cl`) or an idle queue's (`g15_rd_steal`), and a
     /// parameter buffer with a free ID, its blocks from the queue's VM.
     fn g15_rd_res_take(&self, q: &mut G15RdQueue, wait: bool) -> Result {
-        if !wait {
+        // First: a pass whose blocks cannot be had takes nothing of others'.
+        if wait {
+            q.blocks_make()?;
+        } else {
             q.blocks_ready()?;
         }
         // A kept pair of the queue's priority, the most recent first, taken
