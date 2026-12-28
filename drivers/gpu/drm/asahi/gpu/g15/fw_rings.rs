@@ -347,6 +347,18 @@ impl GpuManager::ver {
         total + u64::from(logged)
     }
 
+    /// Whether the event ring has records that no drain is done with.
+    pub(super) fn g15_events_unread(&self) -> bool {
+        let state = self.initdata.fw_rings[0].raw_ptr();
+        crate::mem::dc_civac(state.cast_const(), 0x40);
+        let p = state.cast::<u32>();
+        // SAFETY: in-bounds u32s of the event ring's state, as
+        // `g15_chan_errs_unread`'s.
+        unsafe {
+            AtomicU32::from_ptr(p).load(Ordering::Acquire) & 0xFF != p.add(8).read_volatile() & 0xFF
+        }
+    }
+
     /// Runs `f` for each channel error in the event ring that no drain has
     /// answered for yet. The firmware writes a killed job's error, the ring's
     /// write index and then the job's stamps, so a walk that has read the stamps finds
@@ -382,6 +394,15 @@ impl GpuManager::ver {
         }
     }
 
+    /// Whether a channel error waits for its answer (`g15_chan_errs_pending`):
+    /// one in the event ring, or, as a drain moves its read index afterwards, in
+    /// the list.
+    pub(super) fn g15_chan_errs_owed(&self) -> bool {
+        let mut unread = false;
+        self.g15_chan_errs_unread(|_| unread = true);
+        unread || !self.g15.chan_errs.lock().is_empty()
+    }
+
     /// Forgets the channel errors of before a host stop, those still in the
     /// event ring too: their jobs fail with the rest, and the channels' stall
     /// counts start over at 0 (`g15_chan_reset`), which an answer would take
@@ -389,6 +410,8 @@ impl GpuManager::ver {
     /// `sub_FFFFFC00000035E4`). The firmware is stopped, the drain's lock held.
     pub(super) fn g15_chan_errs_drop(&self) {
         self.g15.chan_errs.lock().clear();
+        self.g15.early_errs.lock().clear();
+        self.g15.early_n.store(0, Ordering::Relaxed);
         let state = self.initdata.fw_rings[0].raw_ptr();
         crate::mem::dc_civac(state.cast_const(), 0x40);
         let p = state.cast::<u32>();

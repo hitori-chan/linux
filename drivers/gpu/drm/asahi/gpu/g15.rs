@@ -190,6 +190,8 @@ pub(crate) struct G15State {
     /// `g15_reclaim_dead`). Set under `releasing` and `ctl_next`, so a pass
     /// or a send in progress ends before it.
     ctl_quiet: AtomicBool,
+    /// The mailbox did not take the control ring's last doorbell.
+    ctl_unrung: AtomicBool,
     /// Taken around `sleep_cv`'s waits and its signal.
     #[pin]
     sleep_lock: Mutex<()>,
@@ -225,6 +227,11 @@ pub(crate) struct G15State {
     /// The channel errors (event 7) the poller has not answered.
     #[pin]
     chan_errs: Mutex<KVec<G15ChanErr>>,
+    /// The channel errors that named no job while one was in transit, for
+    /// `g15_track`, and their number, stored under the lock.
+    #[pin]
+    early_errs: Mutex<KVec<G15ChanErr>>,
+    early_n: AtomicUsize,
     /// The event ring's records at the last host stop that no drain has taken:
     /// a channel error among them is not answered (`g15_chan_errs_drop`).
     events_old: AtomicU32,
@@ -540,6 +547,7 @@ impl G15State {
             crash_closed: AtomicBool::new(false),
             cpu_off: AtomicBool::new(false),
             ctl_quiet: AtomicBool::new(false),
+            ctl_unrung: AtomicBool::new(false),
             sleep_lock <- new_mutex!((), "g15_sleep_lock"),
             sleep_cv <- kernel::new_condvar!("g15_sleep_cv"),
             stamp_ids: Arc::pin_init(
@@ -554,7 +562,10 @@ impl G15State {
             pb_grow <- new_mutex!([const { None }; 64], "g15_pb_grow"),
             pb_cap: pb_cap(),
             pb_grow_reqs <- new_mutex!(KVec::new(), "g15_pb_grow_reqs"),
-            chan_errs <- new_mutex!(KVec::new(), "g15_chan_errs"),
+            // One with no memory for it would be lost: room for one a channel.
+            chan_errs <- new_mutex!(KVec::with_capacity(128, GFP_KERNEL)?, "g15_chan_errs"),
+            early_errs <- new_mutex!(KVec::with_capacity(128, GFP_KERNEL)?, "g15_early_errs"),
+            early_n: AtomicUsize::new(0),
             events_old: AtomicU32::new(0),
             answering: AtomicUsize::new(0),
             ctl_next <- new_mutex!(1, "g15_ctl_next"),
@@ -1325,8 +1336,7 @@ impl GpuManager::ver {
         // The idle release dropped the reference: take it again first. A
         // management message reaches a hibernated coprocessor, where a
         // doorbell alone does not; the doorbell queues behind it in the
-        // inbox (I: #668 ran a vktri after each retake), and a ring the
-        // firmware leaves unconsumed is rung again by the poller.
+        // inbox (I: #668 ran a vktri after each retake).
         let retook = self.g15.awake_released.load(Ordering::Relaxed);
         if retook {
             rtk.as_mut().hold_awake()?;

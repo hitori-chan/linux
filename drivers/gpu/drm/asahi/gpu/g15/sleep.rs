@@ -123,6 +123,10 @@ impl GpuManager::ver {
                 let deferred = self.g15.deferred.lock();
                 deferred.is_empty() && self.g15.deferred_out.load(Ordering::Relaxed) == 0
             }
+            // A killed job's error, in the ring by the time its stamps let the
+            // walk retire it, wants an answer. A drain moves the read index
+            // once it has filled the lists below.
+            && !self.g15_events_unread()
             && self.g15.pb_grow_reqs.lock().is_empty()
             && self.g15.chan_errs.lock().is_empty()
             && !self.g15_fw_stopped()
@@ -144,6 +148,10 @@ impl GpuManager::ver {
         let start = Instant::<Monotonic>::now();
         let mut quiet = false;
         loop {
+            // A record that came without a notification would hold the sleep up.
+            if self.g15_events_unread() {
+                self.g15_drain_fw_rings();
+            }
             if self.g15_sleep_idle() {
                 if quiet {
                     return Ok(());

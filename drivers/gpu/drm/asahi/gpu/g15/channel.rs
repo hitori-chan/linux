@@ -1356,7 +1356,10 @@ impl GpuManager::ver {
                     // A stopped or restarting firmware drops new entries
                     // (`g15_fw_flush`): the release waits until it runs
                     // again, or until the host stop that makes it needless.
-                    if self.g15_fw_stopped() {
+                    // A killed job's error is in the event ring before the
+                    // stamps that drained its channel: its answer, which names
+                    // the channel's state, goes in ahead of the release.
+                    if self.g15_fw_stopped() || self.g15_chan_errs_owed() {
                         i += 1;
                         continue;
                     }
@@ -1546,6 +1549,10 @@ impl GpuManager::ver {
             }
             if start.elapsed() >= Delta::from_millis(G15_RING_WAIT_MS) {
                 return Err(ETIMEDOUT);
+            }
+            // The poller, which rings again, may be the one that waits here.
+            if self.g15.ctl_unrung.swap(false, Ordering::Relaxed) {
+                self.g15_ctl_ring();
             }
             kernel::time::delay::fsleep(Delta::from_micros(50));
         }
@@ -2050,6 +2057,9 @@ impl GpuManager::ver {
         if !answer && self.g15.ctl_quiet.load(Ordering::Relaxed) {
             return Err(EBUSY);
         }
+        if self.is_crashed() {
+            return Err(ENODEV);
+        }
         crate::mem::dc_civac(rp, 4);
         // SAFETY: an in-bounds u32 read of the ring region.
         let read = unsafe { rp.cast::<u32>().read_volatile() };
@@ -2083,8 +2093,27 @@ impl GpuManager::ver {
         unsafe { w.cast::<u32>().write_volatile(end) };
         crate::mem::dc_civac(w.cast_const(), 4);
         drop(next);
-        self.g15_send(EP_DOORBELL, CTL::ver.bell)?;
+        // It is sent: the firmware reads it at this doorbell or a later one. A
+        // caller told otherwise would use a channel again whose kill is still
+        // to be read.
+        if let Err(e) = self.g15_ctl_bell() {
+            dev_err!(
+                self.dev.as_ref(),
+                "G15: the control ring's doorbell not sent ({e:?}): the poller rings again\n"
+            );
+            self.g15_kick(true);
+        }
         Ok(end)
+    }
+
+    /// The control ring's doorbell; one the mailbox did not take is the
+    /// poller's to send again.
+    fn g15_ctl_bell(&self) -> Result {
+        let r = self.g15_send(EP_DOORBELL, CTL::ver.bell);
+        if r.is_err() {
+            self.g15.ctl_unrung.store(true, Ordering::Relaxed);
+        }
+        r
     }
 
     /// Sets the host's count of the power-assertion commands
@@ -2118,7 +2147,7 @@ impl GpuManager::ver {
     pub(super) fn g15_ctl_ring(&self) {
         let next = *self.g15.ctl_next.lock();
         if !self.g15_ctl_consumed(Some(next)) {
-            let _ = self.g15_send(EP_DOORBELL, CTL::ver.bell);
+            let _ = self.g15_ctl_bell();
         }
     }
 

@@ -82,6 +82,7 @@ impl G15Work {
 /// A channel error (event 7, faults.md): the firmware killed a job (kind 1,
 /// the CL kill of a channel above stage 0), a 3D job hit a memory failure
 /// (kind 0) or another error (2 to 4) stalled the channel.
+#[derive(Clone, Copy)]
 pub(crate) struct G15ChanErr {
     pub(crate) kind: u32,
     /// The data master: 0 TA, 1 3D, 2 CL.
@@ -382,6 +383,9 @@ impl GpuManager::ver {
         // (`g15_host_reinit`): the job is either cancelled here or taken
         // there.
         let mut list = self.g15.incoming.lock();
+        if self.g15.early_n.load(Ordering::Relaxed) != 0 {
+            self.g15_early_err(&mut p);
+        }
         // Acquired: a new generation brings its restart's flag with it.
         let e = if self.g15.reset_gen.load(Ordering::Acquire) != epoch {
             ECANCELED
@@ -893,9 +897,41 @@ impl GpuManager::ver {
     /// stamps come right after it, and a walk that saw them first would end the
     /// job well.
     pub(super) fn g15_chan_err(&self, e: &G15ChanErr) {
-        if !self.g15_chan_err_in(e, self.g15_pending().iter_mut()) {
+        // Its job can be rung and not tracked yet, with its submitter held up
+        // since. Kept before the list is searched: `g15_track` finds it under
+        // the list's lock, or this finds the job.
+        let early = self.g15.transit.load(Ordering::Acquire) != 0;
+        if early {
+            let mut errs = self.g15.early_errs.lock();
+            let _ = errs.push(*e, GFP_NOWAIT | __GFP_NOWARN);
+            self.g15.early_n.store(errs.len(), Ordering::Relaxed);
+        }
+        let found = self.g15_chan_err_in(e, self.g15_pending().iter_mut());
+        // Read after the search had the incoming list's lock, under which a
+        // submitter tracks its job and then counts out: with none left in
+        // transit, no job is to come that an error kept so far names.
+        let coming = early && self.g15.transit.load(Ordering::Acquire) != 0;
+        if early && (found || !coming) {
+            let mut errs = self.g15.early_errs.lock();
+            errs.retain(|o| coming && (o.index, o.stamp) != (e.index, e.stamp));
+            self.g15.early_n.store(errs.len(), Ordering::Relaxed);
+        }
+        if !found && !coming {
             dev_err!(self.dev.as_ref(), "G15:   it names no job in flight\n");
         }
+    }
+
+    /// Marks `p`, about to be tracked and counted in transit, with the error
+    /// drained since it was rung. Under the incoming list's lock.
+    fn g15_early_err(&self, p: &mut G15ClPending) {
+        let mut errs = self.g15.early_errs.lock();
+        errs.retain(|e| !self.g15_chan_err_in(e, core::iter::once(&mut *p)));
+        // With no other in transit the rest name none that is still to come,
+        // and a channel set up again takes their stamps anew.
+        if self.g15.transit.load(Ordering::Acquire) == 1 {
+            errs.clear();
+        }
+        self.g15.early_n.store(errs.len(), Ordering::Relaxed);
     }
 
     /// Marks the job of `jobs`, the pending list's, that `e` names; false
@@ -908,8 +944,8 @@ impl GpuManager::ver {
         // One channel lock at a time: a submission takes the TA's before the
         // 3D's.
         let is = |c: &Arc<G15Chan>, stamp: u32| stamp == e.stamp && c.lock().stamp_index == e.index;
-        let Some(p) = jobs
-            .find(|p| is(&p.chan, p.stamp) || p.ta.as_ref().is_some_and(|(c, st)| is(c, *st)))
+        let Some(p) =
+            jobs.find(|p| is(&p.chan, p.stamp) || p.ta.as_ref().is_some_and(|(c, st)| is(c, *st)))
         else {
             return false;
         };
@@ -936,7 +972,7 @@ impl GpuManager::ver {
         // restart skips what the control ring has by then, so that no answer
         // comes to a channel set up again.
         let mut errs = self.g15.chan_errs.lock();
-        for e in errs.drain_all() {
+        errs.retain(|e| {
             let ids = self.g15.stamp_ids.lock();
             let va = ids.states.get(e.index as usize).copied().unwrap_or(0);
             drop(ids);
@@ -947,7 +983,7 @@ impl GpuManager::ver {
                     e.index,
                     e.stamp
                 );
-                continue;
+                return false;
             }
             let mut msg = [0u32; CTL::ver.words];
             msg[0] = CTL::ver.chan_err_answer;
@@ -955,13 +991,14 @@ impl GpuManager::ver {
             msg[2] = va as u32;
             msg[3] = (va >> 32) as u32;
             msg[4] = e.stamp;
-            if let Err(err) = self.g15_ctl_answer(&msg) {
-                dev_err!(
-                    self.dev.as_ref(),
-                    "G15: channel error answer not sent ({err:?})\n"
-                );
+            match self.g15_ctl_answer(&msg) {
+                Ok(_) => false,
+                // The ring is full: at the poller's next pass.
+                Err(EBUSY) => true,
+                // The firmware crashed.
+                Err(_) => false,
             }
-        }
+        });
     }
 
     /// One pass of the completion poller: retire what completed, advance the
@@ -996,6 +1033,9 @@ impl GpuManager::ver {
             // TA that waits for pages or a stalled channel.
             self.g15_chan_errs_pending();
             self.g15_pb_grow_pending();
+            if self.g15.ctl_unrung.swap(false, Ordering::Relaxed) {
+                self.g15_ctl_ring();
+            }
             self.g15_run_deferred();
         }
         self.g15_collect_garbage();
@@ -1058,6 +1098,7 @@ impl GpuManager::ver {
             || !self.g15.deferred.lock().is_empty()
             || !self.g15.pb_grow_reqs.lock().is_empty()
             || !self.g15.chan_errs.lock().is_empty()
+            || self.g15.ctl_unrung.load(Ordering::Relaxed)
             || self.g15_fw_stopped();
         if owed || pending {
             // Work again: an idle release's spell starts over.
