@@ -1528,11 +1528,20 @@ impl GpuManager::ver {
     /// `arm_do_whole_dcache(1, 1)` (`AGFA_ChannelConsumer+0x1198`), as M1's
     /// `DestroyContext` with no context.
     pub(crate) fn g15_fw_flush(&self) -> Result {
+        let epoch = self.g15.reset_gen.load(Ordering::Acquire);
         let end = self.g15_fw_flush_send()?;
         let start = Instant::<Monotonic>::now();
-        while !self.g15_ctl_consumed(Some(end)) {
+        loop {
+            let consumed = self.g15_ctl_consumed(Some(end));
+            // The restart after a host stop skips the ring's entries, from the
+            // new generation on: read after the ring's index, it tells.
+            core::sync::atomic::fence(Ordering::Acquire);
+            let skipped = self.g15.reset_gen.load(Ordering::Relaxed) != epoch;
+            if consumed && !skipped {
+                break;
+            }
             // As `g15_ctl_send` with the firmware stopped: tried again after it.
-            if self.g15_fw_stopped() {
+            if skipped || self.g15_fw_stopped() {
                 return Err(EBUSY);
             }
             if start.elapsed() >= Delta::from_millis(G15_RING_WAIT_MS) {
