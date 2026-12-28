@@ -130,6 +130,24 @@ struct apple_dcp_hw_data {
 struct drm_gem_dma_object;
 struct dcp_prc;
 
+/* spare.c: the pictures' cadence and the time they left */
+struct dcp_spare {
+	/* the last picture's refresh, 0 for none */
+	ktime_t at;
+	/* refreshes from picture to picture, and how many kept it since when */
+	u32 cadence;
+	u32 frames;
+	ktime_t since;
+	/* APPLE_FRAME_SPARE_SOME is given */
+	bool up;
+	/* after a late frame: not again before, and how long that was */
+	ktime_t again;
+	u32 hold_ms;
+	/* a brightness step since the last picture, and the pictures on the cadence since one was excused */
+	bool step;
+	u32 kept;
+};
+
 struct apple_dcp {
 	struct device *dev;
 	struct platform_device *piodma;
@@ -205,6 +223,7 @@ struct apple_dcp {
 	ktime_t last_present;
 	/* present_grid 2: a slow stream ran recently, every swap takes the hold margin */
 	ktime_t present_hold_until;
+	struct dcp_spare spare;
 
 	/* Current display mode */
 	bool during_modeset;
@@ -361,6 +380,11 @@ extern bool yuv_bt1886;
 extern unsigned int present_grid;
 extern int present_lead_us;
 extern unsigned int present_margin_us;
+
+void dcp_spare_other(void);
+void dcp_spare_none(struct apple_dcp *dcp);
+void dcp_spare_step(struct apple_dcp *dcp);
+void dcp_spare_frame(struct apple_dcp *dcp, ktime_t now, ktime_t at, s64 period);
 extern unsigned int present_hold_margin_us;
 extern unsigned int hdr_sdr_white;
 /* The panel's peak in nits: the ADT's LmaxProduct, DCP's max_system_brightness */

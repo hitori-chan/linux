@@ -2140,11 +2140,15 @@ static u64 ns_to_mach(u64 ns)
 #define PRESENT_HOLD_MS 100
 
 static u64 dcp_present_delay(struct apple_dcp *dcp,
-			     struct drm_crtc_state *crtc_state, bool grid)
+			     struct drm_crtc_state *crtc_state, bool grid,
+			     bool picture)
 {
 	ktime_t last = READ_ONCE(dcp->last_present);
 	int hz = drm_mode_vrefresh(&crtc_state->adjusted_mode);
 	s64 delay = 0;
+
+	if (picture && !grid)
+		dcp_spare_none(dcp);
 
 	if (present_grid >= 2 && grid && hz > 0 && last) {
 		s64 period = div_s64(NSEC_PER_SEC, hz);
@@ -2155,6 +2159,8 @@ static u64 dcp_present_delay(struct apple_dcp *dcp,
 		if (since >= 0 && since < NSEC_PER_SEC) {
 			s64 k = max_t(s64, 1, div64_s64(ahead + period - 1, period));
 
+			if (picture)
+				dcp_spare_frame(dcp, now, ktime_add_ns(last, k * period), period);
 			if (k >= 3)
 				dcp->present_hold_until = ktime_add_ms(now, PRESENT_HOLD_MS);
 			if (present_hold_margin_us > present_margin_us &&
@@ -2262,6 +2268,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	struct DCP_FW_NAME(dcp_swap_submit_req) *req = &DCP_FW_UNION(dcp->swap);
 	int plane_idx, l;
 	int has_surface = 0;
+	bool picture = false;
 	bool hdr = dcp_hdr_pq(dcp);
 	bool bt2020 = !hdr && dcp_bt2020_sdr(dcp);
 #if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
@@ -2342,6 +2349,8 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		}
 		req->surf_null[l] = false;
 		has_surface = 1;
+		if (new_state->fb != old_state->fb && plane->type != DRM_PLANE_TYPE_CURSOR)
+			picture = true;
 
 		req->swap.src_rect[l] = apple_state->src_rect;
 		req->swap.dst_rect[l] = apple_state->dst_rect;
@@ -2410,6 +2419,13 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->clear = 1;
 	}
 
+	if (picture && !dcp_has_panel(dcp)) {
+		dcp_spare_other();
+		picture = false;
+	} else if (!has_surface && crtc_state->color_mgmt_changed && dcp_has_panel(dcp)) {
+		dcp_spare_step(dcp);
+	}
+
 	if (has_surface && (dcp->use_timestamps || crtc_state->vrr_enabled || force_vrr)) {
 		/*
 		 * TODO: ascertain with certainty what these timestamps
@@ -2423,7 +2439,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 #if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
 		if (present_grid) {
 			req->swap.unk_pres_ts1 = dcp_present_delay(dcp, crtc_state,
-				!(crtc_state->vrr_enabled || force_vrr));
+				!(crtc_state->vrr_enabled || force_vrr), picture);
 			req->swap.pres_relative = 1;
 		}
 #endif

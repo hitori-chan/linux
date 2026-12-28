@@ -46,6 +46,7 @@ mod render;
 mod rt;
 mod selftest;
 mod sleep;
+mod spare;
 mod ta;
 mod uma;
 
@@ -61,6 +62,7 @@ use perf::*;
 use perfctr::*;
 use render::*;
 use rt::*;
+use spare::*;
 use uma::*;
 
 pub(crate) use self::{
@@ -79,6 +81,7 @@ pub(crate) use self::{
     perf::G15Hold,
     render::{g15_jiffies, G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
     rt::{G15Rt, G15RtShared},
+    spare::{G15_SPARE, G15_SPARE_LATE, G15_SPARE_RAISED},
     uma::{G15Uma, G15UmaMem, G15_UMA_DEVICE_BLOCKS, G15_UMA_POOLS, G15_UMA_V27_2},
 };
 
@@ -350,6 +353,9 @@ pub(crate) struct G15State {
     /// The performance counters.
     #[pin]
     pub(super) perf: G15Perf,
+    /// The busy target by the display's word on its frames.
+    #[pin]
+    spare: G15Spare,
     /// `asahi.perfctr`, read at probe: the job streams carry the perf
     /// markers and the job states the counters' range words.
     perfctr: bool,
@@ -610,6 +616,7 @@ impl G15State {
             poll_parked: AtomicBool::new(false),
             awake_released: AtomicBool::new(false),
             perf <- G15Perf::new(),
+            spare <- G15Spare::new(),
             perfctr,
             perfctr_mem: kernel::sync::SetOnce::new(),
             scratch: G15Scratch::new(),

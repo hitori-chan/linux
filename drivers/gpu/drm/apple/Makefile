@@ -14,6 +14,7 @@ appledrm-y += iomfb_v14_7.o
 appledrm-y += iomfb_v27_3.o
 appledrm-y += epic/dpavservep.o
 appledrm-y += plane.o
+appledrm-y += spare.o
 
 
 appledrm-$(CONFIG_TRACING) += trace.o

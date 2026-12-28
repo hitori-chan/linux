@@ -104,7 +104,7 @@ fn ns(ticks: u64) -> u64 {
 }
 
 /// The AP's counter in 24 MHz ticks.
-fn ap_ticks() -> u64 {
+pub(super) fn ap_ticks() -> u64 {
     let (cnt, frq): (u64, u64);
     // SAFETY: only reads the counter and its frequency.
     unsafe {
@@ -643,7 +643,14 @@ impl GpuManager::ver {
         let set = unsafe { w.read_volatile() };
         let [count, criteria, gap, ceiling, demand, reason] =
             self.g15_fw_words([0x2f74, 0x3024, 0x2fcc, 0x2ffc, 0xbd0, 0x3c]);
-        [set, u32::from(count >= criteria), gap, ceiling, demand, reason]
+        [
+            set,
+            u32::from(count >= criteria),
+            gap,
+            ceiling,
+            demand,
+            reason,
+        ]
     }
 
     /// The firmware's energy counter, power-control block +0x1d8 (27.2:

@@ -938,6 +938,7 @@ impl Queue for Queue::ver {
             let t = Instant::<Monotonic>::now();
             let ret = self.submit_g15(&gpu, id, syncs, in_sync_count, cmdbuf_raw, objects, room);
             gpu.g15_submitted(t.elapsed());
+            gpu.g15_spare(kernel::current!().group_leader().pid() as u32);
             return ret;
         }
 

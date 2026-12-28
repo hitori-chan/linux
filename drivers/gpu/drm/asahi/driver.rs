@@ -109,6 +109,10 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// as such, waited for whole and met with stamp barriers so far (last, as
     /// `ab.sh`'s proof reads a counter).
     _xq: Pin<KBox<debugfs::File<()>>>,
+    /// debugfs `asahi/g15_spare`: the busy target follows the display's frames
+    /// (1, `gpu::G15_SPARE`) or stays (0); read, with how often it was
+    /// raised and how often a late frame took it back.
+    _spare: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_util_target`: the busy share the firmware's clock
     /// controller holds the GPU at, in %, set at runtime (0: the device tree's
     /// apple,perf-tgt-utilization); read, with the firmware's own word and its
@@ -819,6 +823,39 @@ impl platform::Driver for AsahiPlatformDriver {
             GFP_KERNEL,
         )?;
 
+        let spare = KBox::pin_init(
+            debugfs.read_write_callback_file(
+                c"g15_spare",
+                Ok::<_, Error>(()),
+                &|(): &(), f| {
+                    use core::sync::atomic::Ordering;
+                    let v = gpu::G15_SPARE.load(Ordering::Relaxed);
+                    let n = gpu::G15_SPARE_RAISED.load(Ordering::Relaxed);
+                    let late = gpu::G15_SPARE_LATE.load(Ordering::Relaxed);
+                    writeln!(f, "{v} {n} {late}")
+                },
+                &|(): &(), r| {
+                    let mut buf = [0u8; 12];
+                    let n = r.len();
+                    if n > buf.len() {
+                        return Err(EINVAL);
+                    }
+                    r.read_slice(&mut buf[..n])?;
+                    let v = core::str::from_utf8(&buf[..n])
+                        .map_err(|_| EINVAL)?
+                        .trim()
+                        .parse::<u32>()
+                        .map_err(|_| EINVAL)?;
+                    if v > 1 {
+                        return Err(EINVAL);
+                    }
+                    gpu::G15_SPARE.store(v, core::sync::atomic::Ordering::Relaxed);
+                    Ok(())
+                },
+            ),
+            GFP_KERNEL,
+        )?;
+
         let fence_order = KBox::pin_init(
             debugfs.read_write_callback_file(
                 c"g15_fence_order",
@@ -1009,11 +1046,11 @@ impl platform::Driver for AsahiPlatformDriver {
                 c"g15_cpu_ceiling_khz",
                 Ok::<_, Error>(()),
                 &|(): &(), f| {
-                    use core::sync::atomic::Ordering;
                     use crate::cpuceil::{
                         CEILING_KHZ, CPU_BUSY, CPU_SHARES, ENGAGED, FED, HELD, JUDGED,
                         LAST_CPU_PERMILLE, LAST_PERMILLE,
                     };
+                    use core::sync::atomic::Ordering;
                     let khz = CEILING_KHZ.load(Ordering::Relaxed);
                     let last = LAST_PERMILLE.load(Ordering::Relaxed);
                     let fed = FED.load(Ordering::Relaxed);
@@ -1091,6 +1128,7 @@ impl platform::Driver for AsahiPlatformDriver {
             _in_unwrap: in_unwrap,
             _fence_order: fence_order,
             _xq: xq,
+            _spare: spare,
             _in_own: in_own,
             _util_target: util_target,
             _se_governor: se_governor,

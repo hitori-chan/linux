@@ -102,6 +102,7 @@
 #include <linux/security.h>
 #include <linux/serdev.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/frame-spare.h>
 #include <linux/soc/apple/mailbox.h>
 #include <linux/soc/apple/pmp-report.h>
 #include <linux/soc/apple/rtkit.h>

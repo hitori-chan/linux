@@ -4,6 +4,9 @@ if ARCH_APPLE || COMPILE_TEST
 
 menu "Apple SoC drivers"
 
+config APPLE_FRAME_SPARE
+	bool
+
 config APPLE_MAILBOX
 	tristate "Apple SoC mailboxes"
 	depends on PM
