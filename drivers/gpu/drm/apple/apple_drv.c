@@ -236,8 +236,27 @@ static const struct drm_mode_config_funcs apple_mode_config_funcs = {
 	.fb_create		= drm_gem_fb_create,
 };
 
+/*
+ * drm_atomic_helper_commit_tail_rpm() without its wait for vblanks. This driver
+ * counts none (no drm_vblank_init()), so that wait never waited. It still read
+ * the new CRTC state, which belongs to the next commit, and is freed with it,
+ * once this one has told that it is done.
+ */
+static void apple_commit_tail(struct drm_atomic_commit *state)
+{
+	struct drm_device *dev = state->dev;
+
+	drm_atomic_helper_commit_modeset_disables(dev, state);
+	drm_atomic_helper_commit_modeset_enables(dev, state);
+	drm_atomic_helper_commit_planes(dev, state,
+					DRM_PLANE_COMMIT_ACTIVE_ONLY);
+	drm_atomic_helper_fake_vblank(state);
+	drm_atomic_helper_commit_hw_done(state);
+	drm_atomic_helper_cleanup_planes(dev, state);
+}
+
 static const struct drm_mode_config_helper_funcs apple_mode_config_helpers = {
-	.atomic_commit_tail	= drm_atomic_helper_commit_tail_rpm,
+	.atomic_commit_tail	= apple_commit_tail,
 };
 
 static void appledrm_connector_cleanup(struct drm_connector *connector)
