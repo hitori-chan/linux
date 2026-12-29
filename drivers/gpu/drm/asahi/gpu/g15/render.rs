@@ -43,8 +43,25 @@ pub(crate) struct G15RdGeom {
     /// The utile config (`0x10008`, `0x10148`): utile width / 16 in bits
     /// 12 up, height / 16 in bits 14 up, log2 of the sample count.
     pub(super) utile_config: u64,
-    /// The 2 KiB tilebuffer blocks per utile (`0x10050`).
-    pub(super) blocks_per_utile: u32,
+    /// The utile's memory (`0x10050`, [`utile_memory`]).
+    pub(super) utile_memory: u32,
+}
+
+/// The utile's tilebuffer memory as Metal gives it
+/// (`RenderUSCStateLoader::emitDriverProgramArguments`,
+/// AGXMetalG15X_M1_273 0x24de04e7c): its 2 KiB blocks in bits 5:0 and, with
+/// 2 or 4 samples, a second count in bits 20:16, from its shape and the 32 B
+/// units of a sample. What the second counts is not known.
+fn utile_memory(w: u32, h: u32, samples: u32, sample_size: u32) -> u32 {
+    let blocks = (w * h * samples * sample_size).div_ceil(2048);
+    let units = (h / 4) * (w / 8) * (sample_size & !3).div_ceil(32);
+    let second = match samples {
+        4 => units >> 2,
+        2 if (w, h) == (16, 16) => units.max(8) >> 3,
+        2 => units.max(8) >> 4,
+        _ => 0,
+    };
+    blocks & 0x3F | (second & 0x1F) << 16
 }
 
 impl G15RdGeom {
@@ -86,7 +103,7 @@ impl G15RdGeom {
             upm_y,
             n: upm_x * upm_y,
             utile_config: u64::from((utile_w / 16) << 12 | (utile_h / 16) << 14 | samples_log2),
-            blocks_per_utile: (((utile_w * utile_h) << samples_log2) * sample_size).div_ceil(2048),
+            utile_memory: utile_memory(utile_w, utile_h, samples, sample_size),
         };
         // Each size in its range, and their product too.
         if !rt_fits(&geom) {

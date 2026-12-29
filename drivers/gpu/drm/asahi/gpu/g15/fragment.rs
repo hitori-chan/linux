@@ -108,7 +108,7 @@ impl GpuManager::ver {
             (0x15021, cmd.isp_ctl),
             (0x15211, u64::from(g.h) << 32 | u64::from(g.w)),
             (0x15049, 0x10_0000),
-            (0x10051, u64::from(g.blocks_per_utile)),
+            (0x10051, u64::from(g.utile_memory)),
             (0x15321, cmd.zls_pixels),            // ISP_ZLS_PIXELS
             (0x15301, u64::from(cmd.bgobjdepth)), // ISP_BGOBJDEPTH
             (0x15309, u64::from(cmd.bgobjvals)),  // ISP_BGOBJVALS
