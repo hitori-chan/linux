@@ -960,8 +960,19 @@ static int rpm_resume(struct device *dev, int rpmflags)
 	}
 	wake_up_all(&dev->power.wait_queue);
 
-	if (retval >= 0)
+	if (retval >= 0) {
 		rpm_idle(dev, RPM_ASYNC);
+	} else if (dev->power.links_count > 0 && !dev->power.irq_safe) {
+		/*
+		 * The suppliers were resumed for nothing, and this may have
+		 * cancelled the idle request that the last suspend left them.
+		 */
+		spin_unlock_irq(&dev->power.lock);
+
+		rpm_suspend_suppliers(dev);
+
+		spin_lock_irq(&dev->power.lock);
+	}
 
  out:
 	if (parent && !dev->power.irq_safe) {
