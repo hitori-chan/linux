@@ -393,6 +393,7 @@ struct cd321x {
 
 	struct cd321x_status update_status;
 	struct delayed_work update_work;
+	ktime_t contract_by;	/* the last plug's PD contract is made by then */
 	struct usb_pd_identity cur_partner_identity;
 };
 
@@ -403,6 +404,8 @@ struct sn201202x {
 	struct completion wake_completion;
 	struct spmi_device *sdev;
 	bool s3_sent;	/* in system power state S3 for a suspend to RAM */
+	bool maybe_asleep;	/* the last wakeup unanswered, and no access answered since */
+	unsigned int wakes_missed;
 };
 
 extern const struct tipd_data *tipd_hw_variants[];

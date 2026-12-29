@@ -10,6 +10,7 @@
 #include <linux/acpi.h>
 #include <linux/gpio/consumer.h>
 #include <linux/of.h>
+#include <linux/pm_runtime.h>
 #include <linux/power_supply.h>
 #include <linux/regmap.h>
 #include <linux/usb/typec.h>
@@ -96,6 +97,9 @@ struct tps6598x_rx_identity_reg {
 
 /* Debounce delay for mode changes, in milliseconds */
 #define CD321X_DEBOUNCE_DELAY_MS 500
+
+/* A plug has its PD contract by then, in milliseconds, or gets none */
+#define CD321X_CONTRACT_MS 5000
 
 enum {
 	TPS_MODE_APP,
@@ -991,6 +995,9 @@ static int cd321x_connect(struct tps6598x *tps, u32 status)
 {
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 
+	if (~tps->status & status & TPS_STATUS_PLUG_PRESENT)
+		cd321x->contract_by = ktime_add_ms(ktime_get(), CD321X_CONTRACT_MS);
+
 	tps->status = status;
 	cd321x_queue_status(cd321x);
 
@@ -1062,6 +1069,8 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	struct tps6598x *tps = data;
 	u64 event;
 
+	/* Outside the lock: sn201202x_runtime_suspend() reads what is written under both */
+	guard(pm_runtime_active_auto)(tps->dev);
 	guard(mutex)(&tps->lock);
 
 	event = cd321x_take_events(tps);
