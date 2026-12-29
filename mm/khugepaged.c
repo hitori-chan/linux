@@ -1873,6 +1873,7 @@ static enum scan_result set_huge_pmd(struct vm_area_struct *vma, unsigned long a
 static enum scan_result try_collapse_pte_mapped_thp(struct mm_struct *mm, unsigned long addr,
 		bool install_pmd)
 {
+	P3S_CONTEXT_REMOTE_MM(mm);
 	enum scan_result result = SCAN_FAIL;
 	int nr_mapped_ptes = 0;
 	unsigned int nr_batch_ptes;
