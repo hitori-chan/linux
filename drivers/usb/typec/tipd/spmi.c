@@ -163,6 +163,32 @@ static const struct of_device_id sn201202x_of_match[] = {
 	{}
 };
 
+static int sn201202x_wake(struct sn201202x *sn)
+{
+	int err;
+
+	reinit_completion(&sn->wake_completion);
+	err = spmi_command_wakeup(sn->sdev);
+	if (err)
+		return err;
+	if (!wait_for_completion_timeout(&sn->wake_completion, msecs_to_jiffies(100)))
+		return -ETIMEDOUT;
+	return 0;
+}
+
+static int sn201202x_sleep(struct sn201202x *sn)
+{
+	int err;
+
+	reinit_completion(&sn->sleep_completion);
+	err = spmi_command_sleep(sn->sdev);
+	if (err)
+		return err;
+	if (!wait_for_completion_timeout(&sn->sleep_completion, msecs_to_jiffies(100)))
+		dev_err(&sn->sdev->dev, "Waiting for sleep complete irq timed out\n");
+	return 0;
+}
+
 static int sn201202x_probe(struct spmi_device *device)
 {
 	const struct of_device_id *match;
@@ -222,11 +248,9 @@ static int sn201202x_probe(struct spmi_device *device)
 	if (IS_ERR(tps->regmap))
 		return PTR_ERR(tps->regmap);
 
-	ret = spmi_command_wakeup(device);
+	ret = sn201202x_wake(sn);
 	if (ret)
 		return ret;
-	if (!wait_for_completion_timeout(&sn->wake_completion, msecs_to_jiffies(100)))
-		return -ETIMEDOUT;
 
 	ret = tipd_init(tps);
 	if (ret)
@@ -267,12 +291,10 @@ static int __maybe_unused sn201202x_resume(struct device *dev)
 	struct sn201202x *sn = tps_to_sn(tps);
 	int err;
 
-	reinit_completion(&sn->wake_completion);
-	err = spmi_command_wakeup(sn->sdev);
+	err = sn201202x_wake(sn);
+	enable_irq(tps->irq);
 	if (err)
 		return err;
-	if (!wait_for_completion_timeout(&sn->wake_completion, msecs_to_jiffies(100)))
-		return -ETIMEDOUT;
 	if (sn->s3_sent) {
 		sn->s3_sent = false;
 		sn201202x_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
@@ -295,16 +317,19 @@ static int __maybe_unused sn201202x_suspend(struct device *dev)
 	sn->s3_sent = apple_s2ram_entering() &&
 		      tps->data->switch_power_state &&
 		      !sn201202x_power_state(tps, TPS_SYSTEM_POWER_STATE_S3);
-	reinit_completion(&sn->sleep_completion);
-	err = spmi_command_sleep(sn->sdev);
+	/*
+	 * An event from here on is handled after the wake: its handler reads the controller,
+	 * and the interrupts of a sleep are replayed before sn201202x_resume().
+	 */
+	disable_irq(tps->irq);
+	err = sn201202x_sleep(sn);
 	if (err)
 		goto out_resume;
-	if (!wait_for_completion_timeout(&sn->sleep_completion, msecs_to_jiffies(100)))
-		dev_err(dev, "Waiting for sleep complete irq timed out");
 
 	return 0;
 
 out_resume:
+	enable_irq(tps->irq);
 	if (sn->s3_sent) {
 		sn->s3_sent = false;
 		sn201202x_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
