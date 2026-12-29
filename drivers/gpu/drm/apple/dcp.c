@@ -152,16 +152,21 @@ static int dcp_domain_notify(struct notifier_block *nb, unsigned long action,
  */
 static int dcp_pm_get(struct apple_dcp *dcp)
 {
-	int i, ret;
+	int i, ret = -EAGAIN;
 
 	if (!dcp->rpm)
 		return 0;
 
-	/* -EAGAIN: asleep, its domain not off yet (dcp_runtime_resume) */
+	/*
+	 * -EAGAIN: asleep, its domain not off yet (dcp_runtime_resume). No try
+	 * before it is: each resumes the DCP's DART, which holds the domain on.
+	 */
 	for (i = 0; i < 100; i++) {
-		ret = pm_runtime_resume_and_get(dcp->dev);
-		if (ret != -EAGAIN)
-			return ret;
+		if (!READ_ONCE(dcp->asleep) || READ_ONCE(dcp->domain_off)) {
+			ret = pm_runtime_resume_and_get(dcp->dev);
+			if (ret != -EAGAIN)
+				return ret;
+		}
 		usleep_range(1000, 2000);
 	}
 	dev_err(dcp->dev, "asleep with its domain on: not woken\n");

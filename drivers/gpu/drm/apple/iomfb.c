@@ -648,6 +648,10 @@ int dcp_crtc_atomic_modeset(struct drm_crtc *crtc,
 	if (crtc_state->mode.hdisplay == 0 && crtc_state->mode.vdisplay == 0)
 		return 0;
 
+	/* not woken (dcp_poweron has said so): no answer to wait 10 s for */
+	if (READ_ONCE(dcp->asleep))
+		return -EIO;
+
 	switch (dcp->fw_compat) {
 	case DCP_FIRMWARE_V_12_3:
 		ret = iomfb_modeset_v12_3(dcp, crtc_state);
