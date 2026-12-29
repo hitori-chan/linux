@@ -75,6 +75,9 @@ static int apple_ane_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(dev, &ane->ring_lock);
 	if (ret)
 		return ret;
+	ret = ane_clk_init(ane);
+	if (ret)
+		return ret;
 	init_completion(&ane->cmd_done);
 	INIT_LIST_HEAD(&ane->surfaces);
 	INIT_LIST_HEAD(&ane->parked);
@@ -132,6 +135,7 @@ static int apple_ane_probe(struct platform_device *pdev)
 
 	ane->debugfs = debugfs_create_dir(dev_name(dev), NULL);
 	debugfs_create_file_unsafe("boot", 0600, ane->debugfs, ane, &ane_debugfs_boot);
+	ane_clk_debugfs(ane);
 	ane_job_init(ane);
 
 	ret = ane_accel_init(ane);
@@ -139,6 +143,7 @@ static int apple_ane_probe(struct platform_device *pdev)
 		debugfs_remove_recursive(ane->debugfs);
 		return dev_err_probe(dev, ret, "cannot register the accel device\n");
 	}
+	ane_clk_cool(ane);
 	return 0;
 }
 
@@ -146,6 +151,7 @@ static void apple_ane_remove(struct platform_device *pdev)
 {
 	struct apple_ane *ane = platform_get_drvdata(pdev);
 
+	ane_clk_uncool(ane);
 	ane_accel_fini(ane);
 	debugfs_remove_recursive(ane->debugfs);
 	mutex_lock(&ane->lock);
@@ -154,6 +160,11 @@ static void apple_ane_remove(struct platform_device *pdev)
 		ane_fw_shutdown(ane);
 	ane_fw_unload(ane);
 	mutex_unlock(&ane->lock);
+}
+
+static void apple_ane_shutdown(struct platform_device *pdev)
+{
+	ane_accel_shutdown(platform_get_drvdata(pdev));
 }
 
 /* The firmware has stopped by then: ane_pm_notify() */
@@ -168,6 +179,7 @@ MODULE_DEVICE_TABLE(of, apple_ane_of_match);
 static struct platform_driver apple_ane_driver = {
 	.probe = apple_ane_probe,
 	.remove = apple_ane_remove,
+	.shutdown = apple_ane_shutdown,
 	.driver = {
 		.name = APPLE_ANE_NAME,
 		.of_match_table = apple_ane_of_match,

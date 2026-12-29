@@ -107,6 +107,34 @@ struct ane_channel {
 	s32 rd, wr;		/* -1: nothing to read, no slot to write */
 };
 
+#define ANE_CLK_STATES		12
+
+/* The engine's clock (ane-clk.c) */
+struct ane_clk {
+	struct mutex lock;		/* the word's writes, and what follows */
+	bool up;			/* the word may be written: ANE_SYS is on, its table known, no change open */
+	bool stuck;			/* a change that did not end: no other, no system sleep */
+	unsigned int states;		/* the table's */
+	u16 mhz[ANE_CLK_STATES];
+	unsigned int state;		/* the one in force */
+	unsigned int changes;
+	struct delayed_work work;	/* every 4 ms while calls run */
+	ktime_t at;			/* its last run, and busy_ns then */
+	u64 seen_ns;
+	u32 effort;
+
+	/* under job_lock */
+	bool busy;			/* calls are in flight, or not, since when */
+	ktime_t since;
+	u64 busy_ns;			/* up to since */
+	bool parked;			/* the work is not queued: the next call does that */
+	ktime_t cool_at;		/* the thermal zone's last look, and busy_ns then */
+	u64 cool_ns;
+
+	struct thermal_cooling_device *cdev;	/* while the clock may rise; under ane_cool_lock */
+	unsigned int hot;		/* the highest states taken away by the thermal zone */
+};
+
 struct apple_ane {
 	struct drm_device drm;	/* the accel device (ane-accel.c) */
 	struct device *dev;
@@ -177,6 +205,8 @@ struct apple_ane {
 	u64 job_cookie;
 	u32 job_seq, job_status;
 
+	struct ane_clk clk;
+
 	struct dentry *debugfs;
 
 	/* The accel device's submissions (ane-accel.c) */
@@ -209,7 +239,18 @@ void ane_job_event(struct apple_ane *ane, const u8 *m);
 extern const struct drm_driver ane_drm_driver;
 int ane_accel_init(struct apple_ane *ane);
 void ane_accel_fini(struct apple_ane *ane);
+void ane_accel_shutdown(struct apple_ane *ane);
 void ane_accel_event(struct apple_ane *ane, u64 cookie, u32 event);
+
+/* The engine's clock (ane-clk.c) */
+int ane_clk_init(struct apple_ane *ane);
+void ane_clk_fini(struct apple_ane *ane);
+void ane_clk_debugfs(struct apple_ane *ane);
+void ane_clk_cool(struct apple_ane *ane);
+void ane_clk_uncool(struct apple_ane *ane);
+void ane_clk_begin(struct apple_ane *ane);
+void ane_clk_end(struct apple_ane *ane);
+void ane_clk_load(struct apple_ane *ane);
 
 /* The engine's address spaces (ane-vm.c) */
 int ane_engine_init(struct apple_ane *ane);

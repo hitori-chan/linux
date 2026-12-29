@@ -455,6 +455,7 @@ static struct dma_fence *ane_run_job(struct drm_sched_job *sj)
 	/* on the list before the firmware can answer; the file waiting to switch runs, or anyone may switch */
 	spin_lock(&ane->job_lock);
 	list_add_tail(&job->node, &ane->inflight);
+	ane_clk_load(ane);
 	if (ane->vm_waiting == job->vm || list_is_singular(&ane->inflight))
 		ane->vm_waiting = NULL;
 	spin_unlock(&ane->job_lock);
@@ -468,6 +469,7 @@ static struct dma_fence *ane_run_job(struct drm_sched_job *sj)
 	if (ret) {
 		spin_lock(&ane->job_lock);
 		list_del_init(&job->node);
+		ane_clk_load(ane);
 		spin_unlock(&ane->job_lock);
 		dma_fence_set_error(f, ret);
 		dma_fence_signal(f);
@@ -488,6 +490,7 @@ void ane_accel_event(struct apple_ane *ane, u64 cookie, u32 event)
 			break;
 		}
 	}
+	ane_clk_load(ane);
 	spin_unlock(&ane->job_lock);
 	if (!found) {
 		dev_warn(ane->dev, "a completion for no submission: cookie %#llx, event %u\n", cookie, event);
@@ -528,6 +531,7 @@ static enum drm_gpu_sched_stat ane_timedout_job(struct drm_sched_job *sj)
 		ANE_JOB_TIMEOUT_MS);
 	spin_lock(&ane->job_lock);
 	list_splice_init(&ane->inflight, &lost);
+	ane_clk_load(ane);
 	spin_unlock(&ane->job_lock);
 	mutex_lock(&ane->lock);
 	held = ane->running;
@@ -858,6 +862,7 @@ static void ane_accel_suspend(struct apple_ane *ane)
 
 	spin_lock(&ane->job_lock);
 	list_splice_init(&ane->inflight, &lost);
+	ane_clk_load(ane);
 	spin_unlock(&ane->job_lock);
 	list_for_each_entry_safe(j, t, &lost, node) {
 		list_del_init(&j->node);
@@ -897,6 +902,11 @@ static int ane_pm_notify(struct notifier_block *nb, unsigned long action, void *
 	case PM_HIBERNATION_PREPARE:
 	case PM_RESTORE_PREPARE:
 		ane_accel_suspend(ane);
+		/* the sleep would take the engine's power with its clock's word not at 0 (ane-clk.c) */
+		if (READ_ONCE(ane->clk.stuck)) {
+			ane_accel_resume(ane);
+			return notifier_from_errno(-EBUSY);
+		}
 		break;
 	case PM_POST_SUSPEND:
 	case PM_POST_HIBERNATION:
@@ -954,4 +964,11 @@ void ane_accel_fini(struct apple_ane *ane)
 	unregister_pm_notifier(&ane->pm_nb);
 	drm_sched_fini(&ane->sched);
 	cancel_delayed_work_sync(&ane->idle_work);
+	ane_clk_fini(ane);
+}
+
+/* A kexec's next kernel finds the firmware stopped and the clock at state 0; the domains stay on at a shutdown */
+void ane_accel_shutdown(struct apple_ane *ane)
+{
+	ane_accel_suspend(ane);
 }

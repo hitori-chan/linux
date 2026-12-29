@@ -675,6 +675,7 @@ static void ane_power_off(struct apple_ane *ane)
 {
 	unsigned int i;
 
+	ane_clk_end(ane);
 	/* the engine's device first: an active child would keep ane0 up */
 	if (ane->engine)
 		pm_runtime_put_sync(ane->engine);
@@ -760,6 +761,8 @@ static int ane_fw_try(struct apple_ane *ane, unsigned int first_us, bool *held)
 		}
 	}
 	ane_pmp_ask(ane);
+
+	ane_clk_begin(ane);
 
 	ret = ane_map_segments(ane);
 	if (ret)
