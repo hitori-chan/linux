@@ -136,32 +136,6 @@ static unsigned int sleep_after_ms = 1000;
 module_param(sleep_after_ms, uint, 0444);
 MODULE_PARM_DESC(sleep_after_ms, "The DCP's sleep this many ms after its display off (default 1000)");
 
-/*
- * genpd takes the domain off with the last of its devices, and looks only as
- * one of them suspends, when a second one suspending beside it still counts as
- * on: the DCP and its DARTs at once can leave it on for good. One more suspend
- * of the display pipe's DART, the others done, has genpd look again.
- */
-static void dcp_kick_domain(struct apple_dcp *dcp)
-{
-	if (READ_ONCE(dcp->domain_off))
-		return;
-	if (!pm_runtime_resume_and_get(dcp->pipe_dart))
-		pm_runtime_put_sync(dcp->pipe_dart);
-}
-
-static void dcp_domain_off_work(struct work_struct *work)
-{
-	struct apple_dcp *dcp = container_of(to_delayed_work(work),
-					     struct apple_dcp, domain_off_work);
-
-	if (!READ_ONCE(dcp->asleep) || READ_ONCE(dcp->domain_off))
-		return;
-	dcp_kick_domain(dcp);
-	if (!READ_ONCE(dcp->domain_off) && ++dcp->domain_off_tries < 10)
-		schedule_delayed_work(&dcp->domain_off_work, msecs_to_jiffies(20));
-}
-
 static int dcp_domain_notify(struct notifier_block *nb, unsigned long action,
 			     void *data)
 {
@@ -189,7 +163,6 @@ static int dcp_pm_get(struct apple_dcp *dcp)
 		if (ret != -EAGAIN)
 			return ret;
 		usleep_range(1000, 2000);
-		dcp_kick_domain(dcp);
 	}
 	dev_err(dcp->dev, "asleep with its domain on: not woken\n");
 	return ret;
@@ -1512,11 +1485,9 @@ static int dcp_runtime_suspend(struct device *dev)
 	if (ret)
 		return -EBUSY;
 
-	/* suspended here, not beside the DCP (dcp_kick_domain) */
+	/* suspended here: beside the DCP, genpd may need its second look, 10 ms later */
 	WRITE_ONCE(dcp->domain_off, false);
 	pm_runtime_put_sync(dcp->pipe_dart);
-	dcp->domain_off_tries = 0;
-	schedule_delayed_work(&dcp->domain_off_work, msecs_to_jiffies(10));
 	return 0;
 }
 
@@ -1581,7 +1552,6 @@ static void dcp_remove_notifier(void *data)
 {
 	struct apple_dcp *dcp = data;
 
-	cancel_delayed_work_sync(&dcp->domain_off_work);
 	dev_pm_genpd_remove_notifier(dcp->dev);
 }
 
@@ -1641,7 +1611,6 @@ static int dcp_init_sleep(struct apple_dcp *dcp)
 		goto err_dart;
 	}
 
-	INIT_DELAYED_WORK(&dcp->domain_off_work, dcp_domain_off_work);
 	dcp->pd_nb.notifier_call = dcp_domain_notify;
 	ret = dev_pm_genpd_add_notifier(dev, &dcp->pd_nb);
 	if (ret)

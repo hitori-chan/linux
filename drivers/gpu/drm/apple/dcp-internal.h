@@ -343,8 +343,6 @@ struct apple_dcp {
 	 */
 	struct notifier_block pd_nb;
 	bool domain_off;
-	struct delayed_work domain_off_work;
-	int domain_off_tries;
 	bool pm_crtc_held;
 	bool sys_asleep;
 	/* the last CRTC change turned the display pipe off; false from the boot */
