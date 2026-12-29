@@ -758,10 +758,7 @@ impl GpuManager::ver {
             // Not resumed yet.
             return;
         };
-        let rb = self.initdata.buf_0x238.raw_ptr().cast::<u32>();
-        crate::mem::dc_civac(rb.cast::<u8>().cast_const(), 4);
-        // SAFETY: an in-bounds u32 read of the recovery block.
-        let state = unsafe { rb.read_volatile() };
+        let state = self.g15_restart_state();
         let ms = since.elapsed().as_millis();
         if state != 0 && ms < i64::from(G15_RESTART_MS) {
             return;
@@ -779,6 +776,8 @@ impl GpuManager::ver {
             );
         }
         *self.g15.restart_since.lock() = None;
+        // Before the flag below: who finds that down finds this.
+        self.g15.restart_late.store(state != 0, Ordering::Relaxed);
         // The restart ends under the orphans' lock: a job `g15_track` fails
         // before goes with them, one after at once (`g15_orphan`).
         let orphans = {
@@ -802,6 +801,25 @@ impl GpuManager::ver {
         if state != 0 {
             core::mem::forget(orphans);
         }
+    }
+
+    /// The recovery block's state word: not 0 from a host stop until the end
+    /// of the firmware's restart.
+    fn g15_restart_state(&self) -> u32 {
+        let rb = self.initdata.buf_0x238.raw_ptr().cast::<u32>();
+        crate::mem::dc_civac(rb.cast::<u8>().cast_const(), 4);
+        // SAFETY: an in-bounds u32 read of the recovery block.
+        unsafe { rb.read_volatile() }
+    }
+
+    /// Whether a restart that `g15_check_restart` went on without is still to
+    /// end: until then it may skip an entry put in a ring now, which then
+    /// looks consumed, with no new generation to tell.
+    pub(super) fn g15_restart_late(&self) -> bool {
+        let late = self.g15.restart_late.load(Ordering::Relaxed) && self.g15_restart_state() != 0;
+        // The word before what the caller then writes: 0, and that is not skipped.
+        core::sync::atomic::fence(Ordering::Acquire);
+        late
     }
 
     /// Whether the firmware is stopped for a recovery: the event page's

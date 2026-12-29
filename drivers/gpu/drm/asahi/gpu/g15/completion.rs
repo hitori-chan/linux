@@ -1404,12 +1404,18 @@ impl GpuManager::ver {
             // A full ring is as one whose entry is not taken.
             end = self.g15_fw_flush_send().ok();
         }
-        if end.is_some() && self.g15_ctl_consumed(end) {
-            self.g15.perf.fw_flushes.fetch_add(1, Ordering::Relaxed);
-            poll.clean = None;
-            poll.looked = Some(now);
-            poll.still += 1;
-            return Some(true);
+        if let Some((e, late)) = end
+            && self.g15_ctl_consumed(Some(e))
+        {
+            if !late {
+                self.g15.perf.fw_flushes.fetch_add(1, Ordering::Relaxed);
+                poll.clean = None;
+                poll.looked = Some(now);
+                poll.still += 1;
+                return Some(true);
+            }
+            // Another at the next pass.
+            end = None;
         }
         poll.clean = Some((end, since, epoch));
         (now - since >= Delta::from_millis(i64::from(G15_TIMEOUT_MS))).then_some(false)

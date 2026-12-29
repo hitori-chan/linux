@@ -98,6 +98,10 @@ type RingStall = (Option<Instant<Monotonic>>, u32, Option<Instant<Monotonic>>);
 /// A destroyed queue's channels with a job unfinished, and since when.
 type DeadChan = (G15Dead, Instant<Monotonic>);
 
+/// A flush of the firmware's cache as sent (`g15_fw_flush_send`): its control
+/// entry, and whether a late restart may skip it (`g15_restart_late`).
+type FlushSent = (u32, bool);
+
 /// The progress check's state (`g15_check_progress`, the poller's only).
 struct G15Poll {
     /// Since when the firmware has been seen stopped with no recovery run
@@ -116,7 +120,7 @@ struct G15Poll {
     resumes: u64,
     /// The next look's clean of the firmware's cache (`g15_look_clean`): its
     /// control entry once sent, since when it is due, and `reset_gen` then.
-    clean: Option<(Option<u32>, Instant<Monotonic>, u32)>,
+    clean: Option<(Option<FlushSent>, Instant<Monotonic>, u32)>,
     /// Since when nothing has been pending, while the idle release waits
     /// out its spell (`G15_IDLE_RELEASE_MS`).
     idle_since: Option<Instant<Monotonic>>,
@@ -334,6 +338,9 @@ pub(crate) struct G15State {
     /// is done: until then it drops new ring entries, so nothing is
     /// submitted or rung.
     restarting: AtomicBool,
+    /// Whether the last host stop's restart was gone on without
+    /// (`G15_RESTART_MS`): it may still come (`g15_restart_late`).
+    restart_late: AtomicBool,
     /// When the resume of the last host stop was sent, while its restart is
     /// awaited.
     #[pin]
@@ -601,6 +608,7 @@ impl G15State {
             reset_gen: AtomicU32::new(0),
             rt_gen: AtomicU32::new(0),
             restarting: AtomicBool::new(false),
+            restart_late: AtomicBool::new(false),
             restart_since <- new_mutex!(None, "g15_restart_since"),
             orphans <- new_mutex!(KVec::new(), "g15_orphans"),
             poll <- new_mutex!(

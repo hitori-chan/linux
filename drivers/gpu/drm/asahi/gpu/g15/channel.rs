@@ -1532,7 +1532,7 @@ impl GpuManager::ver {
     /// `DestroyContext` with no context.
     pub(crate) fn g15_fw_flush(&self) -> Result {
         let epoch = self.g15.reset_gen.load(Ordering::Acquire);
-        let end = self.g15_fw_flush_send()?;
+        let (end, late) = self.g15_fw_flush_send()?;
         let start = Instant::<Monotonic>::now();
         loop {
             let consumed = self.g15_ctl_consumed(Some(end));
@@ -1541,6 +1541,9 @@ impl GpuManager::ver {
             core::sync::atomic::fence(Ordering::Acquire);
             let skipped = self.g15.reset_gen.load(Ordering::Relaxed) != epoch;
             if consumed && !skipped {
+                if late {
+                    return Err(EBUSY);
+                }
                 break;
             }
             // As `g15_ctl_send` with the firmware stopped: tried again after it.
@@ -1561,8 +1564,10 @@ impl GpuManager::ver {
     }
 
     /// Sends the command of `g15_fw_flush` and returns its entry, for
-    /// `g15_ctl_consumed`.
-    pub(super) fn g15_fw_flush_send(&self) -> Result<u32> {
+    /// `g15_ctl_consumed`, and whether a late restart may skip it
+    /// (`g15_restart_late`): consumed, it is then no proof of a flush, and
+    /// another is to be sent.
+    pub(super) fn g15_fw_flush_send(&self) -> Result<FlushSent> {
         // A stopped or restarting firmware drops new entries.
         if self.g15_fw_stopped() {
             return Err(EBUSY);
@@ -1570,7 +1575,9 @@ impl GpuManager::ver {
         let mut w = [0u32; CTL::ver.words];
         w[0] = CTL::ver.release;
         w[2] = 0xff << 8 | 0xff << 16;
-        self.g15_ctl_send(&w)
+        // Before the send: the restart's end may come right after it.
+        let late = self.g15_restart_late();
+        Ok((self.g15_ctl_send(&w)?, late))
     }
 
     /// Ends the jobs still running on a destroyed queue's channels, its
