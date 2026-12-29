@@ -4939,9 +4939,6 @@ static int split_huge_pages_pid(int pid, unsigned long vaddr_start,
 	unsigned long total = 0, split = 0;
 	unsigned long addr;
 
-	vaddr_start &= PAGE_MASK;
-	vaddr_end &= PAGE_MASK;
-
 	task = find_get_task_by_vpid(pid);
 	if (!task) {
 		ret = -ESRCH;
@@ -4957,15 +4954,18 @@ static int split_huge_pages_pid(int pid, unsigned long vaddr_start,
 		goto out;
 	}
 
+	vaddr_start &= mm_pte_mask(mm);
+	vaddr_end &= mm_pte_mask(mm);
+
 	pr_debug("Split huge pages in pid: %d, vaddr: [0x%lx - 0x%lx], new_order: %u, in_folio_offset: %ld\n",
 		 pid, vaddr_start, vaddr_end, new_order, in_folio_offset);
 
 	mmap_read_lock(mm);
 	/*
-	 * always increase addr by PAGE_SIZE, since we could have a PTE page
-	 * table filled with PTE-mapped THPs, each of which is distinct.
+	 * always increase addr by the size of a PTE, since we could have a PTE
+	 * page table filled with PTE-mapped THPs, each of which is distinct.
 	 */
-	for (addr = vaddr_start; addr < vaddr_end; addr += PAGE_SIZE) {
+	for (addr = vaddr_start; addr < vaddr_end; addr += mm_pte_size(mm)) {
 		struct vm_area_struct *vma = vma_lookup(mm, addr);
 		struct folio_walk fw;
 		struct folio *folio;
