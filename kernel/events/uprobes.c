@@ -280,6 +280,7 @@ static bool valid_ref_ctr_vma(struct uprobe *uprobe,
 			      struct vm_area_struct *vma)
 {
 	u64 ref_pgoff, pgoff;
+	unsigned long vaddr;
 
 	if (uprobe->ref_ctr_offset <= 0 || !vma->vm_file ||
 	    file_inode(vma->vm_file) != uprobe->inode ||
@@ -292,8 +293,12 @@ static bool valid_ref_ctr_vma(struct uprobe *uprobe,
 	 */
 	ref_pgoff = (u64)uprobe->ref_ctr_offset >> PAGE_SHIFT;
 	pgoff = vma_start_pgoff(vma);
-	return ref_pgoff >= pgoff &&
-	       ref_pgoff - pgoff < vma_pages(vma);
+	if (ref_pgoff < pgoff || ref_pgoff - pgoff >= vma_kernel_pages(vma))
+		return false;
+
+	/* A 4KB VMA may map other slices of that page than the counter's. */
+	vaddr = offset_to_vaddr(vma, uprobe->ref_ctr_offset);
+	return vaddr >= vma->vm_start && vaddr < vma->vm_end;
 }
 
 static struct vm_area_struct *

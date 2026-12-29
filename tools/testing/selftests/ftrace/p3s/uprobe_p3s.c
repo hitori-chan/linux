@@ -20,6 +20,8 @@
 #define REF_CTR_OFFSET	(3 * PROCESS_PAGE_SIZE)
 #define TARGET_MAP_ADDR	((void *)0x20001000UL)
 #define REF_MAP_ADDR	((void *)0x30001000UL)
+/* The kernel page of the counter without its slice, below REF_MAP_ADDR */
+#define REF_DECOY_ADDR	((void *)0x2f001000UL)
 #define UPROBE_BRK_INSN	0xd42000a0U
 #define RET_INSN	0xd65f03c0U
 
@@ -94,7 +96,9 @@ static void *map_target(const char *target_path, bool *target_created,
 	*ref_mapping = mmap(REF_MAP_ADDR, NATIVE_PAGE_SIZE,
 			    PROT_READ | PROT_WRITE,
 			    MAP_PRIVATE | MAP_FIXED_NOREPLACE, fd, 0);
-	if (*ref_mapping == MAP_FAILED) {
+	if (*ref_mapping == MAP_FAILED ||
+	    mmap(REF_DECOY_ADDR, REF_CTR_OFFSET, PROT_READ | PROT_WRITE,
+		 MAP_PRIVATE | MAP_FIXED_NOREPLACE, fd, 0) == MAP_FAILED) {
 		munmap(mapping, NATIVE_PAGE_SIZE);
 		mapping = MAP_FAILED;
 	}
