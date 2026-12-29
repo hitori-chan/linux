@@ -33,8 +33,8 @@ use kernel::{
 };
 
 /// Debugfs `asahi/g15_spare`: `G15_SPARE_ROOM`, the target follows the frames; `G15_SPARE_TRY`,
-/// the governor is tried.
-pub(crate) static G15_SPARE: AtomicU32 = AtomicU32::new(0);
+/// the governor is tried. Both by default, but on the T6034 alone (the probe clears it elsewhere).
+pub(crate) static G15_SPARE: AtomicU32 = AtomicU32::new(G15_SPARE_ROOM | G15_SPARE_TRY);
 const G15_SPARE_ROOM: u32 = 1;
 const G15_SPARE_TRY: u32 = 2;
 /// How often the target was raised, and how often a late frame took it back.

@@ -111,9 +111,10 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     _xq: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_spare`: bit 0, the busy target follows the display's
     /// frames; bit 1, the SE governor is lifted where it costs pictures
-    /// (`gpu::G15_SPARE`); read, with how often the target was raised and a
-    /// late frame took it back, the governor was tried and lifted, and whether
-    /// the charger feeds the machine, without which it is not tried.
+    /// (`gpu::G15_SPARE`; both by default on the T6034); read, with how often
+    /// the target was raised and a late frame took it back, the governor was
+    /// tried and lifted, and whether the charger feeds the machine, without
+    /// which it is not tried.
     _spare: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_util_target`: the busy share the firmware's clock
     /// controller holds the GPU at, in %, set at runtime (0: the device tree's
@@ -599,9 +600,11 @@ impl platform::Driver for AsahiPlatformDriver {
             }),
             GFP_KERNEL,
         )?;
-        // The ceiling's default was measured on this chip alone: the others start with none.
+        // The defaults of the CPU's ceiling and of the clock's rules were measured on this chip
+        // alone: the others start with none.
         if cfg.chip_id != 0x6034 {
             crate::cpuceil::CEILING_KHZ.store(0, core::sync::atomic::Ordering::Relaxed);
+            gpu::G15_SPARE.store(0, core::sync::atomic::Ordering::Relaxed);
         }
         // The CPU's ceiling, which the kick also queues: its stop is made
         // before the poller's, so a return drops the kick first.
