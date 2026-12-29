@@ -1078,6 +1078,45 @@ static void ave_dapf(struct apple_ave *ave, struct apple_ave *peer)
 }
 
 /*
+ * The power domains on, the block fresh from its power-off. An IOP that has halted does
+ * not start again by CPU_CTRL (6619: no reply in 2 s, its status 0x2e), and one that was
+ * left running would run on. Most often the block went off at the last ave_fw_shutdown(),
+ * but the PMP report's domain keeps it on when the PMP gave no answer to its request's
+ * end, and a user's power/control does. RUN tells: ave_start_iop() sets it and a power-off
+ * alone clears it. Then the domains are let go once more, for the power-off that is owed.
+ * The suspend is queued behind the call and the next resume cancels one that has not run,
+ * so each wait is twice the last.
+ *
+ * Not by venc0_sys's reset: the DARTs are in that domain too. This way they suspend and
+ * resume as ever, their streams saved and the mappings in memory.
+ */
+#define AVE_POWER_TRIES		6	/* 1 to 16 ms between them */
+
+static int ave_power_on(struct apple_ave *ave)
+{
+	int i, ret;
+
+	for (i = 0; i < AVE_POWER_TRIES; i++) {
+		ret = pm_runtime_resume_and_get(ave->dev);
+		if (ret) {
+			dev_err(ave->dev, "power on failed: %d\n", ret);
+			return ret;
+		}
+		if (!(readl_relaxed(ave->iop + AVE_IOP_CPU_CTRL) & AVE_IOP_CPU_CTRL_RUN)) {
+			if (i)
+				dev_info(ave->dev, "the block had kept its power: off at try %d\n",
+					 i);
+			return 0;
+		}
+		pm_runtime_put_sync(ave->dev);
+		if (i < AVE_POWER_TRIES - 1)
+			fsleep(1000 << i);
+	}
+	dev_err(ave->dev, "the block keeps its power: its IOP cannot start\n");
+	return -EBUSY;
+}
+
+/*
  * The power domains on and the firmware up, to its Config: AVE_HwC::PowerOn
  * (0xfffffe0008e80ac0), which also resets the power estimator (AVE_DPE, not
  * done here), then StartUpIOP.
@@ -1086,11 +1125,9 @@ int ave_fw_boot(struct apple_ave *ave, struct apple_ave *peer, dma_addr_t iopipc
 {
 	int ret;
 
-	ret = pm_runtime_resume_and_get(ave->dev);
-	if (ret) {
-		dev_err(ave->dev, "power on failed: %d\n", ret);
+	ret = ave_power_on(ave);
+	if (ret)
 		return ret;
-	}
 
 	ave->io_next = 0;
 	ave->t2h_next = 0;
