@@ -87,6 +87,10 @@
 	};
 };
 
+&ane0 {
+	#cooling-cells = <2>;
+};
+
 &cpu_e00 {
 	#cooling-cells = <2>;
 };
@@ -158,6 +162,12 @@
 				map-e {
 					trip = <&case_control>;
 					cooling-device = <&cpu_e00 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+					contribution = <205>;
+				};
+
+				map-ane {
+					trip = <&case_control>;
+					cooling-device = <&ane0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 					contribution = <205>;
 				};
 			};
