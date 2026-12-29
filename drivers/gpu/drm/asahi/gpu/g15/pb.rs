@@ -256,6 +256,12 @@ impl Drop for G15Pb {
                 self.st.published.load(Ordering::Relaxed)
             );
         }
+        // With no pass rung on it the ID still wants the full rebuild that the
+        // buffer before it left owed: the next one with the ID finds it, as
+        // this one did (`g15_pb_new`).
+        if self.full.load(Ordering::Relaxed) {
+            self.st.ahead.store(true, Ordering::Relaxed);
+        }
         if let Some(ids) = self.ids.take() {
             *ids.lock() &= !(1u64 << self.id);
         }
