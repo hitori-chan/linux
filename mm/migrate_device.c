@@ -756,6 +756,9 @@ int migrate_vma_setup(struct migrate_vma *args)
 	if (!args->vma || is_vm_hugetlb_page(args->vma) ||
 	    (args->vma->vm_flags & VM_SPECIAL) || vma_is_dax(args->vma))
 		return -EINVAL;
+	/* The walk below takes an entry for a page */
+	if (p3s_4k_unsupported(args->vma->vm_mm))
+		return -EINVAL;
 	if (nr_pages <= 0)
 		return -EINVAL;
 	if (args->start < args->vma->vm_start ||
