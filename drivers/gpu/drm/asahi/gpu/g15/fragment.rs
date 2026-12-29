@@ -248,12 +248,15 @@ impl GpuManager::ver {
         j.u32(0xA28, cmd.bgobjdepth);
         j.u32(0xA2C, cmd.bgobjvals); // -> 0x15308 | 0x200
 
-        // Process empty tiles (0x10038 bit 16) in the first store pass
-        // as in the render, so that a clear reaches the tiles no draw
-        // touches. A reload pass (+0xB9C) leaves them out: their stored
-        // contents are already in memory, and a reload of every tile
-        // loses all but the last segment's pixels.
-        j.u32(o.process_empty, u32::from(cmd.process_empty));
+        // Process empty tiles (0x10038 bit 16) in the first store pass,
+        // whatever the render asks for itself: the later segments load
+        // every attachment, one that the render clears and never stores
+        // too, so its clear has to reach the tiles no draw has touched
+        // by then. (With depth or stencil the firmware does so anyway.)
+        // A reload pass (+0xB9C) leaves them out: their stored contents
+        // are already in memory, and a reload of every tile loses all
+        // but the last segment's pixels.
+        j.u32(o.process_empty, 1);
 
         j.u64(c.host_word, words_va);
         j.u64(c.fw_word, fw_word_va);
