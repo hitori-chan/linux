@@ -1077,7 +1077,9 @@ static irqreturn_t cd321x_interrupt(int irq, void *data)
 	if (!event)
 		return IRQ_NONE;
 
-	cd321x_handle_events(tps, event);
+	/* The events are gone and nothing asks again: once more, if a register did not answer */
+	if (!cd321x_handle_events(tps, event))
+		cd321x_handle_events(tps, event);
 
 	return IRQ_HANDLED;
 }
