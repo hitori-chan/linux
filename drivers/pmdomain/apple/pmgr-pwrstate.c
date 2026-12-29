@@ -93,7 +93,10 @@ struct apple_pmgr_ps {
 	bool cluster;
 	/* the waits that ran out once: apple_pmgr_ps_wait() */
 	bool busy_told, off_told, on_told, auto_told, down_told, up_told;
-	/* its power-on ran out, and it has not come on or gone off since: apple_pmgr_ps_power_on() */
+	/*
+	 * Off for genpd and perhaps on: its power-on ran out, and it has not come on or gone off
+	 * since (apple_pmgr_ps_power_on()), or its power-off did (apple_pmgr_ps_drop_leftover())
+	 */
 	bool late;
 	struct delayed_work late_look;
 	struct regmap *tvm;
@@ -561,6 +564,10 @@ EXPORT_SYMBOL_GPL(apple_pmgr_ps_cycle);
  *
  * Before pm_genpd_init(): the domain has no list of children yet, which
  * apple_pmgr_ps_power_off() walks.
+ *
+ * One that does not go off is put back to on, and stays off for genpd all the same: it
+ * links no domain that is on to a parent that is off, and the probe would fail for it and
+ * take the domain from its users. The mark has the parents stay on until its next use ends.
  */
 static void apple_pmgr_ps_drop_leftover(struct apple_pmgr_ps *ps)
 {
@@ -572,7 +579,8 @@ static void apple_pmgr_ps_drop_leftover(struct apple_pmgr_ps *ps)
 	    FIELD_GET(APPLE_PMGR_PS_TARGET, reg) != APPLE_PMGR_PS_CLKGATE)
 		return;
 
-	if (!apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_PWRGATE, false))
+	ps->late = apple_pmgr_ps_set(&ps->genpd, APPLE_PMGR_PS_PWRGATE, false);
+	if (!ps->late)
 		dev_dbg(ps->dev, "PS %s: left clock-gated (0x%x), powered off\n",
 			ps->genpd.name, reg);
 }
@@ -755,11 +763,8 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 		 * boot by a cable plugged in later needs it as much.
 		 */
 		ps->genpd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
-		if (!active) {
+		if (!active)
 			apple_pmgr_ps_drop_leftover(ps);
-			/* one that did not go off was put back to on */
-			active = apple_pmgr_ps_is_active(ps);
-		}
 	}
 
 	/* A cluster on at boot gets its rail's TVM, as macOS's restoreHW does */
