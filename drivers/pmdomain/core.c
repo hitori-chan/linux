@@ -936,6 +936,9 @@ static void genpd_queue_power_off_work(struct generic_pm_domain *genpd)
 	queue_work(pm_wq, &genpd->power_off_work);
 }
 
+/* How long genpd_power_off() waits before it looks again at devices that change their status */
+#define GENPD_LOOK_AGAIN_MS	10
+
 /**
  * genpd_power_off - Remove power from a given PM domain.
  * @genpd: PM domain to power down.
@@ -953,7 +956,7 @@ static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
 {
 	struct pm_domain_data *pdd;
 	struct gpd_link *link;
-	unsigned int not_suspended = 0;
+	unsigned int not_suspended = 0, changing = 0;
 
 	/*
 	 * Do not try to power off the domain in the following situations:
@@ -986,16 +989,39 @@ static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
 		 * device is part of a non-IRQ safe domain.
 		 */
 		if (!pm_runtime_suspended(pdd->dev) ||
-			irq_safe_dev_in_sleep_domain(pdd->dev, genpd))
+			irq_safe_dev_in_sleep_domain(pdd->dev, genpd)) {
 			not_suspended++;
+			/* suspending, resuming, or suspended since the line above */
+			if (!pm_runtime_active(pdd->dev) &&
+			    !irq_safe_dev_in_sleep_domain(pdd->dev, genpd))
+				changing++;
+		}
 
 		/* The device may need its PM domain to stay powered on. */
 		if (to_gpd_data(pdd)->rpm_always_on)
 			return;
 	}
 
-	if (not_suspended > 1 || (not_suspended == 1 && !one_dev_on))
+	if (not_suspended > 1 || (not_suspended == 1 && !one_dev_on)) {
+		/*
+		 * A device is RPM_SUSPENDED only some time after its own call
+		 * here, when its callback has returned. Of two that suspend at
+		 * once each can find the other not suspended yet, and so can a
+		 * subdomain that goes off: nobody would come after them. So
+		 * where no device is active, look again. It takes the devices'
+		 * final status as ever; one still in its driver's callback, or
+		 * resuming, is not to be told from here and keeps the domain on.
+		 * That ends with the callback: a device with runtime PM enabled
+		 * has no other status but these two, active and suspended.
+		 *
+		 * Not for the CPUs' domains: their callers are the idle loop,
+		 * where a timer costs more than it saves, and come again soon.
+		 */
+		if (changing == not_suspended && !genpd_is_cpu_domain(genpd))
+			queue_delayed_work(pm_wq, &genpd->power_off_again,
+					   msecs_to_jiffies(GENPD_LOOK_AGAIN_MS));
 		return;
+	}
 
 	if (genpd->gov && genpd->gov->power_down_ok) {
 		if (!genpd->gov->power_down_ok(&genpd->domain))
@@ -1018,6 +1044,9 @@ static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
 	genpd->status = GENPD_STATE_OFF;
 	genpd_update_accounting(genpd);
 	genpd->states[genpd->state_idx].usage++;
+	/* The other device did come after all: no wakeup for a further look */
+	if (!genpd_is_cpu_domain(genpd))
+		cancel_delayed_work(&genpd->power_off_again);
 
 	list_for_each_entry(link, &genpd->child_links, child_node) {
 		genpd_sd_counter_dec(link->parent);
@@ -1146,6 +1175,18 @@ static void genpd_power_off_work_fn(struct work_struct *work)
 	struct generic_pm_domain *genpd;
 
 	genpd = container_of(work, struct generic_pm_domain, power_off_work);
+
+	genpd_lock(genpd);
+	genpd_power_off(genpd, false, 0);
+	genpd_unlock(genpd);
+}
+
+/* The same some time after genpd_power_off() found devices that change their status */
+static void genpd_power_off_again_fn(struct work_struct *work)
+{
+	struct generic_pm_domain *genpd;
+
+	genpd = container_of(work, struct generic_pm_domain, power_off_again.work);
 
 	genpd_lock(genpd);
 	genpd_power_off(genpd, false, 0);
@@ -2413,6 +2454,7 @@ int pm_genpd_init(struct generic_pm_domain *genpd,
 	genpd_lock_init(genpd);
 	genpd->gov = gov;
 	INIT_WORK(&genpd->power_off_work, genpd_power_off_work_fn);
+	INIT_DELAYED_WORK(&genpd->power_off_again, genpd_power_off_again_fn);
 	atomic_set(&genpd->sd_count, 0);
 	genpd->status = is_off ? GENPD_STATE_OFF : GENPD_STATE_ON;
 	genpd_set_stay_on(genpd, is_off);
@@ -2500,6 +2542,7 @@ static int genpd_remove(struct generic_pm_domain *genpd)
 	genpd_unlock(genpd);
 	genpd_debug_remove(genpd);
 	cancel_work_sync(&genpd->power_off_work);
+	cancel_delayed_work_sync(&genpd->power_off_again);
 	genpd_free_data(genpd);
 
 	pr_debug("%s: removed %s\n", __func__, dev_name(&genpd->dev));

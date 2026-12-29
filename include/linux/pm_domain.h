@@ -202,6 +202,7 @@ struct generic_pm_domain {
 	struct dev_power_governor *gov;
 	struct genpd_governor_data *gd;	/* Data used by a genpd governor. */
 	struct work_struct power_off_work;
+	struct delayed_work power_off_again;	/* A device was on its way to a new status */
 	struct fwnode_handle *provider;	/* Identity of the domain provider */
 	bool has_provider;
 	const char *name;
