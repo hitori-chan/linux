@@ -3624,6 +3624,13 @@ void vma_adjust_trans_huge(struct vm_area_struct *vma,
 			   unsigned long end,
 			   struct vm_area_struct *next)
 {
+	/*
+	 * A 4KB address space maps no huge page, and split_huge_leaf() walks
+	 * in the native geometry.
+	 */
+	if (mm_is_p3s_4k(vma->vm_mm))
+		return;
+
 	/* Check if we need to split start first. */
 	split_huge_leaf(vma, start);
 

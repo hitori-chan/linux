@@ -50,4 +50,30 @@ TEST(shrink_mremap_crosses_split_vma)
 	EXPECT_TRUE(retained);
 }
 
+/*
+ * A split inside a range that a native 32MB huge page could map: the kernel
+ * must not look for one (CONFIG_DEBUG_VM warns at such a walk).
+ */
+TEST(mprotect_splits_large_vma)
+{
+	size_t page = sysconf(_SC_PAGESIZE);
+	size_t len = 128UL << 20, at = (64UL << 20) + 3 * page;
+	unsigned char *base;
+
+	base = mmap(NULL, len, PROT_READ | PROT_WRITE,
+		    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+	ASSERT_NE(MAP_FAILED, base);
+	base[at - 1] = 0x5a;
+	base[at] = 0xa5;
+	ASSERT_EQ(0, mprotect(base + at, page, PROT_READ));
+	EXPECT_EQ(0x5a, base[at - 1]);
+	EXPECT_EQ(0xa5, base[at]);
+	base[at - 1] = 1;
+	ASSERT_EQ(0, mprotect(base + at, page, PROT_READ | PROT_WRITE));
+	base[at] = 2;
+	EXPECT_EQ(1, base[at - 1]);
+	EXPECT_EQ(2, base[at]);
+	EXPECT_EQ(0, munmap(base, len));
+}
+
 P3S_HARNESS_4KB_MAIN
