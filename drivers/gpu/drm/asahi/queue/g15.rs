@@ -684,6 +684,9 @@ impl Queue::ver {
             wait_stores: flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_WAIT_STORES != 0,
             overlap_vertex: flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_OVERLAP_VERTEX
                 != 0,
+            compute_fragment: flags
+                & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_COMPUTE_FRAGMENT
+                != 0,
             barrier_retire: flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_BARRIER_RETIRE
                 != 0,
             mesh_payload: flags & uapi::drm_asahi_render_flags_DRM_ASAHI_RENDER_MESH_PAYLOAD != 0,
@@ -1304,18 +1307,23 @@ impl Queue::ver {
                         done,
                     }
                 }
-                Cmd::Rd(cmd, after) => G15Step::Rd {
-                    after: after || core::mem::take(&mut rd_first),
-                    rt: gpu.g15_rt_new(
-                        &cmd.geom,
-                        cmd.mesh_payload,
-                        &mut self.g15_rt,
-                        vm_bind.client(),
-                    )?,
-                    cmd,
-                    join: matches!(steps.last(), Some(Some(G15Step::Rd { .. }))),
-                    done,
-                },
+                Cmd::Rd(mut cmd, after) => {
+                    // An in-sync of the queue's own holds both stages.
+                    let own = core::mem::take(&mut rd_first);
+                    cmd.compute_fragment &= !own;
+                    G15Step::Rd {
+                        after: after || own,
+                        rt: gpu.g15_rt_new(
+                            &cmd.geom,
+                            cmd.mesh_payload,
+                            &mut self.g15_rt,
+                            vm_bind.client(),
+                        )?,
+                        cmd,
+                        join: matches!(steps.last(), Some(Some(G15Step::Rd { .. }))),
+                        done,
+                    }
+                }
             };
             steps.push(Some(step), GFP_KERNEL)?;
             fence.add_command();

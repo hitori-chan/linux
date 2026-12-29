@@ -9,13 +9,22 @@ use super::*;
 
 #[versions(AGX)]
 impl GpuManager::ver {
+    /// Whether a pass on `pb` that runs out of pages waits for the host to
+    /// grow the buffer. Else it renders in parts: at the cap, and always with
+    /// mesh payloads. One that starts below the cap still does where the
+    /// growth fails or meets the cap.
+    pub(super) fn g15_pass_whole(&self, pb: &G15Pb, cmd: &G15RdCmd) -> bool {
+        (pb.published.load(Ordering::Relaxed) as usize) < self.g15.pb_cap && !cmd.mesh_payload
+    }
+
     /// Builds a render pass's TA job on the TA channel `ch`, as the next job
     /// on it. `waits` are the stamp barriers it takes besides `link`'s: on
     /// the queue's last compute job, then on other queues' jobs (tested on
     /// their host words). `pm` is the parameter-manager record it carries: PMRebuild
     /// for the first TA job of a parameter buffer (with a head of 0 for the
     /// firmware's full rebuild), PMGrow for the first after the buffer grew.
-    /// `uma` is the queue's UMA pool, `pw` the counters' words
+    /// `whole` is `g15_pass_whole`'s word: out of pages the pass waits for
+    /// the host. `uma` is the queue's UMA pool, `pw` the counters' words
     /// (`g15_perf_pass`): the range words, PPP_CTRL's batch bit and the kick
     /// IDs.
     #[allow(clippy::too_many_arguments)]
@@ -32,6 +41,7 @@ impl GpuManager::ver {
         waits: (Option<G15After>, &[G15After]),
         pm: G15Pm,
         cmd: &G15RdCmd,
+        whole: bool,
         uma: &Arc<G15Uma>,
         pw: JobWords,
     ) -> Result<G15RdJob> {
@@ -252,7 +262,7 @@ impl GpuManager::ver {
         // mesh payloads renders in parts as macOS's mesh passes do
         // (Metal asks for the wait in memoryless passes only): mesh
         // groups launched after the host's grow read all-zero payloads.
-        if (pb.published.load(Ordering::Relaxed) as usize) < self.g15.pb_cap && !cmd.mesh_payload {
+        if whole {
             j.u32(o.grow_wait, 1);
         }
         j.u64(c.host_word, words_va); // host stamp word

@@ -11,8 +11,9 @@ use super::*;
 impl GpuManager::ver {
     /// Builds a render pass's 3D job on the 3D channel `ch`, as the next job
     /// on it. When `link` names a TA job, the 3D job waits for it behind a
-    /// stamp barrier. `uma` is the queue's UMA pool, `pw` the counters'
-    /// words (`g15_perf_pass`): the range words and the kick IDs.
+    /// stamp barrier, and for `after`, a compute job, behind another. `uma` is
+    /// the queue's UMA pool, `pw` the counters' words (`g15_perf_pass`): the
+    /// range words and the kick IDs.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn g15_3d_job_new(
         &self,
@@ -24,6 +25,7 @@ impl GpuManager::ver {
         key: u32,
         scene_i: usize,
         link: G15RdLink,
+        after: Option<G15After>,
         cmd: &G15RdCmd,
         uma: &Arc<G15Uma>,
         pw: JobWords,
@@ -37,12 +39,16 @@ impl GpuManager::ver {
                     .job
                     .array_empty_tagged::<u8>(D3_JS::ver.c.size, b"JS3D")?,
                 guard.fw_nc.array_empty_tagged::<u8>(TIMES_SIZE, b"TIMS")?,
-                G15Recs::new(&mut guard.job_fw, 1, b"ST3D")?,
+                // `link`'s barrier, `after`'s.
+                G15Recs::new(&mut guard.job_fw, 1 + usize::from(after.is_some()), b"ST3D")?,
             )
         };
         // The stamp barrier on the TA job: the 3D job parks until the TA
         // channel's firmware stamp word reaches the TA job's stamp.
         self.g15_stamp_barrier(&mut recs, &link, stamp, id)?;
+        if let Some(a) = after {
+            self.g15_barrier_put(&mut recs, a, a.host, stamp, id)?;
+        }
         let own = match link.ntf {
             Some(_) => None,
             None => Some(KBox::new(self.g15_notifier_new(key, 1)?, GFP_KERNEL)?),

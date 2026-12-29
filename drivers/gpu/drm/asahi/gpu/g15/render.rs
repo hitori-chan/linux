@@ -192,6 +192,9 @@ pub(crate) struct G15RdCmd {
     /// The TA depends on no earlier 3D job (`DRM_ASAHI_RENDER_OVERLAP_VERTEX`):
     /// it waits on the 3D job `G15_TA_AHEAD` passes back.
     pub(crate) overlap_vertex: bool,
+    /// The barrier on the queue's compute work holds the 3D job alone
+    /// (`DRM_ASAHI_RENDER_COMPUTE_FRAGMENT`).
+    pub(crate) compute_fragment: bool,
     /// A barrier on the queue's compute work is met at that work's retire
     /// (`DRM_ASAHI_RENDER_BARRIER_RETIRE`).
     pub(crate) barrier_retire: bool,
@@ -1227,7 +1230,18 @@ impl GpuManager::ver {
     /// one TA job in flight at most. With none, Firefox's passes put 19 to 21
     /// TA jobs in flight on one buffer, and they stopped finishing. It also
     /// waits for `after`, the queue's last compute job, on a second barrier,
-    /// and for `xq`, other queues' jobs (`queue::G15_XQ`), on more.
+    /// and for `xq`, other queues' jobs (`queue::G15_XQ`), on more. With
+    /// `cmd.compute_fragment` the 3D job takes `after` instead, beside its
+    /// barrier on the TA job, unless the pass may render in parts
+    /// (`g15_pass_whole`), as the kext gives each stage the events of its
+    /// own fences (`processRenderSetup`, 27.3 0xfffffe0008b81650, and
+    /// `AGX3DChannelSKU::submitBuffer`, 0xfffffe0008b4b94c). The TA job still
+    /// starts after the channel's earlier TA jobs, whatever those wait for:
+    /// the firmware picks a stamp index's jobs in order
+    /// (`sub_FFFFFC000002090C`). No cycle by the barriers: a compute job
+    /// waits for 3D jobs rung before it, never for this pass's. A partial
+    /// render of the pass waits for `after` too: the firmware's request for one
+    /// drops the TA job's hold on the 3D job alone (`sub_FFFFFC0000005894`).
     ///
     /// Rings the TA class's doorbell when `bell`; returns that doorbell, which
     /// the caller owes otherwise. A firmware stop is waited out when `wait`,
@@ -1347,14 +1361,12 @@ impl GpuManager::ver {
             // A TA that depends on no earlier 3D job runs up to
             // `G15_TA_AHEAD` passes ahead of the 3D jobs, as Metal's vertex
             // stages run ahead (macOS 27.2's processRenderSetup merges no
-            // previous 3D job's stamp into a TA's wait). It waits for no
-            // fewer 3D jobs than the pair's last TA did: the firmware kicks
-            // a TA once its wait is met, and later TAs kicked before an
-            // earlier one that waited for its previous 3D job filled the TA
-            // class's 19 slots, which the earlier one then never got (a host
-            // stop with 19 TAs in flight). So the TAs are kicked in order, at
-            // most `G15_TA_AHEAD` of a pair in flight, and a later pass's TA
-            // also follows every 3D job an earlier pass's TA waited for.
+            // previous 3D job's stamp into a TA's wait). The firmware starts
+            // a channel's TAs in order (`sub_FFFFFC000002090C`), so the
+            // floor, the 3D job the pair's last TA waited for, is met by the
+            // time a later TA is looked at: it neither holds nor frees one.
+            // Without it Grim Dawn's start stopped the host 598 times at
+            // K = 8, with 19 TAs in flight; the cause is not known.
             let k = if cmd.overlap_vertex && !wait_host {
                 G15_TA_AHEAD
             } else {
@@ -1415,8 +1427,18 @@ impl GpuManager::ver {
                     self.g15_uma_get(G15UmaDm::D3)?,
                 ),
             };
-            let dj =
-                self.g15_3d_job_new(&d3, &pb, &rt, ctx, id, key, scene, dl, cmd, &du, d3_words)?;
+            // A part of a pass waits with its 3D job, while the pass out of
+            // pages may keep the vertex stage's hardware from the render that
+            // the compute work waits for.
+            let whole = self.g15_pass_whole(&pb, cmd);
+            let (ta_after, d3_after) = if cmd.compute_fragment && whole {
+                (None, after)
+            } else {
+                (after, None)
+            };
+            let dj = self.g15_3d_job_new(
+                &d3, &pb, &rt, ctx, id, key, scene, dl, d3_after, cmd, &du, d3_words,
+            )?;
             let tj = self.g15_ta_job_new(
                 &ta,
                 &pb,
@@ -1426,9 +1448,10 @@ impl GpuManager::ver {
                 key,
                 scene,
                 tl,
-                (after, xq),
+                (ta_after, xq),
                 pm,
                 cmd,
+                whole,
                 &tu,
                 ta_words,
             )?;
