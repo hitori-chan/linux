@@ -13111,6 +13111,16 @@ static int idle_cpu_without(int cpu, struct task_struct *p)
 }
 
 /*
+ * Whether @p fits @cpu, or could do no better on another: with the big CPUs
+ * capped, by heat or a policy's maximum, a floor above the cap fits none.
+ */
+static inline bool wakeup_fits_cpu(struct task_struct *p, int cpu)
+{
+	return arch_scale_cpu_capacity(cpu) == p->max_allowed_capacity ||
+	       task_fits_cpu(p, cpu);
+}
+
+/*
  * update_sg_wakeup_stats - Update sched_group's statistics for wakeup.
  * @sd: The sched_domain level to look for idlest group.
  * @group: sched_group whose statistics are to be updated.
@@ -13120,14 +13130,14 @@ static int idle_cpu_without(int cpu, struct task_struct *p)
 static inline void update_sg_wakeup_stats(struct sched_domain *sd,
 					  struct sched_group *group,
 					  struct sg_lb_stats *sgs,
-					  struct task_struct *p)
+					  struct task_struct *p, bool fit)
 {
 	int i, nr_running;
 
 	memset(sgs, 0, sizeof(*sgs));
 
 	/* Assume that task can't fit any CPU of the group */
-	if (sd->flags & SD_ASYM_CPUCAPACITY)
+	if (fit)
 		sgs->group_misfit_task_load = 1;
 
 	for_each_cpu_and(i, sched_group_span(group), p->cpus_ptr) {
@@ -13150,9 +13160,7 @@ static inline void update_sg_wakeup_stats(struct sched_domain *sd,
 			sgs->idle_cpus++;
 
 		/* Check if task fits in the CPU */
-		if (sd->flags & SD_ASYM_CPUCAPACITY &&
-		    sgs->group_misfit_task_load &&
-		    task_fits_cpu(p, i))
+		if (sgs->group_misfit_task_load && wakeup_fits_cpu(p, i))
 			sgs->group_misfit_task_load = 0;
 
 	}
@@ -13227,6 +13235,27 @@ static bool update_pick_idlest(struct sched_group *idlest,
 }
 
 /*
+ * Whether the groups are to be told apart by p's fit. A group too small for it
+ * ranks behind one with no idle CPU, so only while an idle CPU fits it: else p
+ * would queue on a busy big CPU beside an idle little one.
+ */
+static bool wakeup_by_fit(struct sched_domain *sd, struct task_struct *p)
+{
+	int cpu;
+
+	if (!(sd->flags & SD_ASYM_CPUCAPACITY))
+		return false;
+
+	for_each_cpu_and(cpu, sched_domain_span(sd), p->cpus_ptr) {
+		if (cpu_rq(cpu)->nr_running == task_running_on_cpu(cpu, p) &&
+		    idle_cpu_without(cpu, p) && wakeup_fits_cpu(p, cpu))
+			return true;
+	}
+
+	return false;
+}
+
+/*
  * sched_balance_find_dst_group() finds and returns the least busy CPU group within the
  * domain.
  *
@@ -13239,7 +13268,7 @@ sched_balance_find_dst_group(struct sched_domain *sd, struct task_struct *p, int
 	struct sg_lb_stats local_sgs, tmp_sgs;
 	struct sg_lb_stats *sgs;
 	unsigned long imbalance;
-	bool closed, local_closed = false;
+	bool closed, local_closed = false, fit = wakeup_by_fit(sd, p);
 	struct sg_lb_stats idlest_sgs = {
 			.avg_load = UINT_MAX,
 			.group_type = group_overloaded,
@@ -13272,7 +13301,7 @@ sched_balance_find_dst_group(struct sched_domain *sd, struct task_struct *p, int
 			sgs = &tmp_sgs;
 		}
 
-		update_sg_wakeup_stats(sd, group, sgs, p);
+		update_sg_wakeup_stats(sd, group, sgs, p, fit);
 
 		if (!local_group && update_pick_idlest(idlest, &idlest_sgs, group, sgs)) {
 			idlest = group;
