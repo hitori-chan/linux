@@ -567,7 +567,13 @@ static int apple_smc_probe(struct platform_device *pdev)
  *    the SMC waits for the AP's power to go, and resets a Mac whose does not
  *    (seen after 20 to 70 s), so nothing may end the entry after it;
  *  - at the wake 0x20, MBSE and MBSW (the wake's reasons) read, MBSE = waka and
- *    pmVC once more.
+ *    pmVC once more;
+ *  - WKTP = 0 once the wake is a full one. The SMC takes every wake for one of
+ *    macOS's silent ones ("power nap") until then: it keeps the fans off,
+ *    refuses their targets, and asks the AP to sleep again once the Mac is warm.
+ *    macOS's powerd sends it (_unclamp_silent_running) with the display's power,
+ *    a user's activity or a program that wants the Mac up. Linux has no other
+ *    kind of wake.
  *
  * The waits are the M3 Max's apple,smc-sleep-policy. The commit's, after the
  * echo of 0x201, is the core driver's.
@@ -640,11 +646,29 @@ static int apple_smc_suspend(struct device *dev)
 	struct apple_smc *smc = dev_get_drvdata(dev);
 	int ret;
 
-	if (!smc->entering || !apple_smc_key_exists(smc, SMC_KEY(WKTP)))
+	if (!smc->entering)
+		return 0;
+	/* the SoC's way down starts the nap, whatever becomes of this write */
+	smc->napping = true;
+	if (!apple_smc_key_exists(smc, SMC_KEY(WKTP)))
 		return 0;
 	ret = apple_smc_write_u8(smc, SMC_KEY(WKTP), 2);
 	if (ret)
 		dev_warn(dev, "WKTP = 2: %d\n", ret);
+	return 0;
+}
+
+static int apple_smc_resume(struct device *dev)
+{
+	struct apple_smc *smc = dev_get_drvdata(dev);
+	int ret;
+
+	if (!smc->napping)
+		return 0;
+	smc->napping = false;
+	ret = apple_smc_write_u8(smc, SMC_KEY(WKTP), 0);
+	if (ret && apple_smc_key_exists(smc, SMC_KEY(WKTP)))
+		dev_warn(dev, "WKTP = 0: %d, the fans may stay off\n", ret);
 	return 0;
 }
 
@@ -748,7 +772,7 @@ static void apple_smc_complete(struct device *dev)
 static const struct dev_pm_ops apple_smc_pm_ops = {
 	.prepare = apple_smc_prepare,
 	.complete = apple_smc_complete,
-	SYSTEM_SLEEP_PM_OPS(apple_smc_suspend, NULL)
+	SYSTEM_SLEEP_PM_OPS(apple_smc_suspend, apple_smc_resume)
 	LATE_SYSTEM_SLEEP_PM_OPS(apple_smc_suspend_late, apple_smc_resume_early)
 };
 
