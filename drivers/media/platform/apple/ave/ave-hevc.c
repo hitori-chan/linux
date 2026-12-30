@@ -28,7 +28,10 @@ static const u8 ave_hevc_vps[AVE_HEVC_VPS_LEN] = {
 
 static const u8 ave_hevc_pps[] = { 0, 0, 0, 1, 0x44, 0x01, 0xc0, 0x72, 0xf0, 0x53, 0x24 };
 
-/* HEVC's table A.8, the Main tier's rates; general_level_idc is 30 times the level */
+/*
+ * HEVC's table A.8, the Main tier's rates, from AVE_HEVC_LEVEL_MIN;
+ * general_level_idc is 30 times the level
+ */
 static const struct ave_hevc_level {
 	u8 idc;
 	u32 max_luma_ps;
@@ -47,6 +50,7 @@ static const struct ave_hevc_level {
 	{ 183, 35651584, 2139095040, 120000 },
 	{ 186, 35651584, 4278190080ULL, 240000 },
 };
+static_assert(ARRAY_SIZE(ave_hevc_levels) == AVE_HEVC_LEVEL_MAX - AVE_HEVC_LEVEL_MIN + 1);
 
 /* The sequence parameter set macOS writes */
 static u8 *ave_hevc_sps(struct apple_ave_ctx *ctx, u8 *o)
@@ -118,20 +122,27 @@ static u8 *ave_hevc_sps(struct apple_ave_ctx *ctx, u8 *o)
 }
 
 /* The level macOS picks: the first that holds the size, the rate and the bitrate */
-void ave_hevc_layout(struct apple_ave_ctx *ctx)
+s32 ave_hevc_level(const struct apple_ave_ctx *ctx)
 {
-	const struct ave_hevc_level *l = NULL;
-	u32 luma = ctx->mbw * 16 * ctx->height16, i;
+	u32 luma = ALIGN(ctx->out_fmt.width, 16) * ALIGN(ctx->out_fmt.height, 16), i;
 	u64 rate = (u64)luma * ave_fps(ctx);
-	u8 *o = ctx->headers;
 
-	for (i = 0; i < ARRAY_SIZE(ave_hevc_levels); i++) {
-		l = &ave_hevc_levels[i];
+	for (i = 0; i < ARRAY_SIZE(ave_hevc_levels) - 1; i++) {
+		const struct ave_hevc_level *l = &ave_hevc_levels[i];
+
 		if (luma <= l->max_luma_ps && rate <= l->max_luma_sr &&
 		    ctx->bitrate / 1000 <= l->max_kbps)
 			break;
 	}
-	ctx->level = l->idc;
+	return AVE_HEVC_LEVEL_MIN + i;
+}
+
+void ave_hevc_layout(struct apple_ave_ctx *ctx)
+{
+	s32 level = max(ave_hevc_level(ctx), READ_ONCE(ctx->hevc_level_min));
+	u8 *o = ctx->headers;
+
+	ctx->level = ave_hevc_levels[level - AVE_HEVC_LEVEL_MIN].idc;
 	/* macOS: 6 up to 1080p, 5 at 4K and 8K, its two-core mode */
 	ctx->refs = ctx->peer ? 5 : 6;
 

@@ -24,7 +24,7 @@
 
 static const u8 ave_h264_pps[] = { 0x28, 0xee, 0x3c, 0xb0 };
 
-/* H.264's table A-1, the High profile's rates */
+/* H.264's table A-1, the High profile's rates, from AVE_H264_LEVEL_MIN */
 static const struct ave_h264_level {
 	u8 idc;
 	u32 max_fs, max_mbps, max_dpb_mbs, max_kbps;
@@ -39,6 +39,7 @@ static const struct ave_h264_level {
 	{ 51, 36864, 983040, 184320, 300000 },
 	{ 52, 36864, 2073600, 184320, 300000 },
 };
+static_assert(ARRAY_SIZE(ave_h264_levels) == AVE_H264_LEVEL_MAX - AVE_H264_LEVEL_MIN + 1);
 
 /* The sequence parameter set macOS writes */
 static u8 *ave_h264_sps(struct apple_ave_ctx *ctx, u8 *o)
@@ -77,23 +78,31 @@ static u8 *ave_h264_sps(struct apple_ave_ctx *ctx, u8 *o)
 }
 
 /* The level macOS picks: the first that holds the size, the rate and the bitrate */
-void ave_h264_layout(struct apple_ave_ctx *ctx)
+s32 ave_h264_level(const struct apple_ave_ctx *ctx)
 {
-	const struct ave_h264_level *l = NULL;
-	static const u8 start[] = { 0, 0, 0, 1 };
-	u32 mbs, mbps, i;
-	u8 *o = ctx->headers;
+	u32 mbs = DIV_ROUND_UP(ctx->out_fmt.width, 16) * DIV_ROUND_UP(ctx->out_fmt.height, 16);
+	u32 mbps = mbs * ave_fps(ctx), i;
 
-	mbs = ctx->mbw * ctx->mbh;
-	mbps = mbs * ave_fps(ctx);
+	for (i = 0; i < ARRAY_SIZE(ave_h264_levels) - 1; i++) {
+		const struct ave_h264_level *l = &ave_h264_levels[i];
 
-	for (i = 0; i < ARRAY_SIZE(ave_h264_levels); i++) {
-		l = &ave_h264_levels[i];
 		if (mbs <= l->max_fs && mbps <= l->max_mbps &&
 		    ctx->bitrate / 1000 <= l->max_kbps)
 			break;
 	}
-	ctx->level = l->idc;
+	return AVE_H264_LEVEL_MIN + i;
+}
+
+void ave_h264_layout(struct apple_ave_ctx *ctx)
+{
+	static const u8 start[] = { 0, 0, 0, 1 };
+	s32 level = ave_h264_level(ctx);
+	const struct ave_h264_level *l = &ave_h264_levels[level - AVE_H264_LEVEL_MIN];
+	u32 mbs = ctx->mbw * ctx->mbh;
+	u8 *o = ctx->headers;
+
+	level = max(level, READ_ONCE(ctx->h264_level_min));
+	ctx->level = ave_h264_levels[level - AVE_H264_LEVEL_MIN].idc;
 	/* the two-core mode's firmware keeps one */
 	ctx->refs = ctx->peer ? 1 : min_t(u32, 10, l->max_dpb_mbs / mbs);
 

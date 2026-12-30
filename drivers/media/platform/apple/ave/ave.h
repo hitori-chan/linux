@@ -140,6 +140,15 @@ struct ave_sizes {
 	u32 rec_y, rec_c, rec_a, rec_b;	/* a reconstructed frame's planes */
 };
 
+/*
+ * The first and the last levels of ave_h264_levels[] and ave_hevc_levels[], which
+ * have each one between them
+ */
+#define AVE_H264_LEVEL_MIN	V4L2_MPEG_VIDEO_H264_LEVEL_3_0
+#define AVE_H264_LEVEL_MAX	V4L2_MPEG_VIDEO_H264_LEVEL_5_2
+#define AVE_HEVC_LEVEL_MIN	V4L2_MPEG_VIDEO_HEVC_LEVEL_2_1
+#define AVE_HEVC_LEVEL_MAX	V4L2_MPEG_VIDEO_HEVC_LEVEL_6_2
+
 /* What a session's commands and buffers take from its codec */
 struct ave_codec {
 	u32 id;			/* each command's codec word (+0x1c): 1 H.264, 2 HEVC */
@@ -227,7 +236,9 @@ struct apple_ave_ctx {
 	struct apple_ave *ave;	/* the stream's core, from STREAMON on */
 	struct v4l2_pix_format_mplane out_fmt, cap_fmt;
 	struct v4l2_ctrl_handler ctrls;
-	struct v4l2_ctrl *hevc_profile;
+	struct v4l2_ctrl *bitrate_ctrl, *hevc_profile, *h264_level, *hevc_level;
+	s32 h264_level_min, hevc_level_min;	/* the client's (ave_update_levels) */
+	bool level_follows;	/* ctrls' lock: the driver's write of a level, not the client's */
 	struct v4l2_fract tpf;
 	struct work_struct work;
 	bool working;		/* work is queued or runs (ave_job_ready) */
@@ -332,9 +343,11 @@ static inline u32 ave9_entropy_hdr_size(const struct apple_ave_ctx *ctx)
 }
 
 /* ave-h264.c, ave-hevc.c */
+s32 ave_h264_level(const struct apple_ave_ctx *ctx);
 void ave_h264_layout(struct apple_ave_ctx *ctx);
 void ave_h264_sizes(struct apple_ave_ctx *ctx, struct ave_sizes *s);
 void ave_h264_slice_bits(struct apple_ave_ctx *ctx, u8 *bytes, u32 *nbits, bool idr);
+s32 ave_hevc_level(const struct apple_ave_ctx *ctx);
 void ave_hevc_layout(struct apple_ave_ctx *ctx);
 void ave_hevc_sizes(struct apple_ave_ctx *ctx, struct ave_sizes *s);
 

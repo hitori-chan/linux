@@ -64,7 +64,7 @@ static void ave_fill_out(struct v4l2_pix_format_mplane *pix)
 static void ave_fill_cap(struct v4l2_pix_format_mplane *pix,
 			 const struct v4l2_pix_format_mplane *out)
 {
-	u32 size = pix->plane_fmt[0].sizeimage;
+	u32 need, size = pix->plane_fmt[0].sizeimage;
 
 	pix->width = out->width;
 	pix->height = out->height;
@@ -82,8 +82,9 @@ static void ave_fill_cap(struct v4l2_pix_format_mplane *pix,
 	pix->quantization = out->quantization;
 	pix->plane_fmt[0].bytesperline = 0;
 	/* the coded data's buffer, as the firmware's, and the parameter sets */
-	pix->plane_fmt[0].sizeimage = max_t(u32, size, ALIGN(max_t(u32, pix->width * pix->height * 2,
-								   SZ_1M), SZ_16K));
+	need = ALIGN(max_t(u32, pix->width * pix->height * 2, SZ_1M), SZ_16K);
+	pix->plane_fmt[0].sizeimage = clamp_t(u32, size, need,
+					      ALIGN(AVE_MAX_WIDTH * AVE_MAX_HEIGHT * 2, SZ_16K));
 	memset(pix->plane_fmt[0].reserved, 0, sizeof(pix->plane_fmt[0].reserved));
 }
 
@@ -373,9 +374,27 @@ static void ave_return_bufs(struct vb2_queue *q, enum vb2_buffer_state state)
 	}
 }
 
+/*
+ * What a session takes at its start and no later stands while both queues are on:
+ * a client that sets it then gets -EBUSY (dev-encoder, Encoding Parameter Changes)
+ */
+static void ave_grab_settings(struct apple_ave_ctx *ctx, bool grab)
+{
+	/* all at once: a bitrate set between two of them would leave its level behind */
+	v4l2_ctrl_lock(ctx->bitrate_ctrl);
+	__v4l2_ctrl_grab(ctx->bitrate_ctrl, grab);
+	__v4l2_ctrl_grab(ctx->hevc_profile, grab);
+	__v4l2_ctrl_grab(ctx->h264_level, grab);
+	__v4l2_ctrl_grab(ctx->hevc_level, grab);
+	v4l2_ctrl_unlock(ctx->bitrate_ctrl);
+}
+
 static int ave_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct apple_ave_ctx *ctx = vb2_get_drv_priv(q);
+	bool both = vb2_is_streaming(V4L2_TYPE_IS_OUTPUT(q->type) ?
+				     v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx) :
+				     v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx));
 	int ret;
 
 	if (ctx->cap_fmt.pixelformat == V4L2_PIX_FMT_H264 &&
@@ -387,8 +406,7 @@ static int ave_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	/* with both queues on their sizes stand: the second core, where the frame needs it, is had now or not at all */
 	ret = ave_claim_core(ctx);
-	if (!ret && vb2_is_streaming(V4L2_TYPE_IS_OUTPUT(q->type) ? v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx) :
-				     v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)))
+	if (!ret && both)
 		ret = ave_claim_peer(ctx);
 	if (ret) {
 		ave_return_bufs(q, VB2_BUF_STATE_QUEUED);
@@ -402,6 +420,8 @@ static int ave_start_streaming(struct vb2_queue *q, unsigned int count)
 		ctx->out_seq = 0;
 	else
 		ctx->cap_seq = 0;
+	if (both)
+		ave_grab_settings(ctx, true);
 	return 0;
 }
 
@@ -427,6 +447,7 @@ static void ave_stop_streaming(struct vb2_queue *q)
 
 	if (ctx->running)
 		ave_session_stop(ctx);
+	ave_grab_settings(ctx, false);
 	/* vb2 clears this queue's streaming flag after this returns */
 	if (!vb2_is_streaming(V4L2_TYPE_IS_OUTPUT(q->type) ? v4l2_m2m_get_dst_vq(m2m_ctx) :
 			      v4l2_m2m_get_src_vq(m2m_ctx)))
@@ -554,21 +575,60 @@ static int ave_try_fmt_vid_cap(struct file *file, void *priv, struct v4l2_format
 	return 0;
 }
 
+static s32 ave_hevc_profile(const struct apple_ave_ctx *ctx)
+{
+	return ctx->out_fmt.pixelformat == V4L2_PIX_FMT_P010 ?
+		V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10 : V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN;
+}
+
+/*
+ * The level controls show what a stream of these settings gets: the lowest that
+ * holds them, or the client's last one where that is higher (ave_try_ctrl).
+ * With the controls' lock held.
+ */
+static void ave_update_levels(struct apple_ave_ctx *ctx)
+{
+	s32 h264 = max(ave_h264_level(ctx), ctx->h264_level_min);
+	s32 hevc = max(ave_hevc_level(ctx), ctx->hevc_level_min);
+
+	/* a write of the same one is an event too: they execute on write */
+	ctx->level_follows = true;
+	if (ctx->h264_level->cur.val != h264)
+		__v4l2_ctrl_s_ctrl(ctx->h264_level, h264);
+	if (ctx->hevc_level->cur.val != hevc)
+		__v4l2_ctrl_s_ctrl(ctx->hevc_level, hevc);
+	ctx->level_follows = false;
+}
+
 static int ave_s_fmt_vid_out(struct file *file, void *priv, struct v4l2_format *f)
 {
 	struct apple_ave_ctx *ctx = file_to_ctx(file);
+	struct v4l2_pix_format_mplane cap;
 
 	guard(mutex)(&ctx->lock);
 	if (vb2_is_busy(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx)))
 		return -EBUSY;
 
 	ave_fill_out(&f->fmt.pix_mp);
+	/*
+	 * The CAPTURE buffers grow with the picture and never shrink: a client
+	 * that set their format first holds the size it was told (GStreamer
+	 * refuses a smaller buffer). Those it has allocated stand.
+	 */
+	cap = ctx->cap_fmt;
+	ave_fill_cap(&cap, &f->fmt.pix_mp);
+	if (vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)) &&
+	    (cap.pixelformat != ctx->cap_fmt.pixelformat ||
+	     cap.plane_fmt[0].sizeimage != ctx->cap_fmt.plane_fmt[0].sizeimage))
+		return -EBUSY;
+
+	/* the controls read the picture's size under their lock */
+	v4l2_ctrl_lock(ctx->hevc_profile);
 	ctx->out_fmt = f->fmt.pix_mp;
-	ctx->cap_fmt.plane_fmt[0].sizeimage = 0;
-	ave_fill_cap(&ctx->cap_fmt, &ctx->out_fmt);
-	v4l2_ctrl_s_ctrl(ctx->hevc_profile, ctx->out_fmt.pixelformat == V4L2_PIX_FMT_P010 ?
-					    V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10 :
-					    V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
+	ctx->cap_fmt = cap;
+	__v4l2_ctrl_s_ctrl(ctx->hevc_profile, ave_hevc_profile(ctx));
+	ave_update_levels(ctx);
+	v4l2_ctrl_unlock(ctx->hevc_profile);
 	return 0;
 }
 
@@ -598,6 +658,7 @@ static int ave_s_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
 {
 	struct apple_ave_ctx *ctx = file_to_ctx(file);
 	struct v4l2_fract *tpf;
+	int ret = -EBUSY;
 
 	if (!V4L2_TYPE_IS_OUTPUT(a->type))
 		return -EINVAL;
@@ -607,8 +668,14 @@ static int ave_s_parm(struct file *file, void *priv, struct v4l2_streamparm *a)
 		*tpf = AVE_DEF_TPF;
 	if (tpf->denominator / tpf->numerator >= AVE_MAX_FPS)
 		*tpf = (struct v4l2_fract){ 1, AVE_MAX_FPS };
-	ctx->tpf = *tpf;
-	return 0;
+	v4l2_ctrl_lock(ctx->h264_level);
+	if (!(ctx->h264_level->flags & V4L2_CTRL_FLAG_GRABBED)) {
+		ctx->tpf = *tpf;
+		ave_update_levels(ctx);
+		ret = 0;
+	}
+	v4l2_ctrl_unlock(ctx->h264_level);
+	return ret;
 }
 
 static int ave_subscribe_event(struct v4l2_fh *fh, const struct v4l2_event_subscription *sub)
@@ -687,6 +754,25 @@ static const struct v4l2_ioctl_ops ave_ioctl_ops = {
 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
 };
 
+static int ave_try_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct apple_ave_ctx *ctx = container_of(ctrl->handler, struct apple_ave_ctx, ctrls);
+
+	switch (ctrl->id) {
+	case V4L2_CID_MPEG_VIDEO_HEVC_PROFILE:
+		/* the source's format has it */
+		ctrl->val = ave_hevc_profile(ctx);
+		break;
+	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
+		ctrl->val = max(ctrl->val, ave_h264_level(ctx));
+		break;
+	case V4L2_CID_MPEG_VIDEO_HEVC_LEVEL:
+		ctrl->val = max(ctrl->val, ave_hevc_level(ctx));
+		break;
+	}
+	return 0;
+}
+
 static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
 {
 	struct apple_ave_ctx *ctx = container_of(ctrl->handler, struct apple_ave_ctx, ctrls);
@@ -694,6 +780,17 @@ static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
 	switch (ctrl->id) {
 	case V4L2_CID_MPEG_VIDEO_BITRATE:
 		ctx->bitrate = ctrl->val;
+		ave_update_levels(ctx);
+		break;
+	case V4L2_CID_MPEG_VIDEO_H264_LEVEL:
+		if (!ctx->level_follows)
+			WRITE_ONCE(ctx->h264_level_min, ctrl->val > ave_h264_level(ctx) ?
+				   ctrl->val : AVE_H264_LEVEL_MIN);
+		break;
+	case V4L2_CID_MPEG_VIDEO_HEVC_LEVEL:
+		if (!ctx->level_follows)
+			WRITE_ONCE(ctx->hevc_level_min, ctrl->val > ave_hevc_level(ctx) ?
+				   ctrl->val : AVE_HEVC_LEVEL_MIN);
 		break;
 	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
 		ctx->gop_size = ctrl->val;
@@ -706,6 +803,7 @@ static int ave_s_ctrl(struct v4l2_ctrl *ctrl)
 }
 
 static const struct v4l2_ctrl_ops ave_ctrl_ops = {
+	.try_ctrl = ave_try_ctrl,
 	.s_ctrl = ave_s_ctrl,
 };
 
@@ -715,24 +813,35 @@ static int ave_init_ctrls(struct apple_ave_ctx *ctx)
 	struct v4l2_ctrl *c;
 	unsigned int n;
 
-	v4l2_ctrl_handler_init(h, 7);
-	v4l2_ctrl_new_std(h, &ave_ctrl_ops, V4L2_CID_MPEG_VIDEO_BITRATE, 100000, AVE_MAX_BITRATE, 1,
-			  AVE_DEF_BITRATE);
-	c = v4l2_ctrl_new_std_menu(h, &ave_ctrl_ops, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
-				   V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
-				   ~BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH),
-				   V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
-	if (c)
-		c->flags |= V4L2_CTRL_FLAG_READ_ONLY;
-	/* follows the source's format */
+	v4l2_ctrl_handler_init(h, 9);
+	ctx->bitrate_ctrl = v4l2_ctrl_new_std(h, &ave_ctrl_ops, V4L2_CID_MPEG_VIDEO_BITRATE, 100000,
+					      AVE_MAX_BITRATE, 1, AVE_DEF_BITRATE);
+	/* not read-only: GStreamer's encoder sets the profile, the only one too */
+	v4l2_ctrl_new_std_menu(h, &ave_ctrl_ops, V4L2_CID_MPEG_VIDEO_H264_PROFILE,
+			       V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
+			       ~BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH),
+			       V4L2_MPEG_VIDEO_H264_PROFILE_HIGH);
 	ctx->hevc_profile = v4l2_ctrl_new_std_menu(h, &ave_ctrl_ops,
 						   V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
 						   V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10,
 						   ~(BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN) |
 						     BIT(V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10)),
 						   V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN);
-	if (ctx->hevc_profile)
-		ctx->hevc_profile->flags |= V4L2_CTRL_FLAG_READ_ONLY;
+	/*
+	 * Every level from the menu's first: GStreamer offers them all, whatever the
+	 * menu leaves out, and gives up at the first one refused. A low one is raised.
+	 */
+	ctx->h264_level_min = AVE_H264_LEVEL_MIN;
+	ctx->h264_level = v4l2_ctrl_new_std_menu(h, &ave_ctrl_ops, V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+						 AVE_H264_LEVEL_MAX, 0, ave_h264_level(ctx));
+	ctx->hevc_level_min = AVE_HEVC_LEVEL_MIN;
+	ctx->hevc_level = v4l2_ctrl_new_std_menu(h, &ave_ctrl_ops, V4L2_CID_MPEG_VIDEO_HEVC_LEVEL,
+						 AVE_HEVC_LEVEL_MAX, 0, ave_hevc_level(ctx));
+	/* one raised to the level shown is the client's last word all the same */
+	if (ctx->h264_level)
+		ctx->h264_level->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+	if (ctx->hevc_level)
+		ctx->hevc_level->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
 	c = v4l2_ctrl_new_std_menu(h, &ave_ctrl_ops, V4L2_CID_MPEG_VIDEO_HEADER_MODE,
 				   V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME, 0,
 				   V4L2_MPEG_VIDEO_HEADER_MODE_JOINED_WITH_1ST_FRAME);
@@ -749,7 +858,6 @@ static int ave_init_ctrls(struct apple_ave_ctx *ctx)
 		return ret;
 	}
 	ctx->fh.ctrl_handler = h;
-	ctx->bitrate = AVE_DEF_BITRATE;
 	return 0;
 }
 
@@ -766,6 +874,7 @@ static int ave_open(struct file *file)
 	ctx->node = ave;
 	ctx->ave = ave;
 	ctx->tpf = AVE_DEF_TPF;
+	ctx->bitrate = AVE_DEF_BITRATE;
 	INIT_WORK(&ctx->work, ave_work);
 	mutex_init(&ctx->lock);
 	mutex_init(&ctx->src_lock);
