@@ -16,7 +16,8 @@ enum apple_frame_spare {
 
 void apple_frame_spare_tell(enum apple_frame_spare word, u32 ms);
 enum apple_frame_spare apple_frame_spare(void);
-void apple_frame_shown(void);
+void apple_frame_shown(bool panel);
 u32 apple_frames_shown(void);
+u32 apple_frames_panel(u64 *at, u32 *others);
 
 #endif

@@ -4,14 +4,17 @@
  * (drivers/gpu/drm/apple/spare.c), kept where the GPU driver
  * (drivers/gpu/drm/asahi) reads it: either may be a module or missing.
  */
-#include <linux/atomic.h>
 #include <linux/export.h>
 #include <linux/ktime.h>
+#include <linux/seqlock.h>
 #include <linux/soc/apple/frame-spare.h>
 
 static ktime_t spare_until;
 static ktime_t late_until;
-static atomic_t shown;
+static DEFINE_SEQLOCK(shown_lock);
+static u32 shown_panel;
+static u32 shown_others;
+static u64 shown_at;
 
 /*
  * SOME and LATE hold for ms, LATE before SOME. NONE ends SOME alone, and LATE
@@ -39,16 +42,48 @@ enum apple_frame_spare apple_frame_spare(void)
 }
 EXPORT_SYMBOL_GPL(apple_frame_spare);
 
-/* A new picture on any display, not a cursor's step */
-void apple_frame_shown(void)
+/*
+ * A new picture, not a cursor's step, swapped now: one that a GPU may have
+ * drawn on the internal panel, or another display's or a decoder's
+ */
+void apple_frame_shown(bool panel)
 {
-	atomic_inc(&shown);
+	u64 now = ktime_get_ns();
+
+	write_seqlock(&shown_lock);
+	if (panel) {
+		shown_panel++;
+		shown_at = now;
+	} else {
+		shown_others++;
+	}
+	write_sequnlock(&shown_lock);
 }
 EXPORT_SYMBOL_GPL(apple_frame_shown);
 
-/* How many there have been; it wraps */
+/* The panel's (it wraps), when the last one was, and the others */
+u32 apple_frames_panel(u64 *at, u32 *others)
+{
+	unsigned int seq;
+	u32 count;
+
+	do {
+		seq = read_seqbegin(&shown_lock);
+		count = shown_panel;
+		*others = shown_others;
+		*at = shown_at;
+	} while (read_seqretry(&shown_lock, seq));
+	return count;
+}
+EXPORT_SYMBOL_GPL(apple_frames_panel);
+
+/* How many there have been in all; it wraps */
 u32 apple_frames_shown(void)
 {
-	return atomic_read(&shown);
+	u32 count, others;
+	u64 at;
+
+	count = apple_frames_panel(&at, &others);
+	return count + others;
 }
 EXPORT_SYMBOL_GPL(apple_frames_shown);

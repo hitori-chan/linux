@@ -2441,7 +2441,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	struct DCP_FW_NAME(dcp_swap_submit_req) *req = &DCP_FW_UNION(dcp->swap);
 	int plane_idx, l;
 	int has_surface = 0;
-	bool picture = false;
+	bool picture = false, drawn = false;
 	bool hdr = dcp_hdr_pq(dcp);
 	bool bt2020 = !hdr && dcp_bt2020_sdr(dcp);
 #if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
@@ -2522,8 +2522,12 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		}
 		req->surf_null[l] = false;
 		has_surface = 1;
-		if (new_state->fb != old_state->fb && plane->type != DRM_PLANE_TYPE_CURSOR)
+		if (new_state->fb != old_state->fb && plane->type != DRM_PLANE_TYPE_CURSOR) {
 			picture = true;
+			/* A decoder's picture has taken no GPU */
+			if (!new_state->fb->format->is_yuv)
+				drawn = true;
+		}
 
 		req->swap.src_rect[l] = apple_state->src_rect;
 		req->swap.dst_rect[l] = apple_state->dst_rect;
@@ -2593,7 +2597,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 	}
 
 	if (picture)
-		apple_frame_shown();
+		apple_frame_shown(drawn && dcp_has_panel(dcp));
 	if (picture && !dcp_has_panel(dcp)) {
 		dcp_spare_other();
 		picture = false;
