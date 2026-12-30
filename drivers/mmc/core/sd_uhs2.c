@@ -142,6 +142,8 @@ static int sd_uhs2_dev_init(struct mmc_host *host)
 	u32 dap, gap, resp_gap;
 	u32 payload0;
 	u8 gd = 0;
+	int timeouts = 0;
+	ktime_t start;
 	int err;
 
 	dap = host->uhs2_caps.dap;
@@ -174,8 +176,12 @@ static int sd_uhs2_dev_init(struct mmc_host *host)
 
 	/*
 	 * Refer to UHS-II Addendum Version 1.02 section 6.2.6.3.
-	 * Let's retry the DEVICE_INIT command no more than 30 times.
+	 * Let's retry the DEVICE_INIT command no more than 30 times. How long a
+	 * time-out takes is the host's, so a card that does not answer gets four tries
+	 * and at least 600 ms, but no new try after 5 s: a time-out that the host's
+	 * software timer had to end (10 s) is the last.
 	 */
+	start = ktime_get();
 	for (cnt = 0; cnt < 30; cnt++) {
 		payload0 = ((dap & 0xF) << 12) |
 			    UHS2_DEV_INIT_COMPLETE_FLAG |
@@ -191,6 +197,12 @@ static int sd_uhs2_dev_init(struct mmc_host *host)
 		if (err) {
 			pr_err("%s: %s: UHS2 CMD send fail, err= 0x%x!\n",
 			       mmc_hostname(host), __func__, err);
+			if (err == -ETIMEDOUT) {
+				s64 ms = ktime_ms_delta(ktime_get(), start);
+
+				if (ms >= 5000 || (++timeouts >= 4 && ms >= 600))
+					break;
+			}
 			continue;
 		}
 
