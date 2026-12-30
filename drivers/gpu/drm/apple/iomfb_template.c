@@ -2050,10 +2050,13 @@ static void dcp_icc_fixed_req(struct dcp_set_block_dcp_req *req, u32 d)
  * primaries to XYZ D50, at location 1 sRGB's encode and XYZ D50 to the blend
  * space, P3.
  *
- * The decode is ST 2084's for a PQ surface, which the DCP samples into the
- * layer's degamma table times 100 (1.0 is 100 nits, rda t603xdcp_273
- * sub_1F886C), none for a half-float surface not tagged sRGB, which is linear
- * (rda t603xdcp_1483 0x1901C0), BT.1886's 2.4 power for an SDR YUV surface
+ * The decode is ST 2084's for a surface shown as HDR, a half-float one too:
+ * its values are the signal's codes, as those of every plane of an output in
+ * PQ. The DCP samples it into the layer's degamma table times 100 (1.0 is 100
+ * nits), and with a block it does not ask for the surface's format (rda
+ * t603xdcp_273 sub_1F886C; without one it decodes a half float only when that
+ * is tagged sRGB, sub_23F7D0). There is none for any other half-float surface
+ * not tagged sRGB, which is linear, BT.1886's 2.4 power for an SDR YUV surface
  * with yuv_bt1886 (video: as Hyprland decodes a bt1886-tagged surface it
  * composites, so the plane and the composite show it alike), and sRGB's for
  * every other. A layer with a
@@ -2069,8 +2072,6 @@ static void dcp_icc_layer(struct apple_dcp *dcp, u32 l, struct dcp_surface *surf
 	bool linear = half && surf->xfer_func != DCP_XFER_FUNC_SRGB;
 	u32 type;
 
-	if (half)
-		pq = false;
 	if (!dcp->icc.req || dcp->icc.failed)
 		return;
 
