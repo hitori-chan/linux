@@ -59,7 +59,6 @@ struct macsmc_hwmon_fan {
 	struct macsmc_hwmon_sensor mode;
 	char label[MAX_LABEL_LENGTH];
 	u32 attrs;
-	bool manual;
 };
 
 struct macsmc_hwmon_sensors {
@@ -313,26 +312,28 @@ static int macsmc_hwmon_write_fan(struct device *dev, u32 attr, int channel,
 		return ret;
 
 	if (val >= min && val <= max) {
-		if (!hwmon->fan.fans[channel].manual) {
-			/* Write 1 to mode key for manual control */
-			ret = macsmc_hwmon_write_key(hwmon->smc,
-						     &hwmon->fan.fans[channel].mode, 1);
-			if (ret < 0)
-				return ret;
+		/*
+		 * Write 1 to mode key for manual control, with every target:
+		 * the mode is the SMC's, which may change it unasked, as over
+		 * a suspend to RAM.
+		 */
+		ret = macsmc_hwmon_write_key(hwmon->smc,
+					     &hwmon->fan.fans[channel].mode, 1);
+		if (ret < 0)
+			return ret;
 
-			hwmon->fan.fans[channel].manual = true;
-		}
-		return macsmc_hwmon_write_key(hwmon->smc,
-					      &hwmon->fan.fans[channel].set, val);
+		ret = macsmc_hwmon_write_key(hwmon->smc,
+					     &hwmon->fan.fans[channel].set, val);
+		/* never manual at a target the SMC did not take */
+		if (ret < 0)
+			macsmc_hwmon_write_key(hwmon->smc,
+					       &hwmon->fan.fans[channel].mode, 0);
+		return ret;
 	} else if (!val) {
-		if (hwmon->fan.fans[channel].manual) {
-			ret = macsmc_hwmon_write_key(hwmon->smc,
-						     &hwmon->fan.fans[channel].mode, 0);
-			if (ret < 0)
-				return ret;
-
-			hwmon->fan.fans[channel].manual = false;
-		}
+		ret = macsmc_hwmon_write_key(hwmon->smc,
+					     &hwmon->fan.fans[channel].mode, 0);
+		if (ret < 0)
+			return ret;
 	} else {
 		return -EINVAL;
 	}
@@ -559,9 +560,6 @@ static int macsmc_hwmon_create_fan(struct device *dev, struct apple_smc *smc,
 		if (ret)
 			return ret;
 	}
-
-	/* Initialise fan control mode to automatic */
-	fan->manual = false;
 
 	return 0;
 }
