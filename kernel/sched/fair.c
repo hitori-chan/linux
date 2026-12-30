@@ -6332,42 +6332,26 @@ static inline int util_fits_cpu(unsigned long util,
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 /*
- * GROUP_REC: a group's demand is the sum of its utilisation over the CPUs. A
- * group whose demand exceeds a little core's capacity is recommended the big
- * cores until it falls below half that capacity; its tasks then fit only a big
- * core. GROUP_LEVEL: a recommended group's level, its busiest CPU's share with
- * schedutil's headroom, is its tasks' clock floor while they run. The level is
- * held over a gap and runs down linearly to nothing in 200 ms, as the clock of
- * a macOS thread group does. Only a normal task of nice 0 or less, outside the
- * root group, takes the recommendation.
+ * GROUP_REC and GROUP_LEVEL, the efforts of a busy group and of a busy task.
+ *
+ * A run lasts from a task's wake-up to its block, over its preemptions and
+ * moves. A tick that finds one past GROUP_REC_BUSY_NS raises two efforts, the
+ * group's and the task's own, by all of the run's time not counted yet: to the
+ * top in GROUP_REC_RAMP_NS of running. Both run down linearly to nothing in
+ * GROUP_REC_RUNDOWN_NS, so that they hold over a short gap.
+ *
+ * GROUP_REC: a group whose effort is above a little CPU's capacity is
+ * recommended the big ones, and its tasks fit only those.
+ *
+ * GROUP_LEVEL: a recommended group's task runs at no lower clock than its own
+ * effort asks for. The group's would take the short tasks beside a busy one to
+ * its clock.
+ *
+ * Only a normal task of nice 0 or less, outside the root group, takes part.
  */
-#define GROUP_REC_PERIOD_NS	(4 * NSEC_PER_MSEC)
+#define GROUP_REC_BUSY_NS	(8 * NSEC_PER_MSEC)
+#define GROUP_REC_RAMP_NS	(40 * NSEC_PER_MSEC)
 #define GROUP_REC_RUNDOWN_NS	(200 * NSEC_PER_MSEC)
-
-/*
- * GROUP_LEVEL's level (debugfs sched/group_rec_*): mode 0 the busiest CPU's share above; mode 1 an effort raised
- * at each tick that finds one of the group's tasks running since the tick before (a CPU kept busy, macOS's rule
- * of a utilisation above 99 %), to the top in ramp_ms of such running, and run down linearly to nothing in
- * rundown_ms (macOS's thread groups: held over a gap of a few milliseconds, low after 200 ms); mode 2 as 1, and
- * the big cores recommended by the effort, once above a little core's capacity, instead of by the summed share
- * (macOS's P recommendation past the E cluster's top state). all: every group's tasks take their level, not only
- * a recommended group's.
- */
-unsigned int sysctl_sched_group_rec_mode = 2;
-unsigned int sysctl_sched_group_rec_all;
-unsigned int sysctl_sched_group_rec_ramp_ms = 40;
-unsigned int sysctl_sched_group_rec_rundown_ms = 200;
-/* burst_ms: the level for a task's first burst_ms of running since it was picked, schedutil's share after (0: always) */
-unsigned int sysctl_sched_group_rec_burst_ms;
-/* busy_ms: a tick raises the effort once the task's run has lasted busy_ms (at least a tick) */
-unsigned int sysctl_sched_group_rec_busy_ms = 8;
-/*
- * credit: a run lasts from the task's wake-up to its block, over its preemptions and moves, and the tick that finds
- * it past busy_ms raises the effort by all of its time not counted yet, its first busy_ms included, as macOS's
- * thread group counts every sample its threads keep busy until they block; 0: a run lasts from the task's pick,
- * and a tick past busy_ms raises the effort by a tick's worth, the run's first busy_ms not counted
- */
-unsigned int sysctl_sched_group_rec_credit = 1;
 
 static struct task_group *group_rec_tg(struct task_struct *p)
 {
@@ -6383,52 +6367,32 @@ static struct task_group *group_rec_tg(struct task_struct *p)
 	return tg;
 }
 
-static void group_rec_update(struct task_group *tg)
+/* What is left at now of the effort that was at stamp */
+static unsigned long group_rec_left(unsigned long effort, u64 stamp, u64 now)
 {
-	u64 now = local_clock(), stamp = READ_ONCE(tg->rec_stamp);
-	unsigned long util = 0, peak = 0, little = SCHED_CAPACITY_SCALE;
-	unsigned long level, drop = SCHED_CAPACITY_SCALE;
-	int cpu;
+	unsigned long drop;
 
-	if (now - stamp < GROUP_REC_PERIOD_NS || !try_cmpxchg64(&tg->rec_stamp, &stamp, now))
-		return;
+	if (!effort || now <= stamp)
+		return effort;
+	if (now - stamp >= GROUP_REC_RUNDOWN_NS)
+		return 0;
 
-	for_each_online_cpu(cpu) {
-		unsigned long u = READ_ONCE(tg_cfs_rq(tg, cpu)->avg.util_avg);
-
-		util += u;
-		peak = max(peak, u);
-		little = min(little, arch_scale_cpu_capacity(cpu));
-	}
-
-	if (now - stamp < GROUP_REC_RUNDOWN_NS)
-		drop = div64_u64((now - stamp) * SCHED_CAPACITY_SCALE, GROUP_REC_RUNDOWN_NS);
-	level = READ_ONCE(tg->rec_level);
-	level = level > drop ? level - drop : 0;
-	level = max(level, min(peak + (peak >> 2), SCHED_CAPACITY_SCALE));
-
-	WRITE_ONCE(tg->rec_util, util);
-	WRITE_ONCE(tg->rec_level, level);
-	WRITE_ONCE(tg->rec_floor, little + 1);
-	if (util > little)
-		WRITE_ONCE(tg->rec_p, true);
-	else if (util < little / 2)
-		WRITE_ONCE(tg->rec_p, false);
+	drop = div_u64((now - stamp) * SCHED_CAPACITY_SCALE, GROUP_REC_RUNDOWN_NS);
+	return effort > drop ? effort - drop : 0;
 }
 
-static unsigned long group_rec_effort(struct task_group *tg, u64 now);
+static unsigned long group_rec_effort(struct task_group *tg, u64 now)
+{
+	return group_rec_left(READ_ONCE(tg->rec_effort), READ_ONCE(tg->rec_stamp), now);
+}
 
-/* Whether the group is recommended the big cores: by its summed share, or in mode 2 by its effort */
+/* Whether the group is recommended the big CPUs */
 static bool group_rec_p(struct task_group *tg)
 {
-	group_rec_update(tg);
-	if (READ_ONCE(sysctl_sched_group_rec_mode) == 2)
-		return group_rec_effort(tg, local_clock()) >= READ_ONCE(tg->rec_floor);
-
-	return READ_ONCE(tg->rec_p);
+	return group_rec_effort(tg, local_clock()) > READ_ONCE(sched_little_capacity);
 }
 
-/* The big cores' recommendation, as a fit floor just above a little core */
+/* The recommendation, as a fit floor just above a little CPU */
 static unsigned long group_rec_min(struct task_struct *p)
 {
 	struct task_group *tg;
@@ -6438,105 +6402,86 @@ static unsigned long group_rec_min(struct task_struct *p)
 		return 0;
 
 	tg = group_rec_tg(p);
-	if (!tg)
+	if (!tg || !group_rec_p(tg))
 		return 0;
 
-	if (!group_rec_p(tg))
-		return 0;
-
-	/* A task capped to a little core keeps to it */
-	floor = READ_ONCE(tg->rec_floor);
+	/* A task capped to a little CPU keeps to it */
+	floor = READ_ONCE(sched_little_capacity) + 1;
 	if (uclamp_eff_value(p, UCLAMP_MAX) < floor)
 		return 0;
 
 	return floor;
 }
 
-static unsigned long group_rec_effort(struct task_group *tg, u64 now)
+#ifdef CONFIG_UCLAMP_TASK
+static unsigned long group_rec_own(struct task_struct *p, u64 now)
 {
-	u64 stamp = READ_ONCE(tg->rec_effort_stamp);
-	u64 rundown = (u64)READ_ONCE(sysctl_sched_group_rec_rundown_ms) * NSEC_PER_MSEC;
-	unsigned long effort = READ_ONCE(tg->rec_effort), drop;
-
-	if (!effort || now <= stamp)
-		return effort;
-	if (now - stamp >= rundown)
-		return 0;
-
-	drop = div64_u64((now - stamp) * SCHED_CAPACITY_SCALE, rundown);
-	return effort > drop ? effort - drop : 0;
+	return group_rec_left(READ_ONCE(p->group_rec_effort), READ_ONCE(p->group_rec_stamp), now);
 }
 
-#ifdef CONFIG_UCLAMP_TASK
 /*
- * Under the task's run queue's lock, at a tick that finds it running, its run time sum by then: the ns of running
- * the effort counted (0: none)
+ * A new task begins at its parent's group's effort: a build's compilers, each a
+ * process of its own, would all start slow.
  */
-u64 group_rec_tick(struct task_struct *p, u64 sum)
+void group_rec_fork(struct task_struct *p)
 {
-	unsigned int ramp = READ_ONCE(sysctl_sched_group_rec_ramp_ms);
-	bool credit = READ_ONCE(sysctl_sched_group_rec_credit);
-	unsigned long effort, add = SCHED_CAPACITY_SCALE;
-	u64 start, from, fresh = TICK_NSEC, now;
+	u64 now = local_clock();
+
+	p->group_rec_counted = 0;
+	p->group_rec_run = 0;
+	p->group_rec_stamp = now;
+	guard(rcu)();
+	p->group_rec_effort = group_rec_effort(task_group(current), now);
+}
+
+/* A tick, under its run queue's lock, finds p running; sum: its run time by now */
+void group_rec_tick(struct task_struct *p, u64 sum)
+{
+	u64 from = p->group_rec_run, now;
 	struct task_group *tg;
+	unsigned long add;
 
-	/* the run: since the task last blocked (credit) or since it was picked */
-	start = credit ? p->group_rec_run : p->se.prev_sum_exec_runtime;
-	if (!sched_feat(GROUP_LEVEL) || !READ_ONCE(sysctl_sched_group_rec_mode) || sum < start ||
-	    sum - start < max_t(u64, TICK_NSEC, (u64)READ_ONCE(sysctl_sched_group_rec_busy_ms) * NSEC_PER_MSEC))
-		return 0;
+	if (sum < from + max_t(u64, TICK_NSEC, GROUP_REC_BUSY_NS))
+		return;
 
+	from = max(from, p->group_rec_counted);
+	if (sum <= from)
+		return;
+
+	p->group_rec_counted = sum;
 	tg = group_rec_tg(p);
 	if (!tg)
-		return 0;
+		return;
 
-	/* credit: the run's time not counted yet, whichever pick it ran in */
-	if (credit) {
-		from = max(start, p->group_rec_credit);
-		fresh = sum > from ? sum - from : 0;
-	}
-	p->group_rec_credit = sum;
-	if (ramp)
-		add = min_t(u64, div64_u64((u64)SCHED_CAPACITY_SCALE * fresh, (u64)ramp * NSEC_PER_MSEC),
-			    SCHED_CAPACITY_SCALE);
+	add = div_u64(min_t(u64, sum - from, GROUP_REC_RAMP_NS) * SCHED_CAPACITY_SCALE, GROUP_REC_RAMP_NS);
+
 	now = local_clock();
-	effort = min(group_rec_effort(tg, now) + add, SCHED_CAPACITY_SCALE);
-	WRITE_ONCE(tg->rec_effort, effort);
-	WRITE_ONCE(tg->rec_effort_stamp, now);
-	return fresh;
+	WRITE_ONCE(tg->rec_effort, min(group_rec_effort(tg, now) + add, SCHED_CAPACITY_SCALE));
+	WRITE_ONCE(tg->rec_stamp, now);
+	WRITE_ONCE(p->group_rec_effort, min(group_rec_own(p, now) + add, SCHED_CAPACITY_SCALE));
+	WRITE_ONCE(p->group_rec_stamp, now);
 }
-#endif /* CONFIG_UCLAMP_TASK */
 
+/* The clock floor of p while it runs */
 unsigned long group_rec_level(struct task_struct *p)
 {
 	struct task_group *tg;
-	unsigned int burst;
 
 	if (!sched_feat(GROUP_LEVEL))
 		return 0;
 
 	tg = group_rec_tg(p);
-	if (!tg)
+	if (!tg || !group_rec_p(tg))
 		return 0;
 
-	if (!READ_ONCE(sysctl_sched_group_rec_all) && !group_rec_p(tg))
-		return 0;
-
-	/* a long run hands its clock back to schedutil: its share is its own by then (as of the last update) */
-	burst = READ_ONCE(sysctl_sched_group_rec_burst_ms);
-	if (burst && READ_ONCE(p->on_cpu) &&
-	    p->se.sum_exec_runtime - p->se.prev_sum_exec_runtime > (u64)burst * NSEC_PER_MSEC)
-		return 0;
-
-	if (READ_ONCE(sysctl_sched_group_rec_mode))
-		return group_rec_effort(tg, local_clock());
-
-	return READ_ONCE(tg->rec_level);
+	return group_rec_own(p, local_clock());
 }
+#endif /* CONFIG_UCLAMP_TASK */
 
 static int __init group_rec_init(void)
 {
-	if (sched_feat(GROUP_LEVEL))
+	/* The efforts are raised at the run queue's clamps' tick */
+	if (sched_feat(GROUP_REC) || sched_feat(GROUP_LEVEL))
 		sched_uclamp_enable();
 
 	return 0;

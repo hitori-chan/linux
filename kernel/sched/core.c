@@ -1760,7 +1760,7 @@ uclamp_eff_get(struct task_struct *p, enum uclamp_id clamp_id)
 	struct uclamp_se uc_req = uclamp_tg_restrict(p, clamp_id);
 	struct uclamp_se uc_max = uclamp_default[clamp_id];
 
-	/* A recommended group's level, within the task's and its group's cap */
+	/* A recommended group's task's effort, within its and its group's cap */
 	if (clamp_id == UCLAMP_MIN) {
 		unsigned long level = group_rec_level(p);
 
@@ -1971,19 +1971,18 @@ static inline void uclamp_rq_reinc_id(struct rq *rq, struct task_struct *p,
 		rq->uclamp_flags &= ~UCLAMP_FLAG_IDLE;
 }
 
-/* GROUP_LEVEL: the running task's group's level as it ramps, in its run queue's clamp at once */
+/* GROUP_REC, GROUP_LEVEL: the running task's effort, in its run queue's clamp as it is raised */
 static void uclamp_group_tick(struct rq *rq, struct task_struct *p)
 {
-	if (!sched_feat(GROUP_LEVEL) || !uclamp_is_used() || !p->uclamp[UCLAMP_MIN].active)
+	if (!uclamp_is_used() || !p->uclamp[UCLAMP_MIN].active)
 		return;
 
-	/* its run time by now: since the tick before, a CPU kept busy */
 	group_rec_tick(p, p->se.sum_exec_runtime + (s64)(rq_clock_task(rq) - p->se.exec_start));
 	if (uclamp_eff_get(p, UCLAMP_MIN).value != p->uclamp[UCLAMP_MIN].value)
 		uclamp_rq_reinc_id(rq, p, UCLAMP_MIN);
 }
 
-/* GROUP_LEVEL: the running task blocks: its run ends, the next starts from its run time now */
+/* The running task blocks: its run ends, the next one starts from its run time now */
 static inline void uclamp_group_block(struct rq *rq, struct task_struct *p)
 {
 	p->group_rec_run = p->se.sum_exec_runtime + (s64)(rq_clock_task(rq) - p->se.exec_start);
@@ -2151,8 +2150,7 @@ static void uclamp_fork(struct task_struct *p)
 	 */
 	for_each_clamp_id(clamp_id)
 		p->uclamp[clamp_id].active = false;
-	p->group_rec_credit = 0;
-	p->group_rec_run = 0;
+	group_rec_fork(p);
 
 	if (likely(!p->sched_reset_on_fork))
 		return;

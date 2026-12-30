@@ -1701,6 +1701,7 @@ void sched_update_asym_prefer_cpu(int cpu, int old_prio, int new_prio)
  * The lifespan of data is unlimited.
  */
 LIST_HEAD(asym_cap_list);
+unsigned long sched_little_capacity __read_mostly = SCHED_CAPACITY_SCALE;
 
 /*
  * Verify whether there is any CPU capacity asymmetry in a given sched domain.
@@ -1798,6 +1799,11 @@ static void asym_cpu_capacity_scan(void)
 			list_del_rcu(&entry->link);
 			call_rcu(&entry->rcu, free_asym_cap_entry);
 		}
+	}
+
+	if (!list_empty(&asym_cap_list)) {
+		entry = list_last_entry(&asym_cap_list, typeof(*entry), link);
+		WRITE_ONCE(sched_little_capacity, entry->capacity);
 	}
 
 	/*

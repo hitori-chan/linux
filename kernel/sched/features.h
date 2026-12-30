@@ -150,9 +150,9 @@ SCHED_FEAT(NI_RATE, true)
 SCHED_FEAT(EAS_IDLE, true)
 
 /*
- * A group whose demand exceeds a little core's capacity has its tasks placed
- * on the big cores (GROUP_REC) and, while they run, its held level as their
- * clock's floor (GROUP_LEVEL).
+ * A group whose effort exceeds a little core's capacity has its tasks placed
+ * on the big cores (GROUP_REC) and each one's own effort as its clock's floor
+ * while it runs (GROUP_LEVEL).
  */
 SCHED_FEAT(GROUP_REC, true)
 SCHED_FEAT(GROUP_LEVEL, true)
