@@ -6,5 +6,6 @@
 struct device;
 
 int apple_pmp_report_answered(struct device *dev);
+void apple_pmp_report_paced(bool paced);
 
 #endif

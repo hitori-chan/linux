@@ -851,9 +851,10 @@ impl platform::Driver for AsahiPlatformDriver {
                     let lost = gpu::G15_PACE_LOST.load(Ordering::Relaxed);
                     let cpu = u32::from(crate::cpuceil::PACED.load(Ordering::Relaxed))
                         + u32::from(crate::cpuceil::PACED_IN_FORCE.load(Ordering::Relaxed));
+                    let low = u32::from(crate::cpuceil::STALLS_LOW.load(Ordering::Relaxed));
                     writeln!(
                         f,
-                        "{v} {n} {late} {tried} {lifted} {mains} {cap} {steps} {lost} {cpu}"
+                        "{v} {n} {late} {tried} {lifted} {mains} {cap} {steps} {lost} {cpu} {low}"
                     )
                 },
                 &|(): &(), r| {

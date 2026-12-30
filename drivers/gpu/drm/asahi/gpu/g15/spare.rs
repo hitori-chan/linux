@@ -385,12 +385,11 @@ impl super::GpuManager::ver {
     fn g15_pace_look(&self, program: u32, alone: bool, t: &mut Trial) {
         let top = 100 * (self.dyncfg.pwr.perf_states.len() as u32).saturating_sub(1);
         let old = t.pace.as_ref().map_or(top, |(_, p)| p.cap());
-        let cap = if G15_SPARE.load(Ordering::Relaxed) & G15_SPARE_PACE == 0 {
+        let (cap, cpu) = if G15_SPARE.load(Ordering::Relaxed) & G15_SPARE_PACE == 0 {
             if t.pace.take().is_none() {
                 return;
             }
-            crate::cpuceil::PACED.store(false, Ordering::Relaxed);
-            top
+            (top, false)
         } else {
             if t.pace.as_ref().is_none_or(|&(p, _)| alone && p != program) {
                 t.pace = Some((program, Pace::new(top)));
@@ -421,18 +420,19 @@ impl super::GpuManager::ver {
                 cpu: G15_SPARE.load(Ordering::Relaxed) & G15_SPARE_PACE_CPU != 0,
                 filled: crate::cpuceil::FILLED.load(Ordering::Relaxed),
             });
-            if crate::cpuceil::PACED.swap(pace.cpu(), Ordering::Relaxed) != pace.cpu() {
-                // This submission's own kick came before the look.
-                self.g15_kick(false);
-            }
             G15_PACE_STEPS.fetch_add(pace.steps.wrapping_sub(steps), Ordering::Relaxed);
             G15_PACE_LOST.fetch_add(pace.lost.wrapping_sub(lost), Ordering::Relaxed);
-            pace.cap()
+            (pace.cap(), pace.cpu())
         };
         if cap != old {
             self.g15_state_cap(cap);
         }
-        G15_PACE_CAP.store(if cap == top { 0 } else { cap }, Ordering::Relaxed);
+        let cap = if cap == top { 0 } else { cap };
+        let turned = (G15_PACE_CAP.swap(cap, Ordering::Relaxed) == 0) != (cap == 0);
+        if crate::cpuceil::PACED.swap(cpu, Ordering::Relaxed) != cpu || turned {
+            // cpuceil.rs acts on it now: this submission's own kick came before the look.
+            self.g15_kick(false);
+        }
     }
 
     /// The ceiling goes when no submission has come for a while and the GPU still works: a long
