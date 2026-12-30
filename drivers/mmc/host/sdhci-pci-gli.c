@@ -10,6 +10,7 @@
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/pci.h>
+#include <linux/mmc/card.h>
 #include <linux/mmc/mmc.h>
 #include <linux/delay.h>
 #include <linux/of.h>
@@ -136,6 +137,9 @@
 #define   PCI_GLI_9755_CFG2_L1DLY    GENMASK(28, 24)
 #define   GLI_9755_CFG2_L1DLY_VALUE  0x1F
 
+#define PCI_GLI_9755_DRIVING        0x60
+#define   PCI_GLI_9755_SD_HOST_RESET  BIT(24)
+
 #define PCI_GLI_9755_PLL            0x64
 #define   PCI_GLI_9755_PLL_LDIV       GENMASK(9, 0)
 #define   PCI_GLI_9755_PLL_PDIV       GENMASK(14, 12)
@@ -145,6 +149,8 @@
 
 #define PCI_GLI_9755_PLLSSC        0x68
 #define   PCI_GLI_9755_PLLSSC_PPM    GENMASK(15, 0)
+#define   PCI_GLI_9755_PLLSSC_LAYER_VER       GENMASK(23, 20)
+#define   PCI_GLI_9755_PLLSSC_UHS2            GENMASK(31, 24)
 #define   PCI_GLI_9755_PLLSSC_RTL             BIT(24)
 #define   GLI_9755_PLLSSC_RTL_VALUE           0x1
 #define   PCI_GLI_9755_PLLSSC_TRANS_PASS      BIT(27)
@@ -170,6 +176,7 @@
 #define   PCI_GLI_9755_UHS2_SERDES_ZC2        GENMASK(7, 4)
 #define   GLI_9755_UHS2_SERDES_ZC2_DEFAULT    0xB
 #define   GLI_9755_UHS2_SERDES_ZC2_SANDISK    0x0
+#define   PCI_GLI_9755_UHS2_SERDES_ZC         GENMASK(7, 3)
 #define PCI_GLI_9755_SCP_DIS   BIT(19)
 #define   PCI_GLI_9755_UHS2_SERDES_TRAN       GENMASK(27, 24)
 #define   GLI_9755_UHS2_SERDES_TRAN_VALUE     0xC
@@ -798,6 +805,37 @@ static void gl9755_set_ssc_pll_50mhz(struct pci_dev *pdev)
 	gl9755_set_pll(pdev, 0x1, 0x244, 0x3);
 }
 
+struct gl9755_slot {
+	int (*get_cd)(struct mmc_host *mmc);
+	unsigned long cd_settles;	/* no card is not believed before, in jiffies; 0: it is */
+	u32 power_delay_ms;		/* the core's, for a card it knows */
+	bool card_known;		/* what the core was last told */
+	bool uhs2;			/* gl9755_uhs2, and the chip has UHS-II */
+	bool uhs2_power;		/* the last power-up was UHS-II's */
+	bool uhs2_tried;		/* this card had one; cleared in gl9755_get_cd() alone */
+	bool slept;			/* a sleep since the card last showed its CID */
+	unsigned long off_since;	/* when the card's power went off, in jiffies */
+	u32 uhs2_old[4];		/* gl9755_uhs2_regs as the probe found them */
+};
+
+/*
+ * UHS-II as macOS runs it on this chip (AppleSDXC_273, ConfigureSDMediaUHSTwo,
+ * 0xfffffe0009d7cfe4): its registers' values, its power sequence and order, its
+ * fall-back to UHS-I. What it takes from the ADT (gl9755-*) is the same on the
+ * four M3 boards read (j504, j514c, j514m, j514s) and stands here as numbers.
+ */
+static bool gl9755_uhs2;
+module_param(gl9755_uhs2, bool, 0444);
+MODULE_PARM_DESC(gl9755_uhs2, "GL9755: try cards at UHS-II, whatever sdhci-caps-mask says (default: 0)");
+
+static bool gl9755_at_uhs2(struct sdhci_host *host)
+{
+	struct sdhci_pci_slot *slot = sdhci_priv(host);
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
+
+	return gs->uhs2 && mmc_card_uhs2(host->mmc);
+}
+
 static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
 {
 	struct sdhci_pci_slot *slot = sdhci_priv(host);
@@ -822,17 +860,16 @@ static void sdhci_gl9755_set_clock(struct sdhci_host *host, unsigned int clock)
 		gl9755_set_ssc_pll_100mhz(pdev);
 	} else if (clock == 50000000) {
 		gl9755_set_ssc_pll_50mhz(pdev);
+	} else if (gl9755_at_uhs2(host)) {
+		/* the ADT's ssc_enable, ssc_step and ctrl-max-freq-dev */
+		gl9755_set_ssc(pdev, 1, 0x16, 1);
 	}
 
 	sdhci_enable_clk(host, clk);
 }
 
-struct gl9755_slot {
-	int (*get_cd)(struct mmc_host *mmc);
-	unsigned long cd_settles;	/* no card is not believed before, in jiffies; 0: it is */
-	u32 power_delay_ms;		/* the core's, for a card it knows */
-	bool card_known;		/* what the core was last told */
-};
+/* The longest that the slot's state may be wrong after a reset or a power loss */
+#define GL9755_CD_SETTLE_MS	1500
 
 /*
  * How long the card's switch has to stand still before the slot's state
@@ -987,6 +1024,280 @@ static void sdhci_gli_overcurrent_event_enable(struct sdhci_host *host, bool ena
 	sdhci_writel(host, mask, SDHCI_INT_ENABLE);
 }
 
+static bool sdhci_wait_clock_stable(struct sdhci_host *host);
+
+/*
+ * What gl9755_uhs2 changes in the chip's configuration, but for the PLL's fields that
+ * every set_clock() writes: put back when the driver goes, so that a load without the
+ * parameter finds the chip as it was.
+ */
+static const struct {
+	int reg;
+	u32 mask;
+} gl9755_uhs2_regs[] = {
+	{ PCI_GLI_9755_PLL, BIT(30) | BIT(11) },
+	{ PCI_GLI_9755_PLLSSC, PCI_GLI_9755_PLLSSC_UHS2 | PCI_GLI_9755_PLLSSC_LAYER_VER |
+			       PCI_GLI_9755_PLLSSC_PPM },
+	{ PCI_GLI_9755_UHS2_PLL, PCI_GLI_9755_UHS2_PLL_SSC | PCI_GLI_9755_UHS2_PLL_PDRST },
+	{ PCI_GLI_9755_SerDes, 0xfc700e00 | PCI_GLI_9755_UHS2_SERDES_ZC },
+};
+
+static void gl9755_uhs2_save(struct sdhci_pci_slot *slot)
+{
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
+	struct pci_dev *pdev = slot->chip->pdev;
+	int i;
+
+	BUILD_BUG_ON(ARRAY_SIZE(gs->uhs2_old) != ARRAY_SIZE(gl9755_uhs2_regs));
+
+	gl9755_wt_on(pdev);
+	for (i = 0; i < ARRAY_SIZE(gl9755_uhs2_regs); i++)
+		pci_read_config_dword(pdev, gl9755_uhs2_regs[i].reg, &gs->uhs2_old[i]);
+	gl9755_wt_off(pdev);
+}
+
+static void gl9755_remove_slot(struct sdhci_pci_slot *slot, int dead)
+{
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
+	struct pci_dev *pdev = slot->chip->pdev;
+	u32 value;
+	int i;
+
+	if (!gs->uhs2 || dead)
+		return;
+
+	gl9755_wt_on(pdev);
+	for (i = 0; i < ARRAY_SIZE(gl9755_uhs2_regs); i++) {
+		pci_read_config_dword(pdev, gl9755_uhs2_regs[i].reg, &value);
+		value &= ~gl9755_uhs2_regs[i].mask;
+		value |= gs->uhs2_old[i] & gl9755_uhs2_regs[i].mask;
+		pci_write_config_dword(pdev, gl9755_uhs2_regs[i].reg, value);
+	}
+	gl9755_wt_off(pdev);
+}
+
+/*
+ * The chip's UHS-II registers as macOS has them (GL9755VendorSetup,
+ * 0xfffffe0009d7082c, then SetGL9755SDBusClockDelay, 0xfffffe0009d72108): in
+ * place of gl9755_vendor_init()'s. The fields that macOS leaves alone stay as the
+ * chip has them.
+ */
+static void gl9755_uhs2_vendor_init(struct pci_dev *pdev)
+{
+	u32 value;
+
+	gl9755_wt_on(pdev);
+
+	/* decoding off, transition on, both direction counts 3 */
+	pci_read_config_dword(pdev, PCI_GLI_9755_PLLSSC, &value);
+	value |= PCI_GLI_9755_PLLSSC_UHS2;
+	pci_write_config_dword(pdev, PCI_GLI_9755_PLLSSC, value);
+
+	pci_read_config_dword(pdev, PCI_GLI_9755_UHS2_PLL, &value);
+	value &= ~PCI_GLI_9755_UHS2_PLL_SSC;
+	value |= PCI_GLI_9755_UHS2_PLL_PDRST;
+	pci_write_config_dword(pdev, PCI_GLI_9755_UHS2_PLL, value);
+
+	/* the receiver's sensitivity 7 (bits 20-22) among them; Linux leaves it */
+	pci_read_config_dword(pdev, PCI_GLI_9755_SerDes, &value);
+	value = (value & 0x038ff1ff) | 0xfc700600;
+	pci_write_config_dword(pdev, PCI_GLI_9755_SerDes, value);
+
+	pci_read_config_dword(pdev, PCI_GLI_9755_PLLSSC, &value);
+	FIELD_MODIFY(PCI_GLI_9755_PLLSSC_PPM, &value, 1);
+	FIELD_MODIFY(PCI_GLI_9755_PLLSSC_LAYER_VER, &value, 2);
+	pci_write_config_dword(pdev, PCI_GLI_9755_PLLSSC, value);
+
+	gl9755_wt_off(pdev);
+}
+
+/*
+ * The core has read the card's CID, and a card it knew is still the one. At UHS-II
+ * macOS then sets this for its maker (0xfffffe0009d70a08).
+ */
+static void gl9755_init_card(struct mmc_host *mmc, struct mmc_card *card)
+{
+	struct sdhci_host *host = mmc_priv(mmc);
+	struct sdhci_pci_slot *slot = sdhci_priv(host);
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
+	struct pci_dev *pdev = slot->chip->pdev;
+	u32 value;
+
+	WRITE_ONCE(gs->slept, false);
+	if (!gl9755_at_uhs2(host))
+		return;
+
+	gl9755_wt_on(pdev);
+	pci_read_config_dword(pdev, PCI_GLI_9755_SerDes, &value);
+	value &= ~PCI_GLI_9755_UHS2_SERDES_ZC;
+	if (card->cid.manfid != 0x3)	/* SanDisk */
+		value |= FIELD_PREP(PCI_GLI_9755_UHS2_SERDES_ZC2,
+				    GLI_9755_UHS2_SERDES_ZC2_DEFAULT);
+	pci_write_config_dword(pdev, PCI_GLI_9755_SerDes, value);
+	gl9755_wt_off(pdev);
+}
+
+/*
+ * The chip's own reset of its SD side, the only one that reaches the UHS-II PHY
+ * (GL9755ResetSDHost, 0xfffffe0009d70658). macOS follows each full reset with it, so
+ * after UHS-II and not before a card's first try at it. What the SDHCI reset set up
+ * is written again.
+ *
+ * Whether it restarts the slot's debounce is not known. If it does, the chip sees no
+ * card until that is over, and gives none its power: so the card is waited for, as
+ * macOS waits for the slot to be stable (SetInitialBusPower, 0xfffffe0009d74554).
+ */
+static void gl9755_reset_sd_host(struct sdhci_host *host)
+{
+	struct sdhci_pci_slot *slot = sdhci_priv(host);
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
+	struct pci_dev *pdev = slot->chip->pdev;
+	bool card = READ_ONCE(gs->card_known);
+	unsigned long flags;
+	u32 value;
+	u16 ctrl2;
+
+	ctrl2 = sdhci_readw(host, SDHCI_HOST_CONTROL2);
+
+	gl9755_wt_on(pdev);
+	pci_read_config_dword(pdev, PCI_GLI_9755_DRIVING, &value);
+	pci_write_config_dword(pdev, PCI_GLI_9755_DRIVING, value | PCI_GLI_9755_SD_HOST_RESET);
+	usleep_range(1000, 1500);
+	pci_write_config_dword(pdev, PCI_GLI_9755_DRIVING, value & ~PCI_GLI_9755_SD_HOST_RESET);
+	pci_read_config_dword(pdev, PCI_GLI_9755_PLL, &value);
+	pci_write_config_dword(pdev, PCI_GLI_9755_PLL, value | BIT(30) | BIT(11));
+	gl9755_wt_off(pdev);
+
+	if (card)
+		WRITE_ONCE(gs->cd_settles, (jiffies + msecs_to_jiffies(GL9755_CD_SETTLE_MS)) | 1);
+
+	sdhci_writew(host, ctrl2 & ~(SDHCI_CTRL_UHS2 | SDHCI_CTRL_UHS2_ENABLE),
+		     SDHCI_HOST_CONTROL2);
+	spin_lock_irqsave(&host->lock, flags);
+	sdhci_writel(host, host->ier, SDHCI_INT_ENABLE);
+	sdhci_writel(host, host->ier, SDHCI_SIGNAL_ENABLE);
+	spin_unlock_irqrestore(&host->lock, flags);
+
+	if (card)
+		read_poll_timeout(sdhci_readl, value, value & SDHCI_CARD_PRESENT, 1000,
+				  GL9755_CD_SETTLE_MS * USEC_PER_MSEC, false,
+				  host, SDHCI_PRESENT_STATE);
+}
+
+/*
+ * The card's power as macOS switches it with UHS-II on:
+ * - off for 250 ms before it comes on again (PowerCycleCard, 0xfffffe0009d79da0):
+ *   the MMC core's 1 ms leaves a card in the interface it had;
+ * - VDD2 for UHS-II alone;
+ * - UHS-II's interface switched on once both supplies are, its signalling 115 ms
+ *   later, the clock (set_clock, next) 10 ms after that. The MMC core has asked for
+ *   both at once and before the power: that is taken back first.
+ * A legacy power-up of a card that had a UHS-II one means that it did not train, or
+ * was lost: it runs at UHS-I until gl9755_get_cd() finds it gone.
+ */
+#define GL9755_OFF_MS		250
+#define GL9755_UHS2_SUPPLY_MS	(15 + 100)
+#define GL9755_UHS2_SIGNAL_MS	10
+#define GL9755_FALLBACK_MS	75	/* waited twice */
+
+static void gl9755_uhs2_set_power(struct sdhci_host *host, u8 pwr)
+{
+	struct sdhci_pci_slot *slot = sdhci_priv(host);
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
+	struct mmc_host *mmc = host->mmc;
+	bool uhs2 = mmc_card_uhs2(mmc);
+	u16 ctrl2;
+	long left;
+	u8 vdd1;
+
+	sdhci_gli_overcurrent_event_enable(host, false);
+	if (!pwr) {
+		sdhci_writeb(host, 0, SDHCI_POWER_CONTROL);
+		gs->off_since = jiffies;
+		return;
+	}
+
+	left = gs->off_since + msecs_to_jiffies(GL9755_OFF_MS) - jiffies;
+	if (left > 0)
+		msleep(jiffies_to_msecs(left));
+
+	if (gs->uhs2_power) {
+		gl9755_reset_sd_host(host);
+		/* it wrote host->ier, which has the event on */
+		sdhci_gli_overcurrent_event_enable(host, false);
+	}
+	gs->uhs2_power = uhs2;
+	if (uhs2)
+		gs->uhs2_tried = true;
+	else if (gs->uhs2_tried)
+		mmc->caps2 &= ~MMC_CAP2_SD_UHS2;
+
+	vdd1 = (pwr & 0xf) | SDHCI_POWER_ON;
+	if (!uhs2) {
+		sdhci_writeb(host, vdd1, SDHCI_POWER_CONTROL);
+		usleep_range(10000, 11000);
+	} else {
+		ctrl2 = sdhci_readw(host, SDHCI_HOST_CONTROL2);
+		ctrl2 &= ~(SDHCI_CTRL_UHS2 | SDHCI_CTRL_UHS2_ENABLE);
+		sdhci_writew(host, ctrl2, SDHCI_HOST_CONTROL2);
+
+		sdhci_writew(host, SDHCI_CLOCK_INT_EN, SDHCI_CLOCK_CONTROL);
+		sdhci_wait_clock_stable(host);
+
+		sdhci_writeb(host, vdd1, SDHCI_POWER_CONTROL);
+		sdhci_writeb(host, vdd1 | SDHCI_VDD2_POWER_180, SDHCI_POWER_CONTROL);
+		sdhci_writeb(host, vdd1 | SDHCI_VDD2_POWER_180 | SDHCI_VDD2_POWER_ON,
+			     SDHCI_POWER_CONTROL);
+
+		ctrl2 |= SDHCI_CTRL_UHS2_ENABLE;
+		sdhci_writew(host, ctrl2, SDHCI_HOST_CONTROL2);
+		msleep(GL9755_UHS2_SUPPLY_MS);
+		sdhci_writew(host, ctrl2 | SDHCI_CTRL_UHS2, SDHCI_HOST_CONTROL2);
+		msleep(GL9755_UHS2_SIGNAL_MS);
+	}
+	sdhci_gli_overcurrent_event_enable(host, true);
+}
+
+/*
+ * macOS gives the lanes 300 ms to synchronise (0xfffffe0009d7d2a0), the caller 150:
+ * the wait is here, and the caller finds both bits set. What a new card did is said
+ * in the log; a UHS-I card has no interface to find.
+ */
+static void gl9755_wait_lanes(struct sdhci_host *host)
+{
+	struct mmc_host *mmc = host->mmc;
+	ktime_t start = ktime_get();
+	u32 state;
+	int err;
+
+	sdhci_writeb(host, 0xee, SDHCI_UHS2_TIMER_CTRL);
+
+	err = read_poll_timeout(sdhci_readl, state, state & SDHCI_UHS2_IF_DETECT,
+				1000, 100000, false, host, SDHCI_PRESENT_STATE);
+	if (!err)
+		err = read_poll_timeout(sdhci_readl, state, state & SDHCI_UHS2_LANE_SYNC,
+					1000, 300000, false, host, SDHCI_PRESENT_STATE);
+	if (err || !mmc->card)
+		pr_info("%s: UHS-II: %s after %lld ms (present state 0x%08x, power 0x%02x)\n",
+			mmc_hostname(mmc), !err ? "lanes in sync" :
+			state & SDHCI_UHS2_IF_DETECT ? "lanes not in sync" : "no interface",
+			ktime_ms_delta(ktime_get(), start), state,
+			sdhci_readb(host, SDHCI_POWER_CONTROL));
+}
+
+static void gl9755_pre_detect_init(struct sdhci_host *host)
+{
+	if (gl9755_at_uhs2(host))
+		gl9755_wait_lanes(host);
+
+	/*
+	 * The commands' time-out: 2^20 clocks, 1.05 s at the chip's 1 MHz, just over
+	 * the 1 s that a card may take to answer DEVICE_INIT. macOS leaves 0xee, 134 s,
+	 * and ends each wait itself after 150 ms; the core would sit it out.
+	 */
+	sdhci_gli_pre_detect_init(host);
+}
+
 static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
 			     unsigned short vdd)
 {
@@ -1005,19 +1316,26 @@ static void gl9755_set_power(struct sdhci_host *host, unsigned char mode,
 		gl9755_wt_off(pdev);
 	}
 	if (mode == MMC_POWER_UP)
-		mmc->ios.power_delay_ms = mmc->card ? gs->power_delay_ms : GL9755_NEW_CARD_MS;
+		mmc->ios.power_delay_ms = mmc->card ? gs->power_delay_ms :
+					  gs->uhs2_tried ? GL9755_FALLBACK_MS : GL9755_NEW_CARD_MS;
 
 	if (mode != MMC_POWER_OFF) {
 		pwr = sdhci_get_vdd_value(vdd);
 		if (!pwr)
 			WARN(1, "%s: Invalid vdd %#x\n", mmc_hostname(host->mmc), vdd);
-		pwr |= SDHCI_VDD2_POWER_180;
+		if (!gs->uhs2 || mmc_card_uhs2(mmc))
+			pwr |= SDHCI_VDD2_POWER_180;
 	}
 
 	if (host->pwr == pwr)
 		return;
 
 	host->pwr = pwr;
+
+	if (gs->uhs2) {
+		gl9755_uhs2_set_power(host, pwr);
+		return;
+	}
 
 	if (pwr == 0) {
 		sdhci_gli_overcurrent_event_enable(host, false);
@@ -1658,14 +1976,22 @@ static int gli_probe_slot_gl9750(struct sdhci_pci_slot *slot)
 	return 0;
 }
 
+static void gl9755_vendor_setup(struct sdhci_pci_slot *slot)
+{
+	struct gl9755_slot *gs = sdhci_pci_priv(slot);
+
+	if (gs->uhs2)
+		gl9755_uhs2_vendor_init(slot->chip->pdev);
+	else
+		gl9755_vendor_init(slot->host);
+}
+
 /*
  * After its power was lost the chip reads "no card, stable" with one in the slot
  * until its debounce is over: 0.42 s to 1.2 s. The core's scan after a suspend to
  * RAM comes earlier and would remove the card from under a mounted filesystem. So
  * whoever asks for the card in that time waits for it; the resume itself does not.
  */
-#define GL9755_CD_SETTLE_MS	1500
-
 static int gl9755_get_cd(struct mmc_host *mmc)
 {
 	struct sdhci_pci_slot *slot = sdhci_priv(mmc_priv(mmc));
@@ -1681,6 +2007,15 @@ static int gl9755_get_cd(struct mmc_host *mmc)
 	}
 	WRITE_ONCE(gs->cd_settles, 0);
 	WRITE_ONCE(gs->card_known, cd > 0);
+	/*
+	 * The card is gone, or lost since a sleep in which it may have been swapped:
+	 * the next one is tried at UHS-II, whatever this one did.
+	 */
+	if (gs->uhs2 && (!cd || (READ_ONCE(gs->slept) && !mmc->card))) {
+		WRITE_ONCE(gs->slept, false);
+		gs->uhs2_tried = false;
+		mmc->caps2 |= MMC_CAP2_SD_UHS2;
+	}
 	return cd;
 }
 
@@ -1699,7 +2034,21 @@ static int gli_probe_slot_gl9755(struct sdhci_pci_slot *slot)
 	/* the reader's runtime suspend waits for the card's */
 	host->mmc->caps |= MMC_CAP_AGGRESSIVE_PM;
 	sdhci_enable_v4_mode(host);
-	gl9755_vendor_init(host);
+
+	if (gl9755_uhs2) {
+		u32 uhs2 = SDHCI_SUPPORT_UHS2 | SDHCI_CAN_VDD2_180;
+
+		__sdhci_read_caps(host, NULL, NULL, NULL);
+		host->caps1 |= sdhci_readl(host, SDHCI_CAPABILITIES_1) & uhs2;
+		gs->uhs2 = (host->caps1 & uhs2) == uhs2;
+		gs->off_since = jiffies;
+		if (gs->uhs2) {
+			host->mmc->caps2 |= MMC_CAP2_UHS2_LEGACY_FIRST;
+			host->mmc_host_ops.init_card = gl9755_init_card;
+			gl9755_uhs2_save(slot);
+		}
+	}
+	gl9755_vendor_setup(slot);
 
 	return 0;
 }
@@ -2110,9 +2459,11 @@ static int gl9755_resume(struct sdhci_pci_chip *chip)
 	 */
 	if (pm_resume_via_firmware()) {
 		gl9755_hw_setting(slot);
-		gl9755_vendor_init(slot->host);
+		gl9755_vendor_setup(slot);
 		WRITE_ONCE(gs->cd_settles, (jiffies + msecs_to_jiffies(GL9755_CD_SETTLE_MS)) | 1);
 	}
+
+	WRITE_ONCE(gs->slept, true);
 
 	return sdhci_pci_gli_resume(chip);
 }
@@ -2231,7 +2582,7 @@ static const struct sdhci_ops sdhci_gl9755_ops = {
 	.dump_uhs2_regs		= sdhci_uhs2_dump_regs,
 	.set_timeout		= sdhci_uhs2_set_timeout,
 	.irq			= sdhci_uhs2_irq,
-	.uhs2_pre_detect_init   = sdhci_gli_pre_detect_init,
+	.uhs2_pre_detect_init   = gl9755_pre_detect_init,
 };
 
 const struct sdhci_pci_fixes sdhci_gl9755 = {
@@ -2241,6 +2592,7 @@ const struct sdhci_pci_fixes sdhci_gl9755 = {
 	.probe_slot	= gli_probe_slot_gl9755,
 	.add_host	= sdhci_pci_uhs2_add_host,
 	.remove_host	= sdhci_pci_uhs2_remove_host,
+	.remove_slot	= gl9755_remove_slot,
 	.ops            = &sdhci_gl9755_ops,
 #ifdef CONFIG_PM_SLEEP
 	.resume         = gl9755_resume,
