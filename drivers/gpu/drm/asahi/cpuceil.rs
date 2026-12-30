@@ -38,17 +38,22 @@
 //! is judged, and this ceiling goes. The one in force already is worth more (`IN_FORCE`): the
 //! other one is not taken beside it.
 //!
+//! Such a program may have a higher ceiling here as well (`PACED`, `PACED_KHZ`): pace.rs times its
+//! pictures and says when, this file puts it in place at the next kick and takes it off when the
+//! GPU stops. A thread that fills its CPU (`FILLED`) keeps it off: one that sets the pace itself,
+//! or one of another program, which would only run slower. This file's own ceiling goes before it.
+//!
 //! The ceiling is debugfs `asahi/g15_cpu_ceiling_khz` (`CEILING_KHZ`), 0 for none.
 //! A system whose P-cores' top clock is at or under it gets none.
 
 use crate::gpu;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use kernel::{
     bindings,
     prelude::*,
     sync::{Arc, Mutex},
     time::{msecs_to_jiffies, Instant, Monotonic},
-    workqueue::{self, DelayedWork},
+    workqueue::{self, DelayedWork, Work},
 };
 
 /// The ceiling in kHz while the GPU never waits for work; 0: none. By default 2,424 MHz on
@@ -77,6 +82,22 @@ pub(crate) static CPU_BUSY: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CPU_SHARES: [[AtomicU64; 11]; 2] =
     [const { [const { AtomicU64::new(0) }; 11] }; 2];
 
+/// The program that submits keeps its pace under a ceiling on the CPU (gpu/g15/pace.rs), and
+/// whether that one is in place.
+pub(crate) static PACED: AtomicBool = AtomicBool::new(false);
+pub(crate) static PACED_IN_FORCE: AtomicBool = AtomicBool::new(false);
+/// A thread fills its CPU: no ceiling for the paced program.
+pub(crate) static FILLED: AtomicBool = AtomicBool::new(false);
+/// `PACED` as it was last acted on.
+static PACED_SEEN: AtomicBool = AtomicBool::new(false);
+/// The ceiling for it, in kHz: Elden Ring at its 60 fps showed the same pictures at the same
+/// evenness as without one, for 3.3 W less of 76; at 2,616 MHz it lost some for one watt more.
+const PACED_KHZ: u32 = 2_988_000;
+/// A capped CPU this busy (thousandths) for `FULL_RUN` windows in a row has a thread that fills
+/// it (`FILLED`), until none was `CPU_ENTER` busy for `ENTER` windows.
+const FULL: u64 = 990;
+const FULL_RUN: u32 = 8;
+
 /// A window, in ms.
 const PERIOD_MS: u32 = 250;
 /// The firmware's ticks a ms.
@@ -104,8 +125,9 @@ struct QosReq(bindings::freq_qos_request);
 unsafe impl Send for QosReq {}
 
 struct State {
-    /// The busy and sampled ticks at the last window's end.
+    /// The busy and sampled ticks at the last window's end, and the records so far.
     last: (u64, u64),
+    records: u64,
     /// The last window's end.
     at: Instant<Monotonic>,
     /// Windows in a row the GPU did not wait.
@@ -119,6 +141,10 @@ struct State {
     armed: u32,
     /// The ceiling in force (kHz), 0 for none.
     khz: u32,
+    /// What the requests ask for (kHz), 0 without any: `khz`, or the paced program's.
+    placed: u32,
+    /// The windows in a row that say otherwise than `FILLED`.
+    full_run: u32,
     /// Each CPU's idle and wall time (us) at the last window's end.
     idle: KVec<(u64, u64)>,
     /// One request a policy at the top clock while the ceiling is in force, at its owner CPU's
@@ -134,10 +160,17 @@ pub(crate) struct CpuCeiling {
     state: Mutex<State>,
     #[pin]
     work: DelayedWork<CpuCeiling>,
+    /// Puts the paced program's ceiling in place or takes it off between two windows.
+    #[pin]
+    place: Work<CpuCeiling, 1>,
 }
 
 kernel::impl_has_delayed_work! {
     impl HasDelayedWork<Self> for CpuCeiling { self.work }
+}
+
+kernel::impl_has_work! {
+    impl HasWork<Self, 1> for CpuCeiling { self.place }
 }
 
 /// The highest top clock of any policy, in kHz.
@@ -196,9 +229,34 @@ impl State {
         max
     }
 
-    /// Puts the ceiling at `khz` (0: none) on each policy at the top clock.
+    /// Puts the ceiling that counts now on the clusters: this file's own, or the one for a program
+    /// that keeps its pace under it while the GPU works (`ran`).
+    fn place(&mut self, ran: bool) {
+        let paced = PACED.load(Ordering::Relaxed);
+        PACED_SEEN.store(paced, Ordering::Relaxed);
+        let paced = paced && ran && self.khz == 0;
+        self.set(if paced { PACED_KHZ } else { self.khz });
+        PACED_IN_FORCE.store(paced, Ordering::Relaxed);
+    }
+
+    /// Whether a thread fills its CPU, by a window's busiest capped CPU (thousandths).
+    fn fills(&mut self, cpu: u64) {
+        let filled = FILLED.load(Ordering::Relaxed);
+        let (other, run) = if filled {
+            (cpu < CPU_ENTER, ENTER)
+        } else {
+            (cpu >= FULL, FULL_RUN)
+        };
+        self.full_run = if other { self.full_run + 1 } else { 0 };
+        if self.full_run >= run {
+            FILLED.store(!filled, Ordering::Relaxed);
+            self.full_run = 0;
+        }
+    }
+
+    /// Puts the requests at `khz` (0: none) on each policy at the top clock.
     fn set(&mut self, khz: u32) {
-        if khz == self.khz {
+        if khz == self.placed {
             return;
         }
         if khz == 0 {
@@ -208,15 +266,15 @@ impl State {
                     unsafe { bindings::freq_qos_remove_request(&mut q.0) };
                 }
             }
-            self.khz = 0;
+            self.placed = 0;
             return;
         }
-        if self.khz != 0 {
+        if self.placed != 0 {
             for q in self.reqs.iter_mut().flatten() {
                 // SAFETY: an active request.
                 unsafe { bindings::freq_qos_update_request(&mut q.0, khz as i32) };
             }
-            self.khz = khz;
+            self.placed = khz;
             return;
         }
         let top = top_khz();
@@ -253,7 +311,7 @@ impl State {
             // SAFETY: the reference taken above.
             unsafe { bindings::cpufreq_cpu_put(p) };
         }
-        self.khz = khz;
+        self.placed = khz;
     }
 }
 
@@ -273,34 +331,71 @@ impl CpuCeiling {
                 gpu,
                 state <- kernel::new_mutex!(State {
                     last: (last.0, last.1),
+                    records: last.3,
                     at: Instant::<Monotonic>::now(),
                     run: 0,
                     need: ENTER,
                     quiet: 0,
                     armed: 0,
                     khz: 0,
+                    placed: 0,
+                    full_run: 0,
                     idle,
                     reqs,
                 }),
                 work <- kernel::new_delayed_work!("CpuCeiling::work"),
+                place <- kernel::new_work!("CpuCeiling::place"),
             }),
             GFP_KERNEL,
         )
     }
 
     /// Queues the next window unless one is queued: the GPU's kick, at a submission or a
-    /// completion. Nothing while the ceiling is off.
+    /// completion. Nothing while no ceiling can come. The paced program's, when it has come or
+    /// gone, does not wait for the window.
     pub(crate) fn kick(this: &Arc<Self>) {
-        if CEILING_KHZ.load(Ordering::Relaxed) != 0 {
-            let _ = workqueue::system_dfl()
-                .enqueue_delayed(this.clone(), msecs_to_jiffies(PERIOD_MS));
+        let paced = PACED.load(Ordering::Relaxed);
+        if paced != PACED_SEEN.load(Ordering::Relaxed) {
+            let _ = workqueue::system_dfl().enqueue::<Arc<Self>, 1>(this.clone());
         }
+        if Self::wanted() {
+            let _ = workqueue::system_dfl()
+                .enqueue_delayed::<Arc<Self>, 0>(this.clone(), msecs_to_jiffies(PERIOD_MS));
+        }
+    }
+
+    /// Whether the windows have something to judge: this file's ceiling, the paced program's, or a
+    /// thread that filled its CPU, until it no longer does.
+    fn wanted() -> bool {
+        CEILING_KHZ.load(Ordering::Relaxed) != 0
+            || PACED.load(Ordering::Relaxed)
+            || FILLED.load(Ordering::Relaxed)
     }
 
     /// Drops the ceiling: at the driver's unbind, once no window runs.
     fn release(&self) {
-        self.state.lock().set(0);
+        PACED.store(false, Ordering::Relaxed);
+        let mut st = self.state.lock();
+        st.khz = 0;
+        st.place(false);
         IN_FORCE.store(0, Ordering::Relaxed);
+    }
+}
+
+impl workqueue::WorkItem<1> for CpuCeiling {
+    type Pointer = Arc<CpuCeiling>;
+
+    fn run(this: Arc<CpuCeiling>) {
+        // The kick came with the GPU's work. A window that saw the GPU stop since then may be the
+        // last: another one has to see it again.
+        let mut st = this.state.lock();
+        st.place(true);
+        let again = st.placed != 0;
+        drop(st);
+        if again {
+            let _ = workqueue::system_dfl()
+                .enqueue_delayed::<Arc<Self>, 0>(this, msecs_to_jiffies(PERIOD_MS));
+        }
     }
 }
 
@@ -311,11 +406,13 @@ impl workqueue::WorkItem for CpuCeiling {
         // A write seen here comes with its value.
         let switches = SWITCHES.load(Ordering::Acquire);
         let ceiling = CEILING_KHZ.load(Ordering::Relaxed);
-        let (busy, sampled, on) = this.gpu.g15_busy_any();
+        let (busy, sampled, on, records) = this.gpu.g15_busy_any();
         let mut st = this.state.lock();
         let (db, ds) = (busy.wrapping_sub(st.last.0), sampled.wrapping_sub(st.last.1));
         let ms = st.at.elapsed().as_millis().max(1) as u64;
         st.last = (busy, sampled);
+        // Whether the GPU ran at any time of the window: with a short frame it is off between two.
+        let ran = core::mem::replace(&mut st.records, records) != records;
         st.at = Instant::<Monotonic>::now();
         let paced = gpu::G15_PACE_CAP.load(Ordering::Relaxed) != 0;
         let covered = !paced && ds * 100 >= ms * TICKS_MS * COVER_PCT;
@@ -329,6 +426,7 @@ impl workqueue::WorkItem for CpuCeiling {
         }
         let cpu = st.cpu_busy_max();
         LAST_CPU_PERMILLE.store(cpu as u32, Ordering::Relaxed);
+        st.fills(cpu);
         let room = st.khz != 0 || cpu < CPU_ENTER;
         if fed {
             CPU_SHARES[usize::from(st.khz != 0)][(cpu / 100).min(10) as usize]
@@ -366,16 +464,18 @@ impl workqueue::WorkItem for CpuCeiling {
         if want != 0 && st.khz == 0 {
             ENGAGED.fetch_add(1, Ordering::Relaxed);
         }
-        st.set(want);
+        st.khz = want;
+        st.place(ran);
         IN_FORCE.store(st.khz, Ordering::Relaxed);
         if st.khz != 0 {
             HELD.fetch_add(1, Ordering::Relaxed);
         }
         // Windows go on while the GPU runs or the ceiling holds; the next kick starts them again.
-        let again = ceiling != 0 && (on || st.khz != 0);
+        let again = Self::wanted() && on || st.placed != 0;
         drop(st);
         if again {
-            let _ = workqueue::system_dfl().enqueue_delayed(this, msecs_to_jiffies(PERIOD_MS));
+            let _ = workqueue::system_dfl()
+                .enqueue_delayed::<Arc<Self>, 0>(this, msecs_to_jiffies(PERIOD_MS));
         }
     }
 }
@@ -385,12 +485,23 @@ pub(crate) struct CpuCeilingStop(pub(crate) Arc<CpuCeiling>);
 
 impl Drop for CpuCeilingStop {
     fn drop(&mut self) {
-        use kernel::workqueue::{HasWork, Work};
+        use kernel::workqueue::HasWork;
         let ptr = Arc::as_ptr(&self.0);
+        // First the work that only the kick queues, as it may queue a window.
+        // SAFETY: `ptr` is alive through `self.0`, `place` a work of its own.
+        let pending = unsafe {
+            bindings::cancel_work_sync(Work::raw_get(
+                <CpuCeiling as HasWork<CpuCeiling, 1>>::raw_get_work(ptr.cast_mut()),
+            ))
+        };
+        if pending {
+            // SAFETY: as a window's below.
+            drop(unsafe { Arc::from_raw(ptr) });
+        }
         // SAFETY: as `G15PollerStop`'s: `ptr` is alive through `self.0`, its `work` the delayed
         // work the windows queue; a window that queues the next during the cancel is refused.
         let pending = unsafe {
-            let work = Work::raw_get(<CpuCeiling as HasWork<CpuCeiling>>::raw_get_work(
+            let work = Work::raw_get(<CpuCeiling as HasWork<CpuCeiling, 0>>::raw_get_work(
                 ptr.cast_mut(),
             ));
             bindings::cancel_delayed_work_sync(kernel::container_of!(

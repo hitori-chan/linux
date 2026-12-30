@@ -460,9 +460,9 @@ pub(crate) trait GpuManager: Send + Sync {
     /// longest gap, its ceiling, the utilization's demand and the reason.
     fn g15_se_governor(&self, on: Option<bool>) -> [u32; 6];
     /// G15: the firmware's utilization samples' busy ticks of any data
-    /// master and the ticks they cover, since probe, and whether the GPU
-    /// runs (`cpuceil`).
-    fn g15_busy_any(&self) -> (u64, u64, bool);
+    /// master and the ticks they cover, since probe, whether the GPU runs
+    /// and the records so far (`cpuceil`).
+    fn g15_busy_any(&self) -> (u64, u64, bool, u64);
     /// Prints the performance counters (debugfs `asahi/perf`).
     fn perf_show(&self, f: &mut kernel::fmt::Formatter<'_>) -> kernel::fmt::Result;
     /// G15: a suspend to RAM's stop of the firmware, `stop_cpu` stopping the
@@ -2185,7 +2185,7 @@ impl GpuManager for GpuManager::ver {
         self.g15_se_governor(on)
     }
 
-    fn g15_busy_any(&self) -> (u64, u64, bool) {
+    fn g15_busy_any(&self) -> (u64, u64, bool, u64) {
         self.g15.perf.busy_any()
     }
 

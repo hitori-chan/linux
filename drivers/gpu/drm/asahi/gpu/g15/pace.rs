@@ -16,7 +16,15 @@
 //! or more if that is not enough either, and tries lower only after a wait that doubles with each
 //! try that failed.
 //!
-//! Nothing here touches the hardware: `look()` gets what was seen and answers with the ceiling.
+//! The fast CPU clusters get a ceiling of their own first (`cpuceil::PACED_KHZ`): such a game runs
+//! its CPU work in bursts at a clock its frame does not need either. The pictures judge it as they
+//! judge the GPU's: alone for `PROVE` at first, and off for a wait that doubles when it costs
+//! pictures, as it does in a game whose frame the CPU sets. Under both, a loss is laid to it unless
+//! the GPU's own new step stands beside it, and it goes alone: a moment of more CPU work must not
+//! cost the GPU's ceiling, which is worth several times as much. A loss that goes on without it is
+//! the GPU's, and the CPU's comes back as it was.
+//!
+//! Nothing here touches the hardware: `look()` gets what was seen and answers with the ceilings.
 
 /// A refresh of the internal panel at its highest rate; all times are in us.
 const REFRESH: u64 = 1_000_000 / 120;
@@ -42,6 +50,12 @@ const BACK: u32 = 50;
 const BACK_MAX: u32 = 400;
 const WAIT: u64 = 4_000_000;
 const WAIT_MAX: u64 = 256_000_000;
+/// The CPU's ceiling is judged alone for this long before the GPU's comes beside it, until it has
+/// passed once. Having held for this many times its last wait it starts from the shortest again.
+const PROVE: u64 = 8_000_000;
+const HELD: u64 = 16;
+/// A loss this soon after the CPU's ceiling went for one is the same, so it was not the CPU's.
+const SAME: u64 = 2_000_000;
 /// Under this busy share (%) there is room for a step without the wait, or `LIGHTER` under the
 /// one of the last loss: a program whose CPU and GPU work in turn is late at any share.
 const ROOM: u32 = 90;
@@ -74,6 +88,9 @@ pub(super) struct Seen {
     /// The last power sample's busy share (%), and the state x 100 the controller asks for.
     pub(super) busy: u32,
     pub(super) demand: u32,
+    /// The CPU's ceiling may be used, and whether a thread fills its CPU.
+    pub(super) cpu: bool,
+    pub(super) filled: bool,
 }
 
 pub(super) struct Pace {
@@ -107,6 +124,17 @@ pub(super) struct Pace {
     back: u32,
     returned: bool,
     failed: u32,
+    /// The CPU's ceiling: on, the last step, one that has passed; when its next trial may be, how
+    /// long the wait after it is, the first trial since the last loss, and when that was, with
+    /// whether the ceiling had passed before it.
+    cpu: bool,
+    cpu_step: bool,
+    cpu_passed: bool,
+    cpu_again: u64,
+    cpu_wait: u64,
+    cpu_since: u64,
+    cpu_lost: u64,
+    cpu_had: bool,
     /// The ceiling is off for a look at the pace since then, or was last.
     peeked: u64,
     peeking: bool,
@@ -141,6 +169,14 @@ impl Pace {
             back: BACK,
             returned: false,
             failed: 0,
+            cpu: false,
+            cpu_step: false,
+            cpu_passed: false,
+            cpu_again: 0,
+            cpu_wait: WAIT,
+            cpu_since: 0,
+            cpu_lost: 0,
+            cpu_had: false,
             peeked: 0,
             peeking: false,
             peek_wait: PEEK,
@@ -159,10 +195,21 @@ impl Pace {
         }
     }
 
-    /// Off, until the pace is known again; then the ceiling is `next`.
+    /// Whether to run with the CPU's ceiling.
+    pub(super) fn cpu(&self) -> bool {
+        self.cpu && !self.peeking
+    }
+
+    fn under(&self) -> bool {
+        self.cap < self.top || self.cpu
+    }
+
+    /// Off, until the pace is known again; then the ceiling is `next`, after the CPU's.
     fn lift(&mut self, seen: &Seen, next: u32) {
         self.next = next;
         self.cap = self.top;
+        self.cpu = false;
+        self.cpu_step = false;
         self.mean = 0;
         self.pace = 0;
         self.behind = 0;
@@ -181,6 +228,7 @@ impl Pace {
     fn step(&mut self, at: u64, cap: u32) {
         self.returned = self.cap == self.top && self.next < self.top;
         self.cap = cap;
+        self.cpu_step = false;
         self.stepped = at;
         self.steps = self.steps.wrapping_add(1);
     }
@@ -200,6 +248,11 @@ impl Pace {
         {
             self.lift(seen, kept);
             return;
+        }
+        if !seen.cpu {
+            self.no_cpu();
+        } else if self.cpu && seen.filled {
+            self.cpu_failed(seen.at);
         }
         if !self.peeking {
             self.busy = self.busy - self.busy / 16 + seen.busy.min(100);
@@ -224,7 +277,7 @@ impl Pace {
                 self.behind.saturating_sub(due - time)
             };
             if self.behind > BEHIND {
-                if self.peeking || self.cap == self.top {
+                if self.peeking || !self.under() {
                     self.lift(seen, kept);
                 } else {
                     self.lose(seen);
@@ -261,7 +314,7 @@ impl Pace {
         if self.pace != 0 && seen.at.saturating_sub(self.stepped) >= STEP {
             self.lower(seen);
         }
-        if self.cap < self.top
+        if self.under()
             && self.pace > REFRESH + REFRESH / 32
             && seen.at.saturating_sub(self.peeked) >= self.peek_wait
         {
@@ -277,6 +330,19 @@ impl Pace {
     fn lose(&mut self, seen: &Seen) {
         let soon = seen.at.saturating_sub(self.stepped) < TRIED;
         self.lost = self.lost.wrapping_add(1);
+        let gpu = soon && !self.returned && !self.cpu_step && self.cpu_wait == WAIT;
+        if self.cpu && !gpu {
+            // The CPU's alone: the pace stands, and so does the GPU's.
+            self.cpu_failed(seen.at);
+            self.behind = 0;
+            self.window(seen);
+            return;
+        }
+        if self.cpu_lost != 0 && seen.at.saturating_sub(self.cpu_lost) < SAME {
+            self.cpu_passed = self.cpu_had;
+            self.cpu_again = 0;
+            self.cpu_wait = (self.cpu_wait / 2).max(WAIT);
+        }
         self.back = if soon && self.returned {
             (2 * self.back).min(BACK_MAX)
         } else {
@@ -292,8 +358,47 @@ impl Pace {
         self.lift(seen, self.low);
     }
 
+    /// No ceiling on the CPU, and nothing learnt of one.
+    fn no_cpu(&mut self) {
+        self.cpu = false;
+        self.cpu_step = false;
+        self.cpu_passed = false;
+        self.cpu_again = 0;
+        self.cpu_wait = WAIT;
+    }
+
+    /// The CPU's ceiling goes, is not tried for a while, and has to pass again.
+    fn cpu_failed(&mut self, at: u64) {
+        self.cpu = false;
+        self.cpu_step = false;
+        self.cpu_had = self.cpu_passed;
+        self.cpu_lost = at;
+        self.cpu_passed = false;
+        if at.saturating_sub(self.cpu_since) >= HELD * self.cpu_wait {
+            self.cpu_wait = WAIT;
+        }
+        self.cpu_again = at + self.cpu_wait;
+        self.cpu_wait = (2 * self.cpu_wait).min(WAIT_MAX);
+    }
+
     /// The pace held for a step's time.
     fn lower(&mut self, seen: &Seen) {
+        if !self.cpu && seen.cpu && !seen.filled && seen.at >= self.cpu_again {
+            self.cpu = true;
+            self.cpu_step = true;
+            if !self.cpu_passed {
+                self.cpu_since = seen.at;
+            }
+            self.stepped = seen.at;
+            self.steps = self.steps.wrapping_add(1);
+            return;
+        }
+        if self.cpu && !self.cpu_passed {
+            if seen.at.saturating_sub(self.stepped) < PROVE {
+                return;
+            }
+            self.cpu_passed = true;
+        }
         if self.cap == self.top {
             let from = if self.next < self.top {
                 self.next + DOWN
@@ -348,6 +453,7 @@ impl Pace {
             self.failed = 0;
             self.back = BACK;
             self.low = FLOOR;
+            self.no_cpu();
             self.lift(seen, self.top);
         } else {
             self.window(seen);

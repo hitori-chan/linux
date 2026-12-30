@@ -39,13 +39,15 @@ use kernel::{
 };
 
 /// Debugfs `asahi/g15_spare`: `G15_SPARE_ROOM`, the target follows the frames; `G15_SPARE_TRY`,
-/// the governor is tried; `G15_SPARE_PACE`, a ceiling for a program with a pace of its own. All by
-/// default, but on the T6034 alone (the probe clears it elsewhere).
+/// the governor is tried; `G15_SPARE_PACE`, a ceiling for a program with a pace of its own;
+/// `G15_SPARE_PACE_CPU`, one on the CPU too for such a program. All by default, but on the T6034
+/// alone (the probe clears it elsewhere).
 pub(crate) static G15_SPARE: AtomicU32 =
-    AtomicU32::new(G15_SPARE_ROOM | G15_SPARE_TRY | G15_SPARE_PACE);
+    AtomicU32::new(G15_SPARE_ROOM | G15_SPARE_TRY | G15_SPARE_PACE | G15_SPARE_PACE_CPU);
 const G15_SPARE_ROOM: u32 = 1;
 const G15_SPARE_TRY: u32 = 2;
 const G15_SPARE_PACE: u32 = 4;
+const G15_SPARE_PACE_CPU: u32 = 8;
 /// How often the target was raised, and how often a late frame took it back.
 pub(crate) static G15_SPARE_RAISED: AtomicU32 = AtomicU32::new(0);
 pub(crate) static G15_SPARE_LATE: AtomicU32 = AtomicU32::new(0);
@@ -387,6 +389,7 @@ impl super::GpuManager::ver {
             if t.pace.take().is_none() {
                 return;
             }
+            crate::cpuceil::PACED.store(false, Ordering::Relaxed);
             top
         } else {
             if t.pace.as_ref().is_none_or(|&(p, _)| alone && p != program) {
@@ -415,7 +418,13 @@ impl super::GpuManager::ver {
                     && crate::cpuceil::IN_FORCE.load(Ordering::Relaxed) == 0,
                 busy,
                 demand,
+                cpu: G15_SPARE.load(Ordering::Relaxed) & G15_SPARE_PACE_CPU != 0,
+                filled: crate::cpuceil::FILLED.load(Ordering::Relaxed),
             });
+            if crate::cpuceil::PACED.swap(pace.cpu(), Ordering::Relaxed) != pace.cpu() {
+                // This submission's own kick came before the look.
+                self.g15_kick(false);
+            }
             G15_PACE_STEPS.fetch_add(pace.steps.wrapping_sub(steps), Ordering::Relaxed);
             G15_PACE_LOST.fetch_add(pace.lost.wrapping_sub(lost), Ordering::Relaxed);
             pace.cap()
@@ -430,9 +439,9 @@ impl super::GpuManager::ver {
     /// job of a program that shows nothing meanwhile. For the poller's pass.
     pub(super) fn g15_pace_idle(&self) {
         let s = &self.g15.spare;
-        if G15_PACE_CAP.load(Ordering::Relaxed) == 0
-            || ap_ticks().saturating_sub(s.paced.load(Ordering::Relaxed)) < G15_PACE_IDLE
-        {
+        let none = G15_PACE_CAP.load(Ordering::Relaxed) == 0
+            && !crate::cpuceil::PACED.load(Ordering::Relaxed);
+        if none || ap_ticks().saturating_sub(s.paced.load(Ordering::Relaxed)) < G15_PACE_IDLE {
             return;
         }
         if let Some(mut trial) = s.lock.try_lock() {

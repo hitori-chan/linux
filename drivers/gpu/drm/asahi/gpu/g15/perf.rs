@@ -134,6 +134,8 @@ struct G15FwStats {
     sampled: u64,
     /// The latest firmware timestamp seen.
     now: u64,
+    /// Records so far.
+    records: u64,
     /// Power-ups: changes from state 0 (off) to a running state.
     ups: u64,
 }
@@ -418,11 +420,13 @@ impl G15Perf {
     }
 
     /// The utilization samples' busy ticks of any data master and the
-    /// ticks they cover, since probe, and whether the GPU runs (its last
-    /// performance state not off): `cpuceil`'s window.
-    pub(crate) fn busy_any(&self) -> (u64, u64, bool) {
+    /// ticks they cover, since probe, whether the GPU runs (its last
+    /// performance state not off) and the records so far, which stand still
+    /// only while it is off (or its firmware dead): `cpuceil`'s window.
+    pub(crate) fn busy_any(&self) -> (u64, u64, bool, u64) {
         let s = self.fw.lock();
-        (s.busy[3], s.sampled, s.state.is_some_and(|(st, _)| st != 0))
+        let on = s.state.is_some_and(|(st, _)| st != 0);
+        (s.busy[3], s.sampled, on, s.records)
     }
 
     /// Takes a statistics ring record's first eight words.
@@ -460,6 +464,7 @@ impl G15Perf {
             _ => return,
         }
         s.now = s.now.max(ts);
+        s.records += 1;
     }
 
     /// Prints the counters, one `name value` per line, with the residency

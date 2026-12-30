@@ -112,11 +112,13 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// debugfs `asahi/g15_spare`: bit 0, the busy target follows the display's
     /// frames; bit 1, the SE governor is lifted where it costs pictures;
     /// bit 2, a ceiling on the GPU's state for a program with a pace of its
-    /// own (`gpu::G15_SPARE`; all by default on the T6034); read, with how often
+    /// own; bit 3, one on the fast CPU clusters' clocks too for such a program
+    /// (`gpu::G15_SPARE`; all by default on the T6034); read, with how often
     /// the target was raised and a late frame took it back, the governor was
     /// tried and lifted, whether the charger feeds the machine, without which
     /// it is not tried, then the pace's ceiling (states x 100), how often it
-    /// went down and how often it was found to cost pictures.
+    /// went down and how often it was found to cost pictures, and whether the
+    /// CPU's is wanted (1) and in place (2).
     _spare: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_util_target`: the busy share the firmware's clock
     /// controller holds the GPU at, in %, set at runtime (0: the device tree's
@@ -847,9 +849,11 @@ impl platform::Driver for AsahiPlatformDriver {
                     let cap = gpu::G15_PACE_CAP.load(Ordering::Relaxed);
                     let steps = gpu::G15_PACE_STEPS.load(Ordering::Relaxed);
                     let lost = gpu::G15_PACE_LOST.load(Ordering::Relaxed);
+                    let cpu = u32::from(crate::cpuceil::PACED.load(Ordering::Relaxed))
+                        + u32::from(crate::cpuceil::PACED_IN_FORCE.load(Ordering::Relaxed));
                     writeln!(
                         f,
-                        "{v} {n} {late} {tried} {lifted} {mains} {cap} {steps} {lost}"
+                        "{v} {n} {late} {tried} {lifted} {mains} {cap} {steps} {lost} {cpu}"
                     )
                 },
                 &|(): &(), r| {
@@ -864,7 +868,7 @@ impl platform::Driver for AsahiPlatformDriver {
                         .trim()
                         .parse::<u32>()
                         .map_err(|_| EINVAL)?;
-                    if v > 7 {
+                    if v > 15 {
                         return Err(EINVAL);
                     }
                     gpu::G15_SPARE.store(v, core::sync::atomic::Ordering::Relaxed);
