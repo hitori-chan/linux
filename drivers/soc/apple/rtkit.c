@@ -429,6 +429,8 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 	}
 
 	dev_err(rtk->dev, "RTKit: co-processor has crashed\n");
+	/* before the dump, which can take long: nobody waits for it meanwhile */
+	rtk->crashed = true;
 
 	/*
 	 * create a shadow copy here to make sure the co-processor isn't able
@@ -446,7 +448,6 @@ static void apple_rtkit_crashlog_rx(struct apple_rtkit *rtk, u64 msg)
 			"RTKit: Couldn't allocate crashlog shadow buffer\n");
 	}
 
-	rtk->crashed = true;
 	if (rtk->ops->crashed)
 		rtk->ops->crashed(rtk->cookie, bfr, bfr ? rtk->crashlog_buffer.size : 0);
 }
