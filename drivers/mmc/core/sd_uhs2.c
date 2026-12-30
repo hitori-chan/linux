@@ -1205,6 +1205,50 @@ err:
 	return err;
 }
 
+/*
+ * For a host with MMC_CAP2_UHS2_LEGACY_FIRST: power the card up on the legacy
+ * interface and read its OCR, as macOS does before it tries UHS-II.
+ *
+ * Return:	how often UHS-II is worth a try: twice for a card that says it has it,
+ *		once for one that does not but is SDHC or later (not every UHS-II card
+ *		says it), not at all for the others. The card is off again.
+ */
+static int sd_uhs2_ask_legacy(struct mmc_host *host)
+{
+	u32 ocr, rocr = 0;
+	int err;
+
+	host->f_init = max(400000U, host->f_min);
+	mmc_power_up(host, host->ocr_avail);
+
+	mmc_go_idle(host);
+
+	err = mmc_send_if_cond(host, host->ocr_avail);
+	if (err)
+		goto out;
+
+	err = mmc_send_app_op_cond(host, 0, &ocr);
+	if (err)
+		goto out;
+
+	/* without 1.8 V signalling: the card is powered off next */
+	ocr = mmc_select_voltage(host, ocr & ~0x7FFF);
+	if (!ocr)
+		goto out;
+	err = mmc_send_app_op_cond(host, ocr | SD_OCR_CCS | SD_OCR_XPC | SD_OCR_2T, &rocr);
+	if (err)
+		rocr = 0;
+out:
+	pr_info("%s: UHS-II: OCR 0x%08x on the legacy interface (error %d)\n",
+		mmc_hostname(host), rocr, err);
+	mmc_power_off(host);
+
+	/* the host may have taken UHS-II back for a card that failed at it */
+	if (!(rocr & SD_OCR_CCS) || !(host->caps2 & MMC_CAP2_SD_UHS2))
+		return 0;
+	return rocr & SD_ROCR_UHS2 ? ARRAY_SIZE(sd_uhs2_freqs) : 1;
+}
+
 /**
  * mmc_attach_sd_uhs2 - select UHS2 interface
  * @host: MMC host
@@ -1216,7 +1260,8 @@ err:
  */
 int mmc_attach_sd_uhs2(struct mmc_host *host)
 {
-	int i, err;
+	int i, err = -ENODEV;
+	int tries = ARRAY_SIZE(sd_uhs2_freqs);
 
 	if (!(host->caps2 & MMC_CAP2_SD_UHS2))
 		return -EOPNOTSUPP;
@@ -1224,12 +1269,15 @@ int mmc_attach_sd_uhs2(struct mmc_host *host)
 	/* Turn off the legacy SD interface before trying with UHS-II. */
 	mmc_power_off(host);
 
+	if (host->caps2 & MMC_CAP2_UHS2_LEGACY_FIRST)
+		tries = sd_uhs2_ask_legacy(host);
+
 	/*
 	 * Start UHS-II initialization at 52MHz and possibly make a retry at
 	 * 26MHz according to the spec. It's required that the host driver
 	 * validates ios->clock, to set a rate within the correct range.
 	 */
-	for (i = 0; i < ARRAY_SIZE(sd_uhs2_freqs); i++) {
+	for (i = 0; i < tries; i++) {
 		host->f_init = sd_uhs2_freqs[i];
 		pr_debug("%s: %s: trying to init UHS-II card at %u Hz\n",
 			 mmc_hostname(host), __func__, host->f_init);
