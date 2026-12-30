@@ -1020,6 +1020,40 @@ static int sd_uhs2_reinit(struct mmc_host *host)
 	return sd_uhs2_legacy_init(host, card, true);
 }
 
+/*
+ * Start the card again after a power off, with a second try, as a legacy card gets
+ * one from the block layer's reset: a file system on it does not outlive its removal.
+ *
+ * One that fails twice is powered off: it was left with the UHS-II timing but out of
+ * SD-TRAN, where no SD command has a packet. It counts as removed, so its requests
+ * end at once, and the scan asked for here starts what is in the slot anew, on the
+ * legacy interface if need be. The caller has the host claimed; the scan waits for
+ * that.
+ */
+static int sd_uhs2_restart(struct mmc_host *host)
+{
+	int err;
+
+	if (mmc_card_removed(host->card))
+		return -ENOMEDIUM;
+
+	err = sd_uhs2_reinit(host);
+	/* not for another card, nor for an empty slot */
+	if (err && err != -ENOENT && (!host->ops->get_cd || host->ops->get_cd(host))) {
+		pr_warn("%s: UHS-II: error %d on starting the card again, once more\n",
+			mmc_hostname(host), err);
+		sd_uhs2_power_off(host);
+		mmc_delay(1);
+		err = sd_uhs2_reinit(host);
+	}
+	if (err) {
+		sd_uhs2_power_off(host);
+		mmc_card_set_removed(host->card);
+		_mmc_detect_change(host, 0, false);
+	}
+	return err;
+}
+
 static void sd_uhs2_remove(struct mmc_host *host)
 {
 	mmc_remove_card(host->card);
@@ -1096,7 +1130,7 @@ static int _mmc_sd_uhs2_resume(struct mmc_host *host)
 		goto out;
 
 	/* Power up UHS2 SD card and re-initialize it. */
-	err = sd_uhs2_reinit(host);
+	err = sd_uhs2_restart(host);
 	mmc_card_clr_suspended(host->card);
 
 out:
@@ -1147,7 +1181,7 @@ static int sd_uhs2_hw_reset(struct mmc_host *host)
 	/* Wait at least 1 ms according to SD spec */
 	mmc_delay(1);
 
-	return sd_uhs2_reinit(host);
+	return sd_uhs2_restart(host);
 }
 
 static const struct mmc_bus_ops sd_uhs2_ops = {
