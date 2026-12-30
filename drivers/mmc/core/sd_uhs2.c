@@ -931,6 +931,10 @@ static int sd_uhs2_legacy_init(struct mmc_host *host, struct mmc_card *card,
 		mmc_decode_cid(card);
 	}
 
+	/* The host's quirks for this card, as for a legacy one */
+	if (host->ops->init_card)
+		host->ops->init_card(host, card);
+
 	/*
 	 * For native busses:  get card RCA and quit open drain mode.
 	 */
