@@ -117,8 +117,10 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// the target was raised and a late frame took it back, the governor was
     /// tried and lifted, whether the charger feeds the machine, without which
     /// it is not tried, then the pace's ceiling (states x 100), how often it
-    /// went down and how often it was found to cost pictures, and whether the
-    /// CPU's is wanted (1) and in place (2).
+    /// went down and how often it was found to cost pictures, whether the
+    /// CPU's is wanted (1) and in place (2), and whether the DRAM's and the
+    /// fabric's floor is held at its middle step under them (1,
+    /// `pmp_report.floor_paced`).
     _spare: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_util_target`: the busy share the firmware's clock
     /// controller holds the GPU at, in %, set at runtime (0: the device tree's
@@ -851,9 +853,10 @@ impl platform::Driver for AsahiPlatformDriver {
                     let lost = gpu::G15_PACE_LOST.load(Ordering::Relaxed);
                     let cpu = u32::from(crate::cpuceil::PACED.load(Ordering::Relaxed))
                         + u32::from(crate::cpuceil::PACED_IN_FORCE.load(Ordering::Relaxed));
+                    let low = u32::from(crate::cpuceil::STALLS_LOW.load(Ordering::Relaxed));
                     writeln!(
                         f,
-                        "{v} {n} {late} {tried} {lifted} {mains} {cap} {steps} {lost} {cpu}"
+                        "{v} {n} {late} {tried} {lifted} {mains} {cap} {steps} {lost} {cpu} {low}"
                     )
                 },
                 &|(): &(), r| {

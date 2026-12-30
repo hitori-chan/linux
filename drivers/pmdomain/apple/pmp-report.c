@@ -137,6 +137,8 @@ enum { FLOOR_OFF, FLOOR_LOAD, FLOOR_STALL, FLOOR_ALWAYS, FLOOR_CLPC };
 static const char *const apple_pmp_floor_names[] = { "off", "load", "stall", "always", "clpc" };
 static int floor_policy = FLOOR_STALL;
 static unsigned int floor_e = 1;
+static unsigned int floor_paced = 1;
+static bool apple_pmp_paced;
 static unsigned int floor_e_busy = PMP_FLOOR_E_BUSY_PCT;
 static unsigned int floor_stall = PMP_FLOOR_STALL_PCT;
 static unsigned int floor_dram = PMP_FLOOR_DRAM_PCT;
@@ -212,6 +214,14 @@ static void apple_pmp_floor_write(struct apple_pmp_floor *fl, int s, u64 val)
 		writeq(val, fl->rep->base + fl->rep->offsets->dvfs_write + 8 * sd->dev[i]);
 }
 
+/* the highest level side S's cores can ask for */
+static unsigned int apple_pmp_floor_top(const struct apple_pmp_floor *fl, int s)
+{
+	if (s == FLOOR_E)
+		return min(floor_e, fl->nlevel);
+	return READ_ONCE(apple_pmp_paced) ? min(READ_ONCE(floor_paced), fl->nlevel) : fl->nlevel;
+}
+
 static void apple_pmp_floor_set(struct apple_pmp_floor *fl, int s, unsigned int level)
 {
 	if (s == FLOOR_E)
@@ -247,7 +257,7 @@ static unsigned int apple_pmp_clpc_level(const u16 *r, unsigned int n, s64 v)
 static void apple_pmp_clpc_step(struct apple_pmp_floor *fl, int s, u64 dt_us)
 {
 	struct apple_pmp_floor_side *sd = &fl->side[s];
-	unsigned int top = s == FLOOR_E ? min(floor_e, fl->nlevel) : fl->nlevel, dcs, fab;
+	unsigned int top = apple_pmp_floor_top(fl, s), dcs, fab;
 	int c;
 
 	for (c = 0; c < CLPC_NCTL; c++) {
@@ -410,6 +420,7 @@ static void apple_pmp_floor_run(struct apple_pmp_floor *fl)
 	for (s = 0; s < FLOOR_SIDES; s++) {
 		struct apple_pmp_floor_side *sd = &fl->side[s];
 
+		want[s] = min(want[s], apple_pmp_floor_top(fl, s));
 		if (want[s] >= sd->level || ++sd->quiet >= PMP_FLOOR_HOLD) {
 			sd->quiet = 0;
 			apple_pmp_floor_set(fl, s, want[s]);
@@ -514,12 +525,24 @@ static int apple_pmp_floor_e_set(const char *val, const struct kernel_param *kp)
 	return 0;
 }
 
+static int apple_pmp_floor_paced_set(const char *val, const struct kernel_param *kp)
+{
+	return param_set_uint_minmax(val, kp, 0, PMP_FLOOR_MAX_LEVELS);
+}
+
 static const struct kernel_param_ops apple_pmp_floor_e_ops = {
 	.set = apple_pmp_floor_e_set,
 	.get = param_get_uint,
 };
 module_param_cb(floor_e, &apple_pmp_floor_e_ops, &floor_e, 0644);
 MODULE_PARM_DESC(floor_e, "the E cluster's highest floor level, 0 for none");
+
+static const struct kernel_param_ops apple_pmp_floor_paced_ops = {
+	.set = apple_pmp_floor_paced_set,
+	.get = param_get_uint,
+};
+module_param_cb(floor_paced, &apple_pmp_floor_paced_ops, &floor_paced, 0644);
+MODULE_PARM_DESC(floor_paced, "the highest floor level the P clusters' cores ask for while a program keeps a pace of its own (drm/asahi), 0 for none");
 /* a share in percent: past 100 means nothing, and a product with a busy core's cycles could wrap */
 static int apple_pmp_floor_pct_set(const char *val, const struct kernel_param *kp)
 {
@@ -538,6 +561,18 @@ module_param_cb(floor_dram, &apple_pmp_floor_pct_ops, &floor_dram, 0644);
 MODULE_PARM_DESC(floor_dram, "the stall policy's top level: the share, in percent, its third counter (DRAM's latency) reaches");
 module_param_cb(floor_queue, &apple_pmp_floor_pct_ops, &floor_queue, 0644);
 MODULE_PARM_DESC(floor_queue, "the stall policy's top level: the share, in percent, its first counter (the bandwidth) reaches");
+
+/*
+ * drm/asahi: the program that submits keeps a pace of its own under a ceiling on
+ * the GPU's or the CPU's clocks, and its threads have room: their memory stalls
+ * cost no picture. The P clusters' cores then ask for floor_paced at most, by
+ * every policy but always; a floor above it goes after PMP_FLOOR_HOLD periods.
+ */
+void apple_pmp_report_paced(bool paced)
+{
+	WRITE_ONCE(apple_pmp_paced, paced);
+}
+EXPORT_SYMBOL_GPL(apple_pmp_report_paced);
 
 static void apple_pmp_floor_remove(void *data)
 {

@@ -42,6 +42,10 @@
 //! pictures and says when, this file puts it in place at the next kick and takes it off when the
 //! GPU stops. A thread that fills its CPU (`FILLED`) keeps it off: one that sets the pace itself,
 //! or one of another program, which would only run slower. This file's own ceiling goes before it.
+//! Under either ceiling of pace.rs, the CPU's or the GPU's, the CPU's memory stalls hold the DRAM
+//! and the fabric at their middle clocks at most (`apple_pmp_report_paced`). It is not judged by
+//! the pictures: a loss would be laid to a ceiling. So it needs CPUs with room (`LOW_ENTER`,
+//! `LOW_LEAVE`), whose threads may take a tenth longer.
 //!
 //! The ceiling is debugfs `asahi/g15_cpu_ceiling_khz` (`CEILING_KHZ`), 0 for none.
 //! A system whose P-cores' top clock is at or under it gets none.
@@ -88,8 +92,12 @@ pub(crate) static PACED: AtomicBool = AtomicBool::new(false);
 pub(crate) static PACED_IN_FORCE: AtomicBool = AtomicBool::new(false);
 /// A thread fills its CPU: no ceiling for the paced program.
 pub(crate) static FILLED: AtomicBool = AtomicBool::new(false);
-/// `PACED` as it was last acted on.
-static PACED_SEEN: AtomicBool = AtomicBool::new(false);
+/// The memory stalls' limit is in place.
+pub(crate) static STALLS_LOW: AtomicBool = AtomicBool::new(false);
+/// Whether pace.rs has a ceiling on the CPU and on the GPU, as it was last acted on.
+static SEEN: AtomicU32 = AtomicU32::new(0);
+/// The GPU was kicked, by a submission or a completion, since the last window's end.
+static KICKED: AtomicBool = AtomicBool::new(false);
 /// The ceiling for it, in kHz: Elden Ring at its 60 fps showed the same pictures at the same
 /// evenness as without one, for 3.3 W less of 76; at 2,616 MHz it lost some for one watt more.
 const PACED_KHZ: u32 = 2_988_000;
@@ -97,6 +105,10 @@ const PACED_KHZ: u32 = 2_988_000;
 /// it (`FILLED`), until none was `CPU_ENTER` busy for `ENTER` windows.
 const FULL: u64 = 990;
 const FULL_RUN: u32 = 8;
+/// The busiest capped CPU's share of a window (thousandths) under which the memory stalls' limit
+/// comes, and from which it goes.
+const LOW_ENTER: u32 = 850;
+const LOW_LEAVE: u32 = 950;
 
 /// A window, in ms.
 const PERIOD_MS: u32 = 250;
@@ -124,10 +136,20 @@ struct QosReq(bindings::freq_qos_request);
 // under `State`'s lock and that list's lock, from any thread.
 unsafe impl Send for QosReq {}
 
+/// `ceilings()`: one on the CPU (`PACED`), one on the GPU (`G15_PACE_CAP`).
+const ON_CPU: u32 = 1;
+const ON_GPU: u32 = 2;
+
+/// The ceilings pace.rs asks for.
+fn ceilings() -> u32 {
+    let cpu = PACED.load(Ordering::Relaxed);
+    let gpu = gpu::G15_PACE_CAP.load(Ordering::Relaxed) != 0;
+    u32::from(cpu) * ON_CPU + u32::from(gpu) * ON_GPU
+}
+
 struct State {
-    /// The busy and sampled ticks at the last window's end, and the records so far.
+    /// The busy and sampled ticks at the last window's end.
     last: (u64, u64),
-    records: u64,
     /// The last window's end.
     at: Instant<Monotonic>,
     /// Windows in a row the GPU did not wait.
@@ -230,13 +252,28 @@ impl State {
     }
 
     /// Puts the ceiling that counts now on the clusters: this file's own, or the one for a program
-    /// that keeps its pace under it while the GPU works (`ran`).
+    /// that keeps its pace under it while the GPU has work (`ran`); and the limit on what such a
+    /// program's memory stalls ask for.
     fn place(&mut self, ran: bool) {
-        let paced = PACED.load(Ordering::Relaxed);
-        PACED_SEEN.store(paced, Ordering::Relaxed);
-        let paced = paced && ran && self.khz == 0;
+        let ceilings = ceilings();
+        SEEN.store(ceilings, Ordering::Relaxed);
+        let paced = ceilings & ON_CPU != 0 && ran && self.khz == 0;
         self.set(if paced { PACED_KHZ } else { self.khz });
         PACED_IN_FORCE.store(paced, Ordering::Relaxed);
+        let room = if STALLS_LOW.load(Ordering::Relaxed) {
+            LOW_LEAVE
+        } else {
+            LOW_ENTER
+        };
+        let low = ceilings != 0 && ran && LAST_CPU_PERMILLE.load(Ordering::Relaxed) < room;
+        // SAFETY: a store in the PMP's driver, built in, from any context.
+        unsafe { bindings::apple_pmp_report_paced(low) };
+        STALLS_LOW.store(low, Ordering::Relaxed);
+    }
+
+    /// Whether anything is in place that a window has to take off once the GPU stops.
+    fn held(&self) -> bool {
+        self.placed != 0 || STALLS_LOW.load(Ordering::Relaxed)
     }
 
     /// Whether a thread fills its CPU, by a window's busiest capped CPU (thousandths).
@@ -331,7 +368,6 @@ impl CpuCeiling {
                 gpu,
                 state <- kernel::new_mutex!(State {
                     last: (last.0, last.1),
-                    records: last.3,
                     at: Instant::<Monotonic>::now(),
                     run: 0,
                     need: ENTER,
@@ -351,11 +387,11 @@ impl CpuCeiling {
     }
 
     /// Queues the next window unless one is queued: the GPU's kick, at a submission or a
-    /// completion. Nothing while no ceiling can come. The paced program's, when it has come or
-    /// gone, does not wait for the window.
+    /// completion. Nothing while no ceiling can come. One of pace.rs's, when it has come or gone,
+    /// does not wait for the window.
     pub(crate) fn kick(this: &Arc<Self>) {
-        let paced = PACED.load(Ordering::Relaxed);
-        if paced != PACED_SEEN.load(Ordering::Relaxed) {
+        KICKED.store(true, Ordering::Relaxed);
+        if ceilings() != SEEN.load(Ordering::Relaxed) {
             let _ = workqueue::system_dfl().enqueue::<Arc<Self>, 1>(this.clone());
         }
         if Self::wanted() {
@@ -364,17 +400,18 @@ impl CpuCeiling {
         }
     }
 
-    /// Whether the windows have something to judge: this file's ceiling, the paced program's, or a
+    /// Whether the windows have something to judge: this file's ceiling, one of pace.rs's, or a
     /// thread that filled its CPU, until it no longer does.
     fn wanted() -> bool {
         CEILING_KHZ.load(Ordering::Relaxed) != 0
-            || PACED.load(Ordering::Relaxed)
+            || ceilings() != 0
             || FILLED.load(Ordering::Relaxed)
     }
 
     /// Drops the ceiling: at the driver's unbind, once no window runs.
     fn release(&self) {
         PACED.store(false, Ordering::Relaxed);
+        gpu::G15_PACE_CAP.store(0, Ordering::Relaxed);
         let mut st = self.state.lock();
         st.khz = 0;
         st.place(false);
@@ -390,7 +427,7 @@ impl workqueue::WorkItem<1> for CpuCeiling {
         // last: another one has to see it again.
         let mut st = this.state.lock();
         st.place(true);
-        let again = st.placed != 0;
+        let again = st.held();
         drop(st);
         if again {
             let _ = workqueue::system_dfl()
@@ -406,13 +443,17 @@ impl workqueue::WorkItem for CpuCeiling {
         // A write seen here comes with its value.
         let switches = SWITCHES.load(Ordering::Acquire);
         let ceiling = CEILING_KHZ.load(Ordering::Relaxed);
-        let (busy, sampled, on, records) = this.gpu.g15_busy_any();
+        let (busy, sampled, on) = this.gpu.g15_busy_any();
         let mut st = this.state.lock();
-        let (db, ds) = (busy.wrapping_sub(st.last.0), sampled.wrapping_sub(st.last.1));
+        let (db, ds) = (
+            busy.wrapping_sub(st.last.0),
+            sampled.wrapping_sub(st.last.1),
+        );
         let ms = st.at.elapsed().as_millis().max(1) as u64;
         st.last = (busy, sampled);
-        // Whether the GPU ran at any time of the window: with a short frame it is off between two.
-        let ran = core::mem::replace(&mut st.records, records) != records;
+        // Not by the samples: a short frame falls between two of them, and a GPU that is kept on
+        // samples on without work.
+        let ran = KICKED.swap(false, Ordering::Relaxed);
         st.at = Instant::<Monotonic>::now();
         let paced = gpu::G15_PACE_CAP.load(Ordering::Relaxed) != 0;
         let covered = !paced && ds * 100 >= ms * TICKS_MS * COVER_PCT;
@@ -470,8 +511,8 @@ impl workqueue::WorkItem for CpuCeiling {
         if st.khz != 0 {
             HELD.fetch_add(1, Ordering::Relaxed);
         }
-        // Windows go on while the GPU runs or the ceiling holds; the next kick starts them again.
-        let again = Self::wanted() && on || st.placed != 0;
+        // Windows go on while the GPU runs or something is in place; the next kick starts them again.
+        let again = Self::wanted() && on || st.held();
         drop(st);
         if again {
             let _ = workqueue::system_dfl()
