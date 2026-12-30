@@ -1172,8 +1172,11 @@ static int sd_uhs2_attach(struct mmc_host *host)
 		goto err;
 
 	err = sd_uhs2_legacy_init(host, host->card, false);
-	if (err)
-		goto remove_card;
+	if (err) {
+		/* the host is still claimed here, unlike below */
+		sd_uhs2_remove(host);
+		goto err;
+	}
 
 	mmc_attach_bus(host, &sd_uhs2_ops);
 
