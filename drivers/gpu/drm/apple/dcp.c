@@ -187,7 +187,7 @@ MODULE_PARM_DESC(force_vrr, "Always enable Adaptive Sync/ProMotion on supported 
 
 unsigned int present_grid = 2;
 module_param(present_grid, uint, 0644);
-MODULE_PARM_DESC(present_grid, "A swap's presentation time: 0 the kernel's uptime in DCP ticks (in the past, so each frame starts at the panel's next subframe), 1 now in the DCP's clock, 2 the mode's refresh grid after the last frame when VRR is off (default)");
+MODULE_PARM_DESC(present_grid, "A swap's presentation time: 0 the kernel's uptime in DCP ticks (in the past, so each frame starts at the panel's next subframe), 1 now in the DCP's clock, 2 the mode's refresh grid after the last frame, and with VRR_ENABLED the built-in panel's subframes for a client under 102 fps (default)");
 
 int present_lead_us = -3000;
 module_param(present_lead_us, int, 0644);

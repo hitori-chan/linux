@@ -10,8 +10,9 @@
  * GPU's idle time grows, and a clock that follows it goes down for good.
  *
  * Only a flip that brings a new picture counts (not a cursor's). A frame's
- * refresh is the first grid point that present_margin_us leaves it
- * (dcp_present_delay()), and its cadence the refreshes from picture to picture.
+ * refresh is the first grid point that present_margin_us leaves it, or with
+ * VRR_ENABLED the start that dcp_pace() gives it (dcp_present_delay()), and its
+ * cadence the refreshes from picture to picture.
  */
 #include <linux/ktime.h>
 #include <linux/math64.h>
@@ -53,7 +54,7 @@ void dcp_spare_other(void)
 	WRITE_ONCE(other_at, ktime_get());
 }
 
-/* The internal panel has no grid to miss (VRR) */
+/* force_vrr, or another display's VRR: the frames have no grid to miss */
 void dcp_spare_none(struct apple_dcp *dcp)
 {
 	dcp->spare.up = false;

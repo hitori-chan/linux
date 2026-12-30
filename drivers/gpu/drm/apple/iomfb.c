@@ -230,6 +230,21 @@ void dcp_ack(struct apple_dcp *dcp, enum dcp_context_id context)
 }
 
 /*
+ * The built-in panel holds each frame for as many of its subframes as the next swap takes to come, with or without the
+ * DCP's adaptive sync parameter, so VRR_ENABLED needs no modeset there. An external display needs its link's, which
+ * only force_vrr turns on.
+ */
+static bool dcp_vrr_capable(struct apple_dcp *dcp)
+{
+	guard(mutex)(&dcp->modes_lock);
+	for (unsigned int i = 0; dcp_has_panel(dcp) && i < dcp->nr_modes; i++)
+		if (dcp->modes[i].vrr)
+			return true;
+
+	return false;
+}
+
+/*
  * Helper to send a DRM hotplug event. The DCP is accessed from a single
  * (RTKit) thread. To handle hotplug callbacks, we need to call
  * drm_kms_helper_hotplug_event, which does an atomic commit (via DCP) and
@@ -252,6 +267,8 @@ void dcp_hotplug(struct work_struct *work)
 		drm_connector_set_vrr_capable_property(&connector->base, false);
 		connector->drm_edid = NULL;
 		drm_edid_connector_update(&connector->base, connector->drm_edid);
+	} else {
+		drm_connector_set_vrr_capable_property(&connector->base, dcp_vrr_capable(dcp));
 	}
 
 	/*

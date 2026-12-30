@@ -225,6 +225,31 @@ struct apple_dcp {
 	/* present_grid 2: a slow stream ran recently, every swap takes the hold margin */
 	ktime_t present_hold_until;
 	struct dcp_spare spare;
+	/*
+	 * VRR_ENABLED (dcp_pace()): the last completion and how long the frame
+	 * before it was held; whether the last swap brought a new picture. Of the
+	 * pictures: the last one's swap, its start on the panel and the last two
+	 * times from start to start; for the last three the time from swap to
+	 * swap and from start to swap (how many of them are known), how much
+	 * either varies, the mean of the first, whether the client keeps a clock
+	 * of its own, the pictures since anything last told, and how many of them
+	 * are trusted before it is tried again.
+	 */
+	ktime_t pace_last;
+	ktime_t pace_swap;
+	ktime_t pace_shown;
+	s64 pace_held;
+	s64 pace_gap[2];
+	s64 pace_own[3];
+	s64 pace_flip[3];
+	s64 pace_own_var;
+	s64 pace_flip_var;
+	s64 pace_mean;
+	u16 pace_still;
+	u16 pace_trust;
+	u8 pace_known;
+	bool pace_picture;
+	bool pace_clock;
 
 	/* Current display mode */
 	bool during_modeset;

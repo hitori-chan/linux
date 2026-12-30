@@ -786,15 +786,6 @@ static bool dcpep_process_chunks(struct apple_dcp *dcp,
 		dcp_set_dimensions(dcp);
 	}
 
-	// if (connector) {
-	// 	for (i = 0; i < dcp->nr_modes; i++) {
-	// 		if (dcp->modes[i].vrr) {
-	// 			drm_connector_set_vrr_capable_property(&connector->base, true);
-	// 			break;
-	// 		}
-	// 	}
-	// }
-
 	return true;
 }
 
@@ -1617,6 +1608,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 
 	/* Use DCP swap timestamps on MacBook Pros with VRR */
 	dcp->use_timestamps = mode->vrr && dcp->main_display;
+	dcp->pace_swap = 0;	/* a pause, for dcp_pace_picture() */
 
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie) {
@@ -2114,8 +2106,8 @@ static u64 ns_to_mach(u64 ns)
 /*
  * A swap's presentation time, as a delay from DCP's now in its ticks: the
  * panel controller holds the frame until the subframe (4.17 ms at 120 Hz)
- * whose window holds it, and starts a late one at the next subframe. With
- * grid, it is the first grid point of the mode's refresh after the last
+ * whose window holds it, and starts a late one at the next subframe. Without
+ * VRR, it is the first grid point of the mode's refresh after the last
  * frame's completion that is present_margin_us away, plus present_lead_us,
  * so a steady stream of swaps keeps the mode's rate as a fixed-rate mode
  * does. Never 0: DCP holds a frame with a presentation time of 0 for four
@@ -2139,28 +2131,203 @@ static u64 ns_to_mach(u64 ns)
  */
 #define PRESENT_HOLD_MS 100
 
+/*
+ * With VRR_ENABLED the built-in panel at 120 Hz starts a frame on any of its
+ * subframes, not on the refresh grid alone. Its controller takes a frame
+ * 2.4 ms before the start as long as the frame before it is not held longer
+ * than the last one was. Past that it scans the held frame again, unless the
+ * next one was queued PACE_LEAD_NS before its start (measured for every hold).
+ *
+ * A client whose frames start at the flips gets its next one sooner the sooner
+ * this one is shown: the first subframe that the controller takes, and never
+ * one after the refresh grid's own. One on a clock of its own, ahead of the
+ * panel by a frame or more, gains nothing by that, and its frames' uneven
+ * distance from the subframes would show:
+ *
+ * - The swap comes PACE_LEAD_NS ahead of its start, a constant time, so the
+ *   panel's gaps follow the frames' own.
+ * - No frame is shown shorter than the mean frame's whole subframes, so that a
+ *   steady rate below 120 keeps one gap: 60 fps four subframes each.
+ *   PACE_ROUND_NS lets a mean just under a whole number count as that number.
+ *   That adds one subframe at most, or a client that turns faster would stay
+ *   behind. It counts from the last picture's start, not from a cursor's swap
+ *   since.
+ * - A swap this soon after the completion (PACE_WAITED_NS) had waited for it.
+ *   The client is ahead of the panel, which catches up at its full rate: no
+ *   hold is shorter, so the controller needs no lead.
+ * - A client at PACE_FAST_NS or less stays on the grid: a lead this long would
+ *   cost it frames.
+ * - One whose swaps are so uneven (PACE_ROUGH_NS) that they would cross a
+ *   subframe's edge, but whose mean frame is a whole number of subframes (80,
+ *   60, 48, 30 or 24 fps), keeps that number by the controller's own shorter
+ *   lead while the hold does not grow. A swap too late for it moves the frames
+ *   after it by one subframe, where there is room for the next late one.
+ *
+ * Which of the two it is shows where the last picture's hold was another than
+ * the one before it: the distance from the last start to the swap stays in the
+ * first, that from swap to swap in the second. Each is held against the nearest
+ * of the three before it, for a client whose work goes up and down by turns.
+ *
+ * Even holds show nothing, and a client taken for a clock's by mistake, or
+ * whose limit has gone, would keep them, and its lower rate, for good. So after
+ * PACE_TRUST pictures without a sign it is taken for the other kind, until the
+ * next hold tells: twice as many after each try, and PACE_TRUST again once the
+ * swaps of a steady client jump against the panel's starts while the hold stays,
+ * as they do where its limit goes.
+ *
+ * Returns the start's offset from the last completion, at most grid where the
+ * client waits, 0 for the grid.
+ */
+#define PACE_LEAD_NS	(7000 * NSEC_PER_USEC)
+#define PACE_ROUND_NS	(80 * NSEC_PER_USEC)
+#define PACE_WAITED_NS	(2000 * NSEC_PER_USEC)
+#define PACE_FAST_NS	(9800 * NSEC_PER_USEC)
+#define PACE_ROUGH_NS	(600 * NSEC_PER_USEC)
+#define PACE_NEAR_NS	(100 * NSEC_PER_USEC)
+#define PACE_PAUSE_NS	(100 * NSEC_PER_MSEC)
+#define PACE_TRUST	32
+#define PACE_TRUST_MAX	1024
+
+/* A swap, with a new picture or not, after the completion at last */
+static void dcp_pace_swap(struct apple_dcp *dcp, ktime_t last, bool picture)
+{
+	if (dcp->pace_picture) {
+		dcp->pace_gap[1] = dcp->pace_gap[0];
+		dcp->pace_gap[0] = ktime_to_ns(ktime_sub(last, dcp->pace_shown));
+		dcp->pace_shown = last;
+	}
+	dcp->pace_picture = picture;
+	dcp->pace_held = ktime_to_ns(ktime_sub(last, dcp->pace_last));
+	dcp->pace_last = last;
+}
+
+/* How far v is from the nearest of the three before it, which it joins */
+static s64 dcp_pace_near(s64 *was, s64 v)
+{
+	s64 near = min3(abs(v - was[0]), abs(v - was[1]), abs(v - was[2]));
+
+	was[2] = was[1];
+	was[1] = was[0];
+	was[0] = v;
+	return near;
+}
+
+/* A new picture's swap: the client's mean frame, and whose clock it keeps */
+static void dcp_pace_picture(struct apple_dcp *dcp, ktime_t now, s64 sub)
+{
+	s64 own = ktime_to_ns(ktime_sub(now, dcp->pace_swap));
+	s64 flip = ktime_to_ns(ktime_sub(now, dcp->pace_shown));
+	bool moved = abs(dcp->pace_gap[0] - dcp->pace_gap[1]) > sub / 2;
+
+	dcp->pace_swap = now;
+	if (own >= PACE_PAUSE_NS) {
+		dcp->pace_mean = 0;
+		dcp->pace_own_var = 0;
+		dcp->pace_flip_var = 0;
+		dcp->pace_clock = false;
+		dcp->pace_known = 0;
+		dcp->pace_still = 0;
+		dcp->pace_trust = PACE_TRUST;
+		return;
+	}
+	if (dcp->pace_mean)
+		dcp->pace_mean += div_s64(own - dcp->pace_mean, 8);
+	else
+		dcp->pace_mean = own;
+
+	own = dcp_pace_near(dcp->pace_own, own);
+	flip = dcp_pace_near(dcp->pace_flip, flip);
+	if (!moved && dcp->pace_own_var < PACE_ROUGH_NS / 2 &&
+	    flip > sub / 16 + 4 * dcp->pace_own_var)
+		dcp->pace_trust = PACE_TRUST;
+	if (dcp->pace_known < ARRAY_SIZE(dcp->pace_own)) {
+		dcp->pace_known++;
+	} else if (moved) {
+		dcp->pace_own_var += div_s64(own - dcp->pace_own_var, 8);
+		dcp->pace_flip_var += div_s64(flip - dcp->pace_flip_var, 8);
+		dcp->pace_clock = dcp->pace_flip_var > dcp->pace_own_var;
+		dcp->pace_still = 0;
+	} else if (!dcp->pace_clock) {
+		if (++dcp->pace_still >= PACE_TRUST / 2) {
+			dcp->pace_still = 0;
+			dcp->pace_trust = PACE_TRUST;
+		}
+	} else if (++dcp->pace_still >= dcp->pace_trust) {
+		dcp->pace_still = 0;
+		dcp->pace_trust = min(2 * dcp->pace_trust, PACE_TRUST_MAX);
+		dcp->pace_clock = false;
+		dcp->pace_flip_var = dcp->pace_own_var;
+	}
+}
+
+static s64 dcp_pace(struct apple_dcp *dcp, ktime_t now, ktime_t last, s64 sub,
+		    s64 grid, bool picture)
+{
+	s64 since = ktime_to_ns(ktime_sub(now, last));
+	s64 lead = div64_s64(since + PACE_LEAD_NS + sub - 1, sub);
+	s64 mean = dcp->pace_mean, var = dcp->pace_own_var;
+	s64 n, late, whole;
+	bool rough;
+
+	/* the first subframe that the controller takes */
+	n = div64_s64(since + (s64)present_margin_us * NSEC_PER_USEC + sub - 1,
+		      sub);
+	if (n * sub > dcp->pace_held + sub / 2)
+		n = lead;
+	if (!dcp->pace_clock)
+		return min(max(n, 2) * sub, grid);
+	if (mean <= PACE_FAST_NS)
+		return 0;
+
+	whole = div64_s64(mean + sub / 2, sub);
+	rough = var > PACE_ROUGH_NS &&
+		abs(mean - whole * sub) < PACE_NEAR_NS + var / 2;
+	if (!rough) {
+		whole = div64_s64(mean + PACE_ROUND_NS, sub);
+		n = lead;
+	}
+	if (since <= PACE_WAITED_NS) {
+		n = 2;
+	} else if (picture) {
+		late = ktime_to_ns(ktime_sub(last, dcp->pace_shown));
+		late = whole - div64_s64(late + sub / 2, sub);
+		n = clamp(late, n, n + (rough ? 2 : 1));
+	}
+	return max(n, 2) * sub;
+}
+
 static u64 dcp_present_delay(struct apple_dcp *dcp,
-			     struct drm_crtc_state *crtc_state, bool grid,
-			     bool picture)
+			     struct drm_crtc_state *crtc_state, bool picture)
 {
 	ktime_t last = READ_ONCE(dcp->last_present);
 	int hz = drm_mode_vrefresh(&crtc_state->adjusted_mode);
+	bool vrr = crtc_state->vrr_enabled && dcp_has_panel(dcp) && hz == 120;
+	bool grid = !force_vrr && (dcp_has_panel(dcp) || !crtc_state->vrr_enabled);
 	s64 delay = 0;
 
 	if (picture && !grid)
 		dcp_spare_none(dcp);
+
+	if (!vrr)
+		dcp->pace_swap = 0;	/* a pause, for the next one with VRR */
 
 	if (present_grid >= 2 && grid && hz > 0 && last) {
 		s64 period = div_s64(NSEC_PER_SEC, hz);
 		ktime_t now = ktime_get();
 		s64 since = ktime_to_ns(ktime_sub(now, last));
 		s64 ahead = since + (s64)present_margin_us * NSEC_PER_USEC;
+		s64 at = 0;
+
+		if (vrr) {
+			dcp_pace_swap(dcp, last, picture);
+			if (picture)
+				dcp_pace_picture(dcp, now, period / 2);
+		}
 
 		if (since >= 0 && since < NSEC_PER_SEC) {
 			s64 k = max_t(s64, 1, div64_s64(ahead + period - 1, period));
+			s64 first = k;
 
-			if (picture)
-				dcp_spare_frame(dcp, now, ktime_add_ns(last, k * period), period);
 			if (k >= 3)
 				dcp->present_hold_until = ktime_add_ms(now, PRESENT_HOLD_MS);
 			if (present_hold_margin_us > present_margin_us &&
@@ -2168,8 +2335,13 @@ static u64 dcp_present_delay(struct apple_dcp *dcp,
 				ahead = since + (s64)present_hold_margin_us * NSEC_PER_USEC;
 				k = max_t(s64, k, div64_s64(ahead + period - 1, period));
 			}
+			if (vrr)
+				at = dcp_pace(dcp, now, last, period / 2, k * period, picture);
 
-			delay = k * period + (s64)present_lead_us * NSEC_PER_USEC - since;
+			if (picture)
+				dcp_spare_frame(dcp, now, ktime_add_ns(last, at ?: first * period), period);
+
+			delay = (at ?: k * period) + (s64)present_lead_us * NSEC_PER_USEC - since;
 			delay = clamp_t(s64, delay, 0, 100 * NSEC_PER_MSEC);
 		}
 	}
@@ -2440,10 +2612,13 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->swap.unk_pres_ts3 = req->swap.unk_pres_ts1;
 #if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
 		if (present_grid) {
-			req->swap.unk_pres_ts1 = dcp_present_delay(dcp, crtc_state,
-				!(crtc_state->vrr_enabled || force_vrr), picture);
+			req->swap.unk_pres_ts1 =
+				dcp_present_delay(dcp, crtc_state, picture);
 			req->swap.pres_relative = 1;
 		}
+	} else {
+		/* its completion is no picture's start */
+		dcp_pace_swap(dcp, READ_ONCE(dcp->last_present), false);
 #endif
 	}
 
