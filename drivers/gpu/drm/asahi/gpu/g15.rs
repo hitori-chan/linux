@@ -38,6 +38,7 @@ mod debug;
 mod fragment;
 mod fw_rings;
 mod line;
+mod pace;
 mod pb;
 mod perf;
 mod perfctr;
@@ -82,8 +83,8 @@ pub(crate) use self::{
     render::{g15_jiffies, G15RdCmd, G15RdGeom, G15RdQueue, G15RdZls, G15SlcRange, G15_SLC_RANGES},
     rt::{G15Rt, G15RtShared},
     spare::{
-        G15Mains, G15_SPARE, G15_SPARE_LATE, G15_SPARE_LIFTED, G15_SPARE_MAINS, G15_SPARE_RAISED,
-        G15_SPARE_TRIED,
+        G15Mains, G15_PACE_CAP, G15_PACE_LOST, G15_PACE_STEPS, G15_SPARE, G15_SPARE_LATE,
+        G15_SPARE_LIFTED, G15_SPARE_MAINS, G15_SPARE_RAISED, G15_SPARE_TRIED,
     },
     uma::{G15Uma, G15UmaMem, G15_UMA_DEVICE_BLOCKS, G15_UMA_POOLS, G15_UMA_V27_2},
 };

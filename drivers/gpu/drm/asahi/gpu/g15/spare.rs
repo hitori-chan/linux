@@ -24,8 +24,14 @@
 //!
 //! The pictures so won cost more than their share: Grim Dawn shows 8 % more of them for 30 % more
 //! energy each. So the governor is lifted only while the charger feeds the machine.
+//!
+//! A program with a pace of its own gets a ceiling on the GPU's state besides (`pace.rs`): also one
+//! program alone.
 
-use super::*;
+use super::{
+    pace::{Pace, Seen},
+    *, //
+};
 use kernel::{
     bindings,
     error::to_result,
@@ -33,16 +39,24 @@ use kernel::{
 };
 
 /// Debugfs `asahi/g15_spare`: `G15_SPARE_ROOM`, the target follows the frames; `G15_SPARE_TRY`,
-/// the governor is tried. Both by default, but on the T6034 alone (the probe clears it elsewhere).
-pub(crate) static G15_SPARE: AtomicU32 = AtomicU32::new(G15_SPARE_ROOM | G15_SPARE_TRY);
+/// the governor is tried; `G15_SPARE_PACE`, a ceiling for a program with a pace of its own. All by
+/// default, but on the T6034 alone (the probe clears it elsewhere).
+pub(crate) static G15_SPARE: AtomicU32 =
+    AtomicU32::new(G15_SPARE_ROOM | G15_SPARE_TRY | G15_SPARE_PACE);
 const G15_SPARE_ROOM: u32 = 1;
 const G15_SPARE_TRY: u32 = 2;
+const G15_SPARE_PACE: u32 = 4;
 /// How often the target was raised, and how often a late frame took it back.
 pub(crate) static G15_SPARE_RAISED: AtomicU32 = AtomicU32::new(0);
 pub(crate) static G15_SPARE_LATE: AtomicU32 = AtomicU32::new(0);
 /// How often the governor was tried, and how often it was found to cost pictures.
 pub(crate) static G15_SPARE_TRIED: AtomicU32 = AtomicU32::new(0);
 pub(crate) static G15_SPARE_LIFTED: AtomicU32 = AtomicU32::new(0);
+/// The ceiling for a program's own pace, in states x 100 (0: none now), how often it went
+/// down, and how often it was found to cost pictures.
+pub(crate) static G15_PACE_CAP: AtomicU32 = AtomicU32::new(0);
+pub(crate) static G15_PACE_STEPS: AtomicU32 = AtomicU32::new(0);
+pub(crate) static G15_PACE_LOST: AtomicU32 = AtomicU32::new(0);
 /// Whether the charger feeds the machine (`G15Mains`).
 pub(crate) static G15_SPARE_MAINS: AtomicBool = AtomicBool::new(false);
 
@@ -81,6 +95,11 @@ const G15_TRY_LESS: u32 = 3;
 const G15_TRY_LESS_MAX: u32 = 192;
 const G15_TRY_SOON: u64 = 60 * SECOND;
 
+/// How far apart the looks at the pace are: one a refresh.
+const G15_PACE_LOOK: u64 = SECOND / 120;
+/// No submission for this long under a ceiling: the poller takes it off.
+const G15_PACE_IDLE: u64 = SECOND / 4;
+
 /// How the governor's trial stands.
 #[derive(Copy, Clone, PartialEq, Eq)]
 enum Step {
@@ -113,6 +132,8 @@ struct Trial {
     /// Not before, and how long the next wait is.
     again: u64,
     wait: u64,
+    /// The program's own pace, while the rule is on, and the program.
+    pace: Option<(u32, Pace)>,
 }
 
 /// What the firmware's controllers were last told.
@@ -142,8 +163,9 @@ pub(crate) struct G15Spare {
     lowered: AtomicU64,
     /// When to see whether the firmware took it back (0: it did).
     check: AtomicU64,
-    /// When the governor's next look is due.
+    /// When the governor's next look is due, and the pace's.
     look: AtomicU64,
+    paced: AtomicU64,
     #[pin]
     lock: Mutex<Trial>,
 }
@@ -159,6 +181,7 @@ impl G15Spare {
             lowered: AtomicU64::new(0),
             check: AtomicU64::new(0),
             look: AtomicU64::new(0),
+            paced: AtomicU64::new(0),
             lock <- new_mutex!(
                 Trial {
                     step: Step::Watch,
@@ -172,6 +195,7 @@ impl G15Spare {
                     back: 0,
                     again: 0,
                     wait: G15_TRY_WAIT,
+                    pace: None,
                 },
                 "g15_spare"
             ),
@@ -277,6 +301,15 @@ impl super::GpuManager::ver {
             }
         }
         let since = |at: &AtomicU64| now.saturating_sub(at.load(Ordering::Relaxed));
+        if now >= s.paced.load(Ordering::Relaxed) {
+            if let Some(mut trial) = s.lock.try_lock() {
+                if now >= s.paced.load(Ordering::Relaxed) {
+                    s.paced.store(now + G15_PACE_LOOK, Ordering::Relaxed);
+                    let alone = since(&s.changed) >= G15_SPARE_ALONE;
+                    self.g15_pace_look(program, alone, &mut trial);
+                }
+            }
+        }
         let mut want = Told::Normal;
         let mut alone = true;
         if G15_SPARE.load(Ordering::Relaxed) & G15_SPARE_ROOM != 0 {
@@ -344,6 +377,67 @@ impl super::GpuManager::ver {
             Told::Late => G15_SPARE_LATE.fetch_add(1, Ordering::Relaxed),
             Told::Normal => 0,
         };
+    }
+
+    /// One look at the pace of the program that submits, a refresh or more after the last one.
+    fn g15_pace_look(&self, program: u32, alone: bool, t: &mut Trial) {
+        let top = 100 * (self.dyncfg.pwr.perf_states.len() as u32).saturating_sub(1);
+        let old = t.pace.as_ref().map_or(top, |(_, p)| p.cap());
+        let cap = if G15_SPARE.load(Ordering::Relaxed) & G15_SPARE_PACE == 0 {
+            if t.pace.take().is_none() {
+                return;
+            }
+            top
+        } else {
+            if t.pace.as_ref().is_none_or(|&(p, _)| alone && p != program) {
+                t.pace = Some((program, Pace::new(top)));
+            }
+            let Some((_, pace)) = &mut t.pace else {
+                return;
+            };
+            let (mut at, mut others) = (0, 0);
+            // SAFETY: Both are valid for the write.
+            let count = unsafe { bindings::apple_frames_panel(&mut at, &mut others) };
+            // SAFETY: May be called anywhere but in NMI context.
+            let now = unsafe { bindings::ktime_get() } as u64;
+            // What the utilization controller asks for, and the last power sample's busy share.
+            let [demand, busy] = self.g15_fw_words([0xbd0, 0x9ae0]);
+            let (steps, lost) = (pace.steps, pace.lost);
+            pace.look(&Seen {
+                count,
+                at: at / 1000,
+                now: now / 1000,
+                others,
+                // The governor's trial counts pictures too, and needs the GPU's top. Under the
+                // CPU's ceiling the GPU never waits: the pace is the GPU's own.
+                alone: alone
+                    && matches!(t.step, Step::Watch | Step::Lifted)
+                    && crate::cpuceil::IN_FORCE.load(Ordering::Relaxed) == 0,
+                busy,
+                demand,
+            });
+            G15_PACE_STEPS.fetch_add(pace.steps.wrapping_sub(steps), Ordering::Relaxed);
+            G15_PACE_LOST.fetch_add(pace.lost.wrapping_sub(lost), Ordering::Relaxed);
+            pace.cap()
+        };
+        if cap != old {
+            self.g15_state_cap(cap);
+        }
+        G15_PACE_CAP.store(if cap == top { 0 } else { cap }, Ordering::Relaxed);
+    }
+
+    /// The ceiling goes when no submission has come for a while and the GPU still works: a long
+    /// job of a program that shows nothing meanwhile. For the poller's pass.
+    pub(super) fn g15_pace_idle(&self) {
+        let s = &self.g15.spare;
+        if G15_PACE_CAP.load(Ordering::Relaxed) == 0
+            || ap_ticks().saturating_sub(s.paced.load(Ordering::Relaxed)) < G15_PACE_IDLE
+        {
+            return;
+        }
+        if let Some(mut trial) = s.lock.try_lock() {
+            self.g15_pace_look(s.program.load(Ordering::Relaxed), false, &mut trial);
+        }
     }
 
     /// One look at the governor, about a second after the last one.

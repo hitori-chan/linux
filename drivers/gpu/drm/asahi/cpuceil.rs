@@ -33,6 +33,11 @@
 //! ceiling only a waiting GPU releases it, as a thread the ceiling slows fills its CPU whether or
 //! not the GPU needs it sooner.
 //!
+//! A program with a pace of its own may have a ceiling on the GPU's state (gpu/g15/pace.rs), which
+//! brings the busy share near 100 % though the GPU does not set the frame: no window under that one
+//! is judged, and this ceiling goes. The one in force already is worth more (`IN_FORCE`): the
+//! other one is not taken beside it.
+//!
 //! The ceiling is debugfs `asahi/g15_cpu_ceiling_khz` (`CEILING_KHZ`), 0 for none.
 //! A system whose P-cores' top clock is at or under it gets none.
 
@@ -52,6 +57,8 @@ use kernel::{
 pub(crate) static CEILING_KHZ: AtomicU32 = AtomicU32::new(2_424_000);
 /// Writes to `CEILING_KHZ`, each published after its value.
 pub(crate) static SWITCHES: AtomicU32 = AtomicU32::new(0);
+/// The ceiling in force, in kHz (0: none).
+pub(crate) static IN_FORCE: AtomicU32 = AtomicU32::new(0);
 /// The times the ceiling was taken, the switch's proof.
 pub(crate) static ENGAGED: AtomicU64 = AtomicU64::new(0);
 /// The last judged window's busy share, in thousandths.
@@ -293,6 +300,7 @@ impl CpuCeiling {
     /// Drops the ceiling: at the driver's unbind, once no window runs.
     fn release(&self) {
         self.state.lock().set(0);
+        IN_FORCE.store(0, Ordering::Relaxed);
     }
 }
 
@@ -309,7 +317,8 @@ impl workqueue::WorkItem for CpuCeiling {
         let ms = st.at.elapsed().as_millis().max(1) as u64;
         st.last = (busy, sampled);
         st.at = Instant::<Monotonic>::now();
-        let covered = ds * 100 >= ms * TICKS_MS * COVER_PCT;
+        let paced = gpu::G15_PACE_CAP.load(Ordering::Relaxed) != 0;
+        let covered = !paced && ds * 100 >= ms * TICKS_MS * COVER_PCT;
         let fed = on && covered && db * 1000 >= ds * BUSY_PERMILLE;
         if on && covered {
             LAST_PERMILLE.store((db * 1000 / ds) as u32, Ordering::Relaxed);
@@ -358,6 +367,7 @@ impl workqueue::WorkItem for CpuCeiling {
             ENGAGED.fetch_add(1, Ordering::Relaxed);
         }
         st.set(want);
+        IN_FORCE.store(st.khz, Ordering::Relaxed);
         if st.khz != 0 {
             HELD.fetch_add(1, Ordering::Relaxed);
         }

@@ -1045,6 +1045,7 @@ impl GpuManager::ver {
             }
             self.g15_run_deferred();
         }
+        self.g15_pace_idle();
         self.g15_collect_garbage();
         self.g15_reclaim_dead();
         let reap = self.g15_uma_reap();

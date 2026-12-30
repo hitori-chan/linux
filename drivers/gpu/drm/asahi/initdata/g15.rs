@@ -978,7 +978,8 @@ impl<'a> InitDataBuilder::ver<'a> {
             raw.chip_0x72c = 0xffff;
             raw.chip_0x19920_eq0 = 1;
             let c34x100 = top_pstate_x100(pw);
-            raw.pwr_target = [pw.max_power_mw, c34x100, c34x100];
+            raw.pwr_target = [pw.max_power_mw, c34x100];
+            *raw.state_cap.get_mut() = c34x100;
             // The low word (`chip+0x6bc`, 0) is also the perf-controller
             // block's transfer field (+0xb0), which stays 0.
             raw.chip_0x6bc = U64(u64::from(c34x100) << 32);

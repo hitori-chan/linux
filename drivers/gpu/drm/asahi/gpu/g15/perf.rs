@@ -610,8 +610,21 @@ impl GpuManager::ver {
         [set, fw, busy]
     }
 
+    /// The ceiling on the GPU's state (states x 100), as the kext's
+    /// `updatePowerInterfaceTarget(2)` sets it for the DRAM's heat: a word of
+    /// the PB table and no doorbell. The firmware takes the smallest of its caps
+    /// at each power sample (`armfw_g15c_273` sub_FFFFFC0000015CBC, this one's
+    /// reason is 6).
+    pub(super) fn g15_state_cap(&self, cap: u32) {
+        self.initdata.pb_table.with(|raw, _| {
+            let w = &raw.state_cap;
+            w.store(cap, Ordering::Release);
+            crate::mem::dc_civac(core::ptr::from_ref(w).cast(), 4);
+        })
+    }
+
     /// Words of HwDataA by their offsets, as the firmware left them.
-    fn g15_fw_words<const N: usize>(&self, offs: [usize; N]) -> [u32; N] {
+    pub(super) fn g15_fw_words<const N: usize>(&self, offs: [usize; N]) -> [u32; N] {
         self.initdata.hwdata_a.with(|raw, _| {
             let base = core::ptr::from_ref(raw).cast::<u8>();
             offs.map(|off| {

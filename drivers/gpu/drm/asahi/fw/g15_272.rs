@@ -382,8 +382,11 @@ pub(crate) struct PBTable {
     pub(crate) submit_in_progress: AtomicU32,
     /// +0x84 new: the monotonic submit counter, only incremented (T)
     pub(crate) submit_count: AtomicU32,
-    /// +0x88…+0x93 `updatePowerInterfaceTarget(0/1/2)` (was +0x78, T)
-    pub(crate) pwr_target: [u32; 3],
+    /// +0x88…+0x93 `updatePowerInterfaceTarget(0/1/2)` (was +0x78, T); the
+    /// last is the ceiling on the GPU's state, x 100, which the firmware
+    /// reads at each power sample
+    pub(crate) pwr_target: [u32; 2],
+    pub(crate) state_cap: AtomicU32,
     /// +0x94 the power controller's target, not the utilization controller's
     /// (`overrideControllerValue("power", "target")`), 0 at init (was +0x84,
     /// T)
@@ -1288,6 +1291,7 @@ pb_at!(cmd_submission_enabled, 0x7c);
 pb_at!(submit_in_progress, 0x80);
 pb_at!(submit_count, 0x84);
 pb_at!(pwr_target, 0x88);
+pb_at!(state_cap, 0x90);
 pb_at!(override_controller, 0x94);
 pb_at!(chip_0x6bc, 0x98);
 pb_at!(zero_0xa0, 0xa0);

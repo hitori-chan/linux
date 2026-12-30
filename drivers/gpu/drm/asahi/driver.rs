@@ -110,11 +110,13 @@ pub(crate) struct AsahiPlatformDriverData<'bound> {
     /// `ab.sh`'s proof reads a counter).
     _xq: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_spare`: bit 0, the busy target follows the display's
-    /// frames; bit 1, the SE governor is lifted where it costs pictures
-    /// (`gpu::G15_SPARE`; both by default on the T6034); read, with how often
+    /// frames; bit 1, the SE governor is lifted where it costs pictures;
+    /// bit 2, a ceiling on the GPU's state for a program with a pace of its
+    /// own (`gpu::G15_SPARE`; all by default on the T6034); read, with how often
     /// the target was raised and a late frame took it back, the governor was
-    /// tried and lifted, and whether the charger feeds the machine, without
-    /// which it is not tried.
+    /// tried and lifted, whether the charger feeds the machine, without which
+    /// it is not tried, then the pace's ceiling (states x 100), how often it
+    /// went down and how often it was found to cost pictures.
     _spare: Pin<KBox<debugfs::File<()>>>,
     /// debugfs `asahi/g15_util_target`: the busy share the firmware's clock
     /// controller holds the GPU at, in %, set at runtime (0: the device tree's
@@ -842,7 +844,13 @@ impl platform::Driver for AsahiPlatformDriver {
                     let tried = gpu::G15_SPARE_TRIED.load(Ordering::Relaxed);
                     let lifted = gpu::G15_SPARE_LIFTED.load(Ordering::Relaxed);
                     let mains = u32::from(gpu::G15_SPARE_MAINS.load(Ordering::Relaxed));
-                    writeln!(f, "{v} {n} {late} {tried} {lifted} {mains}")
+                    let cap = gpu::G15_PACE_CAP.load(Ordering::Relaxed);
+                    let steps = gpu::G15_PACE_STEPS.load(Ordering::Relaxed);
+                    let lost = gpu::G15_PACE_LOST.load(Ordering::Relaxed);
+                    writeln!(
+                        f,
+                        "{v} {n} {late} {tried} {lifted} {mains} {cap} {steps} {lost}"
+                    )
                 },
                 &|(): &(), r| {
                     let mut buf = [0u8; 12];
@@ -856,7 +864,7 @@ impl platform::Driver for AsahiPlatformDriver {
                         .trim()
                         .parse::<u32>()
                         .map_err(|_| EINVAL)?;
-                    if v > 3 {
+                    if v > 7 {
                         return Err(EINVAL);
                     }
                     gpu::G15_SPARE.store(v, core::sync::atomic::Ordering::Relaxed);
