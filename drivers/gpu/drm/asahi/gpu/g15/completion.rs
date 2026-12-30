@@ -1612,6 +1612,9 @@ impl GpuManager::ver {
                 // Another recovery took a stop meanwhile.
                 return;
             }
+            if self.is_crashed() {
+                return;
+            }
             kernel::time::delay::fsleep(Delta::from_millis(1));
         }
         dev_err!(

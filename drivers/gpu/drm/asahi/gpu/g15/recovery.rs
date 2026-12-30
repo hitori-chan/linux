@@ -588,11 +588,18 @@ impl GpuManager::ver {
                 core::mem::forget(orphans);
             }
         }
-        // Wake the submissions that met the stop, after the flag is clear and
-        // once none is between its check and its wait, which the lock covers.
+        // After the flag is clear.
+        self.g15_wake_waiting();
+        self.g15_irq_unmask();
+    }
+
+    /// Wakes the submissions that met a stop (`g15_wait_resume`), after what
+    /// they check has changed and once none is between its check and its wait,
+    /// which the lock covers. Nothing else is taken under that lock, so the
+    /// crash's callback may take it.
+    pub(crate) fn g15_wake_waiting(&self) {
         drop(self.g15.resumes.lock());
         self.g15.resume_cv.notify_all();
-        self.g15_irq_unmask();
     }
 
     /// Sets up again, with the firmware stopped by the host, what its
@@ -838,7 +845,9 @@ impl GpuManager::ver {
     // 27.2's resume (`g15_recovery`): the stopped flag at `stopped` of the
     // event page `e` to 2, then, once the firmware has set it to 3, to 0.
     // A firmware that does not reach 3 within `G15_RESUME_WAIT_MS` is left
-    // at 2 and logged: false.
+    // at 2 and logged: false. So is one that crashes meanwhile, at once, but
+    // for a recovery on RTKit's own worker, or with that worker waiting for
+    // the drain's lock: the crash's message is behind it in the same queue.
     fn g15_resume_272(&self, e: *mut u8, stopped: usize) -> bool {
         let w = e.wrapping_add(stopped).cast::<u32>();
         // SAFETY: an in-bounds u32 store into the event page.
@@ -851,6 +860,9 @@ impl GpuManager::ver {
             // SAFETY: an in-bounds u32 read of the event page.
             if unsafe { w.read_volatile() } == 3 {
                 break;
+            }
+            if self.is_crashed() {
+                return false;
             }
             if start.elapsed() >= Delta::from_millis(G15_RESUME_WAIT_MS) {
                 dev_err!(
