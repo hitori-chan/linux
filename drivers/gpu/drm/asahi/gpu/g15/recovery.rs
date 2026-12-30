@@ -501,6 +501,11 @@ impl GpuManager::ver {
             unsafe { (p as *const u32).read_volatile() != 0 }
         };
         for row in 0..fw::g15::ROWS {
+            // A crash since the check above: no read of the SRAM
+            // (`g15_crash_dump`).
+            if self.is_crashed() {
+                break;
+            }
             let (ta, d3) = (fw::g15::ring(row, 0), fw::g15::ring(row, 1));
             if !written(ta) && !written(d3) {
                 continue;

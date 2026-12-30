@@ -207,7 +207,7 @@ impl GpuManager::ver {
 
     /// Logs what the host knows when the firmware crashes: the oldest
     /// pending jobs with their channels' stamp words, the last entries of
-    /// each ring and the firmware's trace. A crash names the record the
+    /// each ring in RAM and the firmware's trace. A crash names the record the
     /// firmware was reading; these name the job.
     pub(crate) fn g15_crash_dump(&self) {
         let dev = self.dev.as_ref();
@@ -233,7 +233,11 @@ impl GpuManager::ver {
             }
         }
         for k in 0..fw::g15::RINGS {
-            self.g15_dump_ring_entries(k);
+            // Not those in the GPU's SRAM: a crashed firmware may take GFX's
+            // power at any time, and a read without it hangs this CPU.
+            if self.g15.scratch.ring(k).is_none() {
+                self.g15_dump_ring_entries(k);
+            }
         }
         self.g15_trace_dump(32);
     }

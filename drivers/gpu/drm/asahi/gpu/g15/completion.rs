@@ -1064,6 +1064,11 @@ impl GpuManager::ver {
         {
             let mut stall = self.g15.ring_stall.lock();
             for (k, (since, read, stuck)) in stall.iter_mut().enumerate() {
+                // A crash since this pass began, in the recovery that the
+                // check above ran: no read of the SRAM (`g15_crash_dump`).
+                if self.is_crashed() {
+                    break;
+                }
                 let r = match self.g15_ring_unconsumed(k) {
                     Some(r) if !stopped => Some(r),
                     Some(_) => None,
