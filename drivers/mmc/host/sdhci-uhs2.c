@@ -887,6 +887,12 @@ static void sdhci_uhs2_request(struct mmc_host *mmc, struct mmc_request *mrq)
 
 	cmd = mrq->cmd;
 
+	/* The core gives an SD command its packet only while the card is in SD-TRAN */
+	if (!cmd->uhs2_cmd) {
+		cmd->error = -EIO;
+		goto out_finish;
+	}
+
 	if (!sdhci_uhs2_send_command_retry(host, cmd, flags))
 		goto out_finish;
 
