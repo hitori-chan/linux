@@ -210,6 +210,9 @@ pub(crate) mod prot {
     pub(crate) const PROT_GPU_RO_FW_PRIV_RW: Prot = PROT_FW_RW_GPU_RO.memattr(MEMATTR_CACHED);
     /// GPU shared/coherent RW
     pub(crate) const PROT_GPU_SHARED_RW: Prot = PROT_GPU_RW.memattr(MEMATTR_UNCACHED);
+    /// GPU RW with [`PROT_GPU_FW_NC_RW`]'s attribute: the GPU's own map of a table the
+    /// firmware has as [`PROT_FW_NC_RW`]
+    pub(crate) const PROT_GPU_NC_RW: Prot = PROT_GPU_RW.memattr(MEMATTR_FW_NC);
     /// GPU shared/coherent RO
     pub(crate) const PROT_GPU_SHARED_RO: Prot = PROT_GPU_RO.memattr(MEMATTR_UNCACHED);
     /// GPU shared/coherent WO

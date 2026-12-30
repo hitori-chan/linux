@@ -909,6 +909,8 @@ struct HeapBlock {
     obj: crate::gem::ObjectRef,
     /// Held for its drop, the unmap.
     _mapping: mmu::KernelMapping,
+    /// The same, of its second map (`HeapAllocator::map_twice`).
+    _second: Option<mmu::KernelMapping>,
     start: u64,
     /// The allocations in it, garbage included.
     live: usize,
@@ -945,6 +947,8 @@ pub(crate) struct HeapAllocator {
     lent: Option<crate::gem::ObjectRef>,
     /// The line no block crosses (`keep_within`), or 0.
     line: u64,
+    /// Where each block is mapped a second time (`map_twice`).
+    second: Option<(mmu::Vm, u64, mmu::Prot)>,
 }
 
 impl HeapAllocator {
@@ -1017,7 +1021,22 @@ impl HeapAllocator {
             hold: None,
             lent: None,
             line: 0,
+            second: None,
         })
+    }
+
+    /// Maps every block in `vm` too, with `prot`: the heap's range from `base` on
+    /// (`second_addr`). Set before the first allocation, on a heap that no block is lent to.
+    pub(crate) fn map_twice(&mut self, vm: &mmu::Vm, base: u64, prot: mmu::Prot) {
+        self.second = Some((vm.clone(), base, prot));
+    }
+
+    /// The address `addr` of this heap has in the second map, or `addr` without one.
+    pub(crate) fn second_addr(&self, addr: u64) -> u64 {
+        match self.second.as_ref() {
+            Some((_, base, _)) => addr - self.range.start + base,
+            None => addr,
+        }
     }
 
     /// The unmapped range after each block with CPU mappings: no allocation straddles two
@@ -1130,6 +1149,8 @@ impl HeapAllocator {
 
         let mut obj = match self.lent.take_if(|o| o.size() == size) {
             Some(obj) => obj,
+            // An object with its VM's reservation maps in no other.
+            None if self.second.is_some() => crate::gem::new_kernel_object(&self.dev, size)?,
             None => crate::gem::new_kernel_object_in(&self.dev, size, &self.vm)?,
         };
         if self.cpu_maps && debug_enabled(DebugFlags::FillAllocations) {
@@ -1152,6 +1173,22 @@ impl HeapAllocator {
                     err
                 );
             })?;
+        let second = match self.second.as_ref() {
+            Some((vm, _, prot)) => {
+                let at = self.second_addr(start);
+                let map = obj.map_at(vm, at, *prot, self.cpu_maps);
+                Some(map.inspect_err(|err| {
+                    dev_err!(
+                        self.dev.as_ref(),
+                        "HeapAllocator[{}]: Failed to map a block again at {:#x} ({:?})\n",
+                        &*self.name,
+                        at,
+                        err
+                    );
+                })?)
+            }
+            None => None,
+        };
 
         if self.cpu_maps {
             // Create virtual mapping here ahead of time so that the vmap() in
@@ -1163,6 +1200,7 @@ impl HeapAllocator {
         let block = HeapBlock {
             obj,
             _mapping: mapping,
+            _second: second,
             start,
             live: 0,
             empty_at: 0,

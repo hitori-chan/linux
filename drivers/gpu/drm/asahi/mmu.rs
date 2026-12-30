@@ -2057,7 +2057,6 @@ impl Uat {
     }
 
     /// Returns a reference to the local kernel (lower half) `Vm`
-    #[allow(dead_code)] // the M1/M2 buffer manager mapping only
     pub(crate) fn kernel_lower_vm(&self) -> &Vm {
         &self.kernel_lower_vm
     }
@@ -2298,15 +2297,22 @@ impl Uat {
         let ttbs = inner.ttbs();
 
         // G15: the GPU indexes the GPTBAT per context (GPTBAT[ctx] = the
-        // {ttb0, ttb1} TTBA pair), and its job fetch does not run in the
-        // driver's slot 0: macOS registers its system context as ID 3 and
-        // gives each job a context ID of its own. Map every slot to the
-        // kernel GART so that a fetch of a kernel buffer resolves in any
-        // context; Uat::bind overwrites a slot when a user context is
-        // bound.
+        // {ttb0, ttb1} TTBA pair), and a job's fetch runs in the job's own
+        // context. Map every slot to the kernel GART so that a fetch of a
+        // kernel buffer resolves in any context; Uat::bind overwrites a slot
+        // when a user context is bound. With `asahi.g15_own_tables` the lower
+        // half holds what only context 0 is to reach, macOS's kernel task: it
+        // is in slot 0 alone, and a unit that asks in another context faults
+        // at once, not when that slot gets its first VM.
+        let own_tables = module_parameters::g15_own_tables.value() != 0;
         for (idx, ctx) in ttbs.iter().enumerate() {
             let ttba = TTBR_VALID | (idx as u64) << TTBR_ASID_SHIFT;
-            ctx.ttb0.store(ttb0 | ttba, Ordering::SeqCst);
+            let lower = if idx == 0 || !own_tables {
+                ttb0 | ttba
+            } else {
+                0
+            };
+            ctx.ttb0.store(lower, Ordering::SeqCst);
             ctx.ttb1.store(ttb1 | ttba, Ordering::SeqCst);
         }
 
@@ -2322,7 +2328,7 @@ impl Uat {
 
 impl Drop for Uat {
     fn drop(&mut self) {
-        // `Uat::new` put the lower kernel VM's root in every slot, and it is
+        // `Uat::new` put the lower kernel VM's root in the slots, and it is
         // freed after this: no slot leads to it, nor to a client's, any more.
         // ttb1 is the firmware's own root, which stays. No handoff lock: the
         // firmware may be dead with its half held.

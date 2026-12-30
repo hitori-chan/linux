@@ -755,6 +755,7 @@ impl GpuManager::ver {
                 ("gpu_ro", &a.gpu_ro),
                 ("stamp", &a.stamp),
                 ("fw_nc", &a.fw_nc),
+                ("gpu_tables", &a.gpu_tables),
                 ("gpu_fw_nc", &a.gpu_fw_nc),
                 ("job", &a.job),
                 ("job_fw", &a.job_fw),

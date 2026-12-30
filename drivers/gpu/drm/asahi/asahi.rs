@@ -64,6 +64,11 @@ kernel::module_platform_driver! {
             // permissions: 0,
             description: "G15: a render UMA pool per queue (1) or per VM and priority class (2), with a compute pool per VM and priority class, or the device's pools (0)",
         },
+        g15_own_tables: u32 {
+            default: 0,
+            // permissions: 0,
+            description: "G15: the GPU reads the parameter buffers' and the UMA pools' descriptor tables at an address of context 0 that no client's shader has, as in macOS (1), or at the firmware's, which every client's can write (0, the default)",
+        },
         g15_fw_nc: u32 {
             default: 0,
             // permissions: 0,

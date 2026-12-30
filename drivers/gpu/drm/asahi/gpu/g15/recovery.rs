@@ -450,6 +450,7 @@ impl GpuManager::ver {
                     ("job_fw", &a.job_fw),
                     ("stamp", &a.stamp),
                     ("fw_nc", &a.fw_nc),
+                    ("gpu_tables", &a.gpu_tables),
                     ("gpu_fw_nc", &a.gpu_fw_nc),
                 ] {
                     match h.locate(kva) {

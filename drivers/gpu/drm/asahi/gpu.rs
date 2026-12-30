@@ -171,8 +171,14 @@ const IOVA_KERN_FW_NC_RANGE: Range<u64> = 0xffff_fc2e_1800_0000..0xffff_fc2e_200
 const IOVA_KERN_JOB_RANGE: Range<u64> = 0xffff_fc2e_6000_0000..0xffff_fc2e_8000_0000;
 /// The job's firmware-only records (`KernelAllocators::job_fw`).
 const IOVA_KERN_JOB_FW_RANGE: Range<u64> = 0xffff_fc2e_8000_0000..0xffff_fc2e_a000_0000;
-/// The GPU's tables, firmware non-cacheable (`KernelAllocators::gpu_fw_nc`).
-const IOVA_KERN_GPU_FW_NC_RANGE: Range<u64> = 0xffff_fc2e_2000_0000..0xffff_fc2e_6000_0000;
+/// The descriptor tables (`KernelAllocators::gpu_tables`).
+const IOVA_KERN_GPU_TABLES_RANGE: Range<u64> = 0xffff_fc2e_2000_0000..0xffff_fc2e_2010_0000;
+/// The GPU's address of the same with `asahi.g15_own_tables`, in context 0's lower half: where
+/// macOS has the range of its kernel's GPU task, which `AGXAccelerator::start`
+/// (0xfffffe0008b5b50c) registers as context 0.
+const IOVA_GPU_TABLES: u64 = 0x72_0000_0000;
+/// What the GPU shares with the firmware, non-cacheable for that (`KernelAllocators::gpu_fw_nc`).
+const IOVA_KERN_GPU_FW_NC_RANGE: Range<u64> = 0xffff_fc2e_2010_0000..0xffff_fc2e_6000_0000;
 /// FW MMIO VA range base.
 const IOVA_KERN_MMIO_RANGE: Range<u64> = 0xffff_fc2f_0000_0000..0xffff_fc30_0000_0000;
 
@@ -224,8 +230,15 @@ pub(crate) struct KernelAllocators {
     /// descriptor tables), mapped firmware non-cacheable as macOS's
     /// `createHardwareMappings` does. Through a cached mapping the
     /// firmware's edits stay in its cache while the GPU works from memory.
-    /// The compute channels' context stores, the parameter buffers' page
-    /// metrics and the UMA pool's metrics too.
+    /// With `asahi.g15_own_tables` the firmware's map gives the GPU nothing:
+    /// the GPU has its own, in context 0's lower half (`second_addr`), which
+    /// no client's shader can address. The firmware stores through the page
+    /// list a parameter-buffer entry names, at the position the entry holds
+    /// (`armfw_g15c_273` 0xfffffc0000030598).
+    pub(crate) gpu_tables: alloc::DefaultAllocator,
+    /// Mapped the same, for the firmware and the GPU: the compute channels'
+    /// context stores, the parameter buffers' page metrics and the UMA pools'
+    /// metrics.
     pub(crate) gpu_fw_nc: alloc::DefaultAllocator,
     /// The job states, firmware-cached and read-only for the GPU as macOS's
     /// command pools (mapping options `0x20900000084` for the firmware,
@@ -784,6 +797,25 @@ impl GpuManager::ver {
             fmt!("Kernel FW NC"),
             quarantine(8),
         )?;
+        let own_tables = g15 && crate::module_parameters::g15_own_tables.value() != 0;
+        let mut gpu_tables = alloc::DefaultAllocator::new(
+            dev,
+            uat.kernel_vm(),
+            IOVA_KERN_GPU_TABLES_RANGE,
+            0x80,
+            if own_tables {
+                mmu::PROT_FW_NC_RW
+            } else {
+                mmu::PROT_GPU_FW_NC_RW
+            },
+            64 * 1024,
+            true,
+            fmt!("Kernel GPU Tables"),
+            false,
+        )?;
+        if own_tables {
+            gpu_tables.map_twice(uat.kernel_lower_vm(), IOVA_GPU_TABLES, mmu::PROT_GPU_NC_RW);
+        }
         let gpu_fw_nc = alloc::DefaultAllocator::new(
             dev,
             uat.kernel_vm(),
@@ -836,6 +868,7 @@ impl GpuManager::ver {
             gpu_ro,
             stamp,
             fw_nc,
+            gpu_tables,
             gpu_fw_nc,
             job,
             job_fw,

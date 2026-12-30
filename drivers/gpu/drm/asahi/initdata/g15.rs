@@ -43,6 +43,9 @@ struct ChannelTableVas {
     buf_0x238: u64,
     pb_desc_table: u64,
     umap_table: u64,
+    /// The two tables' addresses for the GPU.
+    pb_desc_table_gpu: u64,
+    umap_table_gpu: u64,
     special_ring: u64,
     ring_area: u64,
     fw_rings: [u64; 9],
@@ -1032,11 +1035,14 @@ impl<'a> InitDataBuilder::ver<'a> {
             raw.buf_0x220_fwva = split(v.buf_0x220);
             raw.buf_0x228_fwva = split(v.buf_0x228);
             raw.buf_0x238_fwva = split(v.buf_0x238);
-            // macOS publishes two mappings of each table; the driver has
-            // one (I).
-            raw.pb_desc_table_gpuva = U64(v.pb_desc_table);
+            // Two addresses of each table, as in macOS. At each power-up
+            // (`armfw_g15c_273` 0xfffffc000000ac6c) the firmware gives the
+            // GPU the first, the only place it reads them: +0x2d0 to the
+            // PM's 0x10218, +0x2e0 to the UMA allocator's 0x14000. It uses
+            // the second itself.
+            raw.pb_desc_table_gpuva = U64(v.pb_desc_table_gpu);
             raw.pb_desc_table_fwva = U64(v.pb_desc_table);
-            raw.umap_pool_pa = U64(v.umap_table);
+            raw.umap_pool_pa = U64(v.umap_table_gpu);
             raw.umap_pool_fwva = U64(v.umap_table);
             raw.special[3] = U64(v.special_ring);
             // The firmware log, on as with 14.8.3's firmware; macOS leaves
@@ -1105,7 +1111,7 @@ impl<'a> InitDataBuilder::ver<'a> {
         // at a slot flush.
         let umap_table = self
             .alloc
-            .gpu_fw_nc
+            .gpu_tables
             .array_empty_tagged::<u8>(0x2000, b"UMAP")?;
         // 27.2's new buffers, zeroed: the 0x60 block-2 buffer (FMC header
         // +0xc0) and the 8-byte one (HwDataA +0x4bb0), firmware
@@ -1172,8 +1178,21 @@ impl<'a> InitDataBuilder::ver<'a> {
         // reads.
         let pb_desc_table = self
             .alloc
-            .gpu_fw_nc
+            .gpu_tables
             .array_empty_tagged::<u8>(0x1000, b"PBDT")?;
+        let tables = &self.alloc.gpu_tables;
+        let pb_desc_table_gpu = tables.second_addr(pb_desc_table.gpu_va().get());
+        let umap_table_gpu = tables.second_addr(umap_table.gpu_va().get());
+        if pb_desc_table_gpu != pb_desc_table.gpu_va().get() {
+            dev_info!(
+                self.dev.as_ref(),
+                "GPU tables: context 0's at {:#x} and {:#x}, the firmware's at {:#x} and {:#x}\n",
+                pb_desc_table_gpu,
+                umap_table_gpu,
+                pb_desc_table.gpu_va().get(),
+                umap_table.gpu_va().get()
+            );
+        }
 
         let mut ring_vas = [0u64; 9];
         for (va, buf) in ring_vas.iter_mut().zip(fw_rings.iter()) {
@@ -1190,6 +1209,8 @@ impl<'a> InitDataBuilder::ver<'a> {
             buf_0x238: buf_0x238.gpu_va().get(),
             pb_desc_table: pb_desc_table.gpu_va().get(),
             umap_table: umap_table.gpu_va().get(),
+            pb_desc_table_gpu,
+            umap_table_gpu,
             special_ring: special_ring.gpu_va().get(),
             ring_area: ring_area.gpu_va().get(),
             fw_rings: ring_vas,
