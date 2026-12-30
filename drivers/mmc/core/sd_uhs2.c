@@ -239,6 +239,9 @@ static int sd_uhs2_enum(struct mmc_host *host, u32 *node_id)
 	 * Payload:
 	 *      - bit [3:0]: ID_L(Last Node ID)
 	 *      - bit [7:4]: ID_F(First Node ID)
+	 *
+	 * They are the payload's first byte, as in the response below and as
+	 * DEVICE_INIT's fields are: no swap.
 	 */
 	uhs2_cmd.header = UHS2_NATIVE_PACKET | UHS2_PACKET_TYPE_CCMD;
 	uhs2_cmd.arg = ((UHS2_DEV_CMD_ENUMERATE & 0xFF) << 8) |
@@ -247,7 +250,7 @@ static int sd_uhs2_enum(struct mmc_host *host, u32 *node_id)
 			(UHS2_DEV_CMD_ENUMERATE >> 8);
 
 	payload0 = (id_f << 4) | id_l;
-	uhs2_cmd.payload[0] = cpu_to_be32(payload0);
+	uhs2_cmd.payload[0] = (__force __be32)payload0;
 
 	sd_uhs2_cmd_assemble(&cmd, &uhs2_cmd, UHS2_DEV_ENUM_PAYLOAD_LEN, UHS2_DEV_ENUM_RESP_LEN);
 
