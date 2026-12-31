@@ -41,6 +41,13 @@
 #define MSR_TRANSFORM_FLIP_X	BIT(3)
 
 #define MSR_SCALE_FRAC	22
+/*
+ * A ratio is 4 bits and 22 with the two lowest clear, a scaler's start 1 bit
+ * and 22, the second plane's with the two lowest clear as well.
+ */
+#define MSR_SCALE_RATIO		GENMASK(25, 2)
+#define MSR_SCALE_START		GENMASK(22, 0)
+#define MSR_SCALE_START_C	GENMASK(22, 2)
 #define MSR_SCALE_EN	BIT(0)
 
 /* components, bits per component, bits per block */

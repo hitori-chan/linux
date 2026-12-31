@@ -146,15 +146,15 @@ static void configure_scaling(struct msr_ctx *ctx, enum msr_scaling_dir dir,
 	ratio[2][0] = DIV_FIXED(srcdim, dstdim, MSR_SCALE_FRAC);
 	ratio[2][1] = DIV_FIXED(dstdim, srcdim, MSR_SCALE_FRAC);
 
-	msr_writel(ctx, dda[0], base  + 0x04);
-	msr_writel(ctx, dda[1], base  + 0x08);
-	msr_writel(ctx, ratio[0][0], base + 0x0c);
-	msr_writel(ctx, ratio[1][0], base + 0x10);
-	msr_writel(ctx, ratio[0][1], base + 0x14);
-	msr_writel(ctx, ratio[1][1], base + 0x18);
-	msr_writel(ctx, dda[2], base  + 0x1c);
-	msr_writel(ctx, ratio[2][0], base + 0x20);
-	msr_writel(ctx, ratio[2][1], base + 0x24);
+	msr_writel(ctx, dda[0] & MSR_SCALE_START, base  + 0x04);
+	msr_writel(ctx, dda[1] & MSR_SCALE_START_C, base  + 0x08);
+	msr_writel(ctx, ratio[0][0] & MSR_SCALE_RATIO, base + 0x0c);
+	msr_writel(ctx, ratio[1][0] & MSR_SCALE_RATIO, base + 0x10);
+	msr_writel(ctx, ratio[0][1] & MSR_SCALE_RATIO, base + 0x14);
+	msr_writel(ctx, ratio[1][1] & MSR_SCALE_RATIO, base + 0x18);
+	msr_writel(ctx, dda[2] & MSR_SCALE_START, base  + 0x1c);
+	msr_writel(ctx, ratio[2][0] & MSR_SCALE_RATIO, base + 0x20);
+	msr_writel(ctx, ratio[2][1] & MSR_SCALE_RATIO, base + 0x24);
 
 	if (dir == MSR_VERTICAL) {
 		msr_write(ctx, base + 0x400, vfilter.block0,
