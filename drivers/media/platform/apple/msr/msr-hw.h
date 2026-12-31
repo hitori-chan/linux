@@ -32,6 +32,14 @@
 /* XXX: what does 1 do? */
 #define MSR_TIMEOUT_MILLIS(t)	FIELD_PREP(GENMASK(31, 1), (t) * 200000)
 
+/*
+ * The transform word: the source's rows (Y) or columns (X) read backwards,
+ * and its quarter turns.
+ */
+#define MSR_TRANSFORM_TURNS	GENMASK(1, 0)
+#define MSR_TRANSFORM_FLIP_Y	BIT(2)
+#define MSR_TRANSFORM_FLIP_X	BIT(3)
+
 #define MSR_SCALE_FRAC	22
 #define MSR_SCALE_EN	BIT(0)
 

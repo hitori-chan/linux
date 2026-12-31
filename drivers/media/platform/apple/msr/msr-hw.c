@@ -457,8 +457,9 @@ static void msr_hw_start(struct msr_ctx *ctx,
 	msr_writel(ctx, 0xffffffff, 0x18); /* enable irq */
 
 	/* transform config */
-	msr_writel(ctx, (ctx->rotate / 90) | ctx->hflip << 2 | ctx->vflip << 3,
-		   0x380);
+	msr_writel(ctx, FIELD_PREP(MSR_TRANSFORM_TURNS, ctx->rotate / 90) |
+			(ctx->vflip ? MSR_TRANSFORM_FLIP_Y : 0) |
+			(ctx->hflip ? MSR_TRANSFORM_FLIP_X : 0), 0x380);
 
 	configure_fmt(ctx, src, &ctx->src);
 	configure_fmt(ctx, dst, &ctx->dst);
