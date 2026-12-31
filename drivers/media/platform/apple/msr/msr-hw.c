@@ -64,20 +64,23 @@ static void msr_write(struct msr_ctx *ctx, size_t off, const void *src,
 
 #define DIV_FIXED(v, d, frac)	(((u64)(v) << (frac)) / (d))
 
-static void configure_scaling(struct msr_ctx *ctx, enum msr_scaling_dir dir)
+static void configure_scaling(struct msr_ctx *ctx, enum msr_scaling_dir dir,
+			      bool turned)
 {
 	size_t base = (dir == MSR_VERTICAL ? 0x1000 : 0x2000);
 	u32 srcdim, dstdim, config = 0;
 	u32 ratio[3][2], dda[3];
 
-	/* Runs before rotating */
-	if (dir == MSR_VERTICAL) {
+	/*
+	 * The picture is turned before it is scaled: the scalers run along
+	 * the destination's sides, and at a quarter turn the lines that the
+	 * vertical one takes are the source's columns.
+	 */
+	if ((dir == MSR_VERTICAL) != turned)
 		srcdim = ctx->src.run.h;
-		dstdim = ctx->dst.run.h;
-	} else {
+	else
 		srcdim = ctx->src.run.w;
-		dstdim = ctx->dst.run.w;
-	}
+	dstdim = dir == MSR_VERTICAL ? ctx->dst.run.h : ctx->dst.run.w;
 
 	if (srcdim == dstdim)
 		goto configure;
@@ -443,6 +446,15 @@ static void msr_hw_start(struct msr_ctx *ctx,
 {
 	struct msr_dev *msr = ctx->msr;
 	const struct msr_fmt *dstf = ctx->dst.fmt, *srcf = ctx->src.fmt;
+	unsigned long flags;
+	u32 transform;
+
+	/* One job's turn is one value: the word's and the scalers' alike. */
+	spin_lock_irqsave(&msr->ctrl_lock, flags);
+	transform = FIELD_PREP(MSR_TRANSFORM_TURNS, ctx->rotate / 90) |
+		    (ctx->vflip ? MSR_TRANSFORM_FLIP_Y : 0) |
+		    (ctx->hflip ? MSR_TRANSFORM_FLIP_X : 0);
+	spin_unlock_irqrestore(&msr->ctrl_lock, flags);
 
 	fill_run(&ctx->dst);
 	fill_run(&ctx->src);
@@ -457,9 +469,7 @@ static void msr_hw_start(struct msr_ctx *ctx,
 	msr_writel(ctx, 0xffffffff, 0x18); /* enable irq */
 
 	/* transform config */
-	msr_writel(ctx, FIELD_PREP(MSR_TRANSFORM_TURNS, ctx->rotate / 90) |
-			(ctx->vflip ? MSR_TRANSFORM_FLIP_Y : 0) |
-			(ctx->hflip ? MSR_TRANSFORM_FLIP_X : 0), 0x380);
+	msr_writel(ctx, transform, 0x380);
 
 	configure_fmt(ctx, src, &ctx->src);
 	configure_fmt(ctx, dst, &ctx->dst);
@@ -469,8 +479,8 @@ static void msr_hw_start(struct msr_ctx *ctx,
 
 	configure_chroma_sampling(ctx);
 
-	configure_scaling(ctx, MSR_VERTICAL);
-	configure_scaling(ctx, MSR_HORIZONTAL);
+	configure_scaling(ctx, MSR_VERTICAL, transform & 1);
+	configure_scaling(ctx, MSR_HORIZONTAL, transform & 1);
 
 	configure_ase(ctx);
 
