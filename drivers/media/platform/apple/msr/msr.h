@@ -113,10 +113,12 @@ static inline struct msr_vb_buffer *vb_to_msr(struct vb2_v4l2_buffer *vb)
 struct msr_hw {
 	u32 min_width, min_height;
 	u32 max_width, max_height;
-	u8 max_scaling_factor;
+	/* how far each scaler goes: up, and down along a line and across them */
+	u8 max_upscale;
+	u8 max_hdownscale, max_hdownscale_packed, max_vdownscale;
 	u8 stride_alignment;
-	void (*start)(struct msr_ctx *ctx,
-		      struct msr_vb_buffer *src, struct msr_vb_buffer *dst);
+	int (*start)(struct msr_ctx *ctx,
+		     struct msr_vb_buffer *src, struct msr_vb_buffer *dst);
 	bool (*handle_irq)(struct msr_dev *msr);
 	void (*get_version)(struct msr_dev *msr);
 	void *(*map_format)(struct msr_ctx *ctx,

@@ -65,6 +65,55 @@ static void msr_write(struct msr_ctx *ctx, size_t off, const void *src,
 
 #define DIV_FIXED(v, d, frac)	(((u64)(v) << (frac)) / (d))
 
+/*
+ * The picture is turned before it is scaled: the scalers run along the
+ * destination's sides, and at a quarter turn the lines that the vertical one
+ * takes are the source's columns.
+ */
+static u32 msr_scaled_side(const struct msr_ctx *ctx, enum msr_scaling_dir dir,
+			   bool turned)
+{
+	if ((dir == MSR_VERTICAL) != turned)
+		return ctx->src.run.h;
+
+	return ctx->src.run.w;
+}
+
+/*
+ * 10 bits packed three to a 32-bit word, in two planes: macOS's 'p420' and
+ * the like, and the compressed ones it stores as these.
+ */
+static bool msr_fmt_packed(const struct msr_fmt *fmt)
+{
+	return fmt->storage[0] == MSR_STORAGE_1C10B32 ||
+	       fmt->storage[0] == MSR_STORAGE_AX_1C10B32;
+}
+
+/*
+ * What a scaler takes: macOS refuses a request whose destination's side is
+ * more than max_upscale times the source's along it, or less than its
+ * max_hdownscale'th (the vertical scaler: max_vdownscale'th; the horizontal
+ * one into a packed destination: max_hdownscale_packed'th), and writes no
+ * ratio outside that.
+ */
+static bool msr_scaling_in_range(const struct msr_ctx *ctx,
+				 enum msr_scaling_dir dir, bool turned)
+{
+	const struct msr_hw *hw = ctx->msr->hw;
+	u32 srcdim = msr_scaled_side(ctx, dir, turned);
+	u32 dstdim = dir == MSR_VERTICAL ? ctx->dst.run.h : ctx->dst.run.w;
+	u32 down;
+
+	if (dir == MSR_VERTICAL)
+		down = hw->max_vdownscale;
+	else if (msr_fmt_packed(ctx->dst.fmt))
+		down = hw->max_hdownscale_packed;
+	else
+		down = hw->max_hdownscale;
+
+	return dstdim <= srcdim * hw->max_upscale && dstdim * down >= srcdim;
+}
+
 static void configure_scaling(struct msr_ctx *ctx, enum msr_scaling_dir dir,
 			      bool turned)
 {
@@ -72,15 +121,7 @@ static void configure_scaling(struct msr_ctx *ctx, enum msr_scaling_dir dir,
 	u32 srcdim, dstdim, config = 0;
 	u32 ratio[3][2], dda[3];
 
-	/*
-	 * The picture is turned before it is scaled: the scalers run along
-	 * the destination's sides, and at a quarter turn the lines that the
-	 * vertical one takes are the source's columns.
-	 */
-	if ((dir == MSR_VERTICAL) != turned)
-		srcdim = ctx->src.run.h;
-	else
-		srcdim = ctx->src.run.w;
+	srcdim = msr_scaled_side(ctx, dir, turned);
 	dstdim = dir == MSR_VERTICAL ? ctx->dst.run.h : ctx->dst.run.w;
 
 	if (srcdim == dstdim)
@@ -470,8 +511,8 @@ static void fill_run(struct msr_frame *frm)
 	frm->run.h = frm->crop.height ? frm->crop.height : frm->pix.height;
 }
 
-static void msr_hw_start(struct msr_ctx *ctx,
-			 struct msr_vb_buffer *src, struct msr_vb_buffer *dst)
+static int msr_hw_start(struct msr_ctx *ctx,
+			struct msr_vb_buffer *src, struct msr_vb_buffer *dst)
 {
 	struct msr_dev *msr = ctx->msr;
 	const struct msr_fmt *dstf = ctx->dst.fmt, *srcf = ctx->src.fmt;
@@ -485,6 +526,18 @@ static void msr_hw_start(struct msr_ctx *ctx,
 
 	fill_run(&ctx->dst);
 	fill_run(&ctx->src);
+
+	/*
+	 * The turn and the two windows are set one call at a time, also
+	 * between the jobs of queues that stream: only here are they one set.
+	 */
+	if (!msr_scaling_in_range(ctx, MSR_VERTICAL, transform & 1) ||
+	    !msr_scaling_in_range(ctx, MSR_HORIZONTAL, transform & 1)) {
+		msr_dbg(1, msr, "%ux%u to %ux%u%s: outside the scalers' range\n",
+			ctx->src.run.w, ctx->src.run.h, ctx->dst.run.w,
+			ctx->dst.run.h, transform & 1 ? ", turned" : "");
+		return -ERANGE;
+	}
 
 	/* reset */
 	writel(1, msr->base + 0x4);
@@ -551,6 +604,8 @@ static void msr_hw_start(struct msr_ctx *ctx,
 
 	if (ctx->msr->piodma)
 		piodma_submit_packet(ctx->msr->piodma);
+
+	return 0;
 }
 
 #define MSR_IRQ_DBG(v, ev)	(((v) & MSR_IRQ_##ev) ? #ev " " : "")
@@ -779,7 +834,14 @@ const struct msr_hw msr_hw = {
 	.min_height = 1,
 	.max_width = 1 << 16,
 	.max_height = 1 << 16,
-	.max_scaling_factor = 16,
+	/*
+	 * macOS's table has these four for every scaler from MSR8 to MSR22,
+	 * which the chips here are among.
+	 */
+	.max_upscale = 8,
+	.max_hdownscale = 8,
+	.max_hdownscale_packed = 4,
+	.max_vdownscale = 4,
 	.stride_alignment = 16,
 	.start = msr_hw_start,
 	.handle_irq = msr_handle_irq,

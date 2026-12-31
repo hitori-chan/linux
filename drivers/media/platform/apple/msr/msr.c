@@ -41,20 +41,6 @@ module_param(debug, int, 0644);
 bool nopiodma;
 module_param(nopiodma, bool, 0644);
 
-static void device_run(void *prv)
-{
-	struct msr_ctx *ctx = prv;
-	struct msr_dev *msr = ctx->msr;
-	struct vb2_v4l2_buffer *src, *dst;
-
-	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
-	src->sequence = ctx->osequence++;
-
-	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
-
-	msr->hw->start(ctx, vb_to_msr(src), vb_to_msr(dst));
-}
-
 static void end_job(struct msr_ctx *ctx, enum vb2_buffer_state state)
 {
 	struct vb2_v4l2_buffer *src, *dst;
@@ -72,6 +58,22 @@ static void end_job(struct msr_ctx *ctx, enum vb2_buffer_state state)
 	v4l2_m2m_buf_done(src, state);
 	v4l2_m2m_buf_done(dst, state);
 	v4l2_m2m_job_finish(ctx->msr->m2m_dev, ctx->fh.m2m_ctx);
+}
+
+static void device_run(void *prv)
+{
+	struct msr_ctx *ctx = prv;
+	struct msr_dev *msr = ctx->msr;
+	struct vb2_v4l2_buffer *src, *dst;
+
+	src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
+	src->sequence = ctx->osequence++;
+
+	dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+
+	/* a job the block cannot take: nothing was written, both buffers fail */
+	if (msr->hw->start(ctx, vb_to_msr(src), vb_to_msr(dst)))
+		end_job(ctx, VB2_BUF_STATE_ERROR);
 }
 
 static irqreturn_t msr_irq_handler(int irq, void *prv)
