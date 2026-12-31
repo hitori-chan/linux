@@ -17,6 +17,7 @@
 #include <linux/time64.h>
 #include <asm/cpuidle.h>
 #include <asm/fpsimd.h>
+#include <trace/events/power.h>
 
 enum idle_state {
 	STATE_WFE,
@@ -37,6 +38,21 @@ enum idle_state {
  */
 #define RET_LATENCY_US		12
 #define RET_RESIDENCY_US	500
+
+/*
+ * How long the WFE state watches for a wake before it retains. A core in WFE
+ * keeps its clock: beside a busy core it counts as awake for the cluster's
+ * clock grant (a chain at the top clock runs 12 % slower with one such
+ * neighbour, as with one that spins) and draws about 0.4 W there. A hand-off
+ * between two threads comes back within this, and pays nothing; an idle that
+ * outlasts it pays the watch once and then the retention's way out.
+ *
+ * The clock is read as a WFE returns, so with no wake the watch ends at the
+ * first event of the timer's stream past this: after 20 to 151 us, 85 on
+ * average, with the stream's event every 131 us (bit 16 of a counter of
+ * 1 GHz, the nearest the timer's driver finds to its 100 us).
+ */
+#define WFE_WATCH_US		20
 
 asm(
 	".pushsection .cpuidle.text, \"ax\"\n"
@@ -142,14 +158,32 @@ unsigned long apple_cpu_ret_wfi(unsigned long mode);
  * in a WFI, and an IPI takes 1.4 to 7 us to bring a core out of a WFI, where the
  * write takes 0.04 us in a cluster and 0.25 us between two.
  *
- * The timer's event stream ends the WFE every 100 us. An idle that lasts to the
- * next state's residency goes back to the governor.
+ * The timer's event stream ends the WFE every 131 us. An idle that outlasts
+ * the watch retains in the same call; where the retention's way out is not
+ * allowed, it goes back to the governor at the next state's residency.
  */
 static __cpuidle int apple_enter_wfe(struct cpuidle_device *dev, struct cpuidle_driver *drv, int index)
 {
 	unsigned long *flags = &current_thread_info()->flags, now;
-	u64 start = local_clock_noinstr();
+	u64 start, limit;
+	bool deeper;
 
+	/*
+	 * The retention only where the governor could have taken it: not
+	 * disabled, its way out within a forced idle's limit and the latency
+	 * requests (values read, no list walked). Read before RCU idles: these
+	 * calls can be traced.
+	 */
+	instrumentation_begin();
+	deeper = !dev->states_usage[STATE_RET].disable &&
+		 (!dev->forced_idle_latency_limit_ns ||
+		  dev->forced_idle_latency_limit_ns >= RET_LATENCY_US * NSEC_PER_USEC) &&
+		 cpuidle_governor_latency_req(dev->cpu) >= RET_LATENCY_US * NSEC_PER_USEC;
+	instrumentation_end();
+	limit = (deeper ? WFE_WATCH_US : RET_RESIDENCY_US) * NSEC_PER_USEC;
+
+	ct_cpuidle_enter();
+	start = local_clock_noinstr();
 	raw_local_irq_enable();
 	if (!current_set_polling_and_test()) {
 		do {
@@ -158,12 +192,30 @@ static __cpuidle int apple_enter_wfe(struct cpuidle_device *dev, struct cpuidle_
 				break;
 			wfe();
 		} while (!need_resched() &&
-			 local_clock_noinstr() - start < RET_RESIDENCY_US * NSEC_PER_USEC);
+			 local_clock_noinstr() - start < limit);
 	}
 	raw_local_irq_disable();
 
+	/*
+	 * No wake while it watched. With the polling flag down a waker sends
+	 * its IPI, which ends the retention's WFI, masked as it is. The time
+	 * is the retention's: the governor, the counters, the scheduler and a
+	 * trace are told so, and the FP state is saved, while RCU watches.
+	 */
+	if (deeper && !current_clr_polling_and_test()) {
+		ct_cpuidle_exit();
+		sched_idle_set_state(&drv->states[STATE_RET]);
+		trace_cpu_idle(STATE_RET, dev->cpu);
+		fpsimd_save_and_flush_cpu_state();
+		ct_cpuidle_enter();
+		apple_cpu_ret_wfi(3);
+		ct_cpuidle_exit();
+		return STATE_RET;
+	}
+
 	/* cpuidle_idle_call() sets it again and the idle loop tests for a wake */
 	current_clr_polling();
+	ct_cpuidle_exit();
 
 	return index;
 }
@@ -225,7 +277,7 @@ static struct cpuidle_driver apple_idle_driver = {
 			.power_usage            = UINT_MAX,
 			.name			= "WFE",
 			.desc			= "CPU watches for a wake",
-			.flags			= 0,
+			.flags			= CPUIDLE_FLAG_RCU_IDLE,
 		},
 		[STATE_RET] = {
 			.enter			= apple_enter_ret,
