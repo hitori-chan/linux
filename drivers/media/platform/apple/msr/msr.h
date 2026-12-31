@@ -45,6 +45,8 @@ struct msr_frame {
 	/* state while preparing jobs */
 	struct {
 		u32 w, h;
+		/* what the window gives up to the scalers' starts, and where */
+		u32 skip_w, skip_h, left, top;
 	} run;
 };
 

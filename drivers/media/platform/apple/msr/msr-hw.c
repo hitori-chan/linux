@@ -12,6 +12,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/math.h>
 #include <linux/minmax.h>
 #include <linux/printk.h>
 
@@ -114,12 +115,80 @@ static bool msr_scaling_in_range(const struct msr_ctx *ctx,
 	return dstdim <= srcdim * hw->max_upscale && dstdim * down >= srcdim;
 }
 
+/*
+ * Where a scaler starts in its source, for the target's samples to lie over
+ * the middle of the window: half a step less half a sample, which is a sample
+ * or more from three times down. The block's start is 1 bit and 22, the top
+ * one its sign: 1 or more is read as 2 less, and the picture comes out two
+ * samples early. macOS writes a fraction there, -1.0 at the least, and has
+ * the whole samples in the window's offset. So the window gives up *skip
+ * samples where the scaler starts and the start is what is left; no sample
+ * outside the window is read.
+ *
+ * The window moves by whole chroma samples: the chroma is on the luma's grid
+ * before the scalers, from the window's first chroma sample. So where the
+ * whole part is odd on a subsampled side (a ratio of 3 up to 5 and of 7 up to
+ * 8) the window begins a sample further in and the start is below 0. Below
+ * -0.5 (3 up to 4, 7 up to 8) the first target sample alone asks for the
+ * sample before the window, and the block gives it the window's first: one
+ * source sample late, on that one line or column.
+ */
+static s32 msr_scale_start(u32 srcdim, u32 dstdim, u32 step, u32 *skip)
+{
+	s32 start = (DIV_FIXED(srcdim, dstdim, MSR_SCALE_FRAC) -
+			(1 << MSR_SCALE_FRAC)) / 2;
+	u32 whole = start > 0 ? start >> MSR_SCALE_FRAC : 0;
+
+	*skip = round_up(whole, step);
+	/* a window too small for it keeps a step of itself */
+	while (*skip && srcdim < *skip + step)
+		*skip -= step;
+
+	return clamp(start - (s32)(*skip << MSR_SCALE_FRAC),
+		     -(1 << MSR_SCALE_FRAC), (1 << MSR_SCALE_FRAC) - 1);
+}
+
+/*
+ * The block turns the source clockwise, then reads the turned picture's rows
+ * (FLIP_Y) or columns (FLIP_X) backwards, then scales: a scaler's first sample
+ * is at the far end of the source's side where the turn or the flip, and not
+ * both, has that side back to front.
+ */
+static bool msr_scaled_back(u32 transform, enum msr_scaling_dir dir)
+{
+	u32 turns = FIELD_GET(MSR_TRANSFORM_TURNS, transform);
+
+	if (dir == MSR_VERTICAL)
+		return !(transform & MSR_TRANSFORM_FLIP_Y) != !(turns & 2);
+
+	return !(transform & MSR_TRANSFORM_FLIP_X) != (turns == 0 || turns == 3);
+}
+
+/* What the source's window gives up to the two scalers' starts. */
+static void msr_skip_source(struct msr_ctx *ctx, u32 transform)
+{
+	struct msr_frame *src = &ctx->src;
+	bool turned = transform & 1;
+	/* the scalers that have the source's height and its width */
+	enum msr_scaling_dir down = turned ? MSR_HORIZONTAL : MSR_VERTICAL;
+	enum msr_scaling_dir along = turned ? MSR_VERTICAL : MSR_HORIZONTAL;
+
+	msr_scale_start(src->run.h, turned ? ctx->dst.run.w : ctx->dst.run.h,
+			src->info->vdiv, &src->run.skip_h);
+	msr_scale_start(src->run.w, turned ? ctx->dst.run.h : ctx->dst.run.w,
+			src->info->hdiv, &src->run.skip_w);
+	src->run.top = msr_scaled_back(transform, down) ? 0 : src->run.skip_h;
+	src->run.left = msr_scaled_back(transform, along) ? 0 : src->run.skip_w;
+}
+
 static void configure_scaling(struct msr_ctx *ctx, enum msr_scaling_dir dir,
 			      bool turned)
 {
 	size_t base = (dir == MSR_VERTICAL ? 0x1000 : 0x2000);
-	u32 srcdim, dstdim, config = 0;
-	u32 ratio[3][2], dda[3];
+	bool rows = (dir == MSR_VERTICAL) != turned;
+	u32 srcdim, dstdim, skip = 0, config = 0;
+	u32 ratio[3][2];
+	s32 start = 0;
 
 	srcdim = msr_scaled_side(ctx, dir, turned);
 	dstdim = dir == MSR_VERTICAL ? ctx->dst.run.h : ctx->dst.run.w;
@@ -129,13 +198,14 @@ static void configure_scaling(struct msr_ctx *ctx, enum msr_scaling_dir dir,
 	else
 		config = MSR_SCALE_EN;
 
-	/* DDA start offsets */
-	dda[0] = (DIV_FIXED(srcdim, dstdim, MSR_SCALE_FRAC) -
-			(1 << MSR_SCALE_FRAC)) / 2;
-	dda[1] = (DIV_FIXED(srcdim, dstdim, MSR_SCALE_FRAC) -
-			(1 << MSR_SCALE_FRAC)) / 2;
-	dda[2] = (DIV_FIXED(srcdim, dstdim, MSR_SCALE_FRAC) -
-			(1 << MSR_SCALE_FRAC)) / 2;
+	/*
+	 * DDA start offsets: the three planes are scaled as one. macOS's start
+	 * for the second, the luma's by the source's subsampling, goes with
+	 * its chroma scaled on its own plane; here it would move the chroma
+	 * against the luma.
+	 */
+	start = msr_scale_start(srcdim, dstdim, rows ? ctx->src.info->vdiv :
+				ctx->src.info->hdiv, &skip);
 
 	ratio[0][0] = DIV_FIXED(srcdim, dstdim, MSR_SCALE_FRAC);
 	ratio[0][1] = DIV_FIXED(dstdim, srcdim, MSR_SCALE_FRAC);
@@ -146,13 +216,13 @@ static void configure_scaling(struct msr_ctx *ctx, enum msr_scaling_dir dir,
 	ratio[2][0] = DIV_FIXED(srcdim, dstdim, MSR_SCALE_FRAC);
 	ratio[2][1] = DIV_FIXED(dstdim, srcdim, MSR_SCALE_FRAC);
 
-	msr_writel(ctx, dda[0] & MSR_SCALE_START, base  + 0x04);
-	msr_writel(ctx, dda[1] & MSR_SCALE_START_C, base  + 0x08);
+	msr_writel(ctx, start & MSR_SCALE_START, base  + 0x04);
+	msr_writel(ctx, start & MSR_SCALE_START_C, base  + 0x08);
 	msr_writel(ctx, ratio[0][0] & MSR_SCALE_RATIO, base + 0x0c);
 	msr_writel(ctx, ratio[1][0] & MSR_SCALE_RATIO, base + 0x10);
 	msr_writel(ctx, ratio[0][1] & MSR_SCALE_RATIO, base + 0x14);
 	msr_writel(ctx, ratio[1][1] & MSR_SCALE_RATIO, base + 0x18);
-	msr_writel(ctx, dda[2] & MSR_SCALE_START, base  + 0x1c);
+	msr_writel(ctx, start & MSR_SCALE_START, base  + 0x1c);
 	msr_writel(ctx, ratio[2][0] & MSR_SCALE_RATIO, base + 0x20);
 	msr_writel(ctx, ratio[2][1] & MSR_SCALE_RATIO, base + 0x24);
 
@@ -170,14 +240,16 @@ static void configure_scaling(struct msr_ctx *ctx, enum msr_scaling_dir dir,
 
 configure:
 	msr_writel(ctx, config, base);
-	msr_dbg(2, ctx->msr, "SCALE: %c mode %8x\n",
-		dir == MSR_VERTICAL ? 'V' : 'H', config);
+	msr_dbg(2, ctx->msr, "SCALE: %c mode %8x start %d after %u\n",
+		dir == MSR_VERTICAL ? 'V' : 'H', config, start, skip);
 }
 
 static void configure_fmt(struct msr_ctx *ctx, struct msr_vb_buffer *vb,
 			  struct msr_frame *frm)
 {
 	const struct msr_fmt *fmt = frm->fmt;
+	u32 left = frm->crop.left + frm->run.left;
+	u32 top = frm->crop.top + frm->run.top;
 	size_t reg = 0;
 	int i;
 
@@ -212,10 +284,10 @@ static void configure_fmt(struct msr_ctx *ctx, struct msr_vb_buffer *vb,
 
 	/* per plane offsets */
 	reg = IS_SRC(frm) ? 0x1e8 : 0x2cc;
-	msr_writel(ctx, frm->crop.top << 16 | frm->crop.left, reg);
-	msr_writel(ctx, frm->crop.top / frm->info->vdiv << 16 |
-			frm->crop.left / frm->info->hdiv, reg + 4);
-	msr_writel(ctx, frm->crop.top << 16 | frm->crop.left, reg + 8);
+	msr_writel(ctx, top << 16 | left, reg);
+	msr_writel(ctx, top / frm->info->vdiv << 16 |
+			left / frm->info->hdiv, reg + 4);
+	msr_writel(ctx, top << 16 | left, reg + 8);
 
 	/* component order, so hw can normalize */
 	reg = IS_SRC(frm) ? 0x1f8 : 0x2d8;
@@ -224,8 +296,8 @@ static void configure_fmt(struct msr_ctx *ctx, struct msr_vb_buffer *vb,
 			MSR_FMT_COMP2(fmt->comp_order[2]) |
 			MSR_FMT_COMP3(fmt->comp_order[3]), reg);
 
-	msr_writel(ctx, frm->run.w, reg + 4);
-	msr_writel(ctx, frm->run.h, reg + 8);
+	msr_writel(ctx, frm->run.w - frm->run.skip_w, reg + 4);
+	msr_writel(ctx, frm->run.h - frm->run.skip_h, reg + 8);
 
 	/* plane sizes */
 	reg = IS_SRC(frm) ? 0x234 : 0x308;
@@ -509,6 +581,10 @@ static void fill_run(struct msr_frame *frm)
 {
 	frm->run.w = frm->crop.width ? frm->crop.width : frm->pix.width;
 	frm->run.h = frm->crop.height ? frm->crop.height : frm->pix.height;
+	frm->run.skip_w = 0;
+	frm->run.skip_h = 0;
+	frm->run.left = 0;
+	frm->run.top = 0;
 }
 
 static int msr_hw_start(struct msr_ctx *ctx,
@@ -538,6 +614,8 @@ static int msr_hw_start(struct msr_ctx *ctx,
 			ctx->dst.run.h, transform & 1 ? ", turned" : "");
 		return -ERANGE;
 	}
+
+	msr_skip_source(ctx, transform);
 
 	/* reset */
 	writel(1, msr->base + 0x4);
