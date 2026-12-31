@@ -12,6 +12,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/minmax.h>
 #include <linux/printk.h>
 
 #include <media/v4l2-common.h>
@@ -435,6 +436,34 @@ configure:
 	msr_writel(ctx, config, 0x3034);
 }
 
+/*
+ * V4L2's controls as the transform word. V4L2 names no order for a turn and a
+ * flip set together; the drivers whose order can be read (i.MX's image
+ * converter, Rockchip's RGA) and VA-API turn clockwise first and then flip the
+ * turned picture, HFLIP its columns and VFLIP its rows, and so does this
+ * block's word. A picture lies in one of eight ways and macOS writes one word
+ * for each (0, 8, 4, 2, 1, 3, 9, 5): both flips are half a turn, and one flip
+ * with half a turn or three quarters is the other flip with none or one
+ * quarter.
+ */
+static u32 msr_transform(u32 rotate, bool hflip, bool vflip)
+{
+	u32 turns = rotate / 90;
+
+	if (hflip && vflip) {
+		turns ^= 2;
+		hflip = vflip = false;
+	}
+	if ((turns & 2) && (hflip || vflip)) {
+		turns ^= 2;
+		swap(hflip, vflip);
+	}
+
+	return FIELD_PREP(MSR_TRANSFORM_TURNS, turns) |
+	       (vflip ? MSR_TRANSFORM_FLIP_Y : 0) |
+	       (hflip ? MSR_TRANSFORM_FLIP_X : 0);
+}
+
 static void fill_run(struct msr_frame *frm)
 {
 	frm->run.w = frm->crop.width ? frm->crop.width : frm->pix.width;
@@ -451,9 +480,7 @@ static void msr_hw_start(struct msr_ctx *ctx,
 
 	/* One job's turn is one value: the word's and the scalers' alike. */
 	spin_lock_irqsave(&msr->ctrl_lock, flags);
-	transform = FIELD_PREP(MSR_TRANSFORM_TURNS, ctx->rotate / 90) |
-		    (ctx->vflip ? MSR_TRANSFORM_FLIP_Y : 0) |
-		    (ctx->hflip ? MSR_TRANSFORM_FLIP_X : 0);
+	transform = msr_transform(ctx->rotate, ctx->hflip, ctx->vflip);
 	spin_unlock_irqrestore(&msr->ctrl_lock, flags);
 
 	fill_run(&ctx->dst);

@@ -33,8 +33,8 @@
 #define MSR_TIMEOUT_MILLIS(t)	FIELD_PREP(GENMASK(31, 1), (t) * 200000)
 
 /*
- * The transform word: the source's rows (Y) or columns (X) read backwards,
- * and its quarter turns.
+ * The transform word: the source's quarter turns, clockwise, then the turned
+ * picture's rows (Y) or columns (X) backwards.
  */
 #define MSR_TRANSFORM_TURNS	GENMASK(1, 0)
 #define MSR_TRANSFORM_FLIP_Y	BIT(2)
