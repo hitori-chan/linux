@@ -434,14 +434,11 @@ static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
 
 	spin_lock_irqsave(&ctx->msr->ctrl_lock, flags);
 	switch (ctrl->id) {
-	case V4L2_CID_HFLIP:
-		ctx->hflip = ctrl->val;
-		break;
-	case V4L2_CID_VFLIP:
-		ctx->vflip = ctrl->val;
-		break;
 	case V4L2_CID_ROTATE:
-		ctx->rotate = ctrl->val;
+		/* the cluster's first, for all three */
+		ctx->rotate = ctx->turn.rotate->val;
+		ctx->hflip = ctx->turn.hflip->val;
+		ctx->vflip = ctx->turn.vflip->val;
 		break;
 	case V4L2_CID_BG_COLOR:
 		ctx->fill_color = ctrl->val;
@@ -461,14 +458,14 @@ static int msr_setup_ctrls(struct msr_ctx *ctx)
 
 	v4l2_ctrl_handler_init(&ctx->ctrl_handler, 4);
 
-	v4l2_ctrl_new_std(&ctx->ctrl_handler, &msr_ctrl_ops,
-			  V4L2_CID_HFLIP, 0, 1, 1, 0);
+	ctx->turn.rotate = v4l2_ctrl_new_std(&ctx->ctrl_handler, &msr_ctrl_ops,
+					     V4L2_CID_ROTATE, 0, 270, 90, 0);
 
-	v4l2_ctrl_new_std(&ctx->ctrl_handler, &msr_ctrl_ops,
-			  V4L2_CID_VFLIP, 0, 1, 1, 0);
+	ctx->turn.hflip = v4l2_ctrl_new_std(&ctx->ctrl_handler, &msr_ctrl_ops,
+					    V4L2_CID_HFLIP, 0, 1, 1, 0);
 
-	v4l2_ctrl_new_std(&ctx->ctrl_handler, &msr_ctrl_ops,
-			  V4L2_CID_ROTATE, 0, 270, 90, 0);
+	ctx->turn.vflip = v4l2_ctrl_new_std(&ctx->ctrl_handler, &msr_ctrl_ops,
+					    V4L2_CID_VFLIP, 0, 1, 1, 0);
 
 	v4l2_ctrl_new_std(&ctx->ctrl_handler, &msr_ctrl_ops,
 			  V4L2_CID_BG_COLOR, 0, 0xffffffff, 1, 0);
@@ -480,6 +477,12 @@ static int msr_setup_ctrls(struct msr_ctx *ctx)
 		v4l2_ctrl_handler_free(&ctx->ctrl_handler);
 		return err;
 	}
+
+	/*
+	 * A turn and a flip of one VIDIOC_S_EXT_CTRLS are one picture's: as
+	 * three controls a job could start between two of them.
+	 */
+	v4l2_ctrl_cluster(3, &ctx->turn.rotate);
 
 	return 0;
 }

@@ -59,6 +59,12 @@ struct msr_ctx {
 	struct msr_frame src;
 	struct msr_frame dst;
 	struct v4l2_ctrl_handler ctrl_handler;
+	struct {
+		/* one cluster: what one call sets of them is one picture's */
+		struct v4l2_ctrl *rotate;
+		struct v4l2_ctrl *hflip;
+		struct v4l2_ctrl *vflip;
+	} turn;
 
 	int osequence;
 	int csequence;
