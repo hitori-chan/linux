@@ -222,10 +222,16 @@ static void stream_hdr(struct avd_ctx *ctx, struct avd_h264_run *run)
 		     AVD_HDR_WIDTH((width - 1) >> 3),
 	     "hdr_28_height_width_shift3");
 
-	/* TODO: did i mix up luma/chroma in hevc or here? */
+	/*
+	 * AppleAVD has the luma's depth in bits 19 to 22 and the chroma's in 15
+	 * to 18, the other way round from these names, which is no matter while
+	 * the two are equal (avd_h264_validate_sps()). A monochrome sequence has
+	 * no depth for the chroma it lacks: zero there.
+	 */
 	push(AVD_HDR_COMMON_CHROMA_FORMAT(sps->chroma_format_idc) |
-		     AVD_HDR_COMMON_BIT_DEPTH_L(sps->bit_depth_luma_minus8) |
-		     AVD_HDR_COMMON_BIT_DEPTH_C(sps->bit_depth_chroma_minus8) |
+		     AVD_HDR_COMMON_BIT_DEPTH_C(sps->bit_depth_luma_minus8) |
+		     (sps->chroma_format_idc ?
+		      AVD_HDR_COMMON_BIT_DEPTH_L(sps->bit_depth_chroma_minus8) : 0) |
 		     AVD_HDR_COMMON_MIN_LUMA_CBS(1) |
 		     AVD_HDR_COMMON_LUMA_CBS(1) |
 		     H264_TRANSFORM_8X8_MODE(
