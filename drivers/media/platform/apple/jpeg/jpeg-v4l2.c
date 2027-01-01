@@ -803,8 +803,14 @@ static int apple_jpeg_enc_buf_prepare(struct vb2_buffer *vb)
 
 	vbuf->field = V4L2_FIELD_NONE;
 
+	/*
+	 * The codec reads the image's rows out of the plane, which has them
+	 * all. The payload a client gives is not asked for that: v4l2-ctl
+	 * counts the bytes it read of a file's packed rows, fewer than the
+	 * plane's wherever a row is padded or the image is cropped.
+	 */
 	if (V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type))
-		return vb2_get_plane_payload(vb, 0) <
+		return vb2_plane_size(vb, 0) <
 		       ctx->out_fmt.plane_fmt[0].sizeimage ? -EINVAL : 0;
 
 	if (vb2_plane_size(vb, 0) < ctx->cap_fmt.plane_fmt[0].sizeimage)
