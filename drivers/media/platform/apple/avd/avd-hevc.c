@@ -1471,6 +1471,8 @@ static int avd_hevc_run(struct avd_ctx *ctx)
 
 	dst = vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf);
 	update_dec_buf_info(dst, &run);
+	if (!run.sps->chroma_format_idc)
+		avd_run_mono(ctx, &run.base);
 
 	ret = avd_hevc_compute_tiles(ctx, &run);
 	if (ret)

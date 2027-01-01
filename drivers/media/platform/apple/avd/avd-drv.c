@@ -466,7 +466,7 @@ static int avd_queue_init(void *priv, struct vb2_queue *src_vq,
 	 * QBUF and DQBUF for MMAP buffers, and the dma-buf's CPU access syncs
 	 * (DMA_BUF_IOCTL_SYNC) for an exported one. The driver itself writes
 	 * to a capture buffer with the CPU for a monochrome picture's chroma
-	 * alone, and cleans it (avd_av1_finish()).
+	 * alone, and cleans it (avd_buf_finish()).
 	 */
 	dst_vq->allow_cache_hints = 1;
 	/*

@@ -801,6 +801,8 @@ static int avd_h264_run(struct avd_ctx *ctx)
 		ret = -EINVAL;
 		goto err_unlock;
 	}
+	if (!run.sps->chroma_format_idc)
+		avd_run_mono(ctx, &run.base);
 
 	/* the slices of a held frame fill the array whether or not a job is open */
 	if (h264_ctx->slice_num >= h264_ctx->alloc_slice_num) {

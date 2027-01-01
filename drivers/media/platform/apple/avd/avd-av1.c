@@ -16,9 +16,6 @@
  *	Tomasz Figa <tfiga@chromium.org>
  */
 
-#include <linux/dma-buf.h>
-#include <linux/dma-mapping.h>
-
 #include <media/videobuf2-dma-contig.h>
 
 #include "avd.h"
@@ -1629,9 +1626,8 @@ static int avd_av1_run(struct avd_ctx *ctx)
 	dst = vb2_to_avd_decoded_buf(&run.base.bufs.dst->vb2_buf);
 	update_dec_buf_info(dst, run.seq, run.frame);
 	dst->av1.has_seg_map = run.seg_valid;
-	dst->av1.chroma_offset = run.base.uv_out - run.base.y_out;
-	dst->av1.chroma_size =
-		avd_av1_is_mono(run.seq) ? dst->av1.chroma_offset / 2 : 0;
+	if (avd_av1_is_mono(run.seq))
+		avd_run_mono(ctx, &run.base);
 
 	set_header(ctx, &run);
 	set_tiles(ctx, &run);
@@ -1776,67 +1772,6 @@ static void avd_av1_done(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 	}
 }
 
-/*
- * Write back what the CPU wrote into a NON_COHERENT buffer of the queue's own:
- * vb2 does so at the next QBUF only, and the display reads the memory before.
- * A page at a time: the memory is contiguous for the device alone.
- */
-static void avd_av1_clean(struct vb2_buffer *vb, u32 offset, u32 size)
-{
-	dma_addr_t addr = vb2_dma_contig_plane_dma_addr(vb, 0) + offset;
-	dma_addr_t end = addr + size;
-
-	while (addr < end) {
-		size_t len = min_t(size_t, end - addr,
-				   PAGE_SIZE - offset_in_page(addr));
-
-		dma_sync_single_for_device(vb->vb2_queue->dev, addr, len,
-					   DMA_BIDIRECTIONAL);
-		addr += len;
-	}
-}
-
-/*
- * The decoder leaves zeros for a monochrome picture's chroma, which is green:
- * neutral instead. Here and not once a buffer: whether it writes them with
- * each frame is not known.
- *
- * The mapping is cached for NON_COHERENT memory, an imported buffer's by its
- * exporter's choice (another decoder instance's, for our VA-API driver): the
- * lines go to the memory before the client has the buffer.
- */
-static void avd_av1_finish(struct avd_ctx *ctx, struct vb2_buffer *vb)
-{
-	struct avd_av1_decoded_buffer_info *info =
-		&vb2_to_avd_decoded_buf(vb)->av1;
-	struct dma_buf *dbuf = NULL;
-	void *plane;
-
-	if (!info->chroma_size || vb->state != VB2_BUF_STATE_DONE)
-		return;
-
-	if (vb->memory == VB2_MEMORY_DMABUF)
-		dbuf = vb->planes[0].dbuf;
-
-	plane = vb2_plane_vaddr(vb, 0);
-	if (!plane || (dbuf && dma_buf_begin_cpu_access(dbuf, DMA_TO_DEVICE))) {
-		dev_warn_once(ctx->dev->dev,
-			      "a monochrome picture's chroma is not mapped\n");
-		return;
-	}
-
-	if (info->bit_depth > 8)
-		memset16(plane + info->chroma_offset, 0x8000,
-			 info->chroma_size / 2);
-	else
-		memset(plane + info->chroma_offset, 0x80, info->chroma_size);
-
-	if (dbuf)
-		dma_buf_end_cpu_access(dbuf, DMA_TO_DEVICE);
-	else if (vb->vb2_queue->non_coherent_mem)
-		avd_av1_clean(vb, info->chroma_offset, info->chroma_size);
-}
-
 static int avd_av1_try_ctrl(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
 	if (ctrl->id == V4L2_CID_STATELESS_AV1_SEQUENCE)
@@ -1854,7 +1789,6 @@ const struct avd_coded_fmt_ops avd_av1_fmt_ops = {
 	.stop = avd_av1_stop,
 	.run = avd_av1_run,
 	.done = avd_av1_done,
-	.finish = avd_av1_finish,
 	.submit = avd_av1_submit,
 	.try_ctrl = avd_av1_try_ctrl,
 	.get_image_fmt = avd_av1_get_image_fmt,

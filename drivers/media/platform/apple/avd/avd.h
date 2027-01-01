@@ -95,9 +95,6 @@ struct avd_av1_decoded_buffer_info {
 	bool intrabc;
 	bool has_seg_map;
 	size_t color_size;
-	/* a monochrome picture's chroma in the plane, no bytes for another */
-	u32 chroma_offset;
-	u32 chroma_size;
 };
 
 struct avd_h264_decoded_buffer_info {
@@ -156,6 +153,15 @@ struct avd_decoded_buffer {
 	u32 end;
 	/* the last of its context's runs that writes or reads it, 0 for none */
 	u32 run_id;
+	/*
+	 * The chroma of the monochrome picture decoded here, in the plane: the
+	 * decoder writes none, and the client gets neutral samples
+	 * (avd_buf_finish()). No bytes for a picture with chroma.
+	 */
+	u32 mono_offset;
+	u32 mono_size;
+	/* of 16 bits */
+	bool mono_wide;
 
 	/*
 	 * AV1: the CDFs saved at the end of the frame decoded here, which a
@@ -199,8 +205,6 @@ struct avd_coded_fmt_ops {
 	void (*done)(struct avd_ctx *ctx, struct vb2_v4l2_buffer *src_buf,
 		     struct vb2_v4l2_buffer *dst_buf,
 		     enum vb2_buffer_state result);
-	/* a capture buffer goes back to the client, its queue's lock held */
-	void (*finish)(struct avd_ctx *ctx, struct vb2_buffer *vb);
 	int (*try_ctrl)(struct avd_ctx *ctx, struct v4l2_ctrl *ctrl);
 	enum avd_image_fmt (*get_image_fmt)(struct avd_ctx *ctx,
 					    struct v4l2_ctrl *ctrl);
@@ -412,6 +416,7 @@ static inline bool avd_fmt_is_ix(u32 fourcc)
 
 bool avd_ix_picture_fits(const struct avd_ctx *ctx, u32 width, u32 height,
 			 bool mono);
+void avd_run_mono(struct avd_ctx *ctx, struct avd_run *run);
 
 static inline struct avd_ctx *file_to_ctx(struct file *filp)
 {

@@ -11,6 +11,8 @@
  * Copyright (C) 2011 Samsung Electronics Co., Ltd.
  */
 
+#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
 #include <linux/pm_runtime.h>
 
 #include <media/v4l2-event.h>
@@ -1136,6 +1138,72 @@ static void avd_lock_unread(struct avd_ctx *ctx, struct avd_decoded_buffer *buf)
 }
 
 /*
+ * Write back what the CPU wrote into a NON_COHERENT buffer of the queue's own:
+ * vb2 does so at the next QBUF only, and the display reads the memory before.
+ * A page at a time: the memory is contiguous for the device alone.
+ */
+static void avd_buf_clean(struct vb2_buffer *vb, u32 offset, u32 size)
+{
+	dma_addr_t addr = vb2_dma_contig_plane_dma_addr(vb, 0) + offset;
+	dma_addr_t end = addr + size;
+
+	while (addr < end) {
+		size_t len = min_t(size_t, end - addr,
+				   PAGE_SIZE - offset_in_page(addr));
+
+		dma_sync_single_for_device(vb->vb2_queue->dev, addr, len,
+					   DMA_BIDIRECTIONAL);
+		addr += len;
+	}
+}
+
+/*
+ * A capture buffer goes back to the client, its queue's lock held. The decoder
+ * writes no chroma for a monochrome picture (seen of AV1's: what the buffer
+ * held stays; H.264's and HEVC's come out as a new buffer's zeros), which is
+ * green: neutral instead. At each picture and not once a buffer: one with
+ * chroma may be decoded into it in between.
+ *
+ * The mapping is cached for NON_COHERENT memory, an imported buffer's by its
+ * exporter's choice (another decoder instance's, for our VA-API driver): the
+ * lines go to the memory before the client has the buffer.
+ */
+static void avd_buf_finish(struct vb2_buffer *vb)
+{
+	struct avd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
+	struct avd_decoded_buffer *buf;
+	struct dma_buf *dbuf = NULL;
+	void *plane;
+
+	if (!V4L2_TYPE_IS_CAPTURE(vb->type) || vb->state != VB2_BUF_STATE_DONE)
+		return;
+
+	buf = vb2_to_avd_decoded_buf(vb);
+	if (!buf->mono_size)
+		return;
+
+	if (vb->memory == VB2_MEMORY_DMABUF)
+		dbuf = vb->planes[0].dbuf;
+
+	plane = vb2_plane_vaddr(vb, 0);
+	if (!plane || (dbuf && dma_buf_begin_cpu_access(dbuf, DMA_TO_DEVICE))) {
+		dev_warn_once(ctx->dev->dev,
+			      "a monochrome picture's chroma is not mapped\n");
+		return;
+	}
+
+	if (buf->mono_wide)
+		memset16(plane + buf->mono_offset, 0x8000, buf->mono_size / 2);
+	else
+		memset(plane + buf->mono_offset, 0x80, buf->mono_size);
+
+	if (dbuf)
+		dma_buf_end_cpu_access(dbuf, DMA_TO_DEVICE);
+	else if (vb->vb2_queue->non_coherent_mem)
+		avd_buf_clean(vb, buf->mono_offset, buf->mono_size);
+}
+
+/*
  * The buffer's memory goes, or another DMA-BUF takes its place.
  *
  * The second (QBUF, PREPARE_BUF) may come while the hardware reads the old one
@@ -1144,14 +1212,6 @@ static void avd_lock_unread(struct avd_ctx *ctx, struct avd_decoded_buffer *buf)
  * streaming, the buffer is a new one, or REMOVE_BUFS has run_lock: no frame has
  * it, and run_lock is not taken under vb2's mmap_lock.
  */
-static void avd_buf_finish(struct vb2_buffer *vb)
-{
-	struct avd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
-
-	if (V4L2_TYPE_IS_CAPTURE(vb->type) && ctx->coded_fmt_desc->ops->finish)
-		ctx->coded_fmt_desc->ops->finish(ctx, vb);
-}
-
 static void avd_buf_cleanup(struct vb2_buffer *vb)
 {
 	struct avd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
@@ -1340,6 +1400,7 @@ int avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 
 	dst = vb2_to_avd_decoded_buf(&run->bufs.dst->vb2_buf);
 	dst->run_id = ctx->run_id;
+	dst->mono_size = 0;
 
 	/* Apply request(s) controls if needed. */
 	src_req = run->bufs.src->vb2_buf.req_obj.req;
@@ -1357,6 +1418,22 @@ int avd_run_preamble(struct avd_ctx *ctx, struct avd_run *run)
 	dst->addr = run->y_out;
 	dst->end = avd_plane_end(&run->bufs.dst->vb2_buf);
 	return ret;
+}
+
+/*
+ * The run's picture is monochrome: its chroma, 4:2:0's in the linear picture
+ * (avd_ix_picture_fits() takes none into an Interchange buffer), is the
+ * driver's to write once it is decoded (avd_buf_finish()).
+ */
+void avd_run_mono(struct avd_ctx *ctx, struct avd_run *run)
+{
+	struct avd_decoded_buffer *dst =
+		vb2_to_avd_decoded_buf(&run->bufs.dst->vb2_buf);
+
+	dst->mono_offset = run->uv_out - run->y_out;
+	dst->mono_size = dst->mono_offset / 2;
+	dst->mono_wide = ctx->decoded_fmt.fmt.pix_mp.pixelformat ==
+			 V4L2_PIX_FMT_P010;
 }
 
 void avd_run_postamble(struct avd_ctx *ctx, struct avd_run *run)
