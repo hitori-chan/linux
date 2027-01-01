@@ -311,6 +311,15 @@ void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now)
 	ktime_t flip = dcp_flip_time(dcp, now);
 
 	/*
+	 * Never before the last flip's: two completions nearer each other than
+	 * what their times are ahead of them differs by are one vblank, with
+	 * one count and one time, not an event whose time goes back. Only this
+	 * function writes vblank_at, on the DCP's ordered workqueue.
+	 */
+	if (ktime_before(flip, crtc->vblank_at))
+		flip = crtc->vblank_at;
+
+	/*
 	 * The vblanks' grid starts anew at each flip, which is a vblank: those
 	 * who wait for one are woken here, not at the timer's next tick
 	 */
