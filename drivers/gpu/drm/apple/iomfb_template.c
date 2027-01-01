@@ -2312,13 +2312,6 @@ static u64 dcp_present_delay(struct apple_dcp *dcp,
 	if (!vrr)
 		dcp->pace_swap = 0;	/* a pause, for the next one with VRR */
 
-	/*
-	 * This mode's frames are on the grid, the first after a pause too, which
-	 * starts it: their vblanks' times follow the margin (dcp_flip_time())
-	 */
-	WRITE_ONCE(dcp->flip_lead, present_grid >= 2 && grid && hz > 0 ?
-		   dcp_flip_lead(&dcp->crtc->base, present_margin_us) : 0);
-
 	if (present_grid >= 2 && grid && hz > 0 && last) {
 		s64 period = div_s64(NSEC_PER_SEC, hz);
 		ktime_t now = ktime_get();
@@ -2355,6 +2348,20 @@ static u64 dcp_present_delay(struct apple_dcp *dcp,
 	}
 
 	return max_t(u64, 1, ns_to_mach(delay));
+}
+
+/*
+ * Whether this state's pictures are timed to the frame grid
+ * (dcp_present_delay()): then every completion in it is a refresh of that
+ * grid, a swap's with no surface too, which carries no time
+ */
+static bool dcp_on_grid(struct apple_dcp *dcp, struct drm_crtc_state *crtc_state)
+{
+	if (present_grid < 2 || force_vrr ||
+	    drm_mode_vrefresh(&crtc_state->adjusted_mode) <= 0)
+		return false;
+
+	return crtc_state->vrr_enabled ? dcp_has_panel(dcp) : dcp->use_timestamps;
 }
 #endif
 
@@ -2627,17 +2634,21 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			req->swap.unk_pres_ts1 =
 				dcp_present_delay(dcp, crtc_state, picture);
 			req->swap.pres_relative = 1;
-		} else {
-			WRITE_ONCE(dcp->flip_lead, 0);
 		}
 	} else {
 		/* its completion is no picture's start */
 		dcp_pace_swap(dcp, READ_ONCE(dcp->last_present), false);
-		/* a picture whose frame the DCP chooses: dcp_flip_time() */
-		if (has_surface)
-			WRITE_ONCE(dcp->flip_lead, 0);
 #endif
 	}
+
+#if DCP_FW_VER >= DCP_FW_VERSION(27, 2, 0)
+	/*
+	 * Every swap takes its mode's lead with it (dcp_flip_time()), so that
+	 * none is timed by what an earlier mode's swap left
+	 */
+	WRITE_ONCE(dcp->flip_lead, dcp_on_grid(dcp, crtc_state) ?
+		   dcp_flip_lead(crtc, present_margin_us) : 0);
+#endif
 
 	/* These fields should be set together */
 	req->swap.swap_completed = req->swap.swap_enabled;

@@ -222,9 +222,9 @@ struct apple_dcp {
 	ktime_t swap_start;
 	/*
 	 * What a completion's time is ahead of its vblank's, in ns
-	 * (dcp_flip_lead()), where the last swap with a picture was timed to the
-	 * frame grid; 0 where the DCP chose its frame. One word, written whole at
-	 * a swap's flush and read at its completion (dcp_flip_time()).
+	 * (dcp_flip_lead()), where the last swap's mode has its pictures timed to
+	 * the frame grid; 0 where the DCP chooses the frame. One word, written
+	 * whole at each swap's flush and read at its completion (dcp_flip_time()).
 	 */
 	u32 flip_lead;
 	/* when the last swap's completion came: the panel's frame grid */
