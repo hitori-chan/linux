@@ -11,6 +11,7 @@
 #include <linux/component.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
+#include <linux/hrtimer.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
@@ -31,6 +32,7 @@
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
+#include <drm/drm_managed.h>
 #include <drm/drm_simple_kms_helper.h>
 #include <drm/drm_mode.h>
 #include <drm/drm_modeset_helper.h>
@@ -117,8 +119,19 @@ static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
 		crtc_state->color_mgmt_changed = true;
 	}
 
-	if (crtc_state->active)
+	if (crtc_state->active) {
+		/*
+		 * Off as soon as the last waiter has gone, so that no timer
+		 * runs for nobody: the count is the clock's, and loses nothing
+		 */
+		const struct drm_vblank_crtc_config config = {
+			.offdelay_ms = -1,
+			.disable_immediate = true,
+		};
+
 		dcp_crtc_atomic_modeset(crtc, commit);
+		drm_crtc_vblank_on_config(crtc, &config);
+	}
 }
 
 static void apple_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -127,6 +140,8 @@ static void apple_crtc_atomic_disable(struct drm_crtc *crtc,
 	struct drm_crtc_state *crtc_state;
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
 
+	drm_crtc_vblank_off(crtc);
+
 	if (crtc_state->active_changed && !crtc_state->active) {
 		struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
 		dcp_poweroff(apple_crtc->dcp);
@@ -134,7 +149,7 @@ static void apple_crtc_atomic_disable(struct drm_crtc *crtc,
 
 	if (crtc->state->event && !crtc->state->active) {
 		spin_lock_irq(&crtc->dev->event_lock);
-		drm_crtc_send_vblank_event(crtc, crtc->state->event);
+		dcp_drm_crtc_send_event(to_apple_crtc(crtc), crtc->state->event);
 		spin_unlock_irq(&crtc->dev->event_lock);
 
 		crtc->state->event = NULL;
@@ -151,11 +166,113 @@ static void apple_crtc_atomic_begin(struct drm_crtc *crtc,
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		/* A swap that was lost left its event: its waiter goes on */
 		if (apple_crtc->event)
-			drm_crtc_send_vblank_event(crtc, apple_crtc->event);
+			dcp_drm_crtc_send_event(apple_crtc, apple_crtc->event);
 		apple_crtc->event = crtc->state->event;
 		spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 		crtc->state->event = NULL;
 	}
+}
+
+/*
+ * Vblanks. The DCP has no vblank interrupt, only each swap's completion. So a
+ * vblank is a point of the mode's refresh grid that starts at the last flip
+ * (dcp_drm_crtc_page_flip()): the core counts them by their times, whether
+ * anything ticks or not. The timer ticks on that grid only while somebody
+ * holds a vblank reference: a waiter of the vblank ioctls, or an event that no
+ * swap will complete (dcp_delayed_vblank()).
+ */
+static ktime_t apple_crtc_last_vblank(struct apple_crtc *apple_crtc, s64 period)
+{
+	ktime_t at = READ_ONCE(apple_crtc->vblank_at);
+	s64 since = ktime_to_ns(ktime_sub(ktime_get(), at));
+
+	return ktime_add_ns(at, div64_s64(since, period) * period);
+}
+
+static bool apple_crtc_get_vblank_timestamp(struct drm_crtc *crtc,
+					    int *max_error, ktime_t *vblank_time,
+					    bool in_vblank_irq)
+{
+	s64 period = drm_crtc_vblank_crtc(crtc)->framedur_ns;
+	ktime_t counted;
+
+	if (!period)
+		return false;
+
+	*vblank_time = apple_crtc_last_vblank(to_apple_crtc(crtc), period);
+	/*
+	 * A flip moves the grid, by its jitter or with VRR by any part of a
+	 * period, and so to before a vblank already counted. Never a time
+	 * before that one's: the core would count the step back as 2^64 ns.
+	 */
+	drm_crtc_vblank_count_and_time(crtc, &counted);
+	if (ktime_before(*vblank_time, counted))
+		*vblank_time = counted;
+
+	return true;
+}
+
+static enum hrtimer_restart apple_crtc_vblank_timer(struct hrtimer *timer)
+{
+	struct apple_crtc *apple_crtc =
+		container_of(timer, struct apple_crtc, vblank_timer);
+	s64 period = drm_crtc_vblank_crtc(&apple_crtc->base)->framedur_ns;
+
+	if (!drm_crtc_handle_vblank(&apple_crtc->base) || !period)
+		return HRTIMER_NORESTART;
+
+	guard(spinlock_irqsave)(&apple_crtc->vblank_timer_lock);
+	/* stopped by that vblank's last waiter, or stopped and started again */
+	if (!apple_crtc->vblank_timer_on || hrtimer_is_queued(timer))
+		return HRTIMER_NORESTART;
+
+	hrtimer_set_expires(timer, ktime_add_ns(apple_crtc_last_vblank(apple_crtc, period),
+						period));
+	return HRTIMER_RESTART;
+}
+
+static int apple_crtc_enable_vblank(struct drm_crtc *crtc)
+{
+	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
+	s64 period = drm_crtc_vblank_crtc(crtc)->framedur_ns;
+
+	if (!period)
+		return -EINVAL;
+
+	guard(spinlock_irqsave)(&apple_crtc->vblank_timer_lock);
+	apple_crtc->vblank_timer_on = true;
+	hrtimer_start(&apple_crtc->vblank_timer,
+		      ktime_add_ns(apple_crtc_last_vblank(apple_crtc, period), period),
+		      HRTIMER_MODE_ABS);
+	return 0;
+}
+
+static void apple_crtc_disable_vblank(struct drm_crtc *crtc)
+{
+	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
+
+	guard(spinlock_irqsave)(&apple_crtc->vblank_timer_lock);
+	apple_crtc->vblank_timer_on = false;
+	/*
+	 * Not hrtimer_cancel(): the timer's function may be the caller, or
+	 * wait for the vblank locks held here. It then finds the timer off.
+	 */
+	hrtimer_try_to_cancel(&apple_crtc->vblank_timer);
+}
+
+/*
+ * At the device's release the vblanks go before the CRTCs (drmm, the newest
+ * first), and a timer may still be queued: a disable does not wait for a tick
+ * that is running, and a DCP that crashed refuses the commit that turns its
+ * CRTC off. By then nothing starts a timer again: no file is open, and the
+ * DCPs' work is cancelled at their unbind.
+ */
+static void apple_drm_vblank_timers_cancel(struct drm_device *drm, void *unused)
+{
+	struct drm_crtc *crtc;
+
+	drm_for_each_crtc(crtc, drm)
+		hrtimer_cancel(&to_apple_crtc(crtc)->vblank_timer);
 }
 
 static void apple_crtc_cleanup(struct drm_crtc *crtc)
@@ -227,7 +344,9 @@ static const struct drm_crtc_funcs apple_crtc_funcs = {
 	.set_crc_source		= apple_crtc_set_crc_source,
 	.verify_crc_source	= apple_crtc_verify_crc_source,
 	.get_crc_sources	= apple_crtc_get_crc_sources,
-
+	.enable_vblank		= apple_crtc_enable_vblank,
+	.disable_vblank		= apple_crtc_disable_vblank,
+	.get_vblank_timestamp	= apple_crtc_get_vblank_timestamp,
 };
 
 static const struct drm_mode_config_funcs apple_mode_config_funcs = {
@@ -237,10 +356,13 @@ static const struct drm_mode_config_funcs apple_mode_config_funcs = {
 };
 
 /*
- * drm_atomic_helper_commit_tail_rpm() without its wait for vblanks. This driver
- * counts none (no drm_vblank_init()), so that wait never waited. It still read
- * the new CRTC state, which belongs to the next commit, and is freed with it,
- * once this one has told that it is done.
+ * drm_atomic_helper_commit_tail_rpm() without its wait for vblanks, which is
+ * there to keep the old framebuffers until they are off the screen: the driver
+ * holds them itself until their swap has completed. The wait would start the
+ * vblank timer at each commit, and it reads the new CRTC state, which belongs
+ * to the next commit, and is freed with it, once this one has told that it is
+ * done. No drm_atomic_helper_fake_vblank() either: every CRTC counts vblanks,
+ * and sends its own events.
  */
 static void apple_commit_tail(struct drm_atomic_commit *state)
 {
@@ -250,7 +372,6 @@ static void apple_commit_tail(struct drm_atomic_commit *state)
 	drm_atomic_helper_commit_modeset_enables(dev, state);
 	drm_atomic_helper_commit_planes(dev, state,
 					DRM_PLANE_COMMIT_ACTIVE_ONLY);
-	drm_atomic_helper_fake_vblank(state);
 	drm_atomic_helper_commit_hw_done(state);
 	drm_atomic_helper_cleanup_planes(dev, state);
 }
@@ -387,6 +508,9 @@ static int apple_probe_per_dcp(struct device *dev,
 	crtc = kzalloc(sizeof(*crtc), GFP_KERNEL);
 	if (!crtc)
 		return -ENOMEM;
+	spin_lock_init(&crtc->vblank_timer_lock);
+	hrtimer_setup(&crtc->vblank_timer, apple_crtc_vblank_timer,
+		      CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
 	ret = drm_crtc_init_with_planes(drm, &crtc->base, planes[0], cursor,
 					&apple_crtc_funcs, NULL);
 	if (ret)
@@ -483,7 +607,7 @@ static int apple_drm_init_dcp(struct device *dev)
 	struct platform_device *dcp[MAX_COPROCESSORS];
 	struct device_node *np;
 	u64 timeout;
-	int i, ret, num_dcp = 0;
+	int i, ret, num_dcp = 0, num_started = 0;
 
 	for_each_matching_node(np, apple_dcp_id_tbl) {
 		bool dcp_ext;
@@ -504,10 +628,6 @@ static int apple_drm_init_dcp(struct device *dev)
 		if (ret)
 			continue;
 
-		ret = dcp_start(dcp[num_dcp]);
-		if (ret)
-			continue;
-
 		num_dcp++;
 	}
 
@@ -515,11 +635,31 @@ static int apple_drm_init_dcp(struct device *dev)
 		return -ENODEV;
 
 	/*
+	 * Before a DCP starts: each swap's completion counts a vblank, and a
+	 * DCP with no display clears its swap while it is waited for below.
+	 */
+	ret = drm_vblank_init(&apple->drm, apple->drm.mode_config.num_crtc);
+	if (ret)
+		return ret;
+
+	ret = drmm_add_action_or_reset(&apple->drm, apple_drm_vblank_timers_cancel,
+				       NULL);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < num_dcp; i++)
+		if (!dcp_start(dcp[i]))
+			dcp[num_started++] = dcp[i];
+
+	if (num_started < 1)
+		return -ENODEV;
+
+	/*
 	 * Starting DPTX might take some time.
 	 */
 	timeout = get_jiffies_64() + msecs_to_jiffies(3000);
 
-	for (i = 0; i < num_dcp; ++i) {
+	for (i = 0; i < num_started; ++i) {
 		u64 jiffies = get_jiffies_64();
 		u64 wait = time_after_eq64(jiffies, timeout) ?
 				   0 :

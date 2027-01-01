@@ -232,7 +232,9 @@ static void send_vblank_event(struct drm_device *dev,
 }
 
 /**
- * dcp_crtc_send_page_flip_event - helper to send vblank event after pageflip
+ * dcp_flip_time - when a swap flipped
+ * @now: when its completion came
+ * @start: when the DCP took it, KTIME_MIN for a swap that has flipped
  *
  * Compensate for unknown slack between page flip and arrival of the
  * swap_complete callback. Minimal observed duration on DCP with HDMI output
@@ -246,29 +248,19 @@ static void send_vblank_event(struct drm_device *dev,
  * outputs.
  * This might be a difference between dcp and dcpext.
  */
-static void dcp_crtc_send_page_flip_event(struct apple_crtc *crtc,
-					  struct drm_pending_vblank_event *e,
-					  ktime_t now, ktime_t start)
+static ktime_t dcp_flip_time(ktime_t now, ktime_t start)
 {
-	struct drm_device *dev = crtc->base.dev;
-	u64 seq;
-	unsigned int pipe = drm_crtc_index(&crtc->base);
-	ktime_t flip;
+	s64 delta;
 
-	seq = 0;
-	if (start != KTIME_MIN) {
-		s64 delta = ktime_us_delta(now, start);
-		if (delta <= 500)
-			flip = now;
-		else if (delta >= 2500)
-			flip = ktime_sub_us(now, 1000);
-		else
-			flip = ktime_sub_us(now, (delta - 500) / 2);
-	} else {
-		flip = now;
-	}
-	e->pipe = pipe;
-	send_vblank_event(dev, e, seq, flip);
+	if (start == KTIME_MIN)
+		return now;
+
+	delta = ktime_us_delta(now, start);
+	if (delta <= 500)
+		return now;
+	if (delta >= 2500)
+		return ktime_sub_us(now, 1000);
+	return ktime_sub_us(now, (delta - 500) / 2);
 }
 
 /* HACK: moved here to avoid circular dependency between apple_drv and dcp */
@@ -278,7 +270,7 @@ void dcp_drm_crtc_vblank(struct apple_crtc *crtc)
 
 	spin_lock_irqsave(&crtc->base.dev->event_lock, flags);
 	if (crtc->event) {
-		drm_crtc_send_vblank_event(&crtc->base, crtc->event);
+		dcp_drm_crtc_send_event(crtc, crtc->event);
 		crtc->event = NULL;
 	}
 	spin_unlock_irqrestore(&crtc->base.dev->event_lock, flags);
@@ -288,13 +280,26 @@ void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now)
 {
 	unsigned long flags;
 	struct apple_crtc *crtc = dcp->crtc;
+	ktime_t flip = dcp_flip_time(now, dcp->swap_start);
+
+	/*
+	 * The vblanks' grid starts anew at each flip, which is a vblank: those
+	 * who wait for one are woken here, not at the timer's next tick
+	 */
+	WRITE_ONCE(crtc->vblank_at, flip);
+	drm_crtc_handle_vblank(&crtc->base);
 
 	spin_lock_irqsave(&crtc->base.dev->event_lock, flags);
 	if (crtc->event) {
-		if (crtc->event->event.base.type == DRM_EVENT_FLIP_COMPLETE)
-			dcp_crtc_send_page_flip_event(crtc, crtc->event, now, dcp->swap_start);
-		else
-			drm_crtc_send_vblank_event(&crtc->base, crtc->event);
+		/* a flip's event keeps the flip's own time, with that vblank's count */
+		if (crtc->event->event.base.type == DRM_EVENT_FLIP_COMPLETE) {
+			crtc->event->pipe = drm_crtc_index(&crtc->base);
+			send_vblank_event(crtc->base.dev, crtc->event,
+					  drm_crtc_accurate_vblank_count(&crtc->base),
+					  flip);
+		} else {
+			dcp_drm_crtc_send_event(crtc, crtc->event);
+		}
 		crtc->event = NULL;
 		dcp->swap_start = KTIME_MIN;
 	}

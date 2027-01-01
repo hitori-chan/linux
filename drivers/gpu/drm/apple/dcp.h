@@ -7,6 +7,7 @@
 #include <drm/drm_atomic.h>
 #include <drm/drm_encoder.h>
 #include <drm/drm_fourcc.h>
+#include <drm/drm_vblank.h>
 
 #include "connector.h"
 #include "dcp-internal.h"
@@ -16,6 +17,16 @@ struct apple_crtc {
 	struct drm_crtc base;
 	struct drm_pending_vblank_event *event;
 	bool vsync_disabled;
+
+	/*
+	 * Vblanks (apple_drv.c): the last flip's time, where the refresh grid
+	 * starts, and the timer that ticks on it while a vblank is waited for
+	 */
+	ktime_t vblank_at;
+	struct hrtimer vblank_timer;
+	/* a start against the timer's function setting its next tick */
+	spinlock_t vblank_timer_lock;
+	bool vblank_timer_on;
 
 	/* Reference to the DCP device owning this CRTC */
 	struct platform_device *dcp;
@@ -45,6 +56,18 @@ bool dcp_is_initialized(struct platform_device *pdev);
 bool dcp_has_crashed(struct platform_device *pdev);
 void apple_crtc_vblank(struct apple_crtc *apple);
 void dcp_drm_crtc_vblank(struct apple_crtc *crtc);
+
+/*
+ * An event that no swap's completion brings, under the event lock: it takes the
+ * count and the time of the last vblank, which nothing has counted while no one
+ * waited
+ */
+static inline void dcp_drm_crtc_send_event(struct apple_crtc *crtc,
+					   struct drm_pending_vblank_event *e)
+{
+	drm_crtc_accurate_vblank_count(&crtc->base);
+	drm_crtc_send_vblank_event(&crtc->base, e);
+}
 int dcp_get_modes(struct drm_connector *connector);
 enum drm_mode_status dcp_mode_valid(struct drm_connector *connector,
 				    const struct drm_display_mode *mode);
