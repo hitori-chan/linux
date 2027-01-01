@@ -355,17 +355,25 @@ int dcp_set_crc(struct drm_crtc *crtc, bool enabled)
 }
 
 /*
- * Helper to send a DRM vblank event. We do not know how call swap_submit_dcp
- * without surfaces. To avoid timeouts in drm_atomic_helper_wait_for_vblanks
- * send a vblank event via a workqueue.
+ * A commit that swaps nothing (no plane in it, a busy channel, a display
+ * unplugged under its swap) has no completion to send its event: the next
+ * vblank sends it, as it would a flip's, and at once where the CRTC is off.
  */
 static void dcp_delayed_vblank(struct work_struct *work)
 {
-	struct apple_dcp *dcp;
+	struct apple_dcp *dcp = container_of(work, struct apple_dcp, vblank_wq);
+	struct apple_crtc *crtc = dcp->crtc;
+	unsigned long flags;
 
-	dcp = container_of(work, struct apple_dcp, vblank_wq);
-	mdelay(5);
-	dcp_drm_crtc_vblank(dcp->crtc);
+	spin_lock_irqsave(&crtc->base.dev->event_lock, flags);
+	if (crtc->event) {
+		if (!drm_crtc_vblank_get(&crtc->base))
+			drm_crtc_arm_vblank_event(&crtc->base, crtc->event);
+		else
+			dcp_drm_crtc_send_event(crtc, crtc->event);
+		crtc->event = NULL;
+	}
+	spin_unlock_irqrestore(&crtc->base.dev->event_lock, flags);
 }
 
 static void dcp_recv_msg(void *cookie, u8 endpoint, u64 message)
