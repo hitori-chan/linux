@@ -210,9 +210,23 @@ static int avd_s_ctrl(struct v4l2_ctrl *ctrl)
 	if (avd_image_fmt_changed(ctx, image_fmt)) {
 		vq = v4l2_m2m_get_vq(ctx->fh.m2m_ctx,
 				     V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
-		/* buffers made before any depth was set are 8-bit 4:2:0's */
-		if (vb2_is_busy(vq))
-			return avd_image_fmt_fits(ctx, image_fmt) ? 0 : -EBUSY;
+		/*
+		 * Buffers made before any depth was set are 8-bit 4:2:0's by
+		 * their size. By their format too, or the stream is refused:
+		 * S_FMT takes any of the codec's formats before the stream's
+		 * controls, and the client would read an 8-bit picture as what
+		 * it asked for. Once taken, the stream's format is the
+		 * context's, as without buffers: a later S_FMT keeps to it.
+		 */
+		if (vb2_is_busy(vq)) {
+			if (!avd_image_fmt_fits(ctx, image_fmt) ||
+			    !avd_is_valid_fmt(ctx,
+					      ctx->decoded_fmt.fmt.pix_mp.pixelformat,
+					      image_fmt))
+				return -EBUSY;
+			ctx->image_fmt = image_fmt;
+			return 0;
+		}
 
 		/*
 		 * A format chosen before the stream's controls (S_FMT first:
