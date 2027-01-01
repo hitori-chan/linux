@@ -257,7 +257,8 @@ static void send_vblank_event(struct drm_device *dev,
  * reaches the driver before the blanking starts is so shown at that vblank,
  * and drm_crtc_next_vblank_start(), the deadline the core hands a plane's
  * fence, is the driver's last moment itself. At 120 Hz the panel's blanking
- * is 1.04 ms: the completion less 1.96 ms.
+ * is 1.04 ms: the completion less 1.96 ms. That lead is dcp_flip_lead()'s,
+ * taken whole when the swap is flushed.
  *
  * Elsewhere (older firmware, a mode whose swaps carry no time) the DCP
  * chooses the frame itself, and the time is the completion less 1 ms, or less
@@ -268,14 +269,12 @@ static void send_vblank_event(struct drm_device *dev,
 static ktime_t dcp_flip_time(struct apple_dcp *dcp, ktime_t now)
 {
 	ktime_t start = dcp->swap_start;
-	s64 margin = READ_ONCE(dcp->swap_margin_us);
+	u32 lead = READ_ONCE(dcp->flip_lead);
 	s64 delta;
 
-	if (margin) {
-		ktime_t flip;
+	if (lead) {
+		ktime_t flip = ktime_sub_ns(now, lead);
 
-		margin = margin * NSEC_PER_USEC - READ_ONCE(dcp->crtc->blank_ns);
-		flip = ktime_sub_ns(now, max_t(s64, margin, 0));
 		/* one the DCP showed at once, after a pause: not before it had it */
 		return start != KTIME_MIN && ktime_before(flip, start) ? start : flip;
 	}
@@ -289,6 +288,40 @@ static ktime_t dcp_flip_time(struct apple_dcp *dcp, ktime_t now)
 	if (delta >= 2500)
 		return ktime_sub_us(now, 1000);
 	return ktime_sub_us(now, (delta - 500) / 2);
+}
+
+/**
+ * dcp_flip_lead - what a completion is after its vblank's time
+ * @crtc: the CRTC, its mode's constants worked out by the core
+ * @margin_us: the margin its swaps are timed to the frame grid with
+ *
+ * The margin less the mode's blanking, as drm_crtc_next_vblank_start() takes
+ * the blanking off a vblank's time, in ns. Under a period: a vblank's time
+ * is within one of the completion that shows its picture, and a margin of
+ * more (the blanking's start then lies whole refreshes before) names the
+ * same grid. Never 0, which is the DCP choosing the frame: 1 ns where the
+ * blanking is longer than the margin. Called where the swap is flushed, in
+ * the commit's tail, where the mode's constants cannot change; the
+ * completion reads the one word.
+ */
+u32 dcp_flip_lead(struct drm_crtc *crtc, u32 margin_us)
+{
+	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(crtc);
+	const struct drm_display_mode *mode = &vblank->hwmode;
+	s64 lead = (s64)margin_us * NSEC_PER_USEC;
+	u32 period = vblank->framedur_ns;
+	u32 rem;
+
+	if (!margin_us || !period)
+		return 0;
+
+	if (mode->crtc_vtotal > 0 && mode->crtc_vblank_start >= 0 &&
+	    mode->crtc_vblank_start <= mode->crtc_vtotal)
+		lead -= period - div_u64((u64)period * mode->crtc_vblank_start,
+					 mode->crtc_vtotal);
+
+	div_u64_rem(max_t(s64, lead, 0), period, &rem);
+	return max_t(u32, rem, 1);
 }
 
 /* HACK: moved here to avoid circular dependency between apple_drv and dcp */

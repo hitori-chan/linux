@@ -221,10 +221,12 @@ struct apple_dcp {
 	u32 last_swap_id;
 	ktime_t swap_start;
 	/*
-	 * present_margin_us, where the last swap with a picture was timed to the
-	 * frame grid (dcp_present_delay()); 0 where the DCP chose its frame
+	 * What a completion's time is ahead of its vblank's, in ns
+	 * (dcp_flip_lead()), where the last swap with a picture was timed to the
+	 * frame grid; 0 where the DCP chose its frame. One word, written whole at
+	 * a swap's flush and read at its completion (dcp_flip_time()).
 	 */
-	u32 swap_margin_us;
+	u32 flip_lead;
 	/* when the last swap's completion came: the panel's frame grid */
 	ktime_t last_present;
 	/* present_grid 2: a slow stream ran recently, every swap takes the hold margin */
@@ -397,6 +399,7 @@ struct apple_dcp {
 };
 
 void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now);
+u32 dcp_flip_lead(struct drm_crtc *crtc, u32 margin_us);
 
 int dcp_backlight_register(struct apple_dcp *dcp);
 int dcp_backlight_update(struct apple_dcp *dcp);

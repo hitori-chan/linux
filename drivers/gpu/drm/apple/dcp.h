@@ -23,8 +23,6 @@ struct apple_crtc {
 	 * starts, and the timer that ticks on it while a vblank is waited for
 	 */
 	ktime_t vblank_at;
-	/* the mode's blanking, which ends at a vblank's time (dcp_flip_time()) */
-	u32 blank_ns;
 	struct hrtimer vblank_timer;
 	/* a start against the timer's function setting its next tick */
 	spinlock_t vblank_timer_lock;
