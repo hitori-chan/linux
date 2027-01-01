@@ -2312,6 +2312,13 @@ static u64 dcp_present_delay(struct apple_dcp *dcp,
 	if (!vrr)
 		dcp->pace_swap = 0;	/* a pause, for the next one with VRR */
 
+	/*
+	 * This mode's frames are on the grid, the first after a pause too, which
+	 * starts it: their vblanks' times follow the margin (dcp_flip_time())
+	 */
+	WRITE_ONCE(dcp->swap_margin_us,
+		   present_grid >= 2 && grid && hz > 0 ? present_margin_us : 0);
+
 	if (present_grid >= 2 && grid && hz > 0 && last) {
 		s64 period = div_s64(NSEC_PER_SEC, hz);
 		ktime_t now = ktime_get();
@@ -2620,10 +2627,15 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			req->swap.unk_pres_ts1 =
 				dcp_present_delay(dcp, crtc_state, picture);
 			req->swap.pres_relative = 1;
+		} else {
+			WRITE_ONCE(dcp->swap_margin_us, 0);
 		}
 	} else {
 		/* its completion is no picture's start */
 		dcp_pace_swap(dcp, READ_ONCE(dcp->last_present), false);
+		/* a picture whose frame the DCP chooses: dcp_flip_time() */
+		if (has_surface)
+			WRITE_ONCE(dcp->swap_margin_us, 0);
 #endif
 	}
 

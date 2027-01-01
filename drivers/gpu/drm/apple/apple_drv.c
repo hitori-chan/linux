@@ -106,14 +106,31 @@ static void apple_connector_oob_hotplug(struct drm_connector *connector,
 			":0x%x in oob_hotplug event\n", (u32)status);
 }
 
+/*
+ * The mode's blanking, which ends at a vblank's time: as
+ * drm_crtc_next_vblank_start() takes it off one
+ */
+static u32 apple_crtc_blank_ns(struct drm_crtc *crtc)
+{
+	struct drm_vblank_crtc *vblank = drm_crtc_vblank_crtc(crtc);
+	const struct drm_display_mode *mode = &vblank->hwmode;
+
+	if (!mode->crtc_vtotal || mode->crtc_vblank_start > mode->crtc_vtotal)
+		return 0;
+
+	return vblank->framedur_ns -
+	       DIV_ROUND_DOWN_ULL((u64)vblank->framedur_ns * mode->crtc_vblank_start,
+				  mode->crtc_vtotal);
+}
+
 static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
 				     struct drm_atomic_commit *commit)
 {
+	struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
 	struct drm_crtc_state *crtc_state;
 	crtc_state = drm_atomic_get_new_crtc_state(commit, crtc);
 
 	if (crtc_state->active_changed && crtc_state->active) {
-		struct apple_crtc *apple_crtc = to_apple_crtc(crtc);
 		dcp_poweron(apple_crtc->dcp);
 		/* Force the CTM to be set on first swap */
 		crtc_state->color_mgmt_changed = true;
@@ -130,6 +147,8 @@ static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
 		};
 
 		dcp_crtc_atomic_modeset(crtc, commit);
+		/* the helpers have worked out the mode's constants by now */
+		WRITE_ONCE(apple_crtc->blank_ns, apple_crtc_blank_ns(crtc));
 		drm_crtc_vblank_on_config(crtc, &config);
 	}
 }

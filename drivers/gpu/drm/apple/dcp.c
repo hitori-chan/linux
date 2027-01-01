@@ -232,25 +232,53 @@ static void send_vblank_event(struct drm_device *dev,
 }
 
 /**
- * dcp_flip_time - when a swap flipped
- * @now: when its completion came
- * @start: when the DCP took it, KTIME_MIN for a swap that has flipped
+ * dcp_flip_time - when a swap flipped: its vblank's time
+ * @dcp: the DCP
+ * @now: when the swap's completion came
  *
- * Compensate for unknown slack between page flip and arrival of the
- * swap_complete callback. Minimal observed duration on DCP with HDMI output
- * was around 2.3 ms. If the fb swap was submitted closer to the expected
- * swap_complete it gets a penalty of one frame duration. This is on the border
- * of unreasonable considering that Apple advertises support for 240 Hz (frame
- * duration of 4.167 ms).
- * It is unreasonable considering kwin's kms commit scheduling. Kwin commits
- * 1.5 ms + the mode's vblank time before the expected next page flip
- * completion. This results in presenting at half the display's rate for HDMI
- * outputs.
- * This might be a difference between dcp and dcpext.
+ * The DCP says when a swap is complete, not when its first line is scanned
+ * out, and it takes a swap for a refresh only some time before that
+ * refresh's completion: 2.3 ms after a frame of one refresh, on the built-in
+ * panel as on a DCP with HDMI output, and 2.8 ms after a longer one. A swap
+ * that comes later is shown a frame late.
+ *
+ * A vblank's time is the end of its blanking, and a compositor that times
+ * its commits (Mutter, KWin, Aquamarine) sends one a margin of its own, 0.8
+ * to 2 ms, before that blanking starts: where a display controller latches
+ * what it is given. So the completion's distance from the vblank's time
+ * decides whether such a commit comes in time.
+ *
+ * Where the pictures' swaps are timed to the frame grid
+ * (dcp_present_delay()) the driver asks for no refresh nearer than
+ * present_margin_us: the DCP's need after any frame, and one margin for all,
+ * so that a steady stream's frames stay even. The vblank's time is then the
+ * end of the blanking that starts at that last moment, for every completion
+ * that follows such a swap, so that the times stay on one grid. A commit that
+ * reaches the driver before the blanking starts is so shown at that vblank,
+ * and drm_crtc_next_vblank_start(), the deadline the core hands a plane's
+ * fence, is the driver's last moment itself. At 120 Hz the panel's blanking
+ * is 1.04 ms: the completion less 1.96 ms.
+ *
+ * Elsewhere (older firmware, a mode whose swaps carry no time) the DCP
+ * chooses the frame itself, and the time is the completion less 1 ms, or less
+ * for a swap the DCP took under 2.5 ms before it: upstream's allowance, by
+ * which the 120 Hz mode's blanking starts about where the DCP takes its last
+ * swap after a frame of one refresh.
  */
-static ktime_t dcp_flip_time(ktime_t now, ktime_t start)
+static ktime_t dcp_flip_time(struct apple_dcp *dcp, ktime_t now)
 {
+	ktime_t start = dcp->swap_start;
+	s64 margin = READ_ONCE(dcp->swap_margin_us);
 	s64 delta;
+
+	if (margin) {
+		ktime_t flip;
+
+		margin = margin * NSEC_PER_USEC - READ_ONCE(dcp->crtc->blank_ns);
+		flip = ktime_sub_ns(now, max_t(s64, margin, 0));
+		/* one the DCP showed at once, after a pause: not before it had it */
+		return start != KTIME_MIN && ktime_before(flip, start) ? start : flip;
+	}
 
 	if (start == KTIME_MIN)
 		return now;
@@ -280,7 +308,7 @@ void dcp_drm_crtc_page_flip(struct apple_dcp *dcp, ktime_t now)
 {
 	unsigned long flags;
 	struct apple_crtc *crtc = dcp->crtc;
-	ktime_t flip = dcp_flip_time(now, dcp->swap_start);
+	ktime_t flip = dcp_flip_time(dcp, now);
 
 	/*
 	 * The vblanks' grid starts anew at each flip, which is a vblank: those

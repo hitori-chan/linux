@@ -220,6 +220,11 @@ struct apple_dcp {
 	/* swap id of the last completed swap */
 	u32 last_swap_id;
 	ktime_t swap_start;
+	/*
+	 * present_margin_us, where the last swap with a picture was timed to the
+	 * frame grid (dcp_present_delay()); 0 where the DCP chose its frame
+	 */
+	u32 swap_margin_us;
 	/* when the last swap's completion came: the panel's frame grid */
 	ktime_t last_present;
 	/* present_grid 2: a slow stream ran recently, every swap takes the hold margin */
