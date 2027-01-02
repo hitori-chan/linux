@@ -1328,6 +1328,11 @@ impl Queue::ver {
             steps.push(Some(step), GFP_KERNEL)?;
             fence.add_command();
         }
+        // The compute jobs' metrics slots, zeroed and cleaned above with no
+        // barrier: `run_job` publishes the jobs from any CPU.
+        if n_cl != 0 {
+            crate::mem::sync();
+        }
 
         let mut job = self.entity.new_job(
             1,

@@ -385,8 +385,8 @@ impl G15Uma {
 
     /// Zeroes the next job's metrics slot and returns its GPU VA. The
     /// zeroing completes at this CPU's next `sync()`: the publish's for a
-    /// job made where it is submitted (`run_job`); a job made in the submit
-    /// ioctl takes `metrics_slot_synced`.
+    /// job made where it is submitted (`run_job`), the submit ioctl's for
+    /// those it makes, once for them all.
     pub(super) fn metrics_slot(&self) -> u64 {
         let off = (self.metrics_next.fetch_add(0x40, Ordering::Relaxed) % 0x4000) as usize;
         let w = W::of(&self.metrics);
@@ -395,13 +395,6 @@ impl G15Uma {
         // cache (`AGFA_UMAPoolKickStats` reads +0x08).
         crate::mem::dc_civac_nb(self.metrics.raw_ptr().wrapping_add(off).cast_const(), 0x40);
         self.metrics.gpu_va().get() + off as u64
-    }
-
-    /// `metrics_slot`, its zeroing completed.
-    pub(super) fn metrics_slot_synced(&self) -> u64 {
-        let va = self.metrics_slot();
-        crate::mem::sync();
-        va
     }
 
     /// Logs the pool state the firmware and the GPU keep (head, tail, flag,

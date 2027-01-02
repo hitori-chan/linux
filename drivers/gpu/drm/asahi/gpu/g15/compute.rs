@@ -282,7 +282,7 @@ impl GpuManager::ver {
         let ctx_store_va = ch.ctx_store.as_ref().ok_or(EINVAL)?.gpu_va().get();
         let (cs_s, cs_t) = self.g15_ctx_store_layout();
         let uma_state_va = uma.state.gpu_va().get();
-        let metrics_va = uma.metrics_slot_synced();
+        let metrics_va = uma.metrics_slot();
         let words_va = ch.shared.words.gpu_va().get();
         let fw_word_va = ch.fw_word_va();
         let preempt_gva = ch.preempt.gpu_va().get() & G15_GPU_VA_MASK;
