@@ -275,6 +275,9 @@ impl GpuManager::ver {
                 let read_p = subs.add(i * 12);
                 let write = subs.add(i * 12 + 8).read_volatile() & 0xFF;
                 let mut read = read_p.read_volatile() & 0xFF;
+                if read == write {
+                    continue;
+                }
                 while read != write {
                     let e = (read as usize + 256 * i) * fr.log_entry;
                     crate::mem::dc_civac(entries.add(e).cast_const(), fr.log_entry);
