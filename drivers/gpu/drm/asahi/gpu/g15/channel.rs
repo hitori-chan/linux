@@ -2213,6 +2213,7 @@ impl GpuManager::ver {
     /// Stores ring `k`'s write index (the doorbell word).
     pub(super) fn g15_ring_index(&self, k: usize, v: u32) {
         self.g15_ring_region(k).u32(k * fw::g15::RING_STRIDE, v);
+        self.g15.rings_rung.fetch_or(1 << k, Ordering::Release);
     }
 
     /// Writes ring `k`'s entry `idx % 256` and cleans it with no barrier, for

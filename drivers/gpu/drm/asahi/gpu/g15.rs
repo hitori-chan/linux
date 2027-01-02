@@ -292,6 +292,9 @@ pub(crate) struct G15State {
     /// firmware's read index moving, and that index.
     #[pin]
     ring_stall: Mutex<[RingStall; fw::g15::RINGS]>,
+    /// The rings, a bit each, published to since the poller last saw them
+    /// empty: the ones its stall check reads.
+    rings_rung: AtomicU32,
     /// Compute channels of destroyed queues, for reuse: the firmware's job
     /// table keeps a channel's job-slot object, so a channel is freed only
     /// after a release (`asahi.g15_chan_release`, `g15_chans_retire`).
@@ -597,6 +600,7 @@ impl G15State {
             deferred <- new_mutex!(KVec::new(), "g15_deferred"),
             deferred_out: AtomicUsize::new(0),
             ring_stall <- new_mutex!([(None, 0, None); fw::g15::RINGS], "g15_ring_stall"),
+            rings_rung: AtomicU32::new(0),
             free_chans <- new_mutex!(KVec::new(), "g15_free_chans"),
             cl_vm <- new_mutex!(KVec::new(), "g15_cl_vm"),
             cl_order <- new_mutex!((), "g15_cl_order"),

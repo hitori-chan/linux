@@ -1069,7 +1069,21 @@ impl GpuManager::ver {
                 if self.is_crashed() {
                     break;
                 }
-                let r = match self.g15_ring_unconsumed(k) {
+                // A ring seen empty stays so until its next publish, which
+                // sets the bit after its index: two reads of the SRAM a
+                // ring, which take longer than the rest of an idle pass.
+                // Cleared before the reads, so a publish beside them is the
+                // next pass's.
+                let bit = 1 << k;
+                if self.g15.rings_rung.load(Ordering::Relaxed) & bit == 0 {
+                    continue;
+                }
+                self.g15.rings_rung.fetch_and(!bit, Ordering::Acquire);
+                let r = self.g15_ring_unconsumed(k);
+                if r.is_some() {
+                    self.g15.rings_rung.fetch_or(bit, Ordering::Relaxed);
+                }
+                let r = match r {
                     Some(r) if !stopped => Some(r),
                     Some(_) => None,
                     None => {
