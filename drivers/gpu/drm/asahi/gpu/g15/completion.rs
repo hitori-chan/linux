@@ -215,6 +215,50 @@ impl G15WalkWords {
     }
 }
 
+/// The channels whose stamp words a walk is about to read, all behind one
+/// barrier.
+struct G15WordReads<'a> {
+    chans: [Option<&'a G15ChanShared>; 16],
+    n: usize,
+}
+
+impl<'a> G15WordReads<'a> {
+    fn new() -> Self {
+        Self {
+            chans: [None; 16],
+            n: 0,
+        }
+    }
+
+    /// Cleans `c`'s words, unless they are already. A channel past the room
+    /// is read by itself, at its first job (`G15WalkWords::words`).
+    fn add(&mut self, c: &'a Arc<G15Chan>) {
+        let c: &G15ChanShared = &c.shared;
+        let known = self.chans[..self.n]
+            .iter()
+            .flatten()
+            .any(|e| core::ptr::eq(*e, c));
+        if !known && self.n < self.chans.len() {
+            c.words_clean();
+            self.chans[self.n] = Some(c);
+            self.n += 1;
+        }
+    }
+
+    fn read(self) -> G15WalkWords {
+        let mut words = G15WalkWords::new();
+        if self.n != 0 {
+            crate::mem::sync();
+        }
+        for c in self.chans.into_iter().flatten() {
+            let (h, f) = c.words_read();
+            words.seen[words.n] = (core::ptr::from_ref(c), h, f);
+            words.n += 1;
+        }
+        words
+    }
+}
+
 /// A submission staged in the command rings whose job is not tracked yet,
 /// counted in `G15State::transit` from its staging, under the rings lock,
 /// until `g15_track` has put its job in the pending list or failed it. With
@@ -769,7 +813,6 @@ impl GpuManager::ver {
         mut pending: MutexGuard<'_, KVec<G15ClPending>>,
     ) -> G15Walked {
         let mut retired = KVec::new();
-        let mut words = G15WalkWords::new();
         // A job left in the incoming list waits for the next walk: the
         // poller's at the latest, which goes on while either list has one.
         {
@@ -777,6 +820,20 @@ impl GpuManager::ver {
             self.g15.walks.fetch_add(1, Ordering::Relaxed);
             Self::g15_merge(&mut pending, &mut incoming);
         }
+        // The jobs' own channels first: a pass whose TA's word is read before
+        // its 3D's can look half done, and waits for the next walk.
+        let mut words = {
+            let mut reads = G15WordReads::new();
+            for p in pending.iter() {
+                reads.add(&p.chan);
+            }
+            for p in pending.iter() {
+                if let Some((ta, _)) = &p.ta {
+                    reads.add(ta);
+                }
+            }
+            reads.read()
+        };
         // Every completed job's fence first, then the bookkeeping: a retired
         // job's accounting and its place in the retired list cost about 2 µs
         // each, and the fence of a command buffer of eight passes came 16 µs

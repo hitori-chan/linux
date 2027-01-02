@@ -388,14 +388,24 @@ impl G15ChanShared {
     /// to memory. A firmware word in `fw_words` reads behind the firmware's
     /// (`fw_word`), never ahead of it.
     pub(super) fn words(&self) -> (u32, u32) {
-        let f = self.fw_word_ptr();
-        // Both invalidated under one barrier.
+        self.words_clean();
+        crate::mem::sync();
+        self.words_read()
+    }
+
+    /// Cleans both stamp words out of this CPU's cache, with no barrier:
+    /// `words_read` after a `sync()` reads them as `words` does.
+    pub(super) fn words_clean(&self) {
         crate::mem::dc_civac_nb(self.words.raw_ptr().cast_const(), 8);
-        crate::mem::dc_civac(f.cast::<u8>().cast_const(), 4);
+        crate::mem::dc_civac_nb(self.fw_word_ptr().cast::<u8>().cast_const(), 4);
+    }
+
+    /// Both stamp words, after `words_clean` and its `sync()`.
+    pub(super) fn words_read(&self) -> (u32, u32) {
         // SAFETY: in-bounds u32 reads of the channel's own stamp words.
         let (host, fw) = unsafe {
             let w = self.words.raw_ptr() as *const u32;
-            (w.read_volatile(), f.read_volatile())
+            (w.read_volatile(), self.fw_word_ptr().read_volatile())
         };
         forward(&self.seen, host, Ordering::Relaxed);
         (host, fw)
