@@ -201,8 +201,9 @@ impl G15WalkWords {
 
 /// A submission staged in the command rings whose job is not tracked yet,
 /// counted in `G15State::transit` from its staging, under the rings lock,
-/// until `g15_track` has put its job in the pending list or failed it.
-pub(super) struct G15Transit<'a>(&'a AtomicU32);
+/// until `g15_track` has put its job in the pending list or failed it. With
+/// the walks begun by then (`G15State::walks`).
+pub(super) struct G15Transit<'a>(&'a AtomicU32, u32);
 
 impl Drop for G15Transit<'_> {
     fn drop(&mut self) {
@@ -346,7 +347,9 @@ impl GpuManager::ver {
     /// and no later one is staged until the resume.
     pub(super) fn g15_transit(&self) -> G15Transit<'_> {
         self.g15.transit.fetch_add(1, Ordering::Relaxed);
-        G15Transit(&self.g15.transit)
+        // Before the staging's `sync()` and its index, so before any walk
+        // that the job's own completion brings.
+        G15Transit(&self.g15.transit, self.g15.walks.load(Ordering::Relaxed))
     }
 
     /// Waits, for 100 ms at most, until every submission staged before the
@@ -395,16 +398,22 @@ impl GpuManager::ver {
         } else if list.reserve(1, GFP_KERNEL).is_ok() {
             // Room reserved under the lock: the push cannot fail.
             let _ = list.push_within_capacity(p);
+            // A walk begun since the staging may have been the one for this
+            // job's completion, and have missed it here: walk again. With
+            // none, the completion's drain is still to come, and its walk
+            // takes this lock after the push. Counted under this lock, so a
+            // walk that took it before the push is seen.
+            let missed = self.g15.walks.load(Ordering::Relaxed) != transit.1;
             drop(transit);
             drop(list);
-            // The job may already be complete; otherwise the poller watches
-            // it. With the slow tick, a job the walk found finished on the
-            // GPU with its host word late gets the next jiffy, as after a
-            // drain. A walk in progress elsewhere walks again for this one,
-            // and kicks as it needs.
-            let soon = self
-                .g15_cl_retire(G15Retirer::Submit)
-                .is_some_and(|w| G15_POLL_SLOW_MS.load(Ordering::Relaxed) != 0 && w.late);
+            // The poller watches the job. With the slow tick, a job the walk
+            // found finished on the GPU with its host word late gets the next
+            // jiffy, as after a drain. A walk in progress elsewhere walks
+            // again for this one, and kicks as it needs.
+            let soon = missed
+                && self
+                    .g15_cl_retire(G15Retirer::Submit)
+                    .is_some_and(|w| G15_POLL_SLOW_MS.load(Ordering::Relaxed) != 0 && w.late);
             self.g15_kick(soon);
             return;
         } else {
@@ -745,9 +754,13 @@ impl GpuManager::ver {
     ) -> G15Walked {
         let mut retired = KVec::new();
         let mut words = G15WalkWords::new();
-        // A job left in the incoming list waits for the next walk, which
-        // its submitter asked for (`g15_track`).
-        Self::g15_merge(&mut pending, &mut self.g15.incoming.lock());
+        // A job left in the incoming list waits for the next walk: the
+        // poller's at the latest, which goes on while either list has one.
+        {
+            let mut incoming = self.g15.incoming.lock();
+            self.g15.walks.fetch_add(1, Ordering::Relaxed);
+            Self::g15_merge(&mut pending, &mut incoming);
+        }
         // Every completed job's fence first, then the bookkeeping: a retired
         // job's accounting and its place in the retired list cost about 2 µs
         // each, and the fence of a command buffer of eight passes came 16 µs

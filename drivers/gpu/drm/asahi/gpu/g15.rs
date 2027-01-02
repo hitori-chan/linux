@@ -163,6 +163,10 @@ pub(crate) struct G15State {
     /// A walk of `pending` asked for (`g15_cl_retire`): the walker in
     /// progress walks again.
     retire_wanted: AtomicBool,
+    /// The walks of `pending` begun, counted under the incoming list's lock:
+    /// a submission whose staging saw the same count needs none of its own
+    /// (`g15_track`).
+    walks: AtomicU32,
     /// Submissions staged in the command rings whose jobs are not in
     /// `pending` yet (`G15Transit`): a recovery waits for them before it
     /// walks the list.
@@ -555,6 +559,7 @@ impl G15State {
             pending <- new_mutex!(KVec::new(), "g15_pending"),
             incoming <- new_mutex!(KVec::new(), "g15_incoming"),
             retire_wanted: AtomicBool::new(false),
+            walks: AtomicU32::new(0),
             transit: AtomicU32::new(0),
             drain_lock <- new_mutex!((), "g15_drain_lock"),
             drained: AtomicU64::new(0),
