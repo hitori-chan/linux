@@ -1112,12 +1112,22 @@ impl GpuManager::ver {
                 }
             }
         }
-        // A job the firmware has finished whose host word has not come.
-        let (pending, trailing) = {
+        // Whether there is a job, and one the firmware has finished whose host
+        // word has not come.
+        let look = || {
             let pending = self.g15_pending();
             let trailing = pending.iter().any(|p| !p.signaled && p.fw_at.is_some());
             (!pending.is_empty(), trailing)
         };
+        let (mut pending, mut trailing) = look();
+        // A drain's walk that met this look's lock left its request to a walker
+        // that is none (`g15_cl_retire`, the same barrier between the unlock
+        // and the check): its job would wait for the next pass.
+        fence(Ordering::SeqCst);
+        if self.g15.retire_wanted.load(Ordering::SeqCst) {
+            self.g15_cl_retire(G15Retirer::Poll);
+            (pending, trailing) = look();
+        }
         // What the firmware or the host still owes: a held-back submission,
         // an answer, a restart, a resume (a stop that left no record is this
         // poller's to find).
