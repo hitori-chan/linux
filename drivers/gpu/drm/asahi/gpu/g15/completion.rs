@@ -77,6 +77,22 @@ impl G15Work {
     pub(super) fn excused(&self) -> bool {
         matches!(self, G15Work::Cl(j) if j.rq)
     }
+
+    /// Cleans the jobs' times out of this CPU's cache with no barrier: once a
+    /// `sync()` has completed it, `G15Perf::retired` reads what the firmware
+    /// wrote.
+    fn times_clean(&self) {
+        let clean = |t: &fw::types::GpuArray<u8>| {
+            crate::mem::dc_civac_nb(t.raw_ptr().cast_const(), TIMES_SIZE);
+        };
+        match self {
+            G15Work::Cl(j) => clean(&j.times),
+            G15Work::Rd(p) => {
+                clean(&p.ta.times);
+                clean(&p.d3.times);
+            }
+        }
+    }
 }
 
 /// A channel error (event 7, faults.md): the firmware killed a job (kind 1,
@@ -862,10 +878,6 @@ impl GpuManager::ver {
                     );
                 }
                 self.g15_host_after(p);
-                let ticks = self.g15.perf.retired(&p.work, p.pid);
-                if let Some(c) = p._vm.client() {
-                    c.time.add(&ticks);
-                }
                 // A mutex: the reserve may sleep, and the job is freed
                 // outside the lock.
                 if retired.reserve(1, GFP_KERNEL).is_err() {
@@ -881,7 +893,20 @@ impl GpuManager::ver {
             late: pending.iter().any(|p| !p.signaled && p.fw_at.is_some()),
         };
         core::mem::drop(pending);
-        // The retired jobs' buffers are freed here, outside the lock.
+        // Outside the lock: the retired jobs' GPU time is counted, their
+        // times read behind one barrier, and their buffers are freed.
+        for p in &retired {
+            p.work.times_clean();
+        }
+        if !retired.is_empty() {
+            crate::mem::sync();
+        }
+        for p in &retired {
+            let ticks = self.g15.perf.retired(&p.work, p.pid);
+            if let Some(c) = p._vm.client() {
+                c.time.add(&ticks);
+            }
+        }
         core::mem::drop(retired);
         walked
     }

@@ -263,10 +263,10 @@ impl G15Perf {
         })
     }
 
-    /// A retired job's GPU start and end and its submit time.
+    /// A retired job's GPU start and end and its submit time, cleaned out of
+    /// this CPU's cache before (`G15Work::times_clean`).
     fn job_times(times: &fw::types::GpuArray<u8>) -> [u64; 3] {
         let p = times.raw_ptr();
-        crate::mem::dc_civac(p.cast_const(), TIMES_SIZE);
         // SAFETY: three in-bounds u64 reads of the job's own times, which the
         // firmware no longer writes once the job has retired.
         unsafe {
@@ -295,7 +295,7 @@ impl G15Perf {
 
     /// Counts the GPU time of retired work, owned by process `pid`, and adds
     /// its times to the timeline; returns its ticks per data master (TA, 3D,
-    /// CL).
+    /// CL). After `G15Work::times_clean` and its `sync()`.
     pub(super) fn retired(&self, work: &G15Work, pid: u32) -> [u64; 3] {
         let mut w = G15Client {
             pid,
